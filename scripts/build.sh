@@ -1,0 +1,30 @@
+#!/bin/sh
+# Build boot.efi + kernel.elf and assemble the bootable FAT image build/os.img.
+set -eu
+cd "$(dirname "$0")/.."
+export RUST_TARGET_PATH="$PWD/kernel:$PWD/user"
+export RUSTC_BOOTSTRAP=1
+
+cargo build --release -p boot --target x86_64-unknown-uefi
+cargo build --release -p kernel --target x86_64-os
+cargo build --release -p user --target x86_64-user
+
+rm -rf build
+mkdir -p build/esp/EFI/BOOT
+cp target/x86_64-unknown-uefi/release/boot.efi build/esp/EFI/BOOT/BOOTX64.EFI
+cp target/x86_64-os/release/kernel build/esp/kernel.elf
+cp target/x86_64-user/release/hello build/esp/hello.elf
+
+# FAT image: 64 MiB, geometry C=130 H=16 S=63 (only mtools cares; OVMF boots
+# it via block I/O).
+rm -f build/os.img
+truncate -s $((130 * 16 * 63 * 512)) build/os.img
+mformat -i build/os.img -t 130 -h 16 -s 63 ::
+mmd -i build/os.img ::EFI
+mmd -i build/os.img ::EFI/BOOT
+mcopy -i build/os.img build/esp/EFI/BOOT/BOOTX64.EFI ::EFI/BOOT/BOOTX64.EFI
+mcopy -i build/os.img build/esp/kernel.elf ::kernel.elf
+mcopy -i build/os.img scripts/demo.txt ::demo.txt
+mcopy -i build/os.img build/esp/hello.elf ::HELLO.ELF
+
+echo "build: OK (build/os.img)"

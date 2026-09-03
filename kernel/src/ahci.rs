@@ -1,0 +1,317 @@
+//! ICH9 AHCI (QEMU q35 SATA, PCI 00:1f.2 vendor 8086 device 2922): MMIO init
+//! via legacy PCI CF8/CFC config space + polled READ DMA sector reads.
+//!
+//! The ABAR is NOT in the physmap: it is mapped into a fixed kernel virtual
+//! range with PRESENT|WRITABLE|PCD|NX. DMA buffers are physical frames from
+//! the frame allocator, read back through the physmap window.
+
+use crate::frames::alloc_frame;
+use crate::paging::{self, NX, PCD, PRESENT, WRITABLE};
+use crate::port::{io_wait, Port};
+use crate::print;
+use common::PHYSMAP_BASE;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// PCI config access (legacy CF8/CFC).
+const PCI_ADDR: Port = Port(0xcf8);
+const PCI_DATA: Port = Port(0xcfc);
+
+/// Fixed kernel virtual window for the 4 KiB AHCI ABAR (above the heap).
+const ABAR_VIRT: u64 = 0xffff_ffff_c000_0000;
+
+/// Sector size and per-command limit (READ DMA: 8-bit count, max 256).
+const SECTOR: usize = 512;
+const MAX_SECTORS: usize = 256;
+
+/// Spin ceiling for busy-polls (TCG is slow; generous).
+const SPIN_LIMIT: u64 = 50_000_000;
+
+static READY: AtomicBool = AtomicBool::new(false);
+static mut ABAR: u64 = 0; // virtual base of the mapped ABAR
+
+// AHCI HBA register offsets.
+const GHC: u32 = 0x04;
+const PI: u32 = 0x0c;
+// Port 0 register block starts at 0x100, 0x80 bytes per port.
+const PORT0: u32 = 0x100;
+// Register offsets inside a port block.
+const PxCLB: u32 = 0x00;
+const PxCLBU: u32 = 0x04;
+const PxFB: u32 = 0x08;
+const PxFBU: u32 = 0x0c;
+const PxCMD: u32 = 0x18;
+const PxIS: u32 = 0x10;
+const PxIE: u32 = 0x14;
+const PxTFD: u32 = 0x20;
+const PxSSTS: u32 = 0x28;
+const PxSCTL: u32 = 0x2c;
+const PxSERR: u32 = 0x30;
+const PxCI: u32 = 0x38;
+
+#[inline]
+fn rd(off: u32) -> u32 {
+    unsafe { core::ptr::read_volatile((ABAR + off as u64) as *const u32) }
+}
+
+#[inline]
+fn wr(off: u32, val: u32) {
+    unsafe { core::ptr::write_volatile((ABAR + off as u64) as *mut u32, val) }
+}
+
+#[inline]
+fn poff(port: u32, reg: u32) -> u32 {
+    PORT0 + port * 0x80 + reg
+}
+
+#[inline]
+fn prd(port: u32, reg: u32) -> u32 {
+    rd(poff(port, reg))
+}
+
+#[inline]
+fn pwr(port: u32, reg: u32, val: u32) {
+    wr(poff(port, reg), val)
+}
+
+fn pci_read(bus: u8, dev: u8, fun: u8, off: u8) -> u32 {
+    let addr = (bus as u32) << 16
+        | (dev as u32) << 11
+        | (fun as u32) << 8
+        | (off as u32 & 0xfc)
+        | 0x8000_0000;
+    PCI_ADDR.outl(addr);
+    io_wait();
+    PCI_DATA.inl()
+}
+
+/// Physmap alias of a physical address.
+#[inline]
+fn alias(phys: u64) -> *mut u8 {
+    (PHYSMAP_BASE + phys) as *mut u8
+}
+
+/// Public readiness for shell error messages.
+pub fn present() -> bool {
+    READY.load(Ordering::Relaxed)
+}
+
+/// Enumerate, map the ABAR, bring up port 0, run IDENTIFY once.
+pub fn init() {
+    let dword0 = pci_read(0, 0x1f, 2, 0x00);
+    let vend = dword0 & 0xffff;
+    let devid = (dword0 >> 16) & 0xffff;
+    if vend != 0x8086 || devid != 0x2922 {
+        print!("[os] ahci: no ICH9 controller (8086:2922) at 00:1f.2\n");
+        return;
+    }
+
+    let bar5 = pci_read(0, 0x1f, 2, 0x24);
+    if bar5 & 1 != 0 || bar5 == 0 {
+        print!("[os] ahci: BAR5 is not a 32-bit MMIO base ({:#x})\n", bar5);
+        return;
+    }
+    let abar_phys = (bar5 & !0xfff) as u64;
+    unsafe {
+        paging::map_page(ABAR_VIRT, abar_phys, PRESENT | WRITABLE | PCD | NX);
+        ABAR = ABAR_VIRT;
+    }
+
+    // Global: enable AHCI.
+    wr(GHC, rd(GHC) | (1 << 31)); // GHC.AE
+
+    let pi = rd(PI);
+    if pi & 1 == 0 {
+        print!("[os] ahci: port 0 not implemented (PI={:#x})\n", pi);
+        return;
+    }
+    let port = 0u32;
+
+    // Stop both engines unconditionally: real hardware (and QEMU) latch
+    // PxFB/PxCLB only on the FRE/ST 0->1 edges, so the firmware's running
+    // FIS-receive engine must be fully stopped before re-programming.
+    let mut cmd = prd(port, PxCMD);
+    if cmd & 1 != 0 {
+        pwr(port, PxCMD, cmd & !1); // ST off
+        spin(|| prd(port, PxCMD) & (1 << 15) == 0); // CR off
+    }
+    cmd = prd(port, PxCMD);
+    if cmd & (1 << 4) != 0 {
+        pwr(port, PxCMD, cmd & !(1 << 4)); // FRE off
+        spin(|| prd(port, PxCMD) & (1 << 14) == 0); // FR off
+    }
+    pwr(port, PxSERR, u32::MAX); // clear SERR
+
+    // COMRESET: reset the device + IDE core — the firmware may have left
+    // it mid-state, which makes later commands abort (ERR_STAT).
+    pwr(port, PxSCTL, 1); // DET = 1 (reset)
+    crate::pit::sleep_ms(2);
+    pwr(port, PxSCTL, 0); // DET = 0
+
+    // Wait for device detect (SSTS.DET = 3). FRE comes later, right
+    // before ST, so the FIS receive base latches our buffer.
+    pwr(port, PxCMD, (1 << 1) | (1 << 2)); // SUD | POD
+    if !spin(|| prd(port, PxSSTS) & 0xf == 3) {
+        print!(
+            "[os] ahci: no device detect on port 0 (SSTS={:#x})\n",
+            prd(port, PxSSTS)
+        );
+        return;
+    }
+
+    // Command list (1024 B, frame-aligned), FIS receive, command table
+    // (128-byte aligned) — all physical frames, zeroed via the physmap.
+    let clb = alloc_frame().expect("ahci: out of frames for command list");
+    let fb = alloc_frame().expect("ahci: out of frames for FIS receive");
+    let ct = alloc_frame().expect("ahci: out of frames for command table");
+    unsafe {
+        alias(clb).write_bytes(0, 4096);
+        alias(fb).write_bytes(0, 4096);
+        alias(ct).write_bytes(0, 4096);
+    }
+    pwr(port, PxCLB, clb as u32);
+    pwr(port, PxCLBU, 0); // DMA-safe: all frames < 4 GiB
+    pwr(port, PxFB, fb as u32);
+    pwr(port, PxFBU, 0);
+    // Pure polling: no port interrupts.
+    pwr(port, PxIE, 0);
+    pwr(port, PxIS, u32::MAX);
+    // Re-enable FIS receive (0->1 edge latches PxFB), then start the
+    // command engine (0->1 edge latches PxCLB).
+    pwr(port, PxCMD, prd(port, PxCMD) | (1 << 4)); // FRE
+    spin(|| prd(port, PxCMD) & (1 << 14) != 0); // FR
+    pwr(port, PxCMD, prd(port, PxCMD) | 1); // ST
+
+    // Park the command table address in the driver for issue().
+    unsafe {
+        CT = ct;
+    }
+
+
+    // IDENTIFY DEVICE once: log model + sector count.
+    let id = alloc_frame().expect("ahci: out of frames for IDENTIFY");
+    if !issue(port, 0xec, 0, 0, id) {
+        print!("[os] ahci: IDENTIFY failed\n");
+    } else {
+        READY.store(true, Ordering::Relaxed);
+        let words =
+            unsafe { core::slice::from_raw_parts(alias(id) as *const u16, 256) };
+        let sectors = words[61] as u32 * 65536 + words[60] as u32;
+        let mut model = alloc::string::String::new();
+        for w in &words[27..47] {
+            for b in w.to_be_bytes() {
+                if b.is_ascii_graphic() || b == b' ' {
+                    model.push(b as char);
+                }
+            }
+        }
+        print!(
+            "[os] ahci: port 0 ready, disk \"{}\", {} sectors ({} MiB)\n",
+            model.trim(),
+            sectors,
+            sectors / 2048
+        );
+    }
+}
+
+static mut CT: u64 = 0; // command table physical address
+
+/// Poll until `done` or timeout. True = condition observed.
+fn spin(done: impl Fn() -> bool) -> bool {
+    for _ in 0..SPIN_LIMIT {
+        if done() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Build command slot 0 and run one host-to-device FIS command.
+/// `buf_phys` receives `count * 512` bytes (count = 0 for IDENTIFY).
+fn issue(port: u32, cmd: u8, lba: u64, count: u8, buf_phys: u64) -> bool {
+    let ct = unsafe { CT };
+    if ct == 0 || prd(port, PxCI) & 1 != 0 {
+        return false;
+    }
+    // Command header 0: DW0 = CFL(5) | W(1 for writes) | PRDTL<<16, DW1 = 0,
+    // DW2/3 = command table phys.
+    unsafe {
+        let hdr = alias(clb_phys(port)) as *mut u32;
+        let prdtl: u32 = 1;
+        core::ptr::write_volatile(hdr, 5 | prdtl << 16);
+        core::ptr::write_volatile(hdr.add(1), 0);
+        core::ptr::write_volatile(hdr.add(2), ct as u32);
+        core::ptr::write_volatile(hdr.add(3), 0);
+
+        // Command table: 64-byte CFIS, then PRDT (16 bytes per entry).
+        let table = alias(ct) as *mut u8;
+        table.write_bytes(0, 128);
+        table.add(0).write_volatile(0x27); // H2D FIS type
+        table.add(1).write_volatile(0x80); // C bit: update command register
+        table.add(2).write_volatile(cmd);
+        table.add(3).write_volatile(0);
+        table.add(4).write_volatile(lba as u8);
+        table.add(5).write_volatile((lba >> 8) as u8);
+        table.add(6).write_volatile((lba >> 16) as u8);
+        table.add(7).write_volatile(0xe0 | ((lba >> 24) as u8 & 0x0f)); // LBA28 device reg
+        table.add(12).write_volatile(count);
+
+        // PRDT entry 0: DW0/1 = buffer phys, DW2 reserved,
+        // DW3 = zero-based byte count | interrupt bit.
+        let prdt = table.add(128) as *mut u32;
+        core::ptr::write_volatile(prdt, buf_phys as u32);
+        core::ptr::write_volatile(prdt.add(1), 0);
+        core::ptr::write_volatile(prdt.add(2), 0);
+        let bytes = if count == 0 { 512 } else { count as u32 * 512 };
+        core::ptr::write_volatile(prdt.add(3), (bytes - 1) | (1 << 31));
+    }
+    pwr(port, PxIS, u32::MAX); // clear stale port status
+    pwr(port, PxCI, 1); // issue slot 0
+
+    // Poll for completion: slot drained AND not BSY/DRQ.
+    let ok = spin(|| prd(port, PxCI) & 1 == 0 && prd(port, PxTFD) & 0x89 == 0);
+    if !ok || prd(port, PxTFD) & 1 != 0 {
+        print!(
+            "[os] ahci: cmd {:#04x} lba {} timeout/error (TFD={:#x})\n",
+            cmd, lba, prd(port, PxTFD)
+        );
+        // Recover: stop/restart the engine clears a stuck CI slot.
+        pwr(port, PxCMD, prd(port, PxCMD) & !1);
+        spin(|| prd(port, PxCMD) & (1 << 15) == 0);
+        pwr(port, PxCMD, prd(port, PxCMD) | 1);
+        return false;
+    }
+    // D2H Register FIS completion check (type 0x34 at RFIS + 0x40).
+    // FIS layout: [0]=type, [1]=flags, [2]=status, [3]=error.
+    let fb = (prd(port, PxFB) as u64) | ((prd(port, PxFBU) as u64) << 32);
+    let fis = alias(fb + 0x40);
+    let ty = unsafe { fis.read_volatile() };
+    let st = unsafe { fis.add(2).read_volatile() };
+    if ty == 0x34 && st & 0x89 != 0 {
+        print!(
+            "[os] ahci: cmd {:#04x} device error (status {:#x} err {:#x})\n",
+            cmd,
+            st,
+            unsafe { fis.add(3).read_volatile() }
+        );
+        return false;
+    }
+    true
+}
+
+fn clb_phys(port: u32) -> u64 {
+    (prd(port, PxCLB) as u64) | ((prd(port, PxCLBU) as u64) << 32)
+}
+pub fn read_lba(lba: u64, count: usize, buf_phys: u64) -> bool {
+    if !READY.load(Ordering::Relaxed) {
+        return false;
+    }
+    let mut done = 0usize;
+    while done < count {
+        let chunk = (count - done).min(MAX_SECTORS);
+        if !issue(0, 0xc8, lba + done as u64, chunk as u8, buf_phys + (done * SECTOR) as u64) {
+            return false;
+        }
+        done += chunk;
+    }
+    true
+}

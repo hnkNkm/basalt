@@ -1,0 +1,62 @@
+//! Runtime memory routines the freestanding target doesn't provide.
+
+use core::arch::global_asm;
+global_asm!(
+    r#"
+.global memcpy
+memcpy:
+    mov rax, rdi
+    mov rcx, rdx
+    rep movsb
+    ret
+
+.global memset
+memset:
+    mov rax, rdi
+    mov rcx, rdx
+    mov dl, sil
+    rep stosb
+    ret
+
+.global memcmp
+memcmp:
+    xor eax, eax
+    test rdx, rdx
+    je 3f
+1:
+    mov cl, [rdi]
+    mov r8b, [rsi]
+    cmp cl, r8b
+    jne 2f
+    inc rdi
+    inc rsi
+    dec rdx
+    jnz 1b
+    jmp 3f
+2:
+    sbb eax, eax
+    or al, 1
+3:
+    ret
+
+.global memmove
+memmove:
+    mov rax, rdi
+    mov rcx, rdx
+    test rcx, rcx
+    je 1f
+    cmp rdi, rsi
+    je 1f
+    jb 2f
+    lea rdi, [rdi + rcx - 1]
+    lea rsi, [rsi + rcx - 1]
+    std
+    rep movsb
+    cld
+    jmp 1f
+2:
+    rep movsb
+1:
+    ret
+"#,
+);

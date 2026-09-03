@@ -1,0 +1,8 @@
+[package]
+name = "boot"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+uefi = { version = "=0.40.0", features = ["panic_handler", "alloc", "global_allocator"] }
+common = { path = "../common" }

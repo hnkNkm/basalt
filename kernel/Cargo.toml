@@ -1,0 +1,13 @@
+[package]
+name = "kernel"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "kernel"
+path = "src/main.rs"
+
+[dependencies]
+spin = "0.9.8"
+font8x8 = { version = "0.3.1", default-features = false, features = ["unicode"] }
+common = { path = "../common" }

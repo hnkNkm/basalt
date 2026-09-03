@@ -1,0 +1,20 @@
+[target.x86_64-os]
+rustflags = [
+  "-Zunstable-options",
+  "-C", "link-arg=-Tkernel/linker.ld",
+  "-C", "link-arg=--gc-sections",
+  "-C", "link-arg=--nmagic",
+]
+
+[target.x86_64-user]
+rustflags = [
+  "-Zunstable-options",
+  "-C", "link-arg=-Tuser/link.ld",
+]
+
+[env]
+RUST_TARGET_PATH = { value = "kernel", relative = true }
+RUSTC_BOOTSTRAP = "1"
+
+[unstable]
+build-std = ["core", "compiler_builtins", "alloc"]

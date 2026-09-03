@@ -1,0 +1,150 @@
+//! PS/2 keyboard driver: scancode set 1, US layout, shift handling,
+//! lock-free single-producer/single-consumer ring buffer (IRQ pushes,
+//! shell polls).
+
+use crate::port::Port;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+const KBD_DATA: Port = Port(0x60);
+const KBD_STATUS: Port = Port(0x64);
+
+static RING: Ring = Ring::new();
+
+struct Ring {
+    buf: core::cell::UnsafeCell<[u8; 64]>,
+    head: AtomicUsize, // written by the IRQ handler
+    tail: AtomicUsize, // written by the consumer
+}
+
+// Single-producer (IRQ) / single-consumer (shell) ring buffer on a
+// single-core kernel; accesses are synchronized via the atomics above.
+unsafe impl Sync for Ring {}
+
+impl Ring {
+    const fn new() -> Self {
+        Ring {
+            buf: core::cell::UnsafeCell::new([0; 64]),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    fn push(&self, b: u8) {
+        let h = self.head.load(Ordering::Relaxed);
+        let t = self.tail.load(Ordering::Relaxed);
+        let next = (h + 1) & (63);
+        if next == t {
+            return; // full: drop
+        }
+        unsafe {
+            (*self.buf.get())[h] = b;
+        }
+        self.head.store(next, Ordering::Release);
+    }
+
+    fn pop(&self) -> Option<u8> {
+        let t = self.tail.load(Ordering::Relaxed);
+        let h = self.head.load(Ordering::Acquire);
+        if t == h {
+            return None;
+        }
+        let b = unsafe { (*self.buf.get())[t] };
+        self.tail.store((t + 1) & 63, Ordering::Relaxed);
+        Some(b)
+    }
+}
+
+static SHIFT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static EXTENDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// IRQ1 handler: translate scancodes to characters and queue them.
+pub fn on_irq() {
+    if KBD_STATUS.inb() & 1 == 0 {
+        return;
+    }
+    let sc = KBD_DATA.inb();
+    if sc == 0xe0 {
+        EXTENDED.store(true, Ordering::Relaxed);
+        return;
+    }
+    if EXTENDED.swap(false, Ordering::Relaxed) {
+        return; // ignore extended keys (arrows etc.) for now
+    }
+    if sc & 0x80 != 0 {
+        if sc == 0xaa || sc == 0xb6 {
+            SHIFT.store(false, Ordering::Relaxed);
+        }
+        return;
+    }
+    match sc {
+        0x2a | 0x36 => SHIFT.store(true, Ordering::Relaxed),
+        0x0e => RING.push(0x08), // backspace
+        0x1c => RING.push(b'\n'),
+        _ => {
+            if let Some(c) = lookup(sc, SHIFT.load(Ordering::Relaxed)) {
+                RING.push(c);
+            }
+        }
+    }
+}
+
+/// Poll for the next translated character (shell side).
+pub fn pop() -> Option<u8> {
+    RING.pop()
+}
+
+fn lookup(sc: u8, shift: bool) -> Option<u8> {
+    let (base, upper): (u8, u8) = match sc {
+        0x02 => (b'1', b'!'),
+        0x03 => (b'2', b'@'),
+        0x04 => (b'3', b'#'),
+        0x05 => (b'4', b'$'),
+        0x06 => (b'5', b'%'),
+        0x07 => (b'6', b'^'),
+        0x08 => (b'7', b'&'),
+        0x09 => (b'8', b'*'),
+        0x0a => (b'9', b'('),
+        0x0b => (b'0', b')'),
+        0x0c => (b'-', b'_'),
+        0x0d => (b'=', b'+'),
+        0x0f => (b'\t', b'\t'),
+        0x10 => (b'q', b'Q'),
+        0x11 => (b'w', b'W'),
+        0x12 => (b'e', b'E'),
+        0x13 => (b'r', b'R'),
+        0x14 => (b't', b'T'),
+        0x15 => (b'y', b'Y'),
+        0x16 => (b'u', b'U'),
+        0x17 => (b'i', b'I'),
+        0x18 => (b'o', b'O'),
+        0x19 => (b'p', b'P'),
+        0x1a => (b'[', b'{'),
+        0x1b => (b']', b'}'),
+        0x1e => (b'a', b'A'),
+        0x1f => (b's', b'S'),
+        0x20 => (b'd', b'D'),
+        0x21 => (b'f', b'F'),
+        0x22 => (b'g', b'G'),
+        0x23 => (b'h', b'H'),
+        0x24 => (b'j', b'J'),
+        0x25 => (b'k', b'K'),
+        0x26 => (b'l', b'L'),
+        0x27 => (b';', b':'),
+        0x28 => (b'\'', b'"'),
+        0x29 => (b'`', b'~'),
+        0x2b => (b'\\', b'|'),
+        0x2c => (b'z', b'Z'),
+        0x2d => (b'x', b'X'),
+        0x2e => (b'c', b'C'),
+        0x2f => (b'v', b'V'),
+        0x30 => (b'b', b'B'),
+        0x31 => (b'n', b'N'),
+        0x32 => (b'm', b'M'),
+        0x33 => (b',', b'<'),
+        0x34 => (b'.', b'>'),
+        0x35 => (b'/', b'?'),
+        0x39 => (b' ', b' '),
+        _ => return None,
+    };
+    Some(if shift { upper } else { base })
+}
