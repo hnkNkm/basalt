@@ -111,3 +111,12 @@ pub fn set_rsp0(v: u64) {
         (*core::ptr::addr_of_mut!(TSS)).rsp0 = v;
     }
 }
+
+/// Set the IST1 stack used by the double-fault gate. Like RSP0, the CPU
+/// re-reads IST entries from the TSS on every gate entry, so no reload of
+/// the task register is needed.
+pub fn set_ist0(v: u64) {
+    unsafe {
+        (*core::ptr::addr_of_mut!(TSS)).ist[0] = v;
+    }
+}

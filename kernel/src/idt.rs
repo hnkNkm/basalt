@@ -2,7 +2,8 @@
 //!
 //! Stubs push all general-purpose registers, pass a pointer to the saved
 //! register block plus the vector number to a Rust handler, restore registers
-//! and `iretq`. Exceptions never return: the handler logs and halts.
+//! and `iretq`. Ring-0 exceptions never return (log + halt); ring-3 faults
+//! kill the process and unwind back into the shell (process::abandon).
 
 use core::arch::asm;
 /// Register block as pushed by the stubs (ascending addresses from `rsp`).
@@ -28,13 +29,21 @@ pub struct CpuRegs {
 const IDT_ENTRIES: usize = 129;
 
 #[inline(always)]
-fn entry(offset: u64, dpl: u64) -> u64 {
+fn entry(offset: u64, dpl: u64, ist: u64) -> u64 {
     (offset & 0xffff)
         | (0x08u64 << 16) // selector
         | (1u64 << 47) // present
         | (0x0e << 40) // 64-bit interrupt gate
         | (dpl << 45) // DPL 3 makes vector 0x80 callable from ring 3
+        | ((ist & 7) << 32) // IST index (1-based); 1 = double-fault stack
         | ((offset >> 16 & 0xffff) << 48) // offset bits 16-31
+}
+
+/// Saved CS from the iretq frame that follows the register block (and the
+/// error-code slot) on the stub stack. Low 2 bits = RPL of the interrupted
+/// code, i.e. 3 when the exception came from ring 3.
+pub fn saved_cs(regs: *const CpuRegs) -> u64 {
+    unsafe { *(regs as *const u64).add(17) }
 }
 
 static mut IDT: [u64; IDT_ENTRIES * 2] = [0; IDT_ENTRIES * 2];
@@ -53,9 +62,13 @@ pub fn init() {
                 continue;
             }
             let offset = stub_addr(v);
+            // Vector 8 (double fault) runs on IST1: a dedicated stack that is
+            // reachable from any CR3, so the handler survives a broken RSP0
+            // or a fault while switching to the process kernel stack.
+            let ist = if v == 8 { 1 } else { 0 };
             // Long-mode gates are 16 bytes: the 32-bit-style dword pair plus
             // a second dword with the handler's high 32 address bits.
-            IDT[v * 2] = entry(offset, if v == 0x80 { 3 } else { 0 });
+            IDT[v * 2] = entry(offset, if v == 0x80 { 3 } else { 0 }, ist);
             IDT[v * 2 + 1] = (offset >> 32) & 0xffffffff;
         }
         let d = Descriptor {
@@ -181,8 +194,20 @@ unsafe fn stub_addr(v: usize) -> u64 {
 extern "sysv64" fn handle_interrupt(regs: *mut CpuRegs, vector: u32) {
     if vector == 0x80 {
         crate::syscall::on_syscall(regs);
+    } else if vector == 14 {
+        // Page fault: kept resumable. A future demand-paging resolve that
+        // maps the faulting page and simply returns makes the stub's epilogue
+        // iretq re-execute the faulting instruction. Today every fault is
+        // fatal: ring-3 faults kill the process, ring-0 faults halt.
+        crate::exceptions::on_page_fault(regs);
     } else if vector < 32 {
-        crate::exceptions::on_exception(regs, vector);
+        if saved_cs(regs) & 3 == 3 {
+            // Fault from ring 3: kill the process, keep the shell alive.
+            crate::process::kill_current(regs, vector);
+        } else {
+            // Fault in the kernel: log and halt.
+            crate::exceptions::on_exception(regs, vector);
+        }
     } else {
         let irq = vector - 32;
         match irq {

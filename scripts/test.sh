@@ -56,6 +56,45 @@ fi
         sleep 0.3
     done
     sleep 3
+    # Leak check: meminfo -> run -> meminfo -> run -> meminfo. The free frame
+    # count must return to the same value after every run/exit cycle.
+    for key in m e m i n f o ret; do
+        printf 'sendkey %s\n' "$key"
+        sleep 0.3
+    done
+    sleep 3
+    for key in r u n spc h e l l o dot e l f ret; do
+        printf 'sendkey %s\n' "$key"
+        sleep 0.3
+    done
+    sleep 6
+    for key in m e m i n f o ret; do
+        printf 'sendkey %s\n' "$key"
+        sleep 0.3
+    done
+    sleep 3
+    for key in r u n spc h e l l o dot e l f ret; do
+        printf 'sendkey %s\n' "$key"
+        sleep 0.3
+    done
+    sleep 6
+    for key in m e m i n f o ret; do
+        printf 'sendkey %s\n' "$key"
+        sleep 0.3
+    done
+    sleep 3
+    # Ring-3 crash: null-pointer page fault must kill only the process and
+    # leave the shell alive (next command must work).
+    for key in r u n spc c r a s h dot e l f ret; do
+        printf 'sendkey %s\n' "$key"
+        sleep 0.3
+    done
+    sleep 5
+    for key in e c h o spc a l i v e ret; do
+        printf 'sendkey %s\n' "$key"
+        sleep 0.3
+    done
+    sleep 3
     printf 'quit\n'
     sleep 2
 ) | timeout 240 qemu-system-x86_64 \
@@ -124,10 +163,25 @@ if ! awk '/^> clear$/{c=NR} /^up /{if (c && NR > c) ok=1} END{exit ok?0:1}' seri
 fi
 
 
+if ! awk '/^frames:.* free [0-9]+,/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); if (n==0) first=v; else if (v != first) bad=1; n++} END{exit (n>=3 && !bad)?0:1}' serial.log; then
+    echo "test: FAIL - free frame count did not return after run/exit (frame leak)"
+    status=1
+fi
+
+if ! grep -q "process: fault" serial.log; then
+    echo "test: FAIL - ring-3 crash did not log 'process: fault'"
+    status=1
+fi
+
+if ! awk '/process: fault/{c=NR} /^alive$/{if (c && NR > c) ok=1} END{exit ok?0:1}' serial.log; then
+    echo "test: FAIL - shell did not survive the ring-3 fault (no 'alive' after it)"
+    status=1
+fi
+
 if [ "$status" -ne 0 ]; then
     echo "---- serial.log ----"
     cat serial.log
     exit 1
 fi
 
-echo "test: OK (boot + echo + clear + uptime verified)"
+echo "test: OK (boot + echo + clear + uptime + leak + crash recovery verified)"

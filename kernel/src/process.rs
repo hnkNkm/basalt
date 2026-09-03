@@ -1,21 +1,29 @@
-//! Ring-3 process support: user page tables, ELF loading, the ring-0 -> ring-3
-//! trampoline and the syscall `exit` return path.
+//! Ring-3 process support: the single process's control block, user page
+//! tables, ELF loading, the ring-0 -> ring-3 trampoline, the syscall `exit`
+//! return path and the ring-3 fault kill path.
 //!
 //! Single user process at a time, no scheduler: the kernel call chain from the
-//! shell down to the trampoline stays on the boot stack, so `exit` can unwind
-//! straight back into the shell by restoring the saved rsp/cr3. User tables
-//! are built by hand (kernel `paging::map_page` is bound to the *current* CR3
-//! and cannot build tables that are not yet loaded).
+//! shell down to the trampoline stays on the boot stack, so both `exit` and a
+//! ring-3 fault can unwind straight back into the shell by restoring the
+//! saved rsp/cr3 (see `abandon`). User tables are built by hand (kernel
+//! `paging::map_page` is bound to the *current* CR3 and cannot build tables
+//! that are not yet loaded) and destroyed by `destroy` through the physmap.
 use crate::print;
 
 use crate::elf::Image;
-use crate::frames::alloc_frame;
+use crate::frames::{alloc_frame, free_frame};
 use crate::paging::{NX, PCD, PRESENT, WRITABLE};
 use common::{BootInfo, PAGE_SIZE, PHYSMAP_BASE};
 use core::arch::{asm, global_asm};
 
 const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
+
+/// Software PTE bit (bits 52-58 are ignored by hardware) marking a 2 MiB leaf
+/// that maps *device* memory. `destroy` must never return such a leaf's frame
+/// to the allocator: the framebuffer was never allocated from it, and freeing
+/// it would hand out device memory as RAM.
+const DEV_NOFREE: u64 = 1 << 52;
 
 /// User stack: 8 pages with the top at this address.
 const USER_STACK_TOP: u64 = 0x0000_0000_7fff_f000;
@@ -24,24 +32,78 @@ const USER_STACK_PAGES: u64 = 8;
 /// Per-process kernel stack, also programmed into TSS.RSP0. Lives in a free
 /// PML4[511] window of the *kernel* tables; the user PML4 copies kernel
 /// PML4[511], so the stack is mapped while user tables are active (needed
-/// because RSP0 fires before any CR3 switch).
+/// because RSP0 fires before any CR3 switch). Fresh frames are allocated and
+/// mapped for every `run` and freed again on exit / kill.
 const KERNEL_STACK_TOP: u64 = 0xffff_ffff_ff00_0000;
 const KERNEL_STACK_PAGES: u64 = 8;
 
-static mut SAVED_RSP: u64 = 0;
-static mut SAVED_CR3: u64 = 0;
-static mut KERNEL_STACK_MAPPED: bool = false;
-static mut FB_ADDR: u64 = 0;
-static mut FB_SIZE: u64 = 0;
+/// Double-fault handler stack (IST1): 4 pages just above the kernel stack
+/// window. Mapped once into the kernel tables and shared with every user
+/// space via PML4[511], so the #DF handler runs no matter which CR3 is active
+/// when the double fault fires — including with a broken RSP0.
+const DF_STACK_TOP: u64 = 0xffff_ffff_ff10_0000;
+const DF_STACK_PAGES: u64 = 4;
 
-/// Remember the framebuffer location so it can be mapped 1:1 (cache-disabled)
-/// into every user address space; `print!` needs it while user tables are
-/// active. Called once from kernel_main.
+/// Process control block for the single ring-3 process. `#[repr(C)]` and the
+/// two leading fields are pinned because the trampoline assembly stores the
+/// boot-stack rsp and kernel CR3 at fixed offsets 0/8 of this struct.
+#[repr(C)]
+struct Process {
+    /// Boot-stack rsp saved by the trampoline before the context switch.
+    tramp_saved_rsp: u64, // offset 0
+    /// Kernel CR3 saved by the trampoline before the context switch.
+    tramp_saved_cr3: u64, // offset 8
+    /// Physical address of the running user PML4; 0 = no process.
+    pml4: u64,
+    /// Physical frames of the per-run process kernel stack.
+    kstack: [u64; KERNEL_STACK_PAGES as usize],
+    /// True between `run` and `abandon`: the kernel-stack PTEs exist and must
+    /// be torn down (cleared + invlpg'd) before the next run remaps the VAs.
+    kstack_mapped: bool,
+    /// A process is loaded and running (guards a nested `run`).
+    active: bool,
+    /// Framebuffer location (boot constant, set once by `init`).
+    fb_addr: u64,
+    fb_size: u64,
+}
+
+static mut PROCESS: Process = Process {
+    tramp_saved_rsp: 0,
+    tramp_saved_cr3: 0,
+    pml4: 0,
+    kstack: [0; KERNEL_STACK_PAGES as usize],
+    kstack_mapped: false,
+    active: false,
+    fb_addr: 0,
+    fb_size: 0,
+};
+
+/// Sole access point for the PCB (single-threaded kernel; the stubs keep IF
+/// off, so there is no concurrency around process state).
+fn pcb() -> &'static mut Process {
+    unsafe { &mut *core::ptr::addr_of_mut!(PROCESS) }
+}
+
+/// Set boot constants and allocate the permanent double-fault IST stack.
+/// Called once from kernel_main, after the frame allocator is up and while
+/// the kernel CR3 is active.
 pub fn init(bi: &BootInfo) {
-    unsafe {
-        (*core::ptr::addr_of_mut!(FB_ADDR)) = bi.fb_addr;
-        (*core::ptr::addr_of_mut!(FB_SIZE)) = bi.fb_size;
+    let p = pcb();
+    p.fb_addr = bi.fb_addr;
+    p.fb_size = bi.fb_size;
+
+    for i in 0..DF_STACK_PAGES {
+        let phys = alloc_frame().expect("process: out of frames for the DF stack");
+        unsafe {
+            ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
+            crate::paging::map_page(
+                DF_STACK_TOP - (i + 1) * 0x1000,
+                phys,
+                PRESENT | WRITABLE | NX,
+            );
+        }
     }
+    crate::gdt::set_ist0(DF_STACK_TOP);
 }
 
 pub fn current_cr3() -> u64 {
@@ -102,6 +164,7 @@ unsafe fn map_user(root: u64, virt: u64, phys: u64, flags: u64) {
 }
 
 /// Map one 2 MiB page into the table set rooted at `root` (framebuffer).
+/// Device memory: the leaf gets DEV_NOFREE so `destroy` never frees it.
 unsafe fn map_user_2m(root: u64, virt: u64, phys: u64, flags: u64) {
     let p4 = ((virt >> 39) & 0x1ff) as usize;
     let p3 = ((virt >> 30) & 0x1ff) as usize;
@@ -120,7 +183,7 @@ unsafe fn map_user_2m(root: u64, virt: u64, phys: u64, flags: u64) {
         l3[p3] = np | PRESENT | WRITABLE | USER;
     }
     let l2 = ptable(l3[p3] & !0xfff);
-    l2[p2] = (phys & !0x1f_ffff) | flags | PRESENT | HUGE;
+    l2[p2] = (phys & !0x1f_ffff) | flags | PRESENT | HUGE | DEV_NOFREE;
 }
 
 /// Translate a virtual address through a 4-level table set (accessed via the
@@ -158,9 +221,108 @@ pub unsafe fn translate(root: u64, virt: u64) -> Option<u64> {
     Some((e1 & 0x000f_ffff_ffff_f000) | (virt & 0xfff))
 }
 
+//
+// Address-space destruction.
+//
+// `destroy` mirrors the construction: `new_user_pml4` shares exactly two PML4
+// entries with the kernel tables — slot 256 (physmap) and slot 511 (high
+// half). Everything else was built by `map_user`/`map_user_2m` and belongs to
+// the process. Tables are reached through the physmap, which is visible from
+// any CR3, but the *active* PML4 must never be the one being freed: callers
+// switch to the kernel CR3 first (see `abandon`).
+//
+
+/// Free the whole user address space rooted at `pml4` back to the frame
+/// allocator: leaf frames, intermediate table frames, then the PML4 itself.
+unsafe fn destroy(pml4: u64) {
+    let l4 = ptable(pml4);
+    for p4 in 0..512usize {
+        if p4 == 256 || p4 == 511 {
+            continue; // shared kernel entries: kernel image, physmap, stacks
+        }
+        if l4[p4] & PRESENT == 0 {
+            continue;
+        }
+        let pdpt = l4[p4] & !0xfff;
+        destroy_pdpt(pdpt);
+        free_frame(pdpt);
+    }
+    free_frame(pml4);
+}
+
+unsafe fn destroy_pdpt(pdpt: u64) {
+    let l3 = ptable(pdpt);
+    for p3 in 0..512usize {
+        if l3[p3] & PRESENT == 0 {
+            continue;
+        }
+        let pd = l3[p3] & !0xfff;
+        destroy_pd(pd);
+        free_frame(pd);
+    }
+}
+
+unsafe fn destroy_pd(pd: u64) {
+    let l2 = ptable(pd);
+    for p2 in 0..512usize {
+        if l2[p2] & PRESENT == 0 {
+            continue;
+        }
+        if l2[p2] & HUGE != 0 {
+            // 2 MiB leaf. Device maps (framebuffer) carry DEV_NOFREE and are
+            // never returned to the allocator; plain RAM leafs are.
+            if l2[p2] & DEV_NOFREE == 0 {
+                free_frame(l2[p2] & 0x000f_ffff_ffff_e000);
+            }
+            continue;
+        }
+        let pt = l2[p2] & !0xfff;
+        destroy_pt(pt);
+        free_frame(pt);
+    }
+}
+
+unsafe fn destroy_pt(pt: u64) {
+    let l1 = ptable(pt);
+    for p1 in 0..512usize {
+        if l1[p1] & PRESENT == 0 {
+            continue;
+        }
+        free_frame(l1[p1] & 0x000f_ffff_ffff_f000);
+    }
+}
+
+/// Zero the leaf PTE for `virt` in the table set rooted at `root` (no-op when
+/// any level is missing).
+unsafe fn clear_pte(root: u64, virt: u64) {
+    let idx = |shift: u32| ((virt >> shift) & 0x1ff) as usize;
+    let l4 = ptable(root);
+    let e4 = l4[idx(39)];
+    if e4 & PRESENT == 0 {
+        return;
+    }
+    let l3 = ptable(e4 & !0xfff);
+    let e3 = l3[idx(30)];
+    if e3 & PRESENT == 0 {
+        return;
+    }
+    let l2 = ptable(e3 & !0xfff);
+    let e2 = l2[idx(21)];
+    if e2 & PRESENT == 0 || e2 & HUGE != 0 {
+        return;
+    }
+    let l1 = ptable(e2 & !0xfff);
+    l1[idx(12)] = 0;
+}
+
 /// Shell command `run <file>`: load the ELF from the mounted FAT volume,
 /// build a fresh user address space and jump into ring 3.
 pub fn run(path: &str) {
+    let p = pcb();
+    if p.active {
+        print!("run: a process is already running\n");
+        return;
+    }
     if !crate::ahci::present() {
         print!("ahci: no disk\n");
         return;
@@ -191,11 +353,57 @@ pub fn run(path: &str) {
         }
     };
 
+    if unsafe { build_user_as(pml4, &img, &data) }.is_err() {
+        unsafe { destroy(pml4) };
+        return;
+    }
+
+    // Per-run kernel stack: fresh frames every run (zero-filled, so nothing
+    // leaks between runs), mapped at the fixed KERNEL_STACK_TOP window in the
+    // kernel tables and therefore visible from the user tables via PML4[511].
+    // The previous run's mapping was cleared + invlpg'd by cleanup_kstack, so
+    // paging::map_page cannot hit its "already mapped" panic.
+    let mut kstack = [0u64; KERNEL_STACK_PAGES as usize];
+    let mut mapped = 0usize;
+    for i in 0..KERNEL_STACK_PAGES as usize {
+        let Some(phys) = alloc_frame() else {
+            // Roll back the frames mapped so far (otherwise the leftover PTEs
+            // would trip paging::map_page's remap panic on the next run).
+            unsafe { unmap_kstack(&kstack, mapped) };
+            print!("run: out of frames\n");
+            unsafe { destroy(pml4) };
+            return;
+        };
+        unsafe {
+            ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
+            crate::paging::map_page(
+                KERNEL_STACK_TOP - (i as u64 + 1) * 0x1000,
+                phys,
+                PRESENT | WRITABLE | NX,
+            );
+        }
+        kstack[i] = phys;
+        mapped += 1;
+    }
+    p.kstack = kstack;
+    p.kstack_mapped = true;
+    p.pml4 = pml4;
+    p.active = true;
+    crate::gdt::set_rsp0(KERNEL_STACK_TOP);
+
+    print!("run: loaded '{}' entry={:#x}\n", path, img.entry);
+    unsafe { process_trampoline(pml4, img.entry, USER_STACK_TOP) };
+}
+
+/// Build the user address space (ELF segments, user stack, framebuffer).
+/// Prints the problem and returns Err on failure; the caller then destroys
+/// the partially built space.
+unsafe fn build_user_as(pml4: u64, img: &Image, data: &[u8]) -> Result<(), ()> {
     // PT_LOAD segments: RX for code, RW|NX / R|NX for data, zero-filled tails.
     for seg in &img.segments {
         if (seg.file_offset & 0xfff) != (seg.vaddr & 0xfff) {
             print!("run: segment file/vaddr page offset mismatch\n");
-            return;
+            return Err(());
         }
         let flags = if seg.flags & 1 != 0 {
             PRESENT | USER // PF_X: executable, read-only
@@ -208,32 +416,28 @@ pub fn run(path: &str) {
         for i in 0..pages {
             let Some(phys) = alloc_frame() else {
                 print!("run: out of frames\n");
-                return;
+                return Err(());
             };
-            unsafe {
-                ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
-                map_user(pml4, seg.vaddr + i * 0x1000, phys, flags);
-            }
+            ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
+            map_user(pml4, seg.vaddr + i * 0x1000, phys, flags);
         }
         let file_end = seg.file_offset + seg.filesz;
         if file_end as usize > data.len() {
             print!("run: segment out of file bounds\n");
-            return;
+            return Err(());
         }
         let src = &data[seg.file_offset as usize..file_end as usize];
         for (i, chunk) in src.chunks(PAGE_SIZE as usize).enumerate() {
             let vpage = seg.vaddr + (i as u64) * 0x1000;
-            let phys = match unsafe { translate(pml4, vpage) } {
+            let phys = match translate(pml4, vpage) {
                 Some(p) => p & !0xfff,
                 None => {
                     print!("run: internal error: unmapped segment page\n");
-                    return;
+                    return Err(());
                 }
             };
-            unsafe {
-                ((PHYSMAP_BASE + phys) as *mut u8)
-                    .copy_from_nonoverlapping(chunk.as_ptr(), chunk.len());
-            }
+            ((PHYSMAP_BASE + phys) as *mut u8)
+                .copy_from_nonoverlapping(chunk.as_ptr(), chunk.len());
         }
     }
 
@@ -241,68 +445,81 @@ pub fn run(path: &str) {
     for i in 0..USER_STACK_PAGES {
         let Some(phys) = alloc_frame() else {
             print!("run: out of frames\n");
-            return;
+            return Err(());
         };
-        unsafe {
-            ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
-            map_user(
-                pml4,
-                USER_STACK_TOP - (i + 1) * 0x1000,
-                phys,
-                PRESENT | WRITABLE | USER | NX,
-            );
-        }
+        ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
+        map_user(
+            pml4,
+            USER_STACK_TOP - (i + 1) * 0x1000,
+            phys,
+            PRESENT | WRITABLE | USER | NX,
+        );
     }
 
     // Framebuffer 1:1, cache-disabled, NX: print! needs it while user tables
     // are active. Not USER-accessible: only the kernel handler writes it.
-    let (fb_addr, fb_size) = unsafe { ((*core::ptr::addr_of!(FB_ADDR)), (*core::ptr::addr_of!(FB_SIZE))) };
+    let p = pcb();
+    let (fb_addr, fb_size) = (p.fb_addr, p.fb_size);
     if fb_addr != 0 && fb_size != 0 {
         let fb_end = fb_addr + fb_size;
         let mut page = fb_addr & !0x1f_ffff;
         while page < fb_end {
-            unsafe { map_user_2m(pml4, page, page, PRESENT | WRITABLE | PCD | NX) };
+            map_user_2m(pml4, page, page, PRESENT | WRITABLE | PCD | NX);
             page += 0x20_0000;
         }
     }
-
-    // Per-process kernel stack in the kernel tables (shared via PML4[511])
-    // plus TSS.RSP0. Mapped once, reused across runs.
-    unsafe {
-        if !*core::ptr::addr_of!(KERNEL_STACK_MAPPED) {
-            for i in 0..KERNEL_STACK_PAGES {
-                let phys = alloc_frame().expect("process: out of frames for kernel stack");
-                ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
-                crate::paging::map_page(
-                    KERNEL_STACK_TOP - (i + 1) * 0x1000,
-                    phys,
-                    PRESENT | WRITABLE | NX,
-                );
-            }
-            (*core::ptr::addr_of_mut!(KERNEL_STACK_MAPPED)) = true;
-        }
-        (*core::ptr::addr_of_mut!(SAVED_CR3)) = current_cr3();
-        crate::gdt::set_rsp0(KERNEL_STACK_TOP);
-    }
-
-    print!("run: loaded '{}' entry={:#x}\n", path, img.entry);
-    unsafe { process_trampoline(pml4, img.entry, USER_STACK_TOP) };
+    Ok(())
 }
 
 extern "sysv64" {
     fn process_trampoline(ucr3: u64, entry: u64, ustack: u64);
 }
 
-/// Syscall `exit`: abandon the user context and the process kernel stack,
-/// restore the saved boot-stack rsp + kernel CR3 and unwind back into the
-/// shell (the trampoline's caller). Callee-saved registers were pushed by the
-/// trampoline before the context switch and are restored here, keeping the
-/// Rust ABI contract with process::run.
+/// Syscall `exit`: abandon the user context and return into the shell's call
+/// chain (the trampoline's caller). See `abandon` for the ordering contract.
 pub unsafe fn exit_current() -> ! {
-    let cr3 = *core::ptr::addr_of!(SAVED_CR3);
-    let rsp = *core::ptr::addr_of!(SAVED_RSP);
+    abandon()
+}
+
+/// Ring-3 fault: log it and abandon the process. Never returns to the
+/// interrupt stub — the whole stub frame (register block, error code, iretq
+/// frame) is discarded along with the process kernel stack.
+pub fn kill_current(regs: *const crate::idt::CpuRegs, vector: u32) -> ! {
+    crate::exceptions::log_fault(regs, vector, "process: fault");
+    unsafe { abandon() }
+}
+
+/// Common tail of `exit` and the ring-3 fault kill path: tear down the user
+/// address space and the process kernel stack, then restore the boot-stack
+/// rsp + kernel CR3 saved by the trampoline and unwind back into the shell.
+///
+/// Call contract (both `int 0x80` exit and ring-3 faults): running on the
+/// process kernel stack, user CR3 active, IF cleared by the interrupt gate.
+/// Ordering constraints:
+///  1. CR3 is switched to the kernel FIRST. The kernel stack is visible from
+///     both CR3s (shared PML4[511]), so the switch is safe mid-stack, and the
+///     active PML4 must not be freed while running on it. The write also
+///     flushes all non-global TLB entries, so no stale user translations
+///     survive the free.
+///  2. `destroy` runs while we are still on the kernel stack. After the rsp
+///     switch, the six callee-saved words the trampoline pushed sit directly
+///     below the restored rsp — any Rust call before the pops would clobber
+///     them, so nothing may run in between except the pops themselves.
+///  3. Nobody allocates frames during the teardown: IF is off and no IRQ
+///     handler touches the frame bitmap.
+pub unsafe fn abandon() -> ! {
+    let p = pcb();
+    let pml4 = p.pml4;
+    assert!(pml4 != 0, "process: abandon without a running process");
+    p.pml4 = 0;
+    p.active = false;
+    let cr3 = p.tramp_saved_cr3;
+    let rsp = p.tramp_saved_rsp;
+
+    asm!("mov cr3, {0}", in(reg) cr3, options(nostack));
+    destroy(pml4);
+
     asm!(
-        "mov cr3, {cr3}",
         "mov rsp, {rsp}",
         "pop r15",
         "pop r14",
@@ -310,22 +527,54 @@ pub unsafe fn exit_current() -> ! {
         "pop r12",
         "pop rbp",
         "pop rbx",
+        // rsp is ≡ 8 (mod 16) after the pops; realign for the call.
+        "sub rsp, 8",
+        "call {cleanup}",
+        "add rsp, 8",
         // The int 0x80 gate cleared IF on entry; the shell loop expects
         // interrupts enabled, so restore IF before unwinding into it.
         "sti",
         "ret",
-        cr3 = in(reg) cr3,
         rsp = in(reg) rsp,
+        cleanup = sym cleanup_kstack,
         options(noreturn)
     );
+}
+
+/// Tear down `count` kernel-stack PTEs (clear + `invlpg` + free_frame) for
+/// the frames in `frames`. The kernel CR3 must be active and nothing may be
+/// executing on the stack anymore. The `invlpg` is required because the same
+/// VAs get fresh frames on the next run: a stale translation would redirect
+/// kernel-stack writes into a reused user frame.
+unsafe fn unmap_kstack(frames: &[u64; KERNEL_STACK_PAGES as usize], count: usize) {
+    let kcr3 = current_cr3();
+    for i in 0..count {
+        let va = KERNEL_STACK_TOP - (i as u64 + 1) * 0x1000;
+        clear_pte(kcr3, va);
+        asm!("invlpg [{0}]", in(reg) va, options(nostack, preserves_flags));
+        free_frame(frames[i]);
+    }
+}
+
+/// Free the per-run process kernel stack. Called from `abandon`'s asm after
+/// the rsp switch and pops — safe because everything below the restored rsp
+/// on the boot stack is scratch, and the kernel CR3 is active.
+unsafe extern "sysv64" fn cleanup_kstack() {
+    let p = pcb();
+    if !p.kstack_mapped {
+        return;
+    }
+    p.kstack_mapped = false;
+    unmap_kstack(&p.kstack, KERNEL_STACK_PAGES as usize);
 }
 
 core::arch::global_asm!(
     ".intel_syntax noprefix",
     //
     // "Returns" via the syscall exit path: callee-saved registers are pushed
-    // onto the boot stack and restored by exit_current, so the caller's Rust
-    // ABI expectations hold when the process exits.
+    // onto the boot stack and restored by abandon(), so the caller's Rust
+    // ABI expectations hold when the process exits. The boot-stack rsp and
+    // kernel CR3 are stored at offsets 0/8 of PROCESS (repr(C) pins them).
     "process_trampoline:",
     "    push rbx",
     "    push rbp",
@@ -334,8 +583,9 @@ core::arch::global_asm!(
     "    push r14",
     "    push r15",
     "    mov rax, cr3",
-    "    mov qword ptr [rip+{saved_rsp}], rsp",
-    "    mov qword ptr [rip+{saved_cr3}], rax",
+    "    lea rcx, [rip+{pcb}]",
+    "    mov [rcx], rsp",
+    "    mov [rcx+8], rax",
     "    mov rsp, {kstack}",
     "    mov cr3, rdi",
     "    mov ax, 0x23",
@@ -349,7 +599,6 @@ core::arch::global_asm!(
     "    push 0x1b",  // CS = user code | RPL 3
     "    push rsi",   // RIP = entry
     "    iretq",
-    saved_rsp = sym SAVED_RSP,
-    saved_cr3 = sym SAVED_CR3,
+    pcb = sym PROCESS,
     kstack = const KERNEL_STACK_TOP,
 );
