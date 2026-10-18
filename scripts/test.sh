@@ -22,6 +22,7 @@ QEMU_LOG=build/qemu.log
 MONITOR=build/monitor.fifo
 BOOT_TIMEOUT=180   # seconds to reach the kernel banner + shell prompt
 PROMPT_TIMEOUT=30  # seconds for one command to return to the prompt
+SPIN_TIMEOUT=120  # seconds for the two-process round-robin run under TCG
 KEY_DELAY=0.15     # seconds between emulated key presses
 TOTAL_TIMEOUT=240  # hard cap for the whole QEMU run
 
@@ -92,6 +93,7 @@ key_for() {
         '.') printf 'dot\n' ;;
         '/') printf 'slash\n' ;;
         '-') printf 'minus\n' ;;
+        '_') printf 'shift-minus\n' ;;
         *) printf '%s\n' "$1" ;;
     esac
 }
@@ -110,29 +112,30 @@ send_keys() {
     sleep "$KEY_DELAY"
 }
 
-# wait_prompt WANT LABEL: bounded wait until at least WANT prompts appeared.
+# wait_prompt WANT LABEL [TIMEOUT]: bounded wait until at least WANT prompts.
 wait_prompt() {
     want=$1
     label=$2
-    deadline=$(( $(date +%s) + PROMPT_TIMEOUT ))
+    limit=${3:-$PROMPT_TIMEOUT}
+    deadline=$(( $(date +%s) + limit ))
     while [ "$(prompt_count)" -lt "$want" ]; do
         if ! qemu_alive; then
             echo "test: FAIL - QEMU exited while waiting for prompt after '$label'" >&2
             return 1
         fi
         if [ "$(date +%s)" -ge "$deadline" ]; then
-            echo "test: FAIL - timed out after ${PROMPT_TIMEOUT}s waiting for prompt after '$label'" >&2
+            echo "test: FAIL - timed out after ${limit}s waiting for prompt after '$label'" >&2
             return 1
         fi
         sleep 0.2
     done
 }
 
-# run_cmd CMD: type CMD and wait until the next prompt appears.
+# run_cmd CMD [TIMEOUT]: type CMD and wait until the next prompt appears.
 run_cmd() {
     before=$(prompt_count)
     send_keys "$1"
-    wait_prompt $((before + 1)) "$1"
+    wait_prompt $((before + 1)) "$1" "${2:-$PROMPT_TIMEOUT}"
 }
 
 # run_interactive CMD READY_PATTERN INPUT: type CMD, wait until READY_PATTERN
@@ -183,6 +186,9 @@ drive_shell() {
     run_interactive "run echo.elf" "run: loaded .echo\.elf." "warmup" || return 1
     run_cmd "run heap.elf" || return 1
     run_cmd "run fdtest.elf" || return 1
+    # The first two-process run grows the heap for both ELF snapshots; do it
+    # before the baseline meminfo.
+    run_cmd "run spin_a.elf spin_b.elf" "$SPIN_TIMEOUT" || return 1
 
     run_cmd "meminfo" || return 1
 
@@ -198,6 +204,11 @@ drive_shell() {
 
     # FAT fd table: open/read/lseek/close plus the error paths.
     run_cmd "run fdtest.elf" || return 1
+    run_cmd "meminfo" || return 1
+
+    # Round-robin scheduler: two ring-3 processes run until both exit. The
+    # measured run must also return every user frame and kernel stack.
+    run_cmd "run spin_a.elf spin_b.elf" "$SPIN_TIMEOUT" || return 1
     run_cmd "meminfo" || return 1
 
     # Leak check: meminfo -> run -> meminfo -> run -> meminfo. The free
@@ -380,6 +391,21 @@ if ! awk '/^> run fdtest\.elf$/{cmd=NR; loaded=0; runs++} /^run: loaded .fdtest\
     status=1
 fi
 
+if ! awk '/^> run spin_a\.elf spin_b\.elf$/{cmd=NR; loaded=0; done_a=0; done_b=0; prompt=0} /^run: loaded .spin_a\.elf./{if (cmd) loaded++} /^run: loaded .spin_b\.elf./{if (cmd) loaded++} /^spin A done$/{if (loaded>=2) done_a=1} /^spin B done$/{if (loaded>=2) done_b=1} /^> /{if (cmd && done_a && done_b) prompt=1} END{exit (cmd && loaded>=2 && done_a && done_b && prompt)?0:1}' "$LOG"; then
+    echo "test: FAIL - spin_a/spin_b did not both load, finish and return to the prompt in order"
+    status=1
+fi
+
+if ! awk '/^> run spin_a\.elf spin_b\.elf$/{inrun=1; seq=""; next} inrun && /^A$/{seq=seq "A"; next} inrun && /^B$/{seq=seq "B"} END{exit (index(seq,"AB") && index(seq,"BA"))?0:1}' "$LOG"; then
+    echo "test: FAIL - spin markers did not interleave (no A->B and B->A transition)"
+    status=1
+fi
+
+if ! awk '/^> run spin_a\.elf spin_b\.elf$/{runs++; loaded=0; done_a=0; done_b=0; done=0} /^run: loaded .spin_a\.elf./{if (runs) loaded++} /^run: loaded .spin_b\.elf./{if (runs) loaded++} /^spin A done$/{if (loaded>=2) done_a=1} /^spin B done$/{if (loaded>=2) done_b=1} /^> /{if (runs>=2 && done_a && done_b) done=NR} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); if (!done) before=v; else if (!after) after=v} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - free frame count changed around the measured spin multi-run"
+    status=1
+fi
+
 if ! grep -q "^up " "$LOG"; then
     echo "test: FAIL - no 'up <secs>' line: uptime produced no output"
     status=1
@@ -411,4 +437,4 @@ if [ "$status" -ne 0 ]; then
     exit 1
 fi
 
-echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + heap/fdtest + leak + crash recovery verified)"
+echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + heap/fdtest + scheduler + leak + crash recovery verified)"
