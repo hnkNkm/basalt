@@ -14,34 +14,40 @@ SECTIONS
 
     .text : ALIGN(4K)
     {
-        __text_start = .;
         *(.text .text.*)
-        __text_end = .;
     }
 
     .rodata : ALIGN(4K)
     {
-        __rodata_start = .;
         *(.rodata .rodata.*)
-        __rodata_end = .;
     }
 
     .data : ALIGN(4K)
     {
-        __data_start = .;
         *(.data .data.*)
-        __data_end = .;
     }
 
     .bss : ALIGN(4K)
     {
-        __bss_start = .;
         *(.bss .bss.*)
         *(COMMON)
-        __bss_end = .;
     }
 
-    __kernel_end = .;
+    /* Section boundary symbols are assigned *outside* the output sections.
+     * lld re-parses the script when `-T` is passed more than once (cargo
+     * concatenates identical config files when a worktree is nested inside
+     * another checkout); assignments inside an output section make that
+     * re-parse produce a second, empty section and overlapping file offsets.
+     * ADDR/SIZEOF keep the same values with an idempotent script. */
+    __text_start = ADDR(.text);
+    __text_end = ADDR(.text) + SIZEOF(.text);
+    __rodata_start = ADDR(.rodata);
+    __rodata_end = ADDR(.rodata) + SIZEOF(.rodata);
+    __data_start = ADDR(.data);
+    __data_end = ADDR(.data) + SIZEOF(.data);
+    __bss_start = ADDR(.bss);
+    __bss_end = ADDR(.bss) + SIZEOF(.bss);
+    __kernel_end = ADDR(.bss) + SIZEOF(.bss);
 
     /DISCARD/ :
     {
