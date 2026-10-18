@@ -143,6 +143,10 @@ drive_shell() {
     run_cmd "run hello.elf" || return 1
     run_cmd "uptime" || return 1
 
+    # User-pointer hardening probe: sys_write must reject kernel text, the
+    # physmap window and an unmapped user address.
+    run_cmd "run probe.elf" || return 1
+
     # Leak check: meminfo -> run -> meminfo -> run -> meminfo. The free
     # frame count must return to the same value after every run/exit cycle.
     run_cmd "meminfo" || return 1
@@ -283,6 +287,16 @@ if ! awk '/hello from user mode/{c=NR} /^up /{if (c && NR > c) ok=1} END{exit ok
     status=1
 fi
 
+if ! awk '/^> run probe\.elf$/{cmd=NR} /^run: loaded .probe\.elf./{if (cmd && NR > cmd) loaded=NR} /^probe: no leak$/{if (loaded && NR > loaded) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - probe.elf did not print 'probe: no leak' after run: loaded"
+    status=1
+fi
+
+if grep -q "probe: LEAK" "$LOG"; then
+    echo "test: FAIL - probe.elf leaked supervisor bytes (probe: LEAK)"
+    status=1
+fi
+
 if ! grep -q "^up " "$LOG"; then
     echo "test: FAIL - no 'up <secs>' line: uptime produced no output"
     status=1
@@ -314,4 +328,4 @@ if [ "$status" -ne 0 ]; then
     exit 1
 fi
 
-echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + leak + crash recovery verified)"
+echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + leak + crash recovery verified)"

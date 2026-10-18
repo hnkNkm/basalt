@@ -151,6 +151,7 @@ Current assertions:
 - Built-ins: `help` prints `commands:`, `version` prints `os 0.1.0`, and `ls efi/boot` shows `BOOTX64.EFI`.
 - Negative paths: `cat no-such-file` and `run no-such-file` report `no such file`; `bogus` reports `unknown command`.
 - `run hello.elf` prints `hello from user mode`, and the shell prints `up ...` afterwards.
+- `run probe.elf` prints `run: loaded 'probe.elf'` then `probe: no leak`; `probe: LEAK` never appears.
 - After `clear`, uptime still produces output.
 - Leak check: three `meminfo` free-frame counts across `run`/`exit` cycles must be identical.
 - `run crash.elf` logs `process: fault`, and `echo alive` works afterwards.
