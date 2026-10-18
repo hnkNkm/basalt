@@ -15,6 +15,7 @@ cp target/x86_64-unknown-uefi/release/boot.efi build/esp/EFI/BOOT/BOOTX64.EFI
 cp target/x86_64-os/release/kernel build/esp/kernel.elf
 cp target/x86_64-user/release/hello build/esp/hello.elf
 cp target/x86_64-user/release/crash build/esp/crash.elf
+cp target/x86_64-user/release/probe build/esp/probe.elf
 
 # FAT image: 64 MiB, geometry C=130 H=16 S=63 (only mtools cares; OVMF boots
 # it via block I/O).
@@ -28,5 +29,6 @@ mcopy -i build/os.img build/esp/kernel.elf ::kernel.elf
 mcopy -i build/os.img scripts/demo.txt ::demo.txt
 mcopy -i build/os.img build/esp/crash.elf ::CRASH.ELF
 mcopy -i build/os.img build/esp/hello.elf ::HELLO.ELF
+mcopy -i build/os.img build/esp/probe.elf ::PROBE.ELF
 
 echo "build: OK (build/os.img)"
