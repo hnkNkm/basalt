@@ -4,7 +4,7 @@
 //! The return value is written into the saved register block, so the stub's
 //! pops deliver it back to user mode.
 
-use crate::idt::CpuRegs;
+use crate::idt::InterruptFrame;
 use crate::print;
 
 pub const SYS_EXIT: u64 = 0;
@@ -12,10 +12,10 @@ pub const SYS_WRITE: u64 = 1;
 
 const MAX_WRITE_LEN: u64 = 1 << 20;
 
-/// Called from the IDT common handler for vector 0x80. `regs` points into the
+/// Called from the IDT common handler for vector 0x80. `frame` points at the
 /// stub's saved register block on the process kernel stack.
-pub fn on_syscall(regs: *mut CpuRegs) {
-    let regs = unsafe { &mut *regs };
+pub fn on_syscall(frame: *mut InterruptFrame) {
+    let regs = unsafe { &mut (*frame).regs };
     match regs.rax {
         SYS_WRITE => regs.rax = sys_write(regs.rdi, regs.rsi),
         SYS_EXIT => unsafe { crate::process::exit_current() },
@@ -32,7 +32,9 @@ pub fn on_syscall(regs: *mut CpuRegs) {
 /// U/S bit at every level. The whole range is validated before anything is
 /// emitted so a rejected pointer cannot leak a single kernel/physmap byte and
 /// a partially valid buffer is rejected as a whole. Returns the number of
-/// bytes written, or `u64::MAX` (-1) for a bad pointer or oversized request.
+/// bytes written: 0 when the range is not fully user-accessible (same as the
+/// old partial-copy behavior) or the length is zero, `u64::MAX` only for an
+/// oversized request.
 fn sys_write(ptr: u64, len: u64) -> u64 {
     if len == 0 {
         return 0;
@@ -41,10 +43,10 @@ fn sys_write(ptr: u64, len: u64) -> u64 {
         return u64::MAX;
     }
     let Some(end) = ptr.checked_add(len) else {
-        return u64::MAX; // ptr + len overflowed the address space
+        return 0; // ptr + len overflowed the address space
     };
     if end > common::USER_TOP {
-        return u64::MAX; // touches the kernel half
+        return 0; // touches the kernel half
     }
     let cr3 = crate::process::current_cr3();
 
@@ -52,7 +54,7 @@ fn sys_write(ptr: u64, len: u64) -> u64 {
     let mut va = ptr;
     while va < end {
         if unsafe { crate::process::translate_user(cr3, va) }.is_none() {
-            return u64::MAX;
+            return 0;
         }
         va += core::cmp::min(end - va, 0x1000 - (va & 0xfff));
     }
@@ -64,7 +66,7 @@ fn sys_write(ptr: u64, len: u64) -> u64 {
     while va < end {
         let chunk = core::cmp::min(end - va, 0x1000 - (va & 0xfff));
         let Some(phys) = (unsafe { crate::process::translate_user(cr3, va) }) else {
-            return u64::MAX;
+            return 0;
         };
         let bytes = unsafe {
             core::slice::from_raw_parts(

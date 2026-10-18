@@ -4,6 +4,7 @@
 //! boot-time reload path does not change.
 
 use core::arch::asm;
+use core::cell::UnsafeCell;
 
 const KERNEL_CODE: u64 = 0x00af_9a00_0000_ffff;
 const KERNEL_DATA: u64 = 0x00af_9200_0000_ffff;
@@ -32,7 +33,12 @@ pub struct TaskStateSegment {
     pub iopb: u16,         // 102
 }
 
-static mut TSS: TaskStateSegment = TaskStateSegment {
+struct TssCell(UnsafeCell<TaskStateSegment>);
+// SAFETY: single core. The TSS is written by the kernel and read by the CPU
+// on ring transitions; every access goes through a raw pointer.
+unsafe impl Sync for TssCell {}
+
+static TSS: TssCell = TssCell(UnsafeCell::new(TaskStateSegment {
     _reserved0: 0,
     rsp0: 0,
     rsp1: 0,
@@ -41,10 +47,14 @@ static mut TSS: TaskStateSegment = TaskStateSegment {
     ist: [0; 7],
     _reserved2: [0; 10],
     iopb: 104, // beyond the TSS limit: I/O bitmap disabled
-};
+}));
 
 // 0x00 null | 0x08 kcode | 0x10 kdata | 0x18 ucode | 0x20 udata | 0x28 TSS (16B)
-static mut GDT: [u64; 7] = [
+struct GdtCell(UnsafeCell<[u64; 7]>);
+// SAFETY: written once in `init` before `lgdt`, then read by the CPU.
+unsafe impl Sync for GdtCell {}
+
+static GDT: GdtCell = GdtCell(UnsafeCell::new([
     0,
     KERNEL_CODE, // 0x08
     KERNEL_DATA, // 0x10
@@ -52,7 +62,7 @@ static mut GDT: [u64; 7] = [
     USER_DATA,   // 0x20
     0,           // TSS descriptor low dword pair, filled in init()
     0,           // TSS descriptor high dword
-];
+]));
 
 // lgdt expects a 10-byte operand: [limit: u16][base: u64 contiguous at +2].
 #[repr(C, packed)]
@@ -73,15 +83,16 @@ fn tss_desc(base: u64, limit: u64) -> (u64, u64) {
 }
 
 pub fn init() {
+    let tss = TSS.0.get();
+    let gdt = GDT.0.get();
     unsafe {
-        let tss = core::ptr::addr_of_mut!(TSS);
         let (low, high) = tss_desc(tss as u64, core::mem::size_of::<TaskStateSegment>() as u64 - 1);
-        GDT[5] = low;
-        GDT[6] = high;
+        (*gdt)[5] = low;
+        (*gdt)[6] = high;
 
         let descriptor = Descriptor {
             limit: (7 * 8 - 1) as u16,
-            base: GDT.as_ptr() as u64,
+            base: gdt as u64,
         };
         asm!(
             "lgdt [{}]",
@@ -107,8 +118,10 @@ pub fn init() {
 /// Set the ring-0 stack the CPU switches to on ring 3 -> ring 0 transitions.
 /// The CPU reads RSP0 from memory on every switch, so no reload is needed.
 pub fn set_rsp0(v: u64) {
+    // RSP0 is at byte 4 of the packed TSS: addr_of_mut keeps the reference
+    // unaligned-safe.
     unsafe {
-        (*core::ptr::addr_of_mut!(TSS)).rsp0 = v;
+        core::ptr::addr_of_mut!((*TSS.0.get()).rsp0).write(v);
     }
 }
 
@@ -117,6 +130,6 @@ pub fn set_rsp0(v: u64) {
 /// the task register is needed.
 pub fn set_ist0(v: u64) {
     unsafe {
-        (*core::ptr::addr_of_mut!(TSS)).ist[0] = v;
+        core::ptr::addr_of_mut!((*TSS.0.get()).ist[0]).write(v);
     }
 }

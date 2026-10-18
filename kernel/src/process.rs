@@ -14,7 +14,8 @@ use crate::elf::Image;
 use crate::frames::{alloc_frame, free_frame};
 use crate::paging::{NX, PCD, PRESENT, WRITABLE};
 use common::{BootInfo, PAGE_SIZE, PHYSMAP_BASE};
-use core::arch::{asm, global_asm};
+use core::arch::asm;
+use core::cell::UnsafeCell;
 
 const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
@@ -67,7 +68,15 @@ struct Process {
     fb_size: u64,
 }
 
-static mut PROCESS: Process = Process {
+#[repr(transparent)]
+struct ProcessCell(UnsafeCell<Process>);
+// SAFETY: single-core kernel. The trampoline and the interrupt stubs keep IF
+// off while process state is touched, so there is no concurrent access.
+// repr(transparent) keeps the cell's address identical to the Process, which
+// the trampoline below writes at fixed offsets 0/8.
+unsafe impl Sync for ProcessCell {}
+
+static PROCESS: ProcessCell = ProcessCell(UnsafeCell::new(Process {
     tramp_saved_rsp: 0,
     tramp_saved_cr3: 0,
     pml4: 0,
@@ -76,12 +85,20 @@ static mut PROCESS: Process = Process {
     active: false,
     fb_addr: 0,
     fb_size: 0,
+}));
+
+// ABI pinning: the trampoline assembly stores the boot-stack rsp and kernel
+// CR3 at fixed offsets 0/8 of the PCB.
+const _: () = {
+    assert!(core::mem::offset_of!(Process, tramp_saved_rsp) == 0);
+    assert!(core::mem::offset_of!(Process, tramp_saved_cr3) == 8);
 };
 
 /// Sole access point for the PCB (single-threaded kernel; the stubs keep IF
-/// off, so there is no concurrency around process state).
+/// off, so there is no concurrency around process state). The UnsafeCell
+/// pointer avoids creating references to a `static mut`.
 fn pcb() -> &'static mut Process {
-    unsafe { &mut *core::ptr::addr_of_mut!(PROCESS) }
+    unsafe { &mut *PROCESS.0.get() }
 }
 
 /// Set boot constants and allocate the permanent double-fault IST stack.
@@ -559,8 +576,8 @@ pub unsafe fn exit_current() -> ! {
 /// Ring-3 fault: log it and abandon the process. Never returns to the
 /// interrupt stub — the whole stub frame (register block, error code, iretq
 /// frame) is discarded along with the process kernel stack.
-pub fn kill_current(regs: *const crate::idt::CpuRegs, vector: u32) -> ! {
-    crate::exceptions::log_fault(regs, vector, "process: fault");
+pub fn kill_current(frame: *const crate::idt::InterruptFrame, vector: u32) -> ! {
+    crate::exceptions::log_fault(frame, vector, "process: fault");
     unsafe { abandon() }
 }
 
