@@ -14,7 +14,7 @@ use crate::idt::InterruptFrame;
 use crate::print;
 use crate::process;
 use common::{
-    O_RDONLY, SYS_CLOSE, SYS_EXIT, SYS_LSEEK, SYS_OPEN, SYS_READ, SYS_WRITE,
+    O_RDONLY, SYS_BRK, SYS_CLOSE, SYS_EXIT, SYS_LSEEK, SYS_OPEN, SYS_READ, SYS_WRITE,
     STDERR_FILENO, STDOUT_FILENO,
 };
 
@@ -40,6 +40,7 @@ pub fn on_syscall(frame: *mut InterruptFrame) {
         SYS_OPEN => sys_open(regs.rdi, regs.rsi),
         SYS_CLOSE => sys_close(regs.rdi),
         SYS_LSEEK => sys_lseek(regs.rdi, regs.rsi, regs.rdx),
+        SYS_BRK => sys_brk(regs.rdi),
         n => {
             print!("syscall: unknown syscall {}\n", n);
             SYSCALL_ERR
@@ -137,6 +138,15 @@ fn sys_close(fd: u64) -> u64 {
 fn sys_lseek(fd: u64, offset: u64, whence: u64) -> u64 {
     match process::fds().lseek(fd, offset, whence) {
         Ok(pos) => pos,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `brk(addr)`: move the page-aligned break inside the fixed heap window.
+/// 0 queries; invalid addresses return -1. Mapping is demand-driven.
+fn sys_brk(addr: u64) -> u64 {
+    match process::brk(addr) {
+        Ok(brk) => brk,
         Err(_) => SYSCALL_ERR,
     }
 }
