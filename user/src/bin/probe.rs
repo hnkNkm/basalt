@@ -1,7 +1,7 @@
 //! Ring-3 leak probe: hand `sys_write` pointers into the kernel image, the
 //! physmap window and an unmapped user page. A hardened kernel rejects all
-//! of them with a nonzero return; any success means user-pointer translation
-//! leaked supervisor bytes (printed by the kernel, hence "LEAK").
+//! of them with a zero return; any nonzero return means user-pointer
+//! translation leaked supervisor bytes (hence "LEAK").
 #![no_std]
 #![no_main]
 
