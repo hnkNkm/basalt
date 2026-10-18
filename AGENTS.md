@@ -1,0 +1,164 @@
+# Repository Guidelines
+
+## Project Overview
+
+A hobby x86_64 OS written from scratch in Rust: UEFI boot loader, freestanding higher-half kernel, ring-3 demo programs, and a CUI shell on the GOP framebuffer. Built and tested on Apple Silicon macOS with Nix + QEMU (TCG).
+
+Scope is intentionally narrow:
+
+- Single CPU core, no scheduler, one user process at a time.
+- Read-only FAT16/FAT32 over a polling AHCI driver; no filesystem writes, no networking.
+- Only external crates: `uefi` (boot protocol calls), `font8x8` (glyphs), `spin` (locks). Page tables, allocators, interrupts, and device drivers are hand-written.
+
+## Architecture & Data Flow
+
+Cargo workspace with four crates:
+
+| Crate | Target | Role |
+| --- | --- | --- |
+| `boot` | `x86_64-unknown-uefi` | UEFI application `boot.efi`; loads `\kernel.elf`, builds the final address space, jumps to the kernel |
+| `kernel` | custom `x86_64-os` | `no_std` freestanding kernel: memory, interrupts, drivers, shell, ring-3 support |
+| `user` | custom `x86_64-user` | Ring-3 demos `hello` and `crash`; raw `int 0x80` syscalls |
+| `common` | host-agnostic `no_std` lib | `BootInfo`/`MemEntry` ABI and address constants shared by boot + kernel |
+
+Boot/kernel handoff:
+
+1. OVMF boots `EFI/BOOT/BOOTX64.EFI` from the FAT image.
+2. `boot/src/main.rs` gets the GOP framebuffer, reads `\kernel.elf` from the ESP, parses ELF64 `PT_LOAD` segments (`boot/src/elf.rs`), and copies them into one UEFI allocation (physical placement is chosen by firmware; link-time physical base is 1 MiB).
+3. `boot/src/page.rs` builds new tables before `ExitBootServices`: kernel mapped at its virtual link base `0xffffffff80100000`, all RAM at `PHYSMAP_BASE` (`0xffff800000000000`) with 2 MiB pages, framebuffer 1:1 with `PCD|NX`, boot stack, `BootInfo` at `BOOTINFO_VIRT`.
+4. Final UEFI memory map is compacted into `BootInfo`; `boot` switches CR3/RSP and jumps to the kernel entry with `rdi`/`rcx` = `&BootInfo`.
+
+Kernel initialization order is fixed in `kernel/src/main.rs::kernel_main`:
+
+`serial` → `console` → `gdt` + `idt` → `frames` (bitmap from UEFI memory map) → `heap` (lazy 4 KiB mappings) → `process` (process stacks and state) → `irq` (PIC remap, PIT 100 Hz, `sti`) → `ahci` → `fat` → `shell`.
+
+Data paths:
+
+- Physical memory is reached through the physmap alias (`PHYSMAP_BASE + phys`); never dereference raw physical addresses.
+- `print!` mirrors output to COM1 and the framebuffer (`kernel/src/print.rs`); serial is the authoritative test channel.
+- Keyboard: IRQ1 pushes scancodes into an SPSC ring (`kernel/src/keyboard.rs`); the shell polls it.
+- `run <file>`: read ELF via FAT → build a user PML4 sharing only kernel PML4 slots 256/511 → map segments RX/RW+NX, user stack, framebuffer → `iretq` trampoline into ring 3 (`kernel/src/process.rs`).
+- Syscalls (`int 0x80`): `rax` = number, `rdi`/`rsi` = args, return in `rax`. Implemented: `exit` (0), `write` (1). User pointers are translated by walking page tables, never dereferenced directly (`kernel/src/syscall.rs`).
+- User exit or a ring-3 page fault unwinds through `process::abandon`, frees the user address space, and returns to the shell.
+
+Fixed addresses live in `common/src/lib.rs`, `kernel/src/heap.rs`, `kernel/src/process.rs`, and `kernel/src/ahci.rs`. Do not move them without updating every user.
+
+## Key Directories
+
+```text
+boot/src/        UEFI loader: main.rs (handoff), page.rs (tables), elf.rs, serial.rs
+kernel/src/      Flat module-per-subsystem layout:
+                 main.rs, heap.rs, frames.rs, paging.rs, memfuncs.rs
+                 gdt.rs, idt.rs, exceptions.rs, irq.rs, pic.rs, pit.rs, port.rs
+                 keyboard.rs, serial.rs, console.rs, print.rs, rtc.rs
+                 ahci.rs, fat.rs, elf.rs, process.rs, syscall.rs, shell.rs
+common/src/      BootInfo/MemEntry ABI constants
+user/src/        main.rs = `hello`; bin/crash.rs = ring-3 fault demo
+scripts/         build.sh, run.sh, test.sh, demo.txt (payload copied onto the FAT image)
+```
+
+## Development Commands
+
+Always run inside the Nix dev shell; scripts require `OVMF_CODE`/`OVMF_VARS`, which only the shell sets.
+
+```sh
+nix develop                 # or `direnv allow` once
+scripts/build.sh            # builds all crates, writes build/os.img
+scripts/run.sh              # interactive QEMU window, serial to stdio
+scripts/test.sh             # headless QEMU + serial-log assertions (~4 min timeout)
+```
+
+Non-interactive equivalents:
+
+```sh
+nix develop -c scripts/build.sh
+nix develop -c scripts/run.sh
+nix develop -c scripts/test.sh
+```
+
+Raw cargo builds are possible but need the target search path and unstable flags:
+
+```sh
+RUST_TARGET_PATH="$PWD/kernel:$PWD/user" cargo build --release -p kernel --target x86_64-os
+RUST_TARGET_PATH="$PWD/kernel:$PWD/user" cargo build --release -p user --target x86_64-user
+cargo build --release -p boot --target x86_64-unknown-uefi
+```
+
+`.cargo/config.toml` already sets `RUSTC_BOOTSTRAP=1` and `build-std`; `scripts/build.sh` sets `RUST_TARGET_PATH` for both custom targets. Prefer the script — building `user` without the `user` path fails to find `x86_64-user.json`.
+
+Build outputs go to `target/` and `build/`; both are ignored. There is no `cargo run`, `cargo test`, Makefile, CI config, rustfmt config, or clippy config. Do not invent lint/test commands.
+
+## Code Conventions & Common Patterns
+
+- Every binary starts with `#![no_std]` and `#![no_main]`; `extern crate alloc` only where `Vec`/`String` are used.
+- One subsystem per flat module with a top-of-file `//!` doc comment explaining the hardware contract or invariant. Add new kernel subsystems as `kernel/src/<name>.rs` plus `mod <name>;` in `main.rs`.
+- Errors:
+  - User-triggerable failures return `Option`/`Result` and print a lowercase-prefixed message: `"ls: cannot read directory ..."`, `"fat: not mounted"`, `"syscall: unknown syscall {}"`. Examples: `elf::parse -> Result<_, &'static str>`, `ahci::read_lba -> bool`, `fat::list -> Option<Vec<_>>`.
+  - Invariant violations panic with a domain prefix: `expect("paging: out of frames ...")`, `panic!("paging: remap of already-mapped page ...")`.
+  - The boot loader uses `expect("boot: ...")` for unrecoverable firmware/setup failures.
+- Output: use `print!`/`println!` from `kernel/src/print.rs` so serial and framebuffer stay in sync. In panic paths use `console::try_write_str` to avoid deadlocking on the console lock.
+- Concurrency:
+  - `spin::Mutex` for heap/console (`static HEAP`, `static CONSOLE`).
+  - Atomics for IRQ-shared state: PIT ticks (`AtomicU64`), keyboard ring indices (`AtomicUsize`), readiness flags (`AtomicBool`).
+  - Single-threaded mutable state (`frames::FRAMES`, `fat::FAT`, `process::PROCESS`) is `static mut` behind a private accessor and justified by a comment; do not add locks there without revisiting the interrupt/CR3 assumptions.
+- Unsafe/memory:
+  - All hardware access is `unsafe`; use `read_volatile`/`write_volatile` for MMIO and `Port` for PIO.
+  - Access physical memory only via the physmap alias. DMA buffers must come from the frame allocator.
+  - Interrupt handlers and teardown paths must not allocate. `process::abandon` documents ordering constraints (CR3 first, then destroy, then RSP restore) — preserve them.
+- ABI/layout:
+  - `#[repr(C)]` for shared structs. `Process` reserves its first two fields at offsets 0/8 for the assembly trampoline; `CpuRegs` offsets (error code at 15, RIP at 16) are hard-coded in `exceptions.rs`/`process.rs`. Changing stub assembly or these structs requires updating the offsets.
+  - New descriptors/TSS fields use `#[repr(C, packed)]` and the raw hardware layout.
+- Inline assembly: use explicit `options(...)` (`nomem`, `nostack`, `preserves_flags`, `noreturn`) as done in `port.rs`, `irq.rs`, and the IDT stubs.
+- Naming: modules are lowercase singular; init functions are `init`; interrupt entry points are `on_*` (`on_tick`, `on_irq`, `on_page_fault`, `on_syscall`); hardware constants are `SCREAMING_SNAKE_CASE`; selectors end in `_SEL`.
+- The user ABI is duplicated intentionally (`user/src/main.rs` has its own syscall numbers); update both sides when adding a syscall.
+- README is Japanese; source comments/doc comments are English. Follow the existing style in the file you touch.
+
+## Important Files
+
+| Path | Why it matters |
+| --- | --- |
+| `Cargo.toml` | Workspace members and release profile (`panic = "abort"`, thin LTO) |
+| `.cargo/config.toml` | Per-target linker args, `RUST_TARGET_PATH`, `build-std` |
+| `kernel/x86_64-os.json`, `user/x86_64-user.json` | Custom targets: `rust-lld`, soft float/no SSE, redzone disabled |
+| `kernel/linker.ld`, `user/link.ld` | Kernel virtual link base `0xffffffff80100000` (physical base 1 MiB); user fixed at `0x400000` |
+| `boot/src/main.rs` | Complete boot handoff and memory plan |
+| `kernel/src/main.rs` | Initialization order and panic handler |
+| `common/src/lib.rs` | `BootInfo` ABI and fixed virtual addresses |
+| `kernel/src/process.rs` | User address space, trampoline, exit/fault unwinding (highest-risk file) |
+| `kernel/src/idt.rs`, `kernel/src/exceptions.rs` | Stub frame layout and fault routing |
+| `scripts/build.sh` | Authoritative build + FAT image assembly |
+| `scripts/test.sh` | Authoritative QA contract (serial markers) |
+| `flake.nix` | Pinned toolchain, QEMU, mtools, X64 OVMF cross-build |
+
+## Runtime/Tooling Preferences
+
+- Nix flake only (no Homebrew, no global npm/cargo installs). `flake.nix` is pinned to `aarch64-darwin`; other hosts require editing `system` and the OVMF build.
+- Rust is `stable.latest` from rust-overlay with targets `x86_64-unknown-uefi` and `x86_64-unknown-none`, plus `rust-src`/`llvm-tools`.
+- Custom targets rely on `RUSTC_BOOTSTRAP=1` for `-Zunstable-options` and `build-std` (`core`, `compiler_builtins`, `alloc`).
+- QEMU invocation is fixed: `-machine q35 -cpu max -m 512M -nic none`, OVMF pflash drives, raw `build/os.img`. Interactive mode uses `-serial stdio`; test mode uses `-display none -serial file:serial.log -monitor stdio`.
+- `scripts/run.sh` creates a writable `build/VARS.fd` once from `OVMF_VARS`; delete it to reset NVRAM.
+- Ignored artifacts: `target/`, `build/`, `serial.log`, `dbg-serial.log`, `dbg2-serial.log`, `qemu-trace.log`, `.direnv/`. Treat logs as disposable.
+
+## Testing & QA
+
+There is no unit-test harness (`cargo test` cannot run these bare-metal targets). QA is end-to-end: `scripts/test.sh` builds, boots headless, types commands through QEMU's monitor `sendkey`, then asserts on `serial.log`.
+
+Current assertions:
+
+- Boot banner (`[os] kernel`), shell prompt (`ready. Type`), and `> clear` line echo.
+- `ls` shows `KERNEL.ELF`; `cat demo.txt` prints `hello from the ESP`.
+- `date: 20...` format; no `EXCEPTION` anywhere.
+- `run hello.elf` prints `hello from user mode`, and the shell prints `up ...` afterwards.
+- After `clear`, uptime still produces output.
+- Leak check: three `meminfo` free-frame counts across `run`/`exit` cycles must be identical.
+- `run crash.elf` logs `process: fault`, and `echo alive` works afterwards.
+
+To add a case:
+
+1. Append a `sendkey` loop in `scripts/test.sh` with realistic sleeps (TCG is slow; commands are typed key by key, space = `spc`, enter = `ret`, dot = `dot`).
+2. Add a `grep`/`awk` assertion that fails with `test: FAIL - ...` and sets `status=1`. Use `awk` when ordering matters (see the existing `up`-after-`hello` checks).
+3. Keep the whole run under the 240 s timeout, and remember `test.sh` starts by rebuilding.
+
+Failure prints the full `serial.log`. For interactive debugging use `scripts/run.sh`; for lower-level traces run QEMU manually with `-d int,cpu_reset -D qemu-trace.log`.
+
+Do not commit `serial.log` or other trace artifacts. There is no coverage tooling, and no expectation to add Rust unit tests for hardware-facing code — extend the serial assertions instead.
