@@ -38,6 +38,9 @@ pub const SYS_OPEN: u64 = 3;
 pub const SYS_CLOSE: u64 = 4;
 /// `lseek(fd, offset, whence)`; `rdi` = fd, `rsi` = offset, `rdx` = whence.
 pub const SYS_LSEEK: u64 = 5;
+/// `brk(addr)`; `rdi` = requested address (0 queries). Returns the new
+/// page-aligned break, or `u64::MAX` when the address is out of range.
+pub const SYS_BRK: u64 = 6;
 
 /// Standard descriptors installed by `process::run`.
 pub const STDIN_FILENO: u64 = 0;

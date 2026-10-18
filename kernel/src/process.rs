@@ -32,6 +32,18 @@ const DEV_NOFREE: u64 = 1 << 52;
 const USER_STACK_TOP: u64 = 0x0000_0000_7fff_f000;
 const USER_STACK_PAGES: u64 = 8;
 
+/// User heap window: 64 MiB starting at 512 MiB, well clear of the ELF image
+/// (0x400000) and the user stack (top 0x7ffff000). `brk` only moves the break;
+/// pages are mapped on first touch by the page-fault path.
+const USER_HEAP_BASE: u64 = 0x0000_0000_2000_0000;
+const USER_HEAP_MAX: u64 = 64 << 20;
+
+/// Initial user-stack mapping: 8 pages below `USER_STACK_TOP`.
+const USER_STACK_INITIAL_LOW: u64 = USER_STACK_TOP - USER_STACK_PAGES * 0x1000;
+/// Demand stack growth is capped at 64 additional pages (256 KiB).
+const USER_STACK_MAX_GROWTH: u64 = 64 * 0x1000;
+const USER_STACK_FLOOR: u64 = USER_STACK_INITIAL_LOW - USER_STACK_MAX_GROWTH;
+
 /// Per-process kernel stack, also programmed into TSS.RSP0. Lives in a free
 /// PML4[511] window of the *kernel* tables; the user PML4 copies kernel
 /// PML4[511], so the stack is mapped while user tables are active (needed
@@ -60,6 +72,11 @@ struct Process {
     fds: FdTable, // offset 16
     /// Physical address of the running user PML4; 0 = no process.
     pml4: u64,
+    /// User heap window base and current page-aligned break (0 = no process).
+    heap_base: u64,
+    brk: u64,
+    /// Lowest currently mapped user-stack page; lowered by demand growth.
+    stack_low: u64,
     /// Physical frames of the per-run process kernel stack.
     kstack: [u64; KERNEL_STACK_PAGES as usize],
     /// True between `run` and `abandon`: the kernel-stack PTEs exist and must
@@ -85,6 +102,9 @@ static PROCESS: ProcessCell = ProcessCell(UnsafeCell::new(Process {
     tramp_saved_cr3: 0,
     fds: FdTable::new(),
     pml4: 0,
+    heap_base: 0,
+    brk: 0,
+    stack_low: 0,
     kstack: [0; KERNEL_STACK_PAGES as usize],
     kstack_mapped: false,
     active: false,
@@ -146,6 +166,23 @@ pub fn fds() -> &'static mut FdTable {
     &mut pcb().fds
 }
 
+/// `SYS_BRK`: move the page-aligned heap break inside the fixed window.
+/// `addr == 0` queries. No page is mapped here; first touches fault and are
+/// resolved by `try_demand_page`, so an untouched break costs no frames.
+pub fn brk(addr: u64) -> Result<u64, &'static str> {
+    let p = pcb();
+    if addr == 0 {
+        return Ok(p.brk);
+    }
+    let new = addr.checked_add(0xfff).ok_or("brk: address overflow")? & !0xfff;
+    let limit = USER_HEAP_BASE + USER_HEAP_MAX;
+    if new < USER_HEAP_BASE || new > limit {
+        return Err("brk: address outside the user heap window");
+    }
+    p.brk = new;
+    Ok(new)
+}
+
 /// Address of the page table living at physical address `phys` (physmap).
 unsafe fn ptable(phys: u64) -> &'static mut [u64; 512] {
     &mut *((PHYSMAP_BASE + phys) as *mut [u64; 512])
@@ -169,8 +206,7 @@ fn new_user_pml4() -> Option<u64> {
 /// intermediate tables from fresh frames where needed. Returns Err on OOM or
 /// when the leaf is already present; an existing leaf PTE is never
 /// overwritten. `virt` is guaranteed to be in the lower half by the ELF/user
-/// stack callers, so touching the shared PML4 slots would be a bug.
-unsafe fn map_user(root: u64, virt: u64, phys: u64, flags: u64) -> Result<(), &'static str> {
+pub(crate) unsafe fn map_user(root: u64, virt: u64, phys: u64, flags: u64) -> Result<(), &'static str> {
     let p4 = ((virt >> 39) & 0x1ff) as usize;
     let p3 = ((virt >> 30) & 0x1ff) as usize;
     let p2 = ((virt >> 21) & 0x1ff) as usize;
@@ -237,6 +273,63 @@ unsafe fn map_user_2m(root: u64, virt: u64, phys: u64, flags: u64) -> Result<(),
     }
     l2[p2] = (phys & !0x1f_ffff) | flags | PRESENT | HUGE | DEV_NOFREE;
     Ok(())
+}
+
+/// Page-fault error-code bits.
+const PF_PRESENT: u64 = 1 << 0;
+const PF_USER: u64 = 1 << 2;
+
+fn read_cr2() -> u64 {
+    let v: u64;
+    unsafe {
+        asm!("mov {}, cr2", out(reg) v, options(nomem, nostack, preserves_flags));
+    }
+    v
+}
+
+/// Resolve a ring-3 page fault by demand-mapping one zeroed page.
+///
+/// Called from the page-fault stub with IF=0, on the process kernel stack and
+/// with the user PML4 active (so `map_user` operates on the right tables).
+/// Returns `Ok(true)` when the page was mapped and the stub can `iretq` to
+/// re-execute the instruction, `Ok(false)` when the fault is not a demand
+/// candidate (the caller keeps the fatal `process: fault` path), and `Err`
+/// when the candidate's mapping/OOM allocation failed.
+pub unsafe fn try_demand_page(
+    frame: *const crate::idt::InterruptFrame,
+) -> Result<bool, &'static str> {
+    let f = &*frame;
+    // Only ring-3 not-present faults are demand candidates. Protection
+    // faults, supervisor accesses and address 0 stay fatal.
+    if f.cs & 3 != 3 || f.error & PF_USER == 0 || f.error & PF_PRESENT != 0 {
+        return Ok(false);
+    }
+    let cr2 = read_cr2();
+    if cr2 == 0 {
+        return Ok(false);
+    }
+    let p = pcb();
+    if p.pml4 == 0 {
+        return Ok(false);
+    }
+    let page = cr2 & !0xfff;
+    let heap = cr2 >= p.heap_base && cr2 < p.brk;
+    let stack = cr2 < p.stack_low && page >= USER_STACK_FLOOR;
+    if !heap && !stack {
+        return Ok(false);
+    }
+
+    let phys = alloc_frame().ok_or("out of frames for a demand page")?;
+    ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
+    if let Err(e) = map_user(p.pml4, page, phys, PRESENT | WRITABLE | USER | NX) {
+        free_frame(phys);
+        return Err(e);
+    }
+    if stack {
+        p.stack_low = page;
+    }
+    asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags));
+    Ok(true)
 }
 
 /// Translate a virtual address through a 4-level table set (accessed via the
@@ -592,6 +685,11 @@ pub fn run(path: &str) {
     // were dropped by abandon, and fs 0/1/2 are re-installed here.
     p.fds.reset();
     p.fds.open_std();
+    // Per-run demand-paging state: an empty heap at the fixed window base and
+    // the initial 8-page stack bottom. No frame is mapped until touched.
+    p.heap_base = USER_HEAP_BASE;
+    p.brk = USER_HEAP_BASE;
+    p.stack_low = USER_STACK_INITIAL_LOW;
 
     print!("run: loaded '{}' entry={:#x}\n", path, img.entry);
     unsafe { process_trampoline(pml4, img.entry, USER_STACK_TOP) };

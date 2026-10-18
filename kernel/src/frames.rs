@@ -13,9 +13,10 @@ pub struct Frames {
 }
 
 struct FramesCell(UnsafeCell<Option<Frames>>);
-// SAFETY: single-core kernel; the frame bitmap is only touched from normal
-// kernel code (interrupt handlers never allocate frames) and every access
-// goes through this cell's raw pointer.
+// SAFETY: single-core kernel. The bitmap is touched from normal kernel code
+// and from the ring-3 page-fault demand-paging path, both with IF=0, so no
+// other context can allocate concurrently. Every access goes through this
+// cell's raw pointer.
 unsafe impl Sync for FramesCell {}
 static FRAMES: FramesCell = FramesCell(UnsafeCell::new(None));
 

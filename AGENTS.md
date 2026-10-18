@@ -38,9 +38,10 @@ Data paths:
 - `print!` mirrors output to COM1 and the framebuffer (`kernel/src/print.rs`); serial is the authoritative test channel.
 - Keyboard: IRQ1 pushes scancodes into an SPSC ring (`kernel/src/keyboard.rs`); the shell polls it, and a blocking `read(0)` sleeps with `sti`/`hlt` while polling the same ring.
 - `run <file>`: read ELF via FAT → build a user PML4 sharing only kernel PML4 slots 256/511 → map segments RX/RW+NX, user stack, framebuffer → `iretq` trampoline into ring 3 (`kernel/src/process.rs`).
-- Syscalls (`int 0x80`): ABI v2 — `rax` = number, `rdi`/`rsi`/`rdx` = args 1/2/3, return in `rax`, `u64::MAX` = error, `read` EOF = 0. Implemented: `exit` (0), `write` (1), `read` (2), `open` (3), `close` (4), `lseek` (5). The constants live in `common/src/lib.rs`.
+- Syscalls (`int 0x80`): ABI v2 — `rax` = number, `rdi`/`rsi`/`rdx` = args 1/2/3, return in `rax`, `u64::MAX` = error, `read` EOF = 0. Implemented: `exit` (0), `write` (1), `read` (2), `open` (3), `close` (4), `lseek` (5), `brk` (6). The constants live in `common/src/lib.rs`.
 - File descriptors: each `Process` owns a 16-slot `FdTable` (`kernel/src/fd.rs`). `run` installs fds 0/1/2 before the trampoline; `abandon` resets the table (freeing FAT `Vec`s) before the CR3/rsp teardown. FAT descriptors are read-only snapshots (1 MiB cap). `read(0)` blocks until a newline/full buffer; `write` accepts fd 1/2; `lseek` is FAT-only.
 - User pointers are translated by walking page tables, never dereferenced directly. `process::copy_to_user`/`copy_from_user`/`copy_cstr_from_user` validate the entire range with `translate_user` (PRESENT|USER at every level) before copying through the physmap; a rejected pointer emits no bytes.
+- Demand paging: `brk` (6) only moves a page-aligned break inside the fixed heap window `0x2000_0000`–`0x2400_0000` (64 MiB); `brk(0)` queries, no frames are mapped by the call. `process::try_demand_page` resolves ring-3 not-present faults (error P=0, U=1) for `[heap_base, brk)` and for stack addresses below `stack_low` but at/above `USER_STACK_FLOOR` (initial 8 pages minus at most 64 more = 256 KiB growth). It allocates a zeroed frame, maps it `PRESENT|WRITABLE|USER|NX` with `map_user` into the active user PML4, `invlpg`s the page and returns so the stub's `iretq` retries. Protection faults, address 0, supervisor faults and out-of-window addresses keep the fatal `process: fault` path; OOM/mapping failure logs and kills, never panics.
 
 Fixed addresses live in `common/src/lib.rs`, `kernel/src/heap.rs`, `kernel/src/process.rs`, and `kernel/src/ahci.rs`. Do not move them without updating every user.
 
@@ -54,7 +55,7 @@ kernel/src/      Flat module-per-subsystem layout:
                  keyboard.rs, serial.rs, console.rs, print.rs, rtc.rs
                  ahci.rs, fat.rs, elf.rs, process.rs, fd.rs, syscall.rs, shell.rs
 common/src/      BootInfo/MemEntry ABI constants
-user/src/        lib.rs = shared `ulib` syscall library; main.rs = `hello`; bin/ = `crash`, `probe`, `echo`
+user/src/        lib.rs = shared `ulib` syscall library; main.rs = `hello`; bin/ = `crash`, `probe`, `echo`, `heap`
 scripts/         build.sh, run.sh, test.sh, demo.txt (payload copied onto the FAT image)
 ```
 
@@ -105,7 +106,7 @@ Build outputs go to `target/` and `build/`; both are ignored. There is no `cargo
 - Unsafe/memory:
   - All hardware access is `unsafe`; use `read_volatile`/`write_volatile` for MMIO and `Port` for PIO.
   - Access physical memory only via the physmap alias. DMA buffers must come from the frame allocator.
-  - Interrupt handlers and teardown paths must not allocate. `process::abandon` documents ordering constraints (CR3 first, then destroy, then RSP restore) — preserve them. It resets the fd table before the CR3 switch; dropping FAT `Vec`s only deallocates.
+  - IRQ handlers and teardown paths must not allocate. The one interrupt-context allocation is the ring-3 page-fault demand path, which runs with IF=0 and touches only the frame allocator (`frames` is lock-free by design). `process::abandon` documents ordering constraints (CR3 first, then destroy, then RSP restore) — preserve them. It resets the fd table before the CR3 switch; dropping FAT `Vec`s only deallocates.
 - ABI/layout:
   - `#[repr(C)]` for shared structs. `Process` reserves its first two fields at offsets 0/8 for the assembly trampoline and keeps the fd table at offset 16. IDT stubs hand over the typed `idt::InterruptFrame` (`CpuRegs` + error code + iretq fields); its layout is pinned by `const` `offset_of!` assertions in `idt.rs` and consumed through the typed struct in `exceptions.rs`/`process.rs`. Changing stub assembly or these structs requires updating the assertions.
   - New descriptors/TSS fields use `#[repr(C, packed)]` and the raw hardware layout.
@@ -125,9 +126,10 @@ Build outputs go to `target/` and `build/`; both are ignored. There is no `cargo
 | `boot/src/main.rs` | Complete boot handoff and memory plan |
 | `kernel/src/main.rs` | Initialization order and panic handler |
 | `common/src/lib.rs` | `BootInfo` ABI, fixed virtual addresses, syscall numbers and fd/seek constants |
-| `kernel/src/process.rs` | User address space, trampoline, exit/fault unwinding, user-pointer copy helpers (highest-risk file) |
+| `kernel/src/process.rs` | User address space, trampoline, exit/fault unwinding, `brk` state, demand-paged heap/stack faults, user-pointer copy helpers (highest-risk file) |
 | `kernel/src/fd.rs` | Per-process 16-slot fd table: std fds, FAT snapshots, blocking stdin read, seek/close |
-| `kernel/src/idt.rs`, `kernel/src/exceptions.rs` | Stub frame layout and fault routing |
+| `kernel/src/frames.rs` | Frame bitmap allocator; lock-free/single-core, also used by the IF=0 demand-fault path |
+| `kernel/src/idt.rs`, `kernel/src/exceptions.rs` | Stub frame layout, fault routing, and the ring-3 demand-paging entry |
 | `user/src/lib.rs` | `ulib`: shared `int 0x80` wrappers/constants for all ring-3 binaries |
 | `scripts/build.sh` | Authoritative build + FAT image assembly |
 | `scripts/test.sh` | Authoritative QA contract (serial markers) |

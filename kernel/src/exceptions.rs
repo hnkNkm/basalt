@@ -68,13 +68,19 @@ pub fn on_exception(frame: *const InterruptFrame, vector: u32) -> ! {
 }
 
 /// Page fault (vector 14). Resumable by construction: the stub's epilogue
-/// restores every register and iretqs, so mapping the faulting page and
-/// plainly returning re-executes the faulting instruction. That demand-paging
-/// resolve is future work; today every fault is fatal. Ring-3 faults kill the
-/// process (the stub's register block, error code and iretq frame are
-/// discarded with the process kernel stack), ring-0 faults halt.
+/// restores every register and iretqs, so a demand-paging resolve returns and
+/// re-executes the faulting instruction. Ring-3 heap/stack growth is handled
+/// by `process::try_demand_page`; anything else keeps the fatal path (ring-3
+/// kills the process, ring 0 halts).
 pub fn on_page_fault(frame: *mut InterruptFrame) {
     let user = saved_cs(frame) & 3 == 3;
+    if user {
+        match unsafe { crate::process::try_demand_page(frame) } {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => print!("process: demand page failed: {}\n", e),
+        }
+    }
     log_fault(frame, 14, if user { "process: fault" } else { "EXCEPTION" });
     if user {
         // The CPU pushed the fault frame at TSS.RSP0, exactly like int 0x80:
