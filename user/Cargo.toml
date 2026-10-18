@@ -25,3 +25,7 @@ path = "src/bin/probe.rs"
 [[bin]]
 name = "echo"
 path = "src/bin/echo.rs"
+
+[[bin]]
+name = "heap"
+path = "src/bin/heap.rs"

@@ -11,7 +11,7 @@ use core::arch::asm;
 
 pub use common::{
     O_RDONLY, SEEK_CUR, SEEK_END, SEEK_SET, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO,
-    SYS_CLOSE, SYS_EXIT, SYS_LSEEK, SYS_OPEN, SYS_READ, SYS_WRITE,
+    SYS_BRK, SYS_CLOSE, SYS_EXIT, SYS_LSEEK, SYS_OPEN, SYS_READ, SYS_WRITE,
 };
 
 /// Raw `int 0x80` call. `unsafe`: the kernel may read or write memory behind
@@ -65,6 +65,12 @@ pub fn close(fd: u64) -> i64 {
 /// `lseek(fd, offset, whence)`; returns the new offset or -1.
 pub fn lseek(fd: u64, offset: u64, whence: u64) -> i64 {
     unsafe { raw_syscall(SYS_LSEEK, fd, offset, whence) as i64 }
+}
+
+/// `brk(addr)`: set the user heap break (0 queries). Returns the new
+/// page-aligned break, or `u64::MAX` on invalid input.
+pub fn brk(addr: u64) -> u64 {
+    unsafe { raw_syscall(SYS_BRK, addr, 0, 0) }
 }
 
 /// Write a string to stdout; returns bytes written or -1.

@@ -17,6 +17,7 @@ cp target/x86_64-user/release/hello build/esp/hello.elf
 cp target/x86_64-user/release/crash build/esp/crash.elf
 cp target/x86_64-user/release/probe build/esp/probe.elf
 cp target/x86_64-user/release/echo build/esp/echo.elf
+cp target/x86_64-user/release/heap build/esp/heap.elf
 
 # FAT image: 64 MiB, geometry C=130 H=16 S=63 (only mtools cares; OVMF boots
 # it via block I/O).
@@ -32,5 +33,6 @@ mcopy -i build/os.img build/esp/crash.elf ::CRASH.ELF
 mcopy -i build/os.img build/esp/hello.elf ::HELLO.ELF
 mcopy -i build/os.img build/esp/probe.elf ::PROBE.ELF
 mcopy -i build/os.img build/esp/echo.elf ::ECHO.ELF
+mcopy -i build/os.img build/esp/heap.elf ::HEAP.ELF
 
 echo "build: OK (build/os.img)"
