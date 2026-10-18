@@ -18,8 +18,8 @@ Cargo workspace with four crates:
 | --- | --- | --- |
 | `boot` | `x86_64-unknown-uefi` | UEFI application `boot.efi`; loads `\kernel.elf`, builds the final address space, jumps to the kernel |
 | `kernel` | custom `x86_64-os` | `no_std` freestanding kernel: memory, interrupts, drivers, shell, ring-3 support |
-| `user` | custom `x86_64-user` | Ring-3 demos `hello` and `crash`; raw `int 0x80` syscalls |
-| `common` | host-agnostic `no_std` lib | `BootInfo`/`MemEntry` ABI and address constants shared by boot + kernel |
+| `user` | custom `x86_64-user` | Ring-3 demos `hello`, `crash`, `probe`, `echo`; shared `ulib` syscall wrappers |
+| `common` | host-agnostic `no_std` lib | `BootInfo`/`MemEntry` ABI, address constants, and syscall numbers/fd constants shared by boot, kernel + user |
 
 Boot/kernel handoff:
 
@@ -36,10 +36,11 @@ Data paths:
 
 - Physical memory is reached through the physmap alias (`PHYSMAP_BASE + phys`); never dereference raw physical addresses.
 - `print!` mirrors output to COM1 and the framebuffer (`kernel/src/print.rs`); serial is the authoritative test channel.
-- Keyboard: IRQ1 pushes scancodes into an SPSC ring (`kernel/src/keyboard.rs`); the shell polls it.
+- Keyboard: IRQ1 pushes scancodes into an SPSC ring (`kernel/src/keyboard.rs`); the shell polls it, and a blocking `read(0)` sleeps with `sti`/`hlt` while polling the same ring.
 - `run <file>`: read ELF via FAT → build a user PML4 sharing only kernel PML4 slots 256/511 → map segments RX/RW+NX, user stack, framebuffer → `iretq` trampoline into ring 3 (`kernel/src/process.rs`).
-- Syscalls (`int 0x80`): `rax` = number, `rdi`/`rsi` = args, return in `rax`. Implemented: `exit` (0), `write` (1). User pointers are translated by walking page tables, never dereferenced directly (`kernel/src/syscall.rs`).
-- User exit or a ring-3 page fault unwinds through `process::abandon`, frees the user address space, and returns to the shell.
+- Syscalls (`int 0x80`): ABI v2 — `rax` = number, `rdi`/`rsi`/`rdx` = args 1/2/3, return in `rax`, `u64::MAX` = error, `read` EOF = 0. Implemented: `exit` (0), `write` (1), `read` (2), `open` (3), `close` (4), `lseek` (5). The constants live in `common/src/lib.rs`.
+- File descriptors: each `Process` owns a 16-slot `FdTable` (`kernel/src/fd.rs`). `run` installs fds 0/1/2 before the trampoline; `abandon` resets the table (freeing FAT `Vec`s) before the CR3/rsp teardown. FAT descriptors are read-only snapshots (1 MiB cap). `read(0)` blocks until a newline/full buffer; `write` accepts fd 1/2; `lseek` is FAT-only.
+- User pointers are translated by walking page tables, never dereferenced directly. `process::copy_to_user`/`copy_from_user`/`copy_cstr_from_user` validate the entire range with `translate_user` (PRESENT|USER at every level) before copying through the physmap; a rejected pointer emits no bytes.
 
 Fixed addresses live in `common/src/lib.rs`, `kernel/src/heap.rs`, `kernel/src/process.rs`, and `kernel/src/ahci.rs`. Do not move them without updating every user.
 
@@ -51,9 +52,9 @@ kernel/src/      Flat module-per-subsystem layout:
                  main.rs, heap.rs, frames.rs, paging.rs, memfuncs.rs
                  gdt.rs, idt.rs, exceptions.rs, irq.rs, pic.rs, pit.rs, port.rs
                  keyboard.rs, serial.rs, console.rs, print.rs, rtc.rs
-                 ahci.rs, fat.rs, elf.rs, process.rs, syscall.rs, shell.rs
+                 ahci.rs, fat.rs, elf.rs, process.rs, fd.rs, syscall.rs, shell.rs
 common/src/      BootInfo/MemEntry ABI constants
-user/src/        main.rs = `hello`; bin/crash.rs = ring-3 fault demo
+user/src/        lib.rs = shared `ulib` syscall library; main.rs = `hello`; bin/ = `crash`, `probe`, `echo`
 scripts/         build.sh, run.sh, test.sh, demo.txt (payload copied onto the FAT image)
 ```
 
@@ -100,17 +101,17 @@ Build outputs go to `target/` and `build/`; both are ignored. There is no `cargo
 - Concurrency:
   - `spin::Mutex` for heap/console (`static HEAP`, `static CONSOLE`).
   - Atomics for IRQ-shared state: PIT ticks (`AtomicU64`), keyboard ring indices (`AtomicUsize`), readiness flags (`AtomicBool`).
-  - Single-threaded mutable state (`frames::FRAMES`, `fat::FAT`, `process::PROCESS`) is `static mut` behind a private accessor and justified by a comment; do not add locks there without revisiting the interrupt/CR3 assumptions.
+  - Single-threaded mutable state has no lock: `frames::FRAMES` and `process::PROCESS` are `UnsafeCell` cells (`ProcessCell` for the PCB) reached through a private raw-pointer accessor, while `fat::FAT`/`FAT_CACHE`/`BOUNCE` are `static mut` read via `&raw const`/`&raw mut` — never through a plain `static mut` reference. This is justified by the single-core kernel and the documented IF/CR3 assumptions; do not add locks without revisiting them.
 - Unsafe/memory:
   - All hardware access is `unsafe`; use `read_volatile`/`write_volatile` for MMIO and `Port` for PIO.
   - Access physical memory only via the physmap alias. DMA buffers must come from the frame allocator.
-  - Interrupt handlers and teardown paths must not allocate. `process::abandon` documents ordering constraints (CR3 first, then destroy, then RSP restore) — preserve them.
+  - Interrupt handlers and teardown paths must not allocate. `process::abandon` documents ordering constraints (CR3 first, then destroy, then RSP restore) — preserve them. It resets the fd table before the CR3 switch; dropping FAT `Vec`s only deallocates.
 - ABI/layout:
-  - `#[repr(C)]` for shared structs. `Process` reserves its first two fields at offsets 0/8 for the assembly trampoline; `CpuRegs` offsets (error code at 15, RIP at 16) are hard-coded in `exceptions.rs`/`process.rs`. Changing stub assembly or these structs requires updating the offsets.
+  - `#[repr(C)]` for shared structs. `Process` reserves its first two fields at offsets 0/8 for the assembly trampoline and keeps the fd table at offset 16. IDT stubs hand over the typed `idt::InterruptFrame` (`CpuRegs` + error code + iretq fields); its layout is pinned by `const` `offset_of!` assertions in `idt.rs` and consumed through the typed struct in `exceptions.rs`/`process.rs`. Changing stub assembly or these structs requires updating the assertions.
   - New descriptors/TSS fields use `#[repr(C, packed)]` and the raw hardware layout.
 - Inline assembly: use explicit `options(...)` (`nomem`, `nostack`, `preserves_flags`, `noreturn`) as done in `port.rs`, `irq.rs`, and the IDT stubs.
 - Naming: modules are lowercase singular; init functions are `init`; interrupt entry points are `on_*` (`on_tick`, `on_irq`, `on_page_fault`, `on_syscall`); hardware constants are `SCREAMING_SNAKE_CASE`; selectors end in `_SEL`.
-- The user ABI is duplicated intentionally (`user/src/main.rs` has its own syscall numbers); update both sides when adding a syscall.
+- The user ABI is shared: numbers/flags live in `common/src/lib.rs`, and `user/src/lib.rs` (`ulib`) re-exports them. Bump both kernel dispatch and `ulib` together when changing the ABI.
 - README is Japanese; source comments/doc comments are English. Follow the existing style in the file you touch.
 
 ## Important Files
@@ -123,9 +124,11 @@ Build outputs go to `target/` and `build/`; both are ignored. There is no `cargo
 | `kernel/linker.ld`, `user/link.ld` | Kernel virtual link base `0xffffffff80100000` (physical base 1 MiB); user fixed at `0x400000` |
 | `boot/src/main.rs` | Complete boot handoff and memory plan |
 | `kernel/src/main.rs` | Initialization order and panic handler |
-| `common/src/lib.rs` | `BootInfo` ABI and fixed virtual addresses |
-| `kernel/src/process.rs` | User address space, trampoline, exit/fault unwinding (highest-risk file) |
+| `common/src/lib.rs` | `BootInfo` ABI, fixed virtual addresses, syscall numbers and fd/seek constants |
+| `kernel/src/process.rs` | User address space, trampoline, exit/fault unwinding, user-pointer copy helpers (highest-risk file) |
+| `kernel/src/fd.rs` | Per-process 16-slot fd table: std fds, FAT snapshots, blocking stdin read, seek/close |
 | `kernel/src/idt.rs`, `kernel/src/exceptions.rs` | Stub frame layout and fault routing |
+| `user/src/lib.rs` | `ulib`: shared `int 0x80` wrappers/constants for all ring-3 binaries |
 | `scripts/build.sh` | Authoritative build + FAT image assembly |
 | `scripts/test.sh` | Authoritative QA contract (serial markers) |
 | `flake.nix` | Pinned toolchain, QEMU, mtools, X64 OVMF cross-build |
