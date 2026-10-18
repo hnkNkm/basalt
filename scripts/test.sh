@@ -1,6 +1,11 @@
 #!/bin/sh
-# Headless end-to-end test: boot in QEMU (no display), type "echo hello"
-# through the monitor's sendkey, then verify the serial log.
+# Headless end-to-end test: boot in QEMU (no display), type commands through
+# the monitor's sendkey, then assert on the serial log.
+#
+# Determinism rules:
+# - serial.log is deleted before boot, so a stale log can never pass.
+# - Boot and every command are bounded polls, not fixed sleeps.
+# - QEMU/timeout failures are surfaced, never swallowed.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -11,177 +16,302 @@ if [ ! -f build/VARS.fd ]; then
     cp "$OVMF_VARS" build/VARS.fd
     chmod u+w build/VARS.fd
 fi
-# Type "echo hello" key by key into the emulated PS/2 keyboard, then quit.
-# The sleeps give the (TCG-emulated) kernel time to consume each key.
-(
-    # Wait for OVMF boot + kernel start before typing (TCG is slow).
-    sleep 25
-    for key in e c h o spc h e l l o ret; do
-        printf 'sendkey %s\n' "$key"
-        sleep 0.3
-    done
-    sleep 8
-    for key in c l e a r ret; do
-        printf 'sendkey %s\n' "$key"
-        sleep 0.3
-    done
-    sleep 3
-    for key in u p t i m e ret; do
-        printf 'sendkey %s\n' "$key"
-        sleep 0.3
-    done
-    sleep 3
-    for key in l s ret; do
-        printf 'sendkey %s\n' "$key"
-        sleep 0.3
-    done
-    sleep 4
-    for key in c a t spc d e m o dot t x t ret; do
-        printf 'sendkey %s\n' "$key"
-        sleep 0.3
-    done
-    sleep 4
-    for key in d a t e ret; do
-        printf 'sendkey %s\n' "$key"
-        sleep 0.3
-    done
-    sleep 3
-    for key in r u n spc h e l l o dot e l f ret; do
-        printf 'sendkey %s\n' "$key"
-        sleep 0.3
-    done
-    sleep 6
-    for key in u p t i m e ret; do
-        printf 'sendkey %s\n' "$key"
-        sleep 0.3
-    done
-    sleep 3
-    # Leak check: meminfo -> run -> meminfo -> run -> meminfo. The free frame
-    # count must return to the same value after every run/exit cycle.
-    for key in m e m i n f o ret; do
-        printf 'sendkey %s\n' "$key"
-        sleep 0.3
-    done
-    sleep 3
-    for key in r u n spc h e l l o dot e l f ret; do
-        printf 'sendkey %s\n' "$key"
-        sleep 0.3
-    done
-    sleep 6
-    for key in m e m i n f o ret; do
-        printf 'sendkey %s\n' "$key"
-        sleep 0.3
-    done
-    sleep 3
-    for key in r u n spc h e l l o dot e l f ret; do
-        printf 'sendkey %s\n' "$key"
-        sleep 0.3
-    done
-    sleep 6
-    for key in m e m i n f o ret; do
-        printf 'sendkey %s\n' "$key"
-        sleep 0.3
-    done
-    sleep 3
-    # Ring-3 crash: null-pointer page fault must kill only the process and
-    # leave the shell alive (next command must work).
-    for key in r u n spc c r a s h dot e l f ret; do
-        printf 'sendkey %s\n' "$key"
-        sleep 0.3
-    done
-    sleep 5
-    for key in e c h o spc a l i v e ret; do
-        printf 'sendkey %s\n' "$key"
-        sleep 0.3
-    done
-    sleep 3
-    printf 'quit\n'
-    sleep 2
-) | timeout 240 qemu-system-x86_64 \
+
+LOG=serial.log
+QEMU_LOG=build/qemu.log
+MONITOR=build/monitor.fifo
+BOOT_TIMEOUT=180   # seconds to reach the kernel banner + shell prompt
+PROMPT_TIMEOUT=30  # seconds for one command to return to the prompt
+KEY_DELAY=0.15     # seconds between emulated key presses
+TOTAL_TIMEOUT=240  # hard cap for the whole QEMU run
+
+rm -f "$LOG" "$QEMU_LOG" "$MONITOR"
+mkfifo "$MONITOR"
+trap 'rm -f "$MONITOR"' EXIT INT TERM
+
+# Open the monitor FIFO read-write: the open never blocks (QEMU may have
+# already died), and QEMU sees EOF only when fd 3 is closed.
+exec 3<>"$MONITOR"
+
+timeout "$TOTAL_TIMEOUT" qemu-system-x86_64 \
     -machine q35 -cpu max -m 512M -nic none \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file=build/VARS.fd \
     -drive format=raw,file=build/os.img \
     -display none \
-    -serial file:serial.log \
-    -monitor stdio || true
+    -serial "file:$LOG" \
+    -monitor stdio <"$MONITOR" >"$QEMU_LOG" 2>&1 &
+qemu_pid=$!
+
+qemu_alive() {
+    kill -0 "$qemu_pid" 2>/dev/null
+}
+
+# Number of shell prompts emitted so far. The prompt is a partial line while
+# the shell waits for input, which grep still counts.
+prompt_count() {
+    n=$(grep -c '^> ' "$LOG" 2>/dev/null) || n=0
+    printf '%s\n' "${n:-0}"
+}
+
+# wait_for_log PATTERN LABEL TIMEOUT: bounded poll for PATTERN in $LOG.
+wait_for_log() {
+    pattern=$1
+    label=$2
+    limit=$3
+    deadline=$(( $(date +%s) + limit ))
+    while ! grep -q "$pattern" "$LOG" 2>/dev/null; do
+        if ! qemu_alive; then
+            echo "test: FAIL - QEMU exited while waiting for $label" >&2
+            return 1
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            echo "test: FAIL - timed out after ${limit}s waiting for $label" >&2
+            return 1
+        fi
+        sleep 0.2
+    done
+}
+
+# Monitor key name for one ASCII character (US layout, unshifted keys).
+key_for() {
+    case $1 in
+        ' ') printf 'spc\n' ;;
+        '.') printf 'dot\n' ;;
+        '/') printf 'slash\n' ;;
+        '-') printf 'minus\n' ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+# Type a command through the emulated PS/2 keyboard, then press Enter.
+# Keys need a little spacing so the IRQ-driven ring never overflows on TCG.
+send_keys() {
+    rest=$1
+    while [ -n "$rest" ]; do
+        ch=$(printf '%.1s' "$rest")
+        rest=${rest#?}
+        printf 'sendkey %s\n' "$(key_for "$ch")" >&3
+        sleep "$KEY_DELAY"
+    done
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+}
+
+# run_cmd CMD: type CMD and wait until the next prompt appears.
+run_cmd() {
+    before=$(prompt_count)
+    send_keys "$1"
+    want=$((before + 1))
+    deadline=$(( $(date +%s) + PROMPT_TIMEOUT ))
+    while [ "$(prompt_count)" -lt "$want" ]; do
+        if ! qemu_alive; then
+            echo "test: FAIL - QEMU exited while running '$1'" >&2
+            return 1
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            echo "test: FAIL - timed out after ${PROMPT_TIMEOUT}s waiting for prompt after '$1'" >&2
+            return 1
+        fi
+        sleep 0.2
+    done
+}
+
+drive_shell() {
+    # Wait for the kernel banner, then the shell's ready line and its first
+    # prompt; only then is the keyboard safe to use.
+    wait_for_log "^\[os\] kernel 0\.1\.0 up" "the kernel banner" "$BOOT_TIMEOUT" || return 1
+    wait_for_log "ready. Type" "the shell ready banner" "$BOOT_TIMEOUT" || return 1
+    wait_for_log "^> " "the initial shell prompt" "$BOOT_TIMEOUT" || return 1
+
+    run_cmd "echo hello" || return 1
+    run_cmd "clear" || return 1
+    run_cmd "uptime" || return 1
+    run_cmd "ls" || return 1
+    run_cmd "cat demo.txt" || return 1
+    run_cmd "date" || return 1
+
+    # Built-ins and negative paths.
+    run_cmd "help" || return 1
+    run_cmd "version" || return 1
+    run_cmd "ls efi/boot" || return 1
+    run_cmd "cat no-such-file" || return 1
+    run_cmd "run no-such-file" || return 1
+    run_cmd "bogus" || return 1
+    run_cmd "cat /demo.txt" || return 1
+
+    run_cmd "run hello.elf" || return 1
+    run_cmd "uptime" || return 1
+
+    # Leak check: meminfo -> run -> meminfo -> run -> meminfo. The free
+    # frame count must return to the same value after every run/exit cycle.
+    run_cmd "meminfo" || return 1
+    run_cmd "run hello.elf" || return 1
+    run_cmd "meminfo" || return 1
+    run_cmd "run hello.elf" || return 1
+    run_cmd "meminfo" || return 1
+
+    # Ring-3 crash: null-pointer page fault must kill only the process and
+    # leave the shell alive (next command must work).
+    run_cmd "run crash.elf" || return 1
+    run_cmd "echo alive" || return 1
+
+    printf 'quit\n' >&3
+}
+
+controller_status=0
+if drive_shell; then :; else controller_status=1; fi
+if [ "$controller_status" -ne 0 ]; then
+    # Do not leave a stuck QEMU behind; the monitor is still responsive.
+    printf 'quit\n' >&3 2>/dev/null || true
+fi
+exec 3>&-
+
+qemu_status=0
+if wait "$qemu_pid"; then :; else qemu_status=$?; fi
+
+if [ "$qemu_status" -eq 124 ]; then
+    echo "test: FAIL - QEMU did not finish within ${TOTAL_TIMEOUT}s (timeout)"
+    echo "---- $QEMU_LOG ----"
+    cat "$QEMU_LOG" 2>/dev/null || true
+    echo "---- $LOG ----"
+    cat "$LOG" 2>/dev/null || true
+    exit 1
+fi
+
+if [ ! -s "$LOG" ]; then
+    echo "test: FAIL - $LOG is missing or empty after QEMU exited"
+    echo "---- $QEMU_LOG ----"
+    cat "$QEMU_LOG" 2>/dev/null || true
+    exit 1
+fi
+
+if [ "$qemu_status" -ne 0 ]; then
+    echo "test: FAIL - QEMU exited with status $qemu_status"
+    echo "---- $QEMU_LOG ----"
+    cat "$QEMU_LOG" 2>/dev/null || true
+    echo "---- $LOG ----"
+    cat "$LOG"
+    exit 1
+fi
+
+if [ "$controller_status" -ne 0 ]; then
+    echo "---- $LOG ----"
+    cat "$LOG"
+    exit 1
+fi
 
 status=0
 
-if ! grep -q "\[os\] kernel" serial.log; then
-    echo "test: FAIL - kernel banner missing from serial.log"
+if ! grep -q "\[os\] kernel" "$LOG"; then
+    echo "test: FAIL - kernel banner missing from $LOG"
     status=1
 fi
 
-if ! grep -q "ready. Type" serial.log; then
-    echo "test: FAIL - kernel banner missing from serial.log"
+if ! grep -q "ready. Type" "$LOG"; then
+    echo "test: FAIL - shell ready banner missing from $LOG"
     status=1
 fi
-if ! grep -q "^> clear$" serial.log; then
+
+if ! grep -q "^> clear$" "$LOG"; then
     echo "test: FAIL - 'clear' keystrokes were not echoed at the prompt"
     status=1
 fi
 
-if ! grep -q "KERNEL.ELF" serial.log; then
-    echo "test: FAIL - ls did not show KERNEL.ELF (8.3 name) in serial.log"
+if ! grep -q "KERNEL.ELF" "$LOG"; then
+    echo "test: FAIL - ls did not show KERNEL.ELF (8.3 name) in $LOG"
     status=1
 fi
 
-if ! grep -q "hello from the ESP" serial.log; then
-    echo "test: FAIL - cat demo.txt output missing from serial.log"
+if ! grep -q "hello from the ESP" "$LOG"; then
+    echo "test: FAIL - cat demo.txt output missing from $LOG"
     status=1
 fi
 
-if ! grep -Eq "^date: 20" serial.log; then
-    echo "test: FAIL - no 'date: 20xx-...' line in serial.log"
+if ! grep -Eq "^date: 20" "$LOG"; then
+    echo "test: FAIL - no 'date: 20xx-...' line in $LOG"
     status=1
 fi
 
-if grep -q "EXCEPTION" serial.log; then
-    echo "test: FAIL - kernel took an exception (see serial.log)"
+if ! awk '/^> help$/{c=NR} /^commands:/{if (c && NR > c) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - help did not print the command list"
     status=1
 fi
 
-if ! grep -q "hello from user mode" serial.log; then
-    echo "test: FAIL - no user-mode sys_write output in serial.log"
+if ! awk '/^> version$/{c=NR} /^os 0\.1\.0/{if (c && NR > c) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - version did not print 'os 0.1.0'"
     status=1
 fi
 
-if ! awk '/hello from user mode/{c=NR} /^up /{if (c && NR > c) ok=1} END{exit ok?0:1}' serial.log; then
+if ! awk '/^> ls efi\/boot$/{c=NR} /BOOTX64\.EFI/{if (c && NR > c) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - ls EFI/BOOT did not show BOOTX64.EFI"
+    status=1
+fi
+
+if ! awk '/^> cat no-such-file$/{c=NR} /^cat: no such file/{if (c && NR > c) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - cat of a missing file did not report 'cat: no such file'"
+    status=1
+fi
+
+if ! awk '/^> run no-such-file$/{c=NR} /^run: no such file/{if (c && NR > c) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - run of a missing file did not report 'run: no such file'"
+    status=1
+fi
+
+if ! awk '/^> bogus$/{c=NR} /^unknown command: .bogus./{if (c && NR > c) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - unknown command was not rejected with 'unknown command'"
+    status=1
+fi
+
+if ! awk '/^> cat \/demo.txt$/{c=NR} /hello from the ESP/{if (c && NR > c) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - cat with a leading slash did not read demo.txt"
+    status=1
+fi
+
+if grep -q "EXCEPTION" "$LOG"; then
+    echo "test: FAIL - kernel took an exception (see $LOG)"
+    status=1
+fi
+
+if ! grep -q "hello from user mode" "$LOG"; then
+    echo "test: FAIL - no user-mode sys_write output in $LOG"
+    status=1
+fi
+
+if ! awk '/hello from user mode/{c=NR} /^up /{if (c && NR > c) ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - shell did not survive the user-mode run (no 'up' after it)"
     status=1
 fi
 
-if ! grep -q "^up " serial.log; then
+if ! grep -q "^up " "$LOG"; then
     echo "test: FAIL - no 'up <secs>' line: uptime produced no output"
     status=1
 fi
 
-if ! awk '/^> clear$/{c=NR} /^up /{if (c && NR > c) ok=1} END{exit ok?0:1}' serial.log; then
+if ! awk '/^> clear$/{c=NR} /^up /{if (c && NR > c) ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - no uptime output after the clear line"
     status=1
 fi
 
-
-if ! awk '/^frames:.* free [0-9]+,/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); if (n==0) first=v; else if (v != first) bad=1; n++} END{exit (n>=3 && !bad)?0:1}' serial.log; then
+if ! awk '/^frames:.* free [0-9]+,/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); if (n==0) first=v; else if (v != first) bad=1; n++} END{exit (n>=3 && !bad)?0:1}' "$LOG"; then
     echo "test: FAIL - free frame count did not return after run/exit (frame leak)"
     status=1
 fi
 
-if ! grep -q "process: fault" serial.log; then
+if ! grep -q "process: fault" "$LOG"; then
     echo "test: FAIL - ring-3 crash did not log 'process: fault'"
     status=1
 fi
 
-if ! awk '/process: fault/{c=NR} /^alive$/{if (c && NR > c) ok=1} END{exit ok?0:1}' serial.log; then
+if ! awk '/process: fault/{c=NR} /^alive$/{if (c && NR > c) ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - shell did not survive the ring-3 fault (no 'alive' after it)"
     status=1
 fi
 
 if [ "$status" -ne 0 ]; then
-    echo "---- serial.log ----"
-    cat serial.log
+    echo "---- $LOG ----"
+    cat "$LOG"
     exit 1
 fi
 
-echo "test: OK (boot + echo + clear + uptime + leak + crash recovery verified)"
+echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + leak + crash recovery verified)"
