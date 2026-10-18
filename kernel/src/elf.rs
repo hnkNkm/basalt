@@ -112,6 +112,11 @@ pub fn parse(img: &[u8]) -> Result<Image<'_>, &'static str> {
         if ph.memsz == 0 {
             return Err("empty PT_LOAD segment");
         }
+        // build_user_as maps segment pages as seg.vaddr + i * PAGE_SIZE and
+        // cannot express a segment whose first page is partially mapped.
+        if ph.vaddr & (PAGE_SIZE - 1) != 0 {
+            return Err("segment not page aligned");
+        }
         let file_end = ph
             .offset
             .checked_add(ph.filesz)
