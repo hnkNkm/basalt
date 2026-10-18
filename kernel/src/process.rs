@@ -10,7 +10,9 @@
 //! that are not yet loaded) and destroyed by `destroy` through the physmap.
 use crate::print;
 
+use alloc::vec::Vec;
 use crate::elf::Image;
+use crate::fd::FdTable;
 use crate::frames::{alloc_frame, free_frame};
 use crate::paging::{NX, PCD, PRESENT, WRITABLE};
 use common::{BootInfo, PAGE_SIZE, PHYSMAP_BASE};
@@ -54,6 +56,8 @@ struct Process {
     tramp_saved_rsp: u64, // offset 0
     /// Kernel CR3 saved by the trampoline before the context switch.
     tramp_saved_cr3: u64, // offset 8
+    /// Per-process file descriptors (std fds are installed by `run`).
+    fds: FdTable, // offset 16
     /// Physical address of the running user PML4; 0 = no process.
     pml4: u64,
     /// Physical frames of the per-run process kernel stack.
@@ -79,6 +83,7 @@ unsafe impl Sync for ProcessCell {}
 static PROCESS: ProcessCell = ProcessCell(UnsafeCell::new(Process {
     tramp_saved_rsp: 0,
     tramp_saved_cr3: 0,
+    fds: FdTable::new(),
     pml4: 0,
     kstack: [0; KERNEL_STACK_PAGES as usize],
     kstack_mapped: false,
@@ -92,6 +97,7 @@ static PROCESS: ProcessCell = ProcessCell(UnsafeCell::new(Process {
 const _: () = {
     assert!(core::mem::offset_of!(Process, tramp_saved_rsp) == 0);
     assert!(core::mem::offset_of!(Process, tramp_saved_cr3) == 8);
+    assert!(core::mem::offset_of!(Process, fds) == 16);
 };
 
 /// Sole access point for the PCB (single-threaded kernel; the stubs keep IF
@@ -131,6 +137,13 @@ pub fn current_cr3() -> u64 {
         asm!("mov {}, cr3", out(reg) v, options(nomem, nostack, preserves_flags));
     }
     v & !0xfff
+}
+
+/// The running process's descriptor table. Sole mutable accessor (the syscall
+/// path runs with IF off except inside fd::read's blocking wait, which never
+/// touches the table from interrupt context).
+pub fn fds() -> &'static mut FdTable {
+    &mut pcb().fds
 }
 
 /// Address of the page table living at physical address `phys` (physmap).
@@ -303,6 +316,100 @@ pub unsafe fn translate_user(root: u64, virt: u64) -> Option<u64> {
     }
     // Mask to physical bits [51:12] so NX and software bits cannot leak.
     Some((e1 & 0x000f_ffff_ffff_f000) | (virt & 0xfff))
+}
+
+//
+// User pointer copying.
+//
+// User virtual addresses are never dereferenced directly. Every helper first
+// validates the complete range through `translate_user` (which requires
+// PRESENT|USER at every level), then copies via the physmap. Because the
+// whole range is checked before the first byte moves, a rejected pointer can
+// never leak a kernel/physmap byte, and a partially valid buffer fails as a
+// whole.
+//
+
+/// Validate that `[ptr, ptr+len)` is entirely user-accessible in the active
+/// address space. Zero-length ranges are accepted (nothing is read).
+pub fn validate_user_range(ptr: u64, len: u64) -> Result<(), &'static str> {
+    if len == 0 {
+        return Ok(());
+    }
+    let end = ptr.checked_add(len).ok_or("user: range overflow")?;
+    if end > common::USER_TOP {
+        return Err("user: range outside user space");
+    }
+    let cr3 = current_cr3();
+    let mut va = ptr;
+    while va < end {
+        if unsafe { translate_user(cr3, va) }.is_none() {
+            return Err("user: unmapped user page");
+        }
+        // Jump to the next page boundary, or to `end` within this page.
+        va += core::cmp::min(end - va, 0x1000 - (va & 0xfff));
+    }
+    Ok(())
+}
+
+/// Copy `src` to the user address `ptr`.
+pub fn copy_to_user(ptr: u64, src: &[u8]) -> Result<(), &'static str> {
+    validate_user_range(ptr, src.len() as u64)?;
+    let cr3 = current_cr3();
+    let mut off = 0usize;
+    while off < src.len() {
+        let va = ptr + off as u64;
+        let page_left = (0x1000 - (va & 0xfff)) as usize;
+        let chunk = core::cmp::min(src.len() - off, page_left);
+        let phys = unsafe { translate_user(cr3, va) }.ok_or("user: unmapped user page")?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src.as_ptr().add(off),
+                (PHYSMAP_BASE + phys) as *mut u8,
+                chunk,
+            );
+        }
+        off += chunk;
+    }
+    Ok(())
+}
+
+/// Copy `dst.len()` bytes from the user address `ptr`.
+pub fn copy_from_user(dst: &mut [u8], ptr: u64) -> Result<(), &'static str> {
+    validate_user_range(ptr, dst.len() as u64)?;
+    let cr3 = current_cr3();
+    let mut off = 0usize;
+    while off < dst.len() {
+        let va = ptr + off as u64;
+        let page_left = (0x1000 - (va & 0xfff)) as usize;
+        let chunk = core::cmp::min(dst.len() - off, page_left);
+        let phys = unsafe { translate_user(cr3, va) }.ok_or("user: unmapped user page")?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (PHYSMAP_BASE + phys) as *const u8,
+                dst.as_mut_ptr().add(off),
+                chunk,
+            );
+        }
+        off += chunk;
+    }
+    Ok(())
+}
+
+/// Copy a NUL-terminated user string, stopping at the NUL (which is not
+/// returned). At most `max` bytes are examined; a missing NUL is an error.
+pub fn copy_cstr_from_user(ptr: u64, max: usize) -> Result<Vec<u8>, &'static str> {
+    let cr3 = current_cr3();
+    let mut out = Vec::with_capacity(core::cmp::min(max, 64));
+    for i in 0..max {
+        let va = ptr.checked_add(i as u64).ok_or("user: string address overflow")?;
+        let phys = unsafe { translate_user(cr3, va) }.ok_or("user: unmapped user string")?;
+        let b = unsafe { *((PHYSMAP_BASE + phys) as *const u8) };
+        if b == 0 {
+            return Ok(out);
+        }
+        out.push(b);
+    }
+    Err("user: unterminated string")
 }
 
 //
@@ -481,6 +588,10 @@ pub fn run(path: &str) {
     p.pml4 = pml4;
     p.active = true;
     crate::gdt::set_rsp0(KERNEL_STACK_TOP);
+    // Fresh descriptor table for this run: the previous run's FAT buffers
+    // were dropped by abandon, and fs 0/1/2 are re-installed here.
+    p.fds.reset();
+    p.fds.open_std();
 
     print!("run: loaded '{}' entry={:#x}\n", path, img.entry);
     unsafe { process_trampoline(pml4, img.entry, USER_STACK_TOP) };
@@ -605,6 +716,10 @@ pub unsafe fn abandon() -> ! {
     assert!(pml4 != 0, "process: abandon without a running process");
     p.pml4 = 0;
     p.active = false;
+    // Drop FAT file buffers before the CR3/rsp teardown. Still on the kernel
+    // stack with the user CR3 active; `Vec::drop` only takes the heap lock and
+    // frees blocks (it never allocates). Safe point: before the asm below.
+    p.fds.reset();
     let cr3 = p.tramp_saved_cr3;
     let rsp = p.tramp_saved_rsp;
 

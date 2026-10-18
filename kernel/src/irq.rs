@@ -22,6 +22,13 @@ pub fn disable_interrupts() {
     }
 }
 
+/// Enable interrupts (counterpart of `disable_interrupts`).
+pub fn enable_interrupts() {
+    unsafe {
+        asm!("sti", options(nomem, nostack, preserves_flags));
+    }
+}
+
 /// Sleep until the next interrupt.
 #[inline]
 pub fn hlt() {
