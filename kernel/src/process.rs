@@ -1,19 +1,23 @@
-//! Ring-3 process support: the single process's control block, user page
-//! tables, ELF loading, the ring-0 -> ring-3 trampoline, the syscall `exit`
-//! return path and the ring-3 fault kill path.
+//! Ring-3 process slots, the round-robin scheduler and the ring-0 -> ring-3
+//! entry path.
 //!
-//! Single user process at a time, no scheduler: the kernel call chain from the
-//! shell down to the trampoline stays on the boot stack, so both `exit` and a
-//! ring-3 fault can unwind straight back into the shell by restoring the
-//! saved rsp/cr3 (see `abandon`). User tables are built by hand (kernel
-//! `paging::map_page` is bound to the *current* CR3 and cannot build tables
-//! that are not yet loaded) and destroyed by `destroy` through the physmap.
+//! Up to `MAX_PROCS` processes share the single CPU. Each slot owns its user
+//! PML4, kernel stack, fds and demand-paging state. Every IDT stub saves a
+//! full frame on the current slot's kernel stack; `handle_interrupt` returns
+//! the frame RSP to resume from, so the scheduler can switch frames by
+//! returning another slot's saved RSP. Slot kernel stacks live in the shared
+//! PML4[511] window and are visible from every user address space, so a CR3
+//! switch never unmaps the stack the switch runs on. A slot's resources are
+//! freed only after switching back to the boot stack and kernel CR3
+//! (`cleanup_all_dead`), never while its stack is still in use.
 use crate::print;
 
 use alloc::vec::Vec;
 use crate::elf::Image;
 use crate::fd::FdTable;
 use crate::frames::{alloc_frame, free_frame};
+use crate::gdt::{USER_CODE_SEL, USER_DATA_SEL};
+use crate::idt::InterruptFrame;
 use crate::paging::{NX, PCD, PRESENT, WRITABLE};
 use common::{BootInfo, PAGE_SIZE, PHYSMAP_BASE};
 use core::arch::asm;
@@ -44,13 +48,18 @@ const USER_STACK_INITIAL_LOW: u64 = USER_STACK_TOP - USER_STACK_PAGES * 0x1000;
 const USER_STACK_MAX_GROWTH: u64 = 64 * 0x1000;
 const USER_STACK_FLOOR: u64 = USER_STACK_INITIAL_LOW - USER_STACK_MAX_GROWTH;
 
-/// Per-process kernel stack, also programmed into TSS.RSP0. Lives in a free
-/// PML4[511] window of the *kernel* tables; the user PML4 copies kernel
-/// PML4[511], so the stack is mapped while user tables are active (needed
-/// because RSP0 fires before any CR3 switch). Fresh frames are allocated and
-/// mapped for every `run` and freed again on exit / kill.
+/// Per-slot kernel stacks in the shared PML4[511] window. Slot `i` occupies
+/// `[stack_top(i) - 8*4KiB, stack_top(i))`; the 0x20000 stride leaves a
+/// 96 KiB guard gap below each stack. The stacks are mapped in the *kernel*
+/// tables, so every user PML4 sees them through the shared slot 511.
 const KERNEL_STACK_TOP: u64 = 0xffff_ffff_ff00_0000;
 const KERNEL_STACK_PAGES: u64 = 8;
+const KERNEL_STACK_STRIDE: u64 = 0x2_0000;
+
+/// Number of process slots (and the `run` argument limit).
+const MAX_PROCS: usize = 4;
+/// `Sched::current` sentinel: no process owns the CPU (shell context).
+const NO_CURRENT: usize = MAX_PROCS;
 
 /// Double-fault handler stack (IST1): 4 pages just above the kernel stack
 /// window. Mapped once into the kernel tables and shared with every user
@@ -59,81 +68,100 @@ const KERNEL_STACK_PAGES: u64 = 8;
 const DF_STACK_TOP: u64 = 0xffff_ffff_ff10_0000;
 const DF_STACK_PAGES: u64 = 4;
 
-/// Process control block for the single ring-3 process. `#[repr(C)]` and the
-/// two leading fields are pinned because the trampoline assembly stores the
-/// boot-stack rsp and kernel CR3 at fixed offsets 0/8 of this struct.
-#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Free,
+    Runnable,
+    Running,
+    Dead,
+}
+
 struct Process {
-    /// Boot-stack rsp saved by the trampoline before the context switch.
-    tramp_saved_rsp: u64, // offset 0
-    /// Kernel CR3 saved by the trampoline before the context switch.
-    tramp_saved_cr3: u64, // offset 8
-    /// Per-process file descriptors (std fds are installed by `run`).
-    fds: FdTable, // offset 16
-    /// Physical address of the running user PML4; 0 = no process.
+    state: State,
+    /// Physical address of the user PML4 (0 when the slot is free).
     pml4: u64,
-    /// User heap window base and current page-aligned break (0 = no process).
+    /// Per-process file descriptors (std fds are installed on creation).
+    fds: FdTable,
+    /// User heap window base and current page-aligned break.
     heap_base: u64,
     brk: u64,
     /// Lowest currently mapped user-stack page; lowered by demand growth.
     stack_low: u64,
-    /// Physical frames of the per-run process kernel stack.
+    /// Physical frames of the slot's kernel stack.
     kstack: [u64; KERNEL_STACK_PAGES as usize],
-    /// True between `run` and `abandon`: the kernel-stack PTEs exist and must
-    /// be torn down (cleared + invlpg'd) before the next run remaps the VAs.
     kstack_mapped: bool,
-    /// A process is loaded and running (guards a nested `run`).
-    active: bool,
+    /// Saved IDT-frame RSP to resume from: a synthetic iretq frame before the
+    /// first run, then the frame captured on every preemptive switch.
+    frame_rsp: u64,
+}
+
+impl Process {
+    const fn new() -> Self {
+        Process {
+            state: State::Free,
+            pml4: 0,
+            fds: FdTable::new(),
+            heap_base: 0,
+            brk: 0,
+            stack_low: 0,
+            kstack: [0; KERNEL_STACK_PAGES as usize],
+            kstack_mapped: false,
+            frame_rsp: 0,
+        }
+    }
+}
+
+struct Sched {
+    slots: [Process; MAX_PROCS],
+    /// Index of the Running slot, or `NO_CURRENT` while the shell runs.
+    current: usize,
     /// Framebuffer location (boot constant, set once by `init`).
     fb_addr: u64,
     fb_size: u64,
 }
 
-#[repr(transparent)]
-struct ProcessCell(UnsafeCell<Process>);
-// SAFETY: single-core kernel. The trampoline and the interrupt stubs keep IF
-// off while process state is touched, so there is no concurrent access.
-// repr(transparent) keeps the cell's address identical to the Process, which
-// the trampoline below writes at fixed offsets 0/8.
-unsafe impl Sync for ProcessCell {}
-
-static PROCESS: ProcessCell = ProcessCell(UnsafeCell::new(Process {
-    tramp_saved_rsp: 0,
-    tramp_saved_cr3: 0,
-    fds: FdTable::new(),
-    pml4: 0,
-    heap_base: 0,
-    brk: 0,
-    stack_low: 0,
-    kstack: [0; KERNEL_STACK_PAGES as usize],
-    kstack_mapped: false,
-    active: false,
+struct SchedCell(UnsafeCell<Sched>);
+// SAFETY: single-core kernel. Interrupt gates keep IF off while scheduler
+// state is touched, and every access goes through this cell's raw pointer.
+unsafe impl Sync for SchedCell {}
+static SCHED: SchedCell = SchedCell(UnsafeCell::new(Sched {
+    slots: [const { Process::new() }; MAX_PROCS],
+    current: NO_CURRENT,
     fb_addr: 0,
     fb_size: 0,
 }));
 
-// ABI pinning: the trampoline assembly stores the boot-stack rsp and kernel
-// CR3 at fixed offsets 0/8 of the PCB.
-const _: () = {
-    assert!(core::mem::offset_of!(Process, tramp_saved_rsp) == 0);
-    assert!(core::mem::offset_of!(Process, tramp_saved_cr3) == 8);
-    assert!(core::mem::offset_of!(Process, fds) == 16);
-};
+/// Boot-stack rsp / kernel CR3 saved by `scheduler_start` and consumed by
+/// `finish_scheduler` (written from assembly, read via raw pointers).
+static mut SHELL_RSP: u64 = 0;
+static mut SHELL_CR3: u64 = 0;
 
-/// Sole access point for the PCB (single-threaded kernel; the stubs keep IF
-/// off, so there is no concurrency around process state). The UnsafeCell
-/// pointer avoids creating references to a `static mut`.
+fn sched() -> &'static mut Sched {
+    // SAFETY: sole accessor; the caller runs with schedulable contexts frozen
+    // (IF off or current == NO_CURRENT).
+    unsafe { &mut *SCHED.0.get() }
+}
+
+/// Sole access point for the running PCB.
 fn pcb() -> &'static mut Process {
-    unsafe { &mut *PROCESS.0.get() }
+    let s = sched();
+    assert!(s.current < MAX_PROCS, "process: no current process");
+    &mut s.slots[s.current]
+}
+
+/// Top of `slot`'s kernel stack.
+fn stack_top(slot: usize) -> u64 {
+    KERNEL_STACK_TOP - slot as u64 * KERNEL_STACK_STRIDE
 }
 
 /// Set boot constants and allocate the permanent double-fault IST stack.
 /// Called once from kernel_main, after the frame allocator is up and while
 /// the kernel CR3 is active.
 pub fn init(bi: &BootInfo) {
-    let p = pcb();
-    p.fb_addr = bi.fb_addr;
-    p.fb_size = bi.fb_size;
+    let s = sched();
+    s.fb_addr = bi.fb_addr;
+    s.fb_size = bi.fb_size;
+    s.current = NO_CURRENT;
 
     for i in 0..DF_STACK_PAGES {
         let phys = alloc_frame().expect("process: out of frames for the DF stack");
@@ -513,7 +541,7 @@ pub fn copy_cstr_from_user(ptr: u64, max: usize) -> Result<Vec<u8>, &'static str
 // half). Everything else was built by `map_user`/`map_user_2m` and belongs to
 // the process. Tables are reached through the physmap, which is visible from
 // any CR3, but the *active* PML4 must never be the one being freed: callers
-// switch to the kernel CR3 first (see `abandon`).
+// switch to the kernel CR3 first (see `finish_scheduler` and `destroy_slot`).
 //
 
 /// Free the whole user address space rooted at `pml4` back to the frame
@@ -599,12 +627,17 @@ unsafe fn clear_pte(root: u64, virt: u64) {
     l1[idx(12)] = 0;
 }
 
-/// Shell command `run <file>`: load the ELF from the mounted FAT volume,
-/// build a fresh user address space and jump into ring 3.
-pub fn run(path: &str) {
-    let p = pcb();
-    if p.active {
-        print!("run: a process is already running\n");
+/// Shell command `run <file>...`: load one process per path into a free slot
+/// and run them round-robin until every one is dead. With one path this is
+/// the same blocking `run` as before; the shell call resumes after the last
+/// process exits or faults.
+pub fn run(paths: &[&str]) {
+    if paths.is_empty() {
+        print!("usage: run <file>\n");
+        return;
+    }
+    if paths.len() > MAX_PROCS {
+        print!("run: too many processes (max {})\n", MAX_PROCS);
         return;
     }
     if !crate::ahci::present() {
@@ -615,91 +648,210 @@ pub fn run(path: &str) {
         print!("fat: not mounted\n");
         return;
     }
+    if sched().slots.iter().any(|p| p.state != State::Free) {
+        print!("run: a process is already running\n");
+        return;
+    }
+
+    for &path in paths {
+        if !load_one(path) {
+            destroy_all_slots();
+            return;
+        }
+    }
+
+    // Start the lowest-numbered slot. IF is kept off from just before the
+    // Running state is published until scheduler_start's iretq loads the
+    // process's own RFLAGS (IF=1), so a timer cannot observe a half-armed
+    // slot whose saved frame still lives on the shell stack.
+    crate::irq::disable_interrupts();
+    let first = (0..MAX_PROCS)
+        .find(|&i| sched().slots[i].state == State::Runnable)
+        .expect("process: no runnable slot after load");
+    let (pml4, frame) = {
+        let s = sched();
+        s.current = first;
+        s.slots[first].state = State::Running;
+        crate::gdt::set_rsp0(stack_top(first));
+        (s.slots[first].pml4, s.slots[first].frame_rsp)
+    };
+    unsafe { scheduler_start(pml4, frame) };
+    // scheduler_start returns only after finish_scheduler's cleanup restored
+    // the shell context and reset every slot to Free.
+}
+
+/// Load `path` into the first free slot. Prints the same `run:` diagnostics
+/// as the old single-process loader; on failure no slot state is published.
+fn load_one(path: &str) -> bool {
     let data = match crate::fat::read_file(path) {
         Some(d) => d,
         None => {
             print!("run: no such file: '{}'\n", path);
-            return;
+            return false;
         }
     };
     let img: Image = match crate::elf::parse(&data) {
         Ok(i) => i,
         Err(e) => {
             print!("run: invalid ELF ({}): '{}'\n", e, path);
-            return;
+            return false;
+        }
+    };
+    let slot = match sched().slots.iter().position(|p| p.state == State::Free) {
+        Some(i) => i,
+        None => {
+            print!("run: no free process slot\n");
+            return false;
         }
     };
     let pml4 = match new_user_pml4() {
         Some(p) => p,
         None => {
             print!("run: out of frames\n");
-            return;
+            return false;
+        }
+    };
+    let (fb_addr, fb_size) = {
+        let s = sched();
+        (s.fb_addr, s.fb_size)
+    };
+    if let Err(e) = unsafe { build_user_as(pml4, &img, &data, fb_addr, fb_size) } {
+        print!("run: {}\n", e);
+        unsafe { destroy(pml4) };
+        return false;
+    }
+    let kstack = match unsafe { map_slot_kstack(slot) } {
+        Ok(frames) => frames,
+        Err(e) => {
+            print!("run: {}\n", e);
+            unsafe { destroy(pml4) };
+            return false;
         }
     };
 
-    if let Err(e) = unsafe { build_user_as(pml4, &img, &data) } {
-        print!("run: {}\n", e);
-        unsafe { destroy(pml4) };
-        return;
+    // Synthetic user iretq frame at the top of the slot's kernel stack:
+    // zeroed registers, user CS/SS with RPL 3, IF on, user stack top.
+    let frame = (stack_top(slot) - core::mem::size_of::<InterruptFrame>() as u64)
+        as *mut InterruptFrame;
+    unsafe {
+        core::ptr::write_bytes(
+            frame as *mut u8,
+            0,
+            core::mem::size_of::<InterruptFrame>(),
+        );
+        (*frame).rip = img.entry;
+        (*frame).cs = USER_CODE_SEL as u64 | 3;
+        (*frame).rflags = 0x202;
+        (*frame).rsp = USER_STACK_TOP;
+        (*frame).ss = USER_DATA_SEL as u64 | 3;
     }
 
-    // Per-run kernel stack: fresh frames every run (zero-filled, so nothing
-    // leaks between runs), mapped at the fixed KERNEL_STACK_TOP window in the
-    // kernel tables and therefore visible from the user tables via PML4[511].
-    // The previous run's mapping was cleared + invlpg'd by cleanup_kstack, so
-    // paging::map_page cannot hit its already-mapped error.
-    let mut kstack = [0u64; KERNEL_STACK_PAGES as usize];
-    let mut mapped = 0usize;
-    for i in 0..KERNEL_STACK_PAGES as usize {
-        let Some(phys) = alloc_frame() else {
-            // Roll back the frames mapped so far (otherwise the leftover PTEs
-            // would trip map_page's already-mapped error on the next run).
-            unsafe { unmap_kstack(&kstack, mapped) };
-            print!("run: out of frames\n");
-            unsafe { destroy(pml4) };
-            return;
-        };
-        unsafe {
-            ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
-            if let Err(e) = crate::paging::map_page(
-                KERNEL_STACK_TOP - (i as u64 + 1) * 0x1000,
-                phys,
-                PRESENT | WRITABLE | NX,
-            ) {
-                free_frame(phys);
-                unmap_kstack(&kstack, mapped);
-                print!("run: {}\n", e);
-                destroy(pml4);
-                return;
-            }
-        }
-        kstack[i] = phys;
-        mapped += 1;
-    }
+    let p = &mut sched().slots[slot];
+    p.pml4 = pml4;
     p.kstack = kstack;
     p.kstack_mapped = true;
-    p.pml4 = pml4;
-    p.active = true;
-    crate::gdt::set_rsp0(KERNEL_STACK_TOP);
-    // Fresh descriptor table for this run: the previous run's FAT buffers
-    // were dropped by abandon, and fs 0/1/2 are re-installed here.
-    p.fds.reset();
-    p.fds.open_std();
-    // Per-run demand-paging state: an empty heap at the fixed window base and
-    // the initial 8-page stack bottom. No frame is mapped until touched.
+    p.frame_rsp = frame as u64;
     p.heap_base = USER_HEAP_BASE;
     p.brk = USER_HEAP_BASE;
     p.stack_low = USER_STACK_INITIAL_LOW;
-
+    p.fds.reset();
+    p.fds.open_std();
+    p.state = State::Runnable;
     print!("run: loaded '{}' entry={:#x}\n", path, img.entry);
-    unsafe { process_trampoline(pml4, img.entry, USER_STACK_TOP) };
+    true
+}
+
+/// Map `slot`'s 32 KiB kernel stack into the kernel tables. Frames are
+/// zero-filled so no kernel data leaks between runs. On failure the pages
+/// mapped so far are cleared and freed; intermediate page tables stay.
+unsafe fn map_slot_kstack(
+    slot: usize,
+) -> Result<[u64; KERNEL_STACK_PAGES as usize], &'static str> {
+    let top = stack_top(slot);
+    let mut frames = [0u64; KERNEL_STACK_PAGES as usize];
+    let mut mapped = 0usize;
+    for i in 0..KERNEL_STACK_PAGES as usize {
+        let Some(phys) = alloc_frame() else {
+            unmap_stack_pages(top, &frames, mapped);
+            return Err("out of frames");
+        };
+        ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
+        if let Err(e) = crate::paging::map_page(
+            top - (i as u64 + 1) * 0x1000,
+            phys,
+            PRESENT | WRITABLE | NX,
+        ) {
+            free_frame(phys);
+            unmap_stack_pages(top, &frames, mapped);
+            return Err(e);
+        }
+        frames[i] = phys;
+        mapped += 1;
+    }
+    Ok(frames)
+}
+
+/// Clear + invlpg + free `count` kernel-stack pages at `top`. The kernel CR3
+/// must be active and nothing may be executing on the stack.
+unsafe fn unmap_stack_pages(
+    top: u64,
+    frames: &[u64; KERNEL_STACK_PAGES as usize],
+    count: usize,
+) {
+    let kcr3 = current_cr3();
+    for i in 0..count {
+        let va = top - (i as u64 + 1) * 0x1000;
+        clear_pte(kcr3, va);
+        asm!("invlpg [{0}]", in(reg) va, options(nostack, preserves_flags));
+        free_frame(frames[i]);
+    }
+}
+
+/// Release one slot's user address space, kernel stack and fds. Must run with
+/// the kernel CR3 active and not on that slot's kernel stack.
+unsafe fn destroy_slot(slot: usize) {
+    let (pml4, frames, mapped) = {
+        let p = &sched().slots[slot];
+        (p.pml4, p.kstack, p.kstack_mapped)
+    };
+    if pml4 != 0 {
+        destroy(pml4);
+    }
+    if mapped {
+        unmap_stack_pages(stack_top(slot), &frames, KERNEL_STACK_PAGES as usize);
+    }
+    let p = &mut sched().slots[slot];
+    p.fds.reset();
+    p.state = State::Free;
+    p.pml4 = 0;
+    p.kstack_mapped = false;
+    p.frame_rsp = 0;
+    p.heap_base = 0;
+    p.brk = 0;
+    p.stack_low = 0;
+}
+
+/// Roll back a partially loaded batch (no slot ever ran).
+fn destroy_all_slots() {
+    for i in 0..MAX_PROCS {
+        if sched().slots[i].state != State::Free {
+            unsafe { destroy_slot(i) };
+        }
+    }
+    sched().current = NO_CURRENT;
 }
 
 /// Build the user address space (ELF segments, user stack, framebuffer).
 /// Returns a `run:` error string instead of printing/panicking; the caller
 /// always destroys the partially built space. A frame allocated here but not
 /// yet linked into the tables is freed before returning an error.
-unsafe fn build_user_as(pml4: u64, img: &Image, data: &[u8]) -> Result<(), &'static str> {
+unsafe fn build_user_as(
+    pml4: u64,
+    img: &Image,
+    data: &[u8],
+    fb_addr: u64,
+    fb_size: u64,
+) -> Result<(), &'static str> {
     // PT_LOAD segments: RX for code, RW|NX / R|NX for data, zero-filled tails.
     for seg in &img.segments {
         if (seg.file_offset & 0xfff) != (seg.vaddr & 0xfff) {
@@ -757,8 +909,6 @@ unsafe fn build_user_as(pml4: u64, img: &Image, data: &[u8]) -> Result<(), &'sta
 
     // Framebuffer 1:1, cache-disabled, NX: print! needs it while user tables
     // are active. Not USER-accessible: only the kernel handler writes it.
-    let p = pcb();
-    let (fb_addr, fb_size) = (p.fb_addr, p.fb_size);
     if fb_addr != 0 && fb_size != 0 {
         let Some(fb_end) = fb_addr.checked_add(fb_size) else {
             return Err("framebuffer address overflow");
@@ -773,137 +923,181 @@ unsafe fn build_user_as(pml4: u64, img: &Image, data: &[u8]) -> Result<(), &'sta
 }
 
 extern "sysv64" {
-    fn process_trampoline(ucr3: u64, entry: u64, ustack: u64);
+    /// Save the shell context, switch to the first process's CR3 and iretq
+    /// into its synthetic/saved frame. Returns (via `finish_scheduler`) after
+    /// the last process dies and cleanup has restored the shell context.
+    fn scheduler_start(ucr3: u64, frame_rsp: u64);
 }
 
-/// Syscall `exit`: abandon the user context and return into the shell's call
-/// chain (the trampoline's caller). See `abandon` for the ordering contract.
-pub unsafe fn exit_current() -> ! {
-    abandon()
+/// Round-robin search for the next Runnable slot after `cur`.
+fn pick_next(s: &Sched, cur: usize) -> Option<usize> {
+    for step in 1..=MAX_PROCS {
+        let i = (cur + step) % MAX_PROCS;
+        if s.slots[i].state == State::Runnable {
+            return Some(i);
+        }
+    }
+    None
 }
 
-/// Ring-3 fault: log it and abandon the process. Never returns to the
-/// interrupt stub — the whole stub frame (register block, error code, iretq
-/// frame) is discarded along with the process kernel stack.
-pub fn kill_current(frame: *const crate::idt::InterruptFrame, vector: u32) -> ! {
-    crate::exceptions::log_fault(frame, vector, "process: fault");
-    unsafe { abandon() }
+/// Make `next` the running slot: publish it, point TSS.RSP0 at its kernel
+/// stack, switch CR3 and return the frame RSP the IDT stub must resume from.
+/// Runs with IF=0 on the old slot's kernel stack, which stays mapped in the
+/// new address space through the shared PML4[511].
+fn activate(next: usize) -> *mut InterruptFrame {
+    let (pml4, frame_rsp) = {
+        let s = sched();
+        s.current = next;
+        s.slots[next].state = State::Running;
+        crate::gdt::set_rsp0(stack_top(next));
+        (s.slots[next].pml4, s.slots[next].frame_rsp)
+    };
+    unsafe {
+        asm!("mov cr3, {0}", in(reg) pml4, options(nostack));
+    }
+    frame_rsp as *mut InterruptFrame
 }
 
-/// Common tail of `exit` and the ring-3 fault kill path: tear down the user
-/// address space and the process kernel stack, then restore the boot-stack
-/// rsp + kernel CR3 saved by the trampoline and unwind back into the shell.
-///
-/// Call contract (both `int 0x80` exit and ring-3 faults): running on the
-/// process kernel stack, user CR3 active, IF cleared by the interrupt gate.
-/// Ordering constraints:
-///  1. CR3 is switched to the kernel FIRST. The kernel stack is visible from
-///     both CR3s (shared PML4[511]), so the switch is safe mid-stack, and the
-///     active PML4 must not be freed while running on it. The write also
-///     flushes all non-global TLB entries, so no stale user translations
-///     survive the free.
-///  2. `destroy` runs while we are still on the kernel stack. After the rsp
-///     switch, the six callee-saved words the trampoline pushed sit directly
-///     below the restored rsp — any Rust call before the pops would clobber
-///     them, so nothing may run in between except the pops themselves.
-///  3. Nobody allocates frames during the teardown: IF is off and no IRQ
-///     handler touches the frame bitmap.
-pub unsafe fn abandon() -> ! {
-    let p = pcb();
-    let pml4 = p.pml4;
-    assert!(pml4 != 0, "process: abandon without a running process");
-    p.pml4 = 0;
-    p.active = false;
-    // Drop FAT file buffers before the CR3/rsp teardown. Still on the kernel
-    // stack with the user CR3 active; `Vec::drop` only takes the heap lock and
-    // frees blocks (it never allocates). Safe point: before the asm below.
-    p.fds.reset();
-    let cr3 = p.tramp_saved_cr3;
-    let rsp = p.tramp_saved_rsp;
+/// IRQ0 hook: round-robin to the next Runnable slot. Called after the EOI and
+/// tick accounting. Returns the current frame unchanged when no other process
+/// can run, preserving the single-process behavior. Kernel-mode frames (a
+/// process blocked in `fd::read` with IF=1) are switchable because every
+/// frame lives on its slot's own kernel stack.
+pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
+    let cur = sched().current;
+    if cur >= MAX_PROCS {
+        return frame;
+    }
+    let next = {
+        let s = sched();
+        if s.slots[cur].state != State::Running {
+            return frame;
+        }
+        let Some(next) = pick_next(s, cur) else {
+            return frame;
+        };
+        s.slots[cur].frame_rsp = frame as u64;
+        s.slots[cur].state = State::Runnable;
+        next
+    };
+    activate(next)
+}
 
-    asm!("mov cr3, {0}", in(reg) cr3, options(nostack));
-    destroy(pml4);
-
-    asm!(
-        "mov rsp, {rsp}",
-        "pop r15",
-        "pop r14",
-        "pop r13",
-        "pop r12",
-        "pop rbp",
-        "pop rbx",
-        // rsp is ≡ 8 (mod 16) after the pops; realign for the call.
-        "sub rsp, 8",
-        "call {cleanup}",
-        "add rsp, 8",
-        // The int 0x80 gate cleared IF on entry; the shell loop expects
-        // interrupts enabled, so restore IF before unwinding into it.
-        "sti",
-        "ret",
-        rsp = in(reg) rsp,
-        cleanup = sym cleanup_kstack,
-        options(noreturn)
+/// Mark the current slot Dead and switch to the next Runnable slot, or return
+/// to the shell when none is left. The dead slot's AS/kstack/fds are freed
+/// later by `cleanup_all_dead`, never while its stack is in use.
+pub fn terminate_current(_frame: *mut InterruptFrame) -> *mut InterruptFrame {
+    let cur = sched().current;
+    assert!(
+        cur < MAX_PROCS,
+        "process: terminate without a current process"
     );
-}
-
-/// Tear down `count` kernel-stack PTEs (clear + `invlpg` + free_frame) for
-/// the frames in `frames`. The kernel CR3 must be active and nothing may be
-/// executing on the stack anymore. The `invlpg` is required because the same
-/// VAs get fresh frames on the next run: a stale translation would redirect
-/// kernel-stack writes into a reused user frame.
-unsafe fn unmap_kstack(frames: &[u64; KERNEL_STACK_PAGES as usize], count: usize) {
-    let kcr3 = current_cr3();
-    for i in 0..count {
-        let va = KERNEL_STACK_TOP - (i as u64 + 1) * 0x1000;
-        clear_pte(kcr3, va);
-        asm!("invlpg [{0}]", in(reg) va, options(nostack, preserves_flags));
-        free_frame(frames[i]);
+    let next = {
+        let s = sched();
+        s.slots[cur].state = State::Dead;
+        pick_next(s, cur)
+    };
+    match next {
+        Some(next) => activate(next),
+        None => finish_scheduler(),
     }
 }
 
-/// Free the per-run process kernel stack. Called from `abandon`'s asm after
-/// the rsp switch and pops — safe because everything below the restored rsp
-/// on the boot stack is scratch, and the kernel CR3 is active.
-unsafe extern "sysv64" fn cleanup_kstack() {
-    let p = pcb();
-    if !p.kstack_mapped {
-        return;
+/// Ring-3 fault: log it, then terminate the slot. Returns the next slot's
+/// frame RSP, or unwinds to the shell through `finish_scheduler`.
+pub fn kill_current(frame: *const InterruptFrame, vector: u32) -> *mut InterruptFrame {
+    crate::exceptions::log_fault(frame, vector, "process: fault");
+    terminate_current(frame as *mut InterruptFrame)
+}
+
+/// No Runnable slot remains: restore the shell's boot-stack rsp and kernel
+/// CR3, free every dead slot on the boot stack, enable interrupts and ret
+/// back into `process::run`.
+///
+/// Ordering: CR3 is switched first (the current kernel stack is visible from
+/// both CR3s); the rsp switch follows immediately, so no Rust call runs on a
+/// stack that cleanup is about to free. `cleanup_all_dead` runs with IF=0 and
+/// only deallocates; the final `sti` restores the shell's expectation.
+fn finish_scheduler() -> ! {
+    let cr3 = unsafe { (&raw const SHELL_CR3).read() };
+    let rsp = unsafe { (&raw const SHELL_RSP).read() };
+    unsafe {
+        asm!("mov cr3, {0}", in(reg) cr3, options(nostack));
+        asm!(
+            "mov rsp, {rsp}",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
+            // rsp is ≡ 8 (mod 16) after the pops; realign for the call.
+            "sub rsp, 8",
+            "call {cleanup}",
+            "add rsp, 8",
+            "sti",
+            "ret",
+            rsp = in(reg) rsp,
+            cleanup = sym cleanup_all_dead,
+            options(noreturn)
+        );
     }
-    p.kstack_mapped = false;
-    unmap_kstack(&p.kstack, KERNEL_STACK_PAGES as usize);
+}
+
+/// Free every slot left behind by the finished batch. Runs on the boot stack
+/// with the kernel CR3 active and IF=0.
+unsafe extern "sysv64" fn cleanup_all_dead() {
+    for i in 0..MAX_PROCS {
+        if sched().slots[i].state != State::Free {
+            destroy_slot(i);
+        }
+    }
+    sched().current = NO_CURRENT;
 }
 
 core::arch::global_asm!(
     ".intel_syntax noprefix",
     //
-    // "Returns" via the syscall exit path: callee-saved registers are pushed
-    // onto the boot stack and restored by abandon(), so the caller's Rust
-    // ABI expectations hold when the process exits. The boot-stack rsp and
-    // kernel CR3 are stored at offsets 0/8 of PROCESS (repr(C) pins them).
-    "process_trampoline:",
+    // Save the shell's callee-saved registers and boot-stack rsp, remember
+    // the kernel CR3, then enter the first process through its synthetic
+    // user frame. finish_scheduler restores exactly this context, so the
+    // caller's Rust ABI expectations hold when `run` resumes.
+    "scheduler_start:",
     "    push rbx",
     "    push rbp",
     "    push r12",
     "    push r13",
     "    push r14",
     "    push r15",
-    "    mov rax, cr3",
-    "    lea rcx, [rip+{pcb}]",
+    "    lea rcx, [rip+{shell_rsp}]",
     "    mov [rcx], rsp",
-    "    mov [rcx+8], rax",
-    "    mov rsp, {kstack}",
-    "    mov cr3, rdi",
-    "    mov ax, 0x23",
+    "    mov rax, cr3",
+    "    lea rcx, [rip+{shell_cr3}]",
+    "    mov [rcx], rax",
+    "    mov ax, 0x23", // user data selector | RPL 3
     "    mov ds, ax",
     "    mov es, ax",
     "    mov fs, ax",
     "    mov gs, ax",
-    "    push 0x23",  // SS = user data | RPL 3
-    "    push rdx",   // user RSP
-    "    push 0x202", // RFLAGS (IF on)
-    "    push 0x1b",  // CS = user code | RPL 3
-    "    push rsi",   // RIP = entry
+    "    mov cr3, rdi",
+    "    mov rsp, rsi",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop r11",
+    "    pop r10",
+    "    pop r9",
+    "    pop r8",
+    "    pop rbp",
+    "    pop rdi",
+    "    pop rsi",
+    "    pop rdx",
+    "    pop rcx",
+    "    pop rbx",
+    "    pop rax",
+    "    add rsp, 8", // synthetic error code
     "    iretq",
-    pcb = sym PROCESS,
-    kstack = const KERNEL_STACK_TOP,
+    shell_rsp = sym SHELL_RSP,
+    shell_cr3 = sym SHELL_CR3,
 );

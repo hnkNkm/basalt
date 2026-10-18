@@ -30,22 +30,25 @@ const MAX_READ_LEN: u64 = 4096;
 const MAX_PATH_LEN: usize = 256;
 
 /// Called from the IDT common handler for vector 0x80. `frame` points at the
-/// stub's saved register block on the process kernel stack.
-pub fn on_syscall(frame: *mut InterruptFrame) {
+/// stub's saved register block on the process kernel stack. Returns true when
+/// the same frame should resume; false means SYS_EXIT, so the dispatcher
+/// terminates the slot and switches to the next process (or the shell).
+pub fn on_syscall(frame: *mut InterruptFrame) -> bool {
     let regs = unsafe { &mut (*frame).regs };
-    regs.rax = match regs.rax {
-        SYS_EXIT => unsafe { process::exit_current() },
-        SYS_WRITE => sys_write(regs.rdi, regs.rsi, regs.rdx),
-        SYS_READ => sys_read(regs.rdi, regs.rsi, regs.rdx),
-        SYS_OPEN => sys_open(regs.rdi, regs.rsi),
-        SYS_CLOSE => sys_close(regs.rdi),
-        SYS_LSEEK => sys_lseek(regs.rdi, regs.rsi, regs.rdx),
-        SYS_BRK => sys_brk(regs.rdi),
+    match regs.rax {
+        SYS_EXIT => return false,
+        SYS_WRITE => regs.rax = sys_write(regs.rdi, regs.rsi, regs.rdx),
+        SYS_READ => regs.rax = sys_read(regs.rdi, regs.rsi, regs.rdx),
+        SYS_OPEN => regs.rax = sys_open(regs.rdi, regs.rsi),
+        SYS_CLOSE => regs.rax = sys_close(regs.rdi),
+        SYS_LSEEK => regs.rax = sys_lseek(regs.rdi, regs.rsi, regs.rdx),
+        SYS_BRK => regs.rax = sys_brk(regs.rdi),
         n => {
             print!("syscall: unknown syscall {}\n", n);
-            SYSCALL_ERR
+            regs.rax = SYSCALL_ERR;
         }
-    };
+    }
+    true
 }
 
 /// `write(fd, buf, len)`: only stdout/stderr are writable (FAT is read-only).

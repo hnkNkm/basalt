@@ -1,9 +1,10 @@
 //! Interrupt descriptor table + hand-written entry stubs.
 //!
-//! Stubs push all general-purpose registers, pass a pointer to the saved
-//! register block plus the vector number to a Rust handler, restore registers
-//! and `iretq`. Ring-0 exceptions never return (log + halt); ring-3 faults
-//! kill the process and unwind back into the shell (process::abandon).
+//! Stubs push all general-purpose registers, call the Rust handler and resume
+//! from the frame RSP it returns (normally the same frame; the scheduler may
+//! return another slot's). Ring-0 exceptions never return (log + halt); ring-3
+//! faults kill only the current slot and the scheduler either continues with
+//! another process or unwinds back into the shell.
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
@@ -224,34 +225,50 @@ unsafe fn stub_addr(v: usize) -> u64 {
     f as u64
 }
 
-/// Rust-side common handler called by every stub.
+/// Rust-side common handler called by every stub. Returns the RSP of the
+/// frame the stub should restore and `iretq` from. Normally that is the
+/// incoming `frame`; the scheduler returns another slot's saved frame, and
+/// `finish_scheduler` never returns here (it unwinds into the shell).
 #[unsafe(no_mangle)]
-extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) {
-    if vector == 0x80 {
-        crate::syscall::on_syscall(frame);
+extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> u64 {
+    let resumed: *mut InterruptFrame = if vector == 0x80 {
+        if crate::syscall::on_syscall(frame) {
+            frame
+        } else {
+            crate::process::terminate_current(frame)
+        }
     } else if vector == 14 {
-        // Page fault: kept resumable. A future demand-paging resolve that
-        // maps the faulting page and simply returns makes the stub's epilogue
-        // iretq re-execute the faulting instruction. Today every fault is
-        // fatal: ring-3 faults kill the process, ring-0 faults halt.
-        crate::exceptions::on_page_fault(frame);
+        crate::exceptions::on_page_fault(frame)
     } else if vector < 32 {
         if saved_cs(frame) & 3 == 3 {
-            // Fault from ring 3: kill the process, keep the shell alive.
-            crate::process::kill_current(frame, vector);
+            // Fault from ring 3: kill the slot, keep the shell alive.
+            crate::process::kill_current(frame, vector)
         } else {
             // Fault in the kernel: log and halt.
-            crate::exceptions::on_exception(frame, vector);
+            crate::exceptions::on_exception(frame, vector)
         }
     } else {
         let irq = vector - 32;
         match irq {
-            0 => crate::pit::on_tick(),
-            1 => crate::keyboard::on_irq(),
-            _ => {}
+            0 => {
+                // EOI first so a preempted process can still receive timer
+                // interrupts after the switch.
+                crate::pic::send_eoi(0);
+                crate::pit::on_tick();
+                crate::process::on_timer(frame)
+            }
+            1 => {
+                crate::keyboard::on_irq();
+                crate::pic::send_eoi(1);
+                frame
+            }
+            _ => {
+                crate::pic::send_eoi(irq);
+                frame
+            }
         }
-        crate::pic::send_eoi(irq);
-    }
+    };
+    resumed as u64
 }
 
 core::arch::global_asm!(
@@ -282,6 +299,7 @@ core::arch::global_asm!(
     "    mov rdi, rsp",
     "    mov esi, \\num",
     "    call handle_interrupt",
+    "    mov rsp, rax", // frame to resume (same slot or the scheduler's pick)
     "    pop r15",
     "    pop r14",
     "    pop r13",
