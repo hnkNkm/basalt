@@ -177,13 +177,27 @@ drive_shell() {
     # physmap window and an unmapped user address.
     run_cmd "run probe.elf" || return 1
 
-    # Interactive stdin: `run echo.elf` blocks in the kernel until a line is
-    # typed; the program echoes the line and exits. The first run warms the
-    # heap for this larger ELF (one-time heap growth consumes a frame), so the
-    # measured before/after meminfo isolates the run/exit teardown path.
+    # One-time heap warm-up: the first run of each larger ELF grows the kernel
+    # heap (a retained frame, not a teardown leak). Warm up before the first
+    # meminfo so the counts below isolate run/exit teardown.
     run_interactive "run echo.elf" "run: loaded .echo\.elf." "warmup" || return 1
+    run_cmd "run heap.elf" || return 1
+    run_cmd "run fdtest.elf" || return 1
+
     run_cmd "meminfo" || return 1
+
+    # Interactive stdin: `run echo.elf` blocks in the kernel until a line is
+    # typed; the program echoes the line and exits.
     run_interactive "run echo.elf" "run: loaded .echo\.elf." "hello" || return 1
+    run_cmd "meminfo" || return 1
+
+    # Demand paging (brk + first-touch faults): free frames must return after
+    # the process exits.
+    run_cmd "run heap.elf" || return 1
+    run_cmd "meminfo" || return 1
+
+    # FAT fd table: open/read/lseek/close plus the error paths.
+    run_cmd "run fdtest.elf" || return 1
     run_cmd "meminfo" || return 1
 
     # Leak check: meminfo -> run -> meminfo -> run -> meminfo. The free
@@ -346,6 +360,26 @@ if ! awk '/^> run echo\.elf$/{cmd=NR; loaded=0} /^run: loaded .echo\.elf./{if (c
     status=1
 fi
 
+if ! awk '/^> run heap\.elf$/{cmd=NR; loaded=0} /^run: loaded .heap\.elf./{if (cmd) loaded=NR} /^heap: ok$/{if (loaded && NR > loaded) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - heap.elf did not print 'heap: ok' after run: loaded"
+    status=1
+fi
+
+if ! awk '/^> run heap\.elf$/{cmd=NR; loaded=0; runs++} /^run: loaded .heap\.elf./{if (cmd) loaded=NR} /^heap: ok$/{if (loaded && runs>=2) done_ok=NR} /^> /{if (done_ok && NR > done_ok) done=NR} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); if (!done) before=v; else if (!after) after=v} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - free frame count changed around the measured heap.elf run"
+    status=1
+fi
+
+if ! awk '/^> run fdtest\.elf$/{cmd=NR; loaded=0} /^run: loaded .fdtest\.elf./{if (cmd) loaded=NR} /^fdtest: ok$/{if (loaded && NR > loaded) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - fdtest.elf did not print 'fdtest: ok' after run: loaded"
+    status=1
+fi
+
+if ! awk '/^> run fdtest\.elf$/{cmd=NR; loaded=0; runs++} /^run: loaded .fdtest\.elf./{if (cmd) loaded=NR} /^fdtest: ok$/{if (loaded && runs>=2) done_ok=NR} /^> /{if (done_ok && NR > done_ok) done=NR} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); if (!done) before=v; else if (!after) after=v} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - free frame count changed around the measured fdtest.elf run"
+    status=1
+fi
+
 if ! grep -q "^up " "$LOG"; then
     echo "test: FAIL - no 'up <secs>' line: uptime produced no output"
     status=1
@@ -377,4 +411,4 @@ if [ "$status" -ne 0 ]; then
     exit 1
 fi
 
-echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + leak + crash recovery verified)"
+echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + heap/fdtest + leak + crash recovery verified)"

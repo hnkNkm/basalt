@@ -158,6 +158,8 @@ Current assertions:
 - `run hello.elf` prints `hello from user mode`, and the shell prints `up ...` afterwards.
 - `run probe.elf` prints `run: loaded 'probe.elf'` then `probe: no leak`; `probe: LEAK` never appears.
 - `run echo.elf` blocks on stdin: after a warm-up run absorbs one-time heap growth, sending `hello` + Enter yields `run: loaded 'echo.elf'` -> `hello` -> the next prompt, and `meminfo` free-frame counts before and after the measured run match.
+- `run heap.elf` prints `heap: ok`; after a warm-up run absorbs one-time heap growth, `meminfo` free-frame counts before and after the measured run match.
+- `run fdtest.elf` prints `fdtest: ok` (open/read/lseek/close plus error paths); after a warm-up run, `meminfo` free-frame counts before and after the measured run match.
 - After `clear`, uptime still produces output.
 - Leak check: three `meminfo` free-frame counts across `run`/`exit` cycles must be identical.
 - `run crash.elf` logs `process: fault`, and `echo alive` works afterwards.
