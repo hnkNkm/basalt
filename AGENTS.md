@@ -161,6 +161,7 @@ Current assertions:
 - `run echo.elf` blocks on stdin: after a warm-up run absorbs one-time heap growth, sending `hello` + Enter yields `run: loaded 'echo.elf'` -> `hello` -> the next prompt, and `meminfo` free-frame counts before and after the measured run match.
 - `run heap.elf` prints `heap: ok`; after a warm-up run absorbs one-time heap growth, `meminfo` free-frame counts before and after the measured run match.
 - `run fdtest.elf` prints `fdtest: ok` (open/read/lseek/close plus error paths); after a warm-up run, `meminfo` free-frame counts before and after the measured run match.
+- `run spin_a.elf spin_b.elf` loads both ring-3 processes, prints interleaved `A`/`B` markers with at least one A->B and one B->A transition, then `spin A done`/`spin B done` and the prompt; after a warm-up, `meminfo` free-frame counts before and after the measured multi-run match.
 - After `clear`, uptime still produces output.
 - Leak check: three `meminfo` free-frame counts across `run`/`exit` cycles must be identical.
 - `run crash.elf` logs `process: fault`, and `echo alive` works afterwards.
@@ -169,7 +170,7 @@ To add a case:
 
 1. Add a `run_cmd "..."` call to `drive_shell`; it types the keys (space = `spc`, dot = `dot`, slash = `slash`, minus = `minus`) and polls for the next `> ` prompt, so no fixed sleeps are needed. For a program that blocks on stdin (see `echo.elf`), use `run_interactive CMD READY_PATTERN INPUT` instead.
 2. Add a `grep`/`awk` assertion that fails with `test: FAIL - ...` and sets `status=1`. Use `awk` when ordering matters (see the existing `up`-after-`hello` checks).
-3. Boot and per-command waits are bounded by `BOOT_TIMEOUT` and `PROMPT_TIMEOUT`; keep the whole run under `TOTAL_TIMEOUT` (240 s). `test.sh` deletes `serial.log` and rebuilds first.
+3. Boot and per-command waits are bounded by `BOOT_TIMEOUT` and `PROMPT_TIMEOUT`; `run_cmd CMD [TIMEOUT]` takes an explicit per-command bound (the spin multi-run uses `SPIN_TIMEOUT`). Keep the whole run under `TOTAL_TIMEOUT` (240 s). `test.sh` deletes `serial.log` and rebuilds first.
 
 Failure prints the full `serial.log` and QEMU's monitor log. For interactive debugging use `scripts/run.sh`; for lower-level traces run QEMU manually with `-d int,cpu_reset -D qemu-trace.log`.
 
