@@ -40,25 +40,42 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
 static HEAP_TOP: AtomicU64 = AtomicU64::new(HEAP_BASE);
 
 /// Map the first heap pages; called once after the frame allocator is up.
+/// A failure is not fatal: the heap simply starts empty and `alloc` returns
+/// null once `grow` keeps failing (the shell's small allocations normally
+/// succeed from the first page).
 pub fn init() {
     for _ in 0..4 {
-        grow();
+        if !grow() {
+            break;
+        }
     }
 }
 
-/// Map one more heap page and add it to the free list.
-fn grow() {
+/// Map one more heap page and add it to the free list. Returns false when
+/// the virtual range is exhausted, no frame is free, or the mapping fails;
+/// never panics, so a user-triggerable allocation path cannot take the
+/// kernel down.
+fn grow() -> bool {
     unsafe {
         let top = HEAP_TOP.load(Ordering::Relaxed);
         crate::serial::write_str("[os] heap: grow ");
         crate::serial::write_hex(top);
         crate::serial::write_str("\n");
         if top >= HEAP_LIMIT {
-            panic!("heap: virtual heap space exhausted");
+            return false;
         }
-        let phys = alloc_frame().expect("heap: out of physical frames");
+        let Some(phys) = alloc_frame() else {
+            return false;
+        };
         crate::serial::write_str("[os] heap: frame ok\n");
-        paging::map_page(top, phys, paging::PRESENT | paging::WRITABLE | paging::NX);
+        if let Err(e) = paging::map_page(top, phys, paging::PRESENT | paging::WRITABLE | paging::NX) {
+            // The frame never became reachable; do not leak it.
+            crate::frames::free_frame(phys);
+            crate::serial::write_str("[os] heap: ");
+            crate::serial::write_str(e);
+            crate::serial::write_str("\n");
+            return false;
+        }
         crate::serial::write_str("[os] heap: mapped\n");
         let h = &mut *HEAP.lock();
         let b = top as *mut Block;
@@ -85,6 +102,7 @@ fn grow() {
         }
         h.free += (*b).size as u64;
         HEAP_TOP.store(top + common::PAGE_SIZE, Ordering::Relaxed);
+        true
     }
 }
 pub fn stats() -> (u64, u64) {
@@ -174,8 +192,10 @@ unsafe impl GlobalAlloc for KernelAlloc {
             if HEAP_TOP.load(Ordering::Relaxed) >= HEAP_LIMIT || grew > 64 {
                 return core::ptr::null_mut();
             }
+            if !grow() {
+                return core::ptr::null_mut();
+            }
             grew += 1;
-            grow();
         }
     }
 

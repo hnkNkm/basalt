@@ -17,6 +17,44 @@ pub const BOOTINFO_VIRT: u64 = 0xffff_ffff_7ff0_0000;
 
 /// Virtual top of the boot stack handed to the kernel (grows downward).
 pub const BOOT_STACK_TOP: u64 = 0xffff_ffff_7fe0_0000;
+
+/// Top of the lower canonical half. Every user virtual address must be
+/// strictly below this; addresses at or above it belong to the kernel.
+pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
+
+// Syscall ABI v2 (`int 0x80`): rax = number, rdi/rsi/rdx = args 1/2/3,
+// return value in rax. Errors are `u64::MAX` (-1); `SYS_READ` returns 0 at
+// EOF. Kernel and user programs share these values so the ABI cannot drift.
+
+/// Terminate the process; `rdi` = exit code.
+pub const SYS_EXIT: u64 = 0;
+/// `write(fd, buf, len)`; `rdi` = fd, `rsi` = user buffer, `rdx` = length.
+pub const SYS_WRITE: u64 = 1;
+/// `read(fd, buf, len)`; `rdi` = fd, `rsi` = user buffer, `rdx` = length.
+pub const SYS_READ: u64 = 2;
+/// `open(path, flags)`; `rdi` = NUL-terminated user string, `rsi` = flags.
+pub const SYS_OPEN: u64 = 3;
+/// `close(fd)`; `rdi` = fd.
+pub const SYS_CLOSE: u64 = 4;
+/// `lseek(fd, offset, whence)`; `rdi` = fd, `rsi` = offset, `rdx` = whence.
+pub const SYS_LSEEK: u64 = 5;
+/// `brk(addr)`; `rdi` = requested address (0 queries). Returns the new
+/// page-aligned break, or `u64::MAX` when the address is out of range.
+pub const SYS_BRK: u64 = 6;
+
+/// Standard descriptors installed by `process::run`.
+pub const STDIN_FILENO: u64 = 0;
+pub const STDOUT_FILENO: u64 = 1;
+pub const STDERR_FILENO: u64 = 2;
+
+/// `open` flag: read-only (the only mode the FAT fd layer supports).
+pub const O_RDONLY: u64 = 1;
+
+/// `lseek` origins.
+pub const SEEK_SET: u64 = 0;
+pub const SEEK_CUR: u64 = 1;
+pub const SEEK_END: u64 = 2;
+
 /// UEFI memory-map type value for free, usable RAM (EfiConventionalMemory).
 pub const MEMTYPE_CONVENTIONAL: u32 = 7;
 

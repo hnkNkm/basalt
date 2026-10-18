@@ -188,7 +188,7 @@ pub fn clear() {
     if let Some(c) = guard.as_ref() {
         c.clear();
     }
-    if let Some(mut c) = guard.as_mut() {
+    if let Some(c) = guard.as_mut() {
         c.cur_x = 0;
         c.cur_y = 0;
         c.draw_cursor();

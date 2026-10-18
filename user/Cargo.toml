@@ -3,6 +3,13 @@ name = "user"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+name = "ulib"
+path = "src/lib.rs"
+
+[dependencies]
+common = { path = "../common" }
+
 [[bin]]
 name = "hello"
 path = "src/main.rs"
@@ -10,3 +17,27 @@ path = "src/main.rs"
 [[bin]]
 name = "crash"
 path = "src/bin/crash.rs"
+
+[[bin]]
+name = "probe"
+path = "src/bin/probe.rs"
+
+[[bin]]
+name = "echo"
+path = "src/bin/echo.rs"
+
+[[bin]]
+name = "heap"
+path = "src/bin/heap.rs"
+
+[[bin]]
+name = "fdtest"
+path = "src/bin/fdtest.rs"
+
+[[bin]]
+name = "spin_a"
+path = "src/bin/spin_a.rs"
+
+[[bin]]
+name = "spin_b"
+path = "src/bin/spin_b.rs"

@@ -11,6 +11,7 @@ mod ahci;
 mod elf;
 mod console;
 mod exceptions;
+mod fd;
 mod frames;
 mod fat;
 mod gdt;

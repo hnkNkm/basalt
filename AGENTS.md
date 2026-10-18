@@ -18,8 +18,8 @@ Cargo workspace with four crates:
 | --- | --- | --- |
 | `boot` | `x86_64-unknown-uefi` | UEFI application `boot.efi`; loads `\kernel.elf`, builds the final address space, jumps to the kernel |
 | `kernel` | custom `x86_64-os` | `no_std` freestanding kernel: memory, interrupts, drivers, shell, ring-3 support |
-| `user` | custom `x86_64-user` | Ring-3 demos `hello` and `crash`; raw `int 0x80` syscalls |
-| `common` | host-agnostic `no_std` lib | `BootInfo`/`MemEntry` ABI and address constants shared by boot + kernel |
+| `user` | custom `x86_64-user` | Ring-3 demos `hello`, `crash`, `probe`, `echo`; shared `ulib` syscall wrappers |
+| `common` | host-agnostic `no_std` lib | `BootInfo`/`MemEntry` ABI, address constants, and syscall numbers/fd constants shared by boot, kernel + user |
 
 Boot/kernel handoff:
 
@@ -36,10 +36,13 @@ Data paths:
 
 - Physical memory is reached through the physmap alias (`PHYSMAP_BASE + phys`); never dereference raw physical addresses.
 - `print!` mirrors output to COM1 and the framebuffer (`kernel/src/print.rs`); serial is the authoritative test channel.
-- Keyboard: IRQ1 pushes scancodes into an SPSC ring (`kernel/src/keyboard.rs`); the shell polls it.
-- `run <file>`: read ELF via FAT → build a user PML4 sharing only kernel PML4 slots 256/511 → map segments RX/RW+NX, user stack, framebuffer → `iretq` trampoline into ring 3 (`kernel/src/process.rs`).
-- Syscalls (`int 0x80`): `rax` = number, `rdi`/`rsi` = args, return in `rax`. Implemented: `exit` (0), `write` (1). User pointers are translated by walking page tables, never dereferenced directly (`kernel/src/syscall.rs`).
-- User exit or a ring-3 page fault unwinds through `process::abandon`, frees the user address space, and returns to the shell.
+- Keyboard: IRQ1 pushes scancodes into an SPSC ring (`kernel/src/keyboard.rs`); the shell polls it, and a blocking `read(0)` sleeps with `sti`/`hlt` while polling the same ring.
+- `run <file>...`: load each ELF via FAT into a free slot (max 4) → build a user PML4 sharing only kernel PML4 slots 256/511 → map segments RX/RW+NX, user stack, framebuffer → synthesize a user `InterruptFrame` at the top of that slot's kernel stack. `run` then enters `scheduler_start` and blocks until every slot is dead.
+- Scheduler: fixed 4-slot table (`Process { state, pml4, fds, heap_base/brk/stack_low, kstack, frame_rsp }`) plus `current` (`NO_CURRENT` while the shell runs). Each slot owns a 32 KiB kernel stack at `KERNEL_STACK_TOP - slot*0x20000` in the shared PML4[511] window. IDT stubs push a full frame, call `handle_interrupt`, then reload RSP from its return value before popping and `iretq`; the scheduler saves the current frame RSP and returns the next slot's. IRQ0 sends EOI, ticks, and round-robins only for ring-3 frames; a ring-0 frame is never preempted (it may hold heap/console/FAT/AHCI locks or per-slot `&mut` state), so a process blocked in `fd::read` keeps the CPU until read returns or it exits. No switch when no other Runnable slot exists. Exit or a ring-3 fault marks the slot Dead and switches to the next Runnable; when none remain, `finish_scheduler` restores the shell boot-stack rsp/CR3 and kernel DS/ES/FS/GS, `cleanup_all_dead` frees every non-Free slot (user AS, kstack PTEs/frames, fds) on the boot stack, `sti`, and returns into `run`.
+- Syscalls (`int 0x80`): ABI v2 — `rax` = number, `rdi`/`rsi`/`rdx` = args 1/2/3, return in `rax`, `u64::MAX` = error, `read` EOF = 0. Implemented: `exit` (0), `write` (1), `read` (2), `open` (3), `close` (4), `lseek` (5), `brk` (6). The constants live in `common/src/lib.rs`.
+- File descriptors: each process slot owns a 16-slot `FdTable` (`kernel/src/fd.rs`). Creation installs fds 0/1/2; slot cleanup resets the table (freeing FAT `Vec`s). FAT descriptors are read-only snapshots (1 MiB cap). `read(0)` blocks until a newline/full buffer; `write` accepts fd 1/2; `lseek` is FAT-only. `fds()` resolves to the current slot.
+- User pointers are translated by walking page tables, never dereferenced directly. `process::copy_to_user`/`copy_from_user`/`copy_cstr_from_user` validate the entire range with `translate_user` (PRESENT|USER at every level) before copying through the physmap; a rejected pointer emits no bytes.
+- Demand paging: `brk` (6) only moves a page-aligned break inside the fixed heap window `0x2000_0000`–`0x2400_0000` (64 MiB); `brk(0)` queries, no frames are mapped by the call. `process::try_demand_page` resolves ring-3 not-present faults (error P=0, U=1) for `[heap_base, brk)` and for stack addresses below `stack_low` but at/above `USER_STACK_FLOOR` (initial 8 pages minus at most 64 more = 256 KiB growth). It allocates a zeroed frame, maps it `PRESENT|WRITABLE|USER|NX` with `map_user` into the active user PML4, `invlpg`s the page and returns so the stub's `iretq` retries. Protection faults, address 0, supervisor faults and out-of-window addresses keep the fatal `process: fault` path; OOM/mapping failure logs and kills, never panics.
 
 Fixed addresses live in `common/src/lib.rs`, `kernel/src/heap.rs`, `kernel/src/process.rs`, and `kernel/src/ahci.rs`. Do not move them without updating every user.
 
@@ -51,9 +54,9 @@ kernel/src/      Flat module-per-subsystem layout:
                  main.rs, heap.rs, frames.rs, paging.rs, memfuncs.rs
                  gdt.rs, idt.rs, exceptions.rs, irq.rs, pic.rs, pit.rs, port.rs
                  keyboard.rs, serial.rs, console.rs, print.rs, rtc.rs
-                 ahci.rs, fat.rs, elf.rs, process.rs, syscall.rs, shell.rs
+                 ahci.rs, fat.rs, elf.rs, process.rs, fd.rs, syscall.rs, shell.rs
 common/src/      BootInfo/MemEntry ABI constants
-user/src/        main.rs = `hello`; bin/crash.rs = ring-3 fault demo
+user/src/        lib.rs = shared `ulib` syscall library; main.rs = `hello`; bin/ = `crash`, `probe`, `echo`, `heap`, `fdtest`, `spin_a`, `spin_b`
 scripts/         build.sh, run.sh, test.sh, demo.txt (payload copied onto the FAT image)
 ```
 
@@ -100,17 +103,17 @@ Build outputs go to `target/` and `build/`; both are ignored. There is no `cargo
 - Concurrency:
   - `spin::Mutex` for heap/console (`static HEAP`, `static CONSOLE`).
   - Atomics for IRQ-shared state: PIT ticks (`AtomicU64`), keyboard ring indices (`AtomicUsize`), readiness flags (`AtomicBool`).
-  - Single-threaded mutable state (`frames::FRAMES`, `fat::FAT`, `process::PROCESS`) is `static mut` behind a private accessor and justified by a comment; do not add locks there without revisiting the interrupt/CR3 assumptions.
+  - Single-threaded mutable state has no lock: `frames::FRAMES` and `process::SCHED` are `UnsafeCell` cells (`SchedCell`) reached through a private raw-pointer accessor, while `fat::FAT`/`FAT_CACHE`/`BOUNCE` and the asm-written `process::SHELL_RSP`/`SHELL_CR3` are `static mut` read via `&raw const`/`&raw mut` — never through a plain `static mut` reference. This is justified by the single-core kernel and the documented IF/CR3 assumptions; do not add locks without revisiting them.
 - Unsafe/memory:
   - All hardware access is `unsafe`; use `read_volatile`/`write_volatile` for MMIO and `Port` for PIO.
   - Access physical memory only via the physmap alias. DMA buffers must come from the frame allocator.
-  - Interrupt handlers and teardown paths must not allocate. `process::abandon` documents ordering constraints (CR3 first, then destroy, then RSP restore) — preserve them.
+  - IRQ handlers and teardown paths must not allocate. The one interrupt-context allocation is the ring-3 page-fault demand path, which runs with IF=0 and touches only the frame allocator (`frames` is lock-free by design). `finish_scheduler`/`cleanup_all_dead` document the teardown ordering (kernel CR3 first, then boot-stack rsp, then free every dead slot); preserve it. Cleanup only deallocates.
 - ABI/layout:
-  - `#[repr(C)]` for shared structs. `Process` reserves its first two fields at offsets 0/8 for the assembly trampoline; `CpuRegs` offsets (error code at 15, RIP at 16) are hard-coded in `exceptions.rs`/`process.rs`. Changing stub assembly or these structs requires updating the offsets.
+  - `#[repr(C)]` for shared structs. `Process` is a scheduler slot; no assembly depends on its field offsets. IDT stubs hand over the typed `idt::InterruptFrame` (`CpuRegs` + error code + iretq fields); its layout is pinned by `const` `offset_of!` assertions in `idt.rs` and consumed through the typed struct in `exceptions.rs`/`process.rs`. Changing stub assembly or these structs requires updating the assertions.
   - New descriptors/TSS fields use `#[repr(C, packed)]` and the raw hardware layout.
 - Inline assembly: use explicit `options(...)` (`nomem`, `nostack`, `preserves_flags`, `noreturn`) as done in `port.rs`, `irq.rs`, and the IDT stubs.
 - Naming: modules are lowercase singular; init functions are `init`; interrupt entry points are `on_*` (`on_tick`, `on_irq`, `on_page_fault`, `on_syscall`); hardware constants are `SCREAMING_SNAKE_CASE`; selectors end in `_SEL`.
-- The user ABI is duplicated intentionally (`user/src/main.rs` has its own syscall numbers); update both sides when adding a syscall.
+- The user ABI is shared: numbers/flags live in `common/src/lib.rs`, and `user/src/lib.rs` (`ulib`) re-exports them. Bump both kernel dispatch and `ulib` together when changing the ABI.
 - README is Japanese; source comments/doc comments are English. Follow the existing style in the file you touch.
 
 ## Important Files
@@ -123,9 +126,12 @@ Build outputs go to `target/` and `build/`; both are ignored. There is no `cargo
 | `kernel/linker.ld`, `user/link.ld` | Kernel virtual link base `0xffffffff80100000` (physical base 1 MiB); user fixed at `0x400000` |
 | `boot/src/main.rs` | Complete boot handoff and memory plan |
 | `kernel/src/main.rs` | Initialization order and panic handler |
-| `common/src/lib.rs` | `BootInfo` ABI and fixed virtual addresses |
-| `kernel/src/process.rs` | User address space, trampoline, exit/fault unwinding (highest-risk file) |
-| `kernel/src/idt.rs`, `kernel/src/exceptions.rs` | Stub frame layout and fault routing |
+| `common/src/lib.rs` | `BootInfo` ABI, fixed virtual addresses, syscall numbers and fd/seek constants |
+| `kernel/src/process.rs` | Scheduler slots, user address spaces, ring-3 entry, frame switching, `brk`/demand faults, user-pointer copy helpers (highest-risk file) |
+| `kernel/src/fd.rs` | Per-process 16-slot fd table: std fds, FAT snapshots, blocking stdin read, seek/close |
+| `kernel/src/frames.rs` | Frame bitmap allocator; lock-free/single-core, also used by the IF=0 demand-fault path |
+| `kernel/src/idt.rs`, `kernel/src/exceptions.rs` | Stub frame layout, frame-RSP dispatch, fault routing, ring-3 demand-paging entry |
+| `user/src/lib.rs` | `ulib`: shared `int 0x80` wrappers/constants for all ring-3 binaries |
 | `scripts/build.sh` | Authoritative build + FAT image assembly |
 | `scripts/test.sh` | Authoritative QA contract (serial markers) |
 | `flake.nix` | Pinned toolchain, QEMU, mtools, X64 OVMF cross-build |
@@ -146,19 +152,26 @@ There is no unit-test harness (`cargo test` cannot run these bare-metal targets)
 Current assertions:
 
 - Boot banner (`[os] kernel`), shell prompt (`ready. Type`), and `> clear` line echo.
-- `ls` shows `KERNEL.ELF`; `cat demo.txt` prints `hello from the ESP`.
+- `ls` shows `KERNEL.ELF`; `cat demo.txt` prints `hello from the ESP`; `cat /demo.txt` accepts a leading slash.
 - `date: 20...` format; no `EXCEPTION` anywhere.
+- Built-ins: `help` prints `commands:`, `version` prints `os 0.1.0`, and `ls efi/boot` shows `BOOTX64.EFI`.
+- Negative paths: `cat no-such-file` and `run no-such-file` report `no such file`; `bogus` reports `unknown command`.
 - `run hello.elf` prints `hello from user mode`, and the shell prints `up ...` afterwards.
+- `run probe.elf` prints `run: loaded 'probe.elf'` then `probe: no leak`; `probe: LEAK` never appears.
+- `run echo.elf` blocks on stdin: after a warm-up run absorbs one-time heap growth, sending `hello` + Enter yields `run: loaded 'echo.elf'` -> `hello` -> the next prompt, and `meminfo` free-frame counts before and after the measured run match.
+- `run heap.elf` prints `heap: ok`; after a warm-up run absorbs one-time heap growth, `meminfo` free-frame counts before and after the measured run match.
+- `run fdtest.elf` prints `fdtest: ok` (open/read/lseek/close plus error paths); after a warm-up run, `meminfo` free-frame counts before and after the measured run match.
+- `run spin_a.elf spin_b.elf` loads both ring-3 processes, prints interleaved `A`/`B` markers with at least one A->B and one B->A transition, then `spin A done`/`spin B done` and the prompt; after a warm-up, `meminfo` free-frame counts before and after the measured multi-run match.
 - After `clear`, uptime still produces output.
 - Leak check: three `meminfo` free-frame counts across `run`/`exit` cycles must be identical.
 - `run crash.elf` logs `process: fault`, and `echo alive` works afterwards.
 
 To add a case:
 
-1. Append a `sendkey` loop in `scripts/test.sh` with realistic sleeps (TCG is slow; commands are typed key by key, space = `spc`, enter = `ret`, dot = `dot`).
+1. Add a `run_cmd "..."` call to `drive_shell`; it types the keys (space = `spc`, dot = `dot`, slash = `slash`, minus = `minus`) and polls for the next `> ` prompt, so no fixed sleeps are needed. For a program that blocks on stdin (see `echo.elf`), use `run_interactive CMD READY_PATTERN INPUT` instead.
 2. Add a `grep`/`awk` assertion that fails with `test: FAIL - ...` and sets `status=1`. Use `awk` when ordering matters (see the existing `up`-after-`hello` checks).
-3. Keep the whole run under the 240 s timeout, and remember `test.sh` starts by rebuilding.
+3. Boot and per-command waits are bounded by `BOOT_TIMEOUT` and `PROMPT_TIMEOUT`; `run_cmd CMD [TIMEOUT]` takes an explicit per-command bound (the spin multi-run uses `SPIN_TIMEOUT`). Keep the whole run under `TOTAL_TIMEOUT` (240 s). `test.sh` deletes `serial.log` and rebuilds first.
 
-Failure prints the full `serial.log`. For interactive debugging use `scripts/run.sh`; for lower-level traces run QEMU manually with `-d int,cpu_reset -D qemu-trace.log`.
+Failure prints the full `serial.log` and QEMU's monitor log. For interactive debugging use `scripts/run.sh`; for lower-level traces run QEMU manually with `-d int,cpu_reset -D qemu-trace.log`.
 
 Do not commit `serial.log` or other trace artifacts. There is no coverage tooling, and no expectation to add Rust unit tests for hardware-facing code — extend the serial assertions instead.
