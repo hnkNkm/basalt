@@ -33,3 +33,11 @@ path = "src/bin/heap.rs"
 [[bin]]
 name = "fdtest"
 path = "src/bin/fdtest.rs"
+
+[[bin]]
+name = "spin_a"
+path = "src/bin/spin_a.rs"
+
+[[bin]]
+name = "spin_b"
+path = "src/bin/spin_b.rs"
