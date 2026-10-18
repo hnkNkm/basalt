@@ -46,7 +46,7 @@ fn exec(line: &str) {
     let args: alloc::vec::Vec<&str> = parts.collect();
     match cmd {
         "help" => print!(
-            "commands: help, echo <text...>, clear, uptime, date, sleep <ms>, ls [path], cat <file>, run <file>, meminfo, version, reboot\n"
+            "commands: help, echo <text...>, clear, uptime, date, sleep <ms>, ls [path], cat <file>, run <file> [<file>...], meminfo, version, reboot\n"
         ),
         "echo" => {
             for (i, a) in args.iter().enumerate() {
@@ -116,10 +116,13 @@ fn exec(line: &str) {
                 }
             }
         },
-        "run" => match args.first() {
-            None => print!("usage: run <file>\n"),
-            Some(path) => crate::process::run(path),
-        },
+        "run" => {
+            if args.is_empty() {
+                print!("usage: run <file>\n");
+            } else {
+                crate::process::run(&args);
+            }
+        }
         "meminfo" => meminfo(),
         "version" => print!("{}\n", VERSION),
         "reboot" => {

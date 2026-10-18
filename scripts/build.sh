@@ -19,6 +19,8 @@ cp target/x86_64-user/release/probe build/esp/probe.elf
 cp target/x86_64-user/release/echo build/esp/echo.elf
 cp target/x86_64-user/release/heap build/esp/heap.elf
 cp target/x86_64-user/release/fdtest build/esp/fdtest.elf
+cp target/x86_64-user/release/spin_a build/esp/spin_a.elf
+cp target/x86_64-user/release/spin_b build/esp/spin_b.elf
 
 # FAT image: 64 MiB, geometry C=130 H=16 S=63 (only mtools cares; OVMF boots
 # it via block I/O).
@@ -36,5 +38,7 @@ mcopy -i build/os.img build/esp/probe.elf ::PROBE.ELF
 mcopy -i build/os.img build/esp/echo.elf ::ECHO.ELF
 mcopy -i build/os.img build/esp/heap.elf ::HEAP.ELF
 mcopy -i build/os.img build/esp/fdtest.elf ::FDTEST.ELF
+mcopy -i build/os.img build/esp/spin_a.elf ::SPIN_A.ELF
+mcopy -i build/os.img build/esp/spin_b.elf ::SPIN_B.ELF
 
 echo "build: OK (build/os.img)"

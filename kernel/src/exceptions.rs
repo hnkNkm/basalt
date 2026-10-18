@@ -1,7 +1,8 @@
 //! CPU exception reporting. Ring-0 faults log and halt (unchanged behavior).
-//! Ring-3 faults log with the `process: fault` prefix and kill the process,
-//! unwinding back into the shell via `process::abandon`. Page faults (vector
-//! 14) are routed through `on_page_fault`, kept resumable for demand paging.
+//! Ring-3 faults log with the `process: fault` prefix and mark the slot Dead;
+//! the scheduler switches to the next process or unwinds to the shell. Page
+//! faults (vector 14) are routed through `on_page_fault`, kept resumable for
+//! demand paging.
 
 use crate::idt::{saved_cs, InterruptFrame};
 use crate::print;
@@ -68,24 +69,27 @@ pub fn on_exception(frame: *const InterruptFrame, vector: u32) -> ! {
 }
 
 /// Page fault (vector 14). Resumable by construction: the stub's epilogue
-/// restores every register and iretqs, so a demand-paging resolve returns and
-/// re-executes the faulting instruction. Ring-3 heap/stack growth is handled
-/// by `process::try_demand_page`; anything else keeps the fatal path (ring-3
-/// kills the process, ring 0 halts).
-pub fn on_page_fault(frame: *mut InterruptFrame) {
+/// restores every register and iretqs, so a demand-paging resolve returns the
+/// incoming frame and re-executes the faulting instruction. Ring-3 heap/stack
+/// growth is handled by `process::try_demand_page`; anything else is fatal
+/// (the slot is marked Dead and the scheduler picks the next process, or the
+/// shell resumes). Ring-0 faults log and halt.
+pub fn on_page_fault(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     let user = saved_cs(frame) & 3 == 3;
     if user {
         match unsafe { crate::process::try_demand_page(frame) } {
-            Ok(true) => return,
+            Ok(true) => return frame,
             Ok(false) => {}
             Err(e) => print!("process: demand page failed: {}\n", e),
         }
     }
     log_fault(frame, 14, if user { "process: fault" } else { "EXCEPTION" });
     if user {
-        // The CPU pushed the fault frame at TSS.RSP0, exactly like int 0x80:
-        // the exit path's CR3/rsp restore applies unchanged.
-        unsafe { crate::process::abandon() }
+        // The CPU pushed the fault frame at TSS.RSP0 on this slot's kernel
+        // stack; the scheduler either switches to another frame or unwinds
+        // to the shell when this was the last process.
+        crate::process::terminate_current(frame)
+    } else {
+        crate::irq::halt_forever()
     }
-    crate::irq::halt_forever();
 }
