@@ -306,9 +306,9 @@ const ATTR_VOLUME_ID: u8 = 0x08;
 const ATTR_DIRECTORY: u8 = 0x10;
 const ATTR_LFN: u8 = 0x0f;
 
-/// Usable entry (skip volume labels and LFN slots; deleted ones are
-/// filtered by callers).
-fn is_real(e: &RawEntry) -> bool {
+/// True for directory metadata slots (volume label or LFN entry).
+/// Callers skip these; deleted entries are filtered separately.
+fn is_metadata(e: &RawEntry) -> bool {
     let attr = e[11];
     attr & ATTR_VOLUME_ID != 0 || attr & ATTR_LFN == ATTR_LFN
 }
@@ -329,7 +329,7 @@ pub fn list(path: &str) -> Option<Vec<(String, u32, bool)>> {
     let entries = dir_entries(open_dir(path)?)?;
     let mut out = Vec::new();
     for e in &entries {
-        if is_real(e) || e[0] == 0xe5 {
+        if is_metadata(e) || e[0] == 0xe5 {
             continue;
         }
         out.push((
@@ -351,7 +351,7 @@ fn open_dir(path: &str) -> Option<Option<u32>> {
         }
         let entries = dir_entries(cur)?;
         let e = entries.iter().find(|e| {
-            !is_real(e) && e[0] != 0xe5 && name_matches(comp, e)
+            !is_metadata(e) && e[0] != 0xe5 && name_matches(comp, e)
         })?;
         if e[11] & ATTR_DIRECTORY == 0 {
             return None;
@@ -372,7 +372,7 @@ pub fn exists(path: &str) -> bool {
     };
     match open_dir(&rest.join("/")) {
         Some(dir) => dir_entries(dir).is_some_and(|es| {
-            es.iter().any(|e| !is_real(e) && e[0] != 0xe5 && name_matches(last, e))
+            es.iter().any(|e| !is_metadata(e) && e[0] != 0xe5 && name_matches(last, e))
         }),
         None => false,
     }
@@ -388,7 +388,7 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
     let dir = open_dir(&rest.join("/"))?;
     let entries = dir_entries(dir)?;
     let e = entries.iter().find(|e| {
-        !is_real(e) && e[0] != 0xe5 && name_matches(name, e)
+        !is_metadata(e) && e[0] != 0xe5 && name_matches(name, e)
     })?;
     if e[11] & ATTR_DIRECTORY != 0 {
         return None;
