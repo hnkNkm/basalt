@@ -146,8 +146,10 @@ There is no unit-test harness (`cargo test` cannot run these bare-metal targets)
 Current assertions:
 
 - Boot banner (`[os] kernel`), shell prompt (`ready. Type`), and `> clear` line echo.
-- `ls` shows `KERNEL.ELF`; `cat demo.txt` prints `hello from the ESP`.
+- `ls` shows `KERNEL.ELF`; `cat demo.txt` prints `hello from the ESP`; `cat /demo.txt` accepts a leading slash.
 - `date: 20...` format; no `EXCEPTION` anywhere.
+- Built-ins: `help` prints `commands:`, `version` prints `os 0.1.0`, and `ls efi/boot` shows `BOOTX64.EFI`.
+- Negative paths: `cat no-such-file` and `run no-such-file` report `no such file`; `bogus` reports `unknown command`.
 - `run hello.elf` prints `hello from user mode`, and the shell prints `up ...` afterwards.
 - After `clear`, uptime still produces output.
 - Leak check: three `meminfo` free-frame counts across `run`/`exit` cycles must be identical.
@@ -155,10 +157,10 @@ Current assertions:
 
 To add a case:
 
-1. Append a `sendkey` loop in `scripts/test.sh` with realistic sleeps (TCG is slow; commands are typed key by key, space = `spc`, enter = `ret`, dot = `dot`).
+1. Add a `run_cmd "..."` call to `drive_shell`; it types the keys (space = `spc`, dot = `dot`, slash = `slash`, minus = `minus`) and polls for the next `> ` prompt, so no fixed sleeps are needed.
 2. Add a `grep`/`awk` assertion that fails with `test: FAIL - ...` and sets `status=1`. Use `awk` when ordering matters (see the existing `up`-after-`hello` checks).
-3. Keep the whole run under the 240 s timeout, and remember `test.sh` starts by rebuilding.
+3. Boot and per-command waits are bounded by `BOOT_TIMEOUT` and `PROMPT_TIMEOUT`; keep the whole run under `TOTAL_TIMEOUT` (240 s). `test.sh` deletes `serial.log` and rebuilds first.
 
-Failure prints the full `serial.log`. For interactive debugging use `scripts/run.sh`; for lower-level traces run QEMU manually with `-d int,cpu_reset -D qemu-trace.log`.
+Failure prints the full `serial.log` and QEMU's monitor log. For interactive debugging use `scripts/run.sh`; for lower-level traces run QEMU manually with `-d int,cpu_reset -D qemu-trace.log`.
 
 Do not commit `serial.log` or other trace artifacts. There is no coverage tooling, and no expectation to add Rust unit tests for hardware-facing code — extend the serial assertions instead.
