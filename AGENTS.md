@@ -155,13 +155,14 @@ Current assertions:
 - Negative paths: `cat no-such-file` and `run no-such-file` report `no such file`; `bogus` reports `unknown command`.
 - `run hello.elf` prints `hello from user mode`, and the shell prints `up ...` afterwards.
 - `run probe.elf` prints `run: loaded 'probe.elf'` then `probe: no leak`; `probe: LEAK` never appears.
+- `run echo.elf` blocks on stdin: after a warm-up run absorbs one-time heap growth, sending `hello` + Enter yields `run: loaded 'echo.elf'` -> `hello` -> the next prompt, and `meminfo` free-frame counts before and after the measured run match.
 - After `clear`, uptime still produces output.
 - Leak check: three `meminfo` free-frame counts across `run`/`exit` cycles must be identical.
 - `run crash.elf` logs `process: fault`, and `echo alive` works afterwards.
 
 To add a case:
 
-1. Add a `run_cmd "..."` call to `drive_shell`; it types the keys (space = `spc`, dot = `dot`, slash = `slash`, minus = `minus`) and polls for the next `> ` prompt, so no fixed sleeps are needed.
+1. Add a `run_cmd "..."` call to `drive_shell`; it types the keys (space = `spc`, dot = `dot`, slash = `slash`, minus = `minus`) and polls for the next `> ` prompt, so no fixed sleeps are needed. For a program that blocks on stdin (see `echo.elf`), use `run_interactive CMD READY_PATTERN INPUT` instead.
 2. Add a `grep`/`awk` assertion that fails with `test: FAIL - ...` and sets `status=1`. Use `awk` when ordering matters (see the existing `up`-after-`hello` checks).
 3. Boot and per-command waits are bounded by `BOOT_TIMEOUT` and `PROMPT_TIMEOUT`; keep the whole run under `TOTAL_TIMEOUT` (240 s). `test.sh` deletes `serial.log` and rebuilds first.
 

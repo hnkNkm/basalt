@@ -47,20 +47,27 @@ qemu_alive() {
     kill -0 "$qemu_pid" 2>/dev/null
 }
 
-# Number of shell prompts emitted so far. The prompt is a partial line while
-# the shell waits for input, which grep still counts.
-prompt_count() {
-    n=$(grep -c '^> ' "$LOG" 2>/dev/null) || n=0
+# log_count PATTERN: number of lines in $LOG matching PATTERN.
+log_count() {
+    n=$(grep -c "$1" "$LOG" 2>/dev/null) || n=0
     printf '%s\n' "${n:-0}"
 }
 
-# wait_for_log PATTERN LABEL TIMEOUT: bounded poll for PATTERN in $LOG.
-wait_for_log() {
+# Number of shell prompts emitted so far. The prompt is a partial line while
+# the shell waits for input, which grep still counts.
+prompt_count() {
+    log_count '^> '
+}
+
+# wait_log_count PATTERN WANT LABEL TIMEOUT: bounded poll until PATTERN has
+# matched at least WANT lines.
+wait_log_count() {
     pattern=$1
-    label=$2
-    limit=$3
+    want=$2
+    label=$3
+    limit=$4
     deadline=$(( $(date +%s) + limit ))
-    while ! grep -q "$pattern" "$LOG" 2>/dev/null; do
+    while [ "$(log_count "$pattern")" -lt "$want" ]; do
         if ! qemu_alive; then
             echo "test: FAIL - QEMU exited while waiting for $label" >&2
             return 1
@@ -71,6 +78,11 @@ wait_for_log() {
         fi
         sleep 0.2
     done
+}
+
+# wait_for_log PATTERN LABEL TIMEOUT: bounded poll for the first PATTERN.
+wait_for_log() {
+    wait_log_count "$1" 1 "$2" "$3"
 }
 
 # Monitor key name for one ASCII character (US layout, unshifted keys).
@@ -98,23 +110,41 @@ send_keys() {
     sleep "$KEY_DELAY"
 }
 
-# run_cmd CMD: type CMD and wait until the next prompt appears.
-run_cmd() {
-    before=$(prompt_count)
-    send_keys "$1"
-    want=$((before + 1))
+# wait_prompt WANT LABEL: bounded wait until at least WANT prompts appeared.
+wait_prompt() {
+    want=$1
+    label=$2
     deadline=$(( $(date +%s) + PROMPT_TIMEOUT ))
     while [ "$(prompt_count)" -lt "$want" ]; do
         if ! qemu_alive; then
-            echo "test: FAIL - QEMU exited while running '$1'" >&2
+            echo "test: FAIL - QEMU exited while waiting for prompt after '$label'" >&2
             return 1
         fi
         if [ "$(date +%s)" -ge "$deadline" ]; then
-            echo "test: FAIL - timed out after ${PROMPT_TIMEOUT}s waiting for prompt after '$1'" >&2
+            echo "test: FAIL - timed out after ${PROMPT_TIMEOUT}s waiting for prompt after '$label'" >&2
             return 1
         fi
         sleep 0.2
     done
+}
+
+# run_cmd CMD: type CMD and wait until the next prompt appears.
+run_cmd() {
+    before=$(prompt_count)
+    send_keys "$1"
+    wait_prompt $((before + 1)) "$1"
+}
+
+# run_interactive CMD READY_PATTERN INPUT: type CMD, wait until READY_PATTERN
+# has matched one more line (the program started and is blocked on stdin),
+# type INPUT + Enter, then wait for the next prompt.
+run_interactive() {
+    before=$(prompt_count)
+    ready_before=$(log_count "$2")
+    send_keys "$1"
+    wait_log_count "$2" $((ready_before + 1)) "'$1' to start" "$PROMPT_TIMEOUT" || return 1
+    send_keys "$3"
+    wait_prompt $((before + 1)) "$1"
 }
 
 drive_shell() {
@@ -146,6 +176,15 @@ drive_shell() {
     # User-pointer hardening probe: sys_write must reject kernel text, the
     # physmap window and an unmapped user address.
     run_cmd "run probe.elf" || return 1
+
+    # Interactive stdin: `run echo.elf` blocks in the kernel until a line is
+    # typed; the program echoes the line and exits. The first run warms the
+    # heap for this larger ELF (one-time heap growth consumes a frame), so the
+    # measured before/after meminfo isolates the run/exit teardown path.
+    run_interactive "run echo.elf" "run: loaded .echo\.elf." "warmup" || return 1
+    run_cmd "meminfo" || return 1
+    run_interactive "run echo.elf" "run: loaded .echo\.elf." "hello" || return 1
+    run_cmd "meminfo" || return 1
 
     # Leak check: meminfo -> run -> meminfo -> run -> meminfo. The free
     # frame count must return to the same value after every run/exit cycle.
@@ -297,6 +336,16 @@ if grep -q "probe: LEAK" "$LOG"; then
     status=1
 fi
 
+if ! awk '/^> run echo\.elf$/{cmd=NR; loaded=0} /^run: loaded .echo\.elf./{if (cmd) loaded=NR} /^hello$/{if (loaded && NR > loaded) echoed=NR} /^> /{if (echoed && NR > echoed) prompt=1} END{exit (cmd && loaded && echoed && prompt)?0:1}' "$LOG"; then
+    echo "test: FAIL - echo.elf did not print 'hello' and return to the prompt in order"
+    status=1
+fi
+
+if ! awk '/^> run echo\.elf$/{cmd=NR; loaded=0} /^run: loaded .echo\.elf./{if (cmd) loaded=NR} /^hello$/{if (loaded && NR > loaded) echoed=NR} /^> /{if (echoed && NR > echoed) done=NR} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); if (!done) before=v; else if (!after) after=v} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - free frame count changed around the interactive echo.elf run"
+    status=1
+fi
+
 if ! grep -q "^up " "$LOG"; then
     echo "test: FAIL - no 'up <secs>' line: uptime produced no output"
     status=1
@@ -328,4 +377,4 @@ if [ "$status" -ne 0 ]; then
     exit 1
 fi
 
-echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + leak + crash recovery verified)"
+echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + leak + crash recovery verified)"
