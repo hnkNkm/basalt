@@ -958,12 +958,19 @@ fn activate(next: usize) -> *mut InterruptFrame {
     frame_rsp as *mut InterruptFrame
 }
 
-/// IRQ0 hook: round-robin to the next Runnable slot. Called after the EOI and
-/// tick accounting. Returns the current frame unchanged when no other process
-/// can run, preserving the single-process behavior. Kernel-mode frames (a
-/// process blocked in `fd::read` with IF=1) are switchable because every
-/// frame lives on its slot's own kernel stack.
+/// IRQ0 hook: user-mode round-robin. Called after the EOI and tick accounting.
+///
+/// Only ring-3 frames are switched. A ring-0 frame may hold global locks
+/// (heap/console, FAT cache/bounce, AHCI command state) or a per-slot
+/// `&mut FdTable`/`Sched` borrow, so preempting it could deadlock or corrupt
+/// state. A process blocked in `fd::read` therefore keeps the CPU until the
+/// read returns (or the process exits); it does not yield to other slots.
+/// Returns the frame unchanged for ring 0 and when no other Runnable slot
+/// exists, preserving the single-process behavior.
 pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
+    if crate::idt::saved_cs(frame) & 3 != 3 {
+        return frame;
+    }
     let cur = sched().current;
     if cur >= MAX_PROCS {
         return frame;
@@ -1017,7 +1024,9 @@ pub fn kill_current(frame: *const InterruptFrame, vector: u32) -> *mut Interrupt
 /// Ordering: CR3 is switched first (the current kernel stack is visible from
 /// both CR3s); the rsp switch follows immediately, so no Rust call runs on a
 /// stack that cleanup is about to free. `cleanup_all_dead` runs with IF=0 and
-/// only deallocates; the final `sti` restores the shell's expectation.
+/// only deallocates; kernel DS/ES/FS/GS are restored (the scheduler entered
+/// user mode with selector 0x23) and then `sti` restores the shell's
+/// expectation.
 fn finish_scheduler() -> ! {
     let cr3 = unsafe { (&raw const SHELL_CR3).read() };
     let rsp = unsafe { (&raw const SHELL_RSP).read() };
@@ -1035,6 +1044,11 @@ fn finish_scheduler() -> ! {
             "sub rsp, 8",
             "call {cleanup}",
             "add rsp, 8",
+            "mov ax, 0x10", // kernel data selector; shell must not run on 0x23
+            "mov ds, ax",
+            "mov es, ax",
+            "mov fs, ax",
+            "mov gs, ax",
             "sti",
             "ret",
             rsp = in(reg) rsp,
