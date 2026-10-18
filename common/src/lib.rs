@@ -17,6 +17,11 @@ pub const BOOTINFO_VIRT: u64 = 0xffff_ffff_7ff0_0000;
 
 /// Virtual top of the boot stack handed to the kernel (grows downward).
 pub const BOOT_STACK_TOP: u64 = 0xffff_ffff_7fe0_0000;
+
+/// Top of the lower canonical half. Every user virtual address must be
+/// strictly below this; addresses at or above it belong to the kernel.
+pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
+
 /// UEFI memory-map type value for free, usable RAM (EfiConventionalMemory).
 pub const MEMTYPE_CONVENTIONAL: u32 = 7;
 

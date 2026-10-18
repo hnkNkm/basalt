@@ -201,7 +201,7 @@ pub unsafe fn translate(root: u64, virt: u64) -> Option<u64> {
         return None;
     }
     if e3 & HUGE != 0 {
-        return Some((e3 & 0x000f_ffff_c000_0000) | (virt & 0x3f_ffff_ffff));
+        return Some((e3 & 0x000f_ffff_c000_0000) | (virt & 0x3fff_ffff));
     }
     let l2 = ptable(e3 & !0xfff);
     let e2 = l2[idx(21)];
@@ -218,6 +218,50 @@ pub unsafe fn translate(root: u64, virt: u64) -> Option<u64> {
     }
     // Mask to physical address bits [51:12]: flag bits (NX at 63, etc.) must
     // not leak into the result, or PHYSMAP_BASE + phys overflows bit 63.
+    Some((e1 & 0x000f_ffff_ffff_f000) | (virt & 0xfff))
+}
+
+/// Translate a *user* virtual address through the table set rooted at `root`.
+/// Unlike `translate`, every level must be present **and** user-accessible:
+/// the kernel, physmap and other supervisor mappings are invisible to ring 3,
+/// so a user-supplied pointer can never be used to read them. Huge (1 GiB and
+/// 2 MiB) leaves are handled; addresses at or above `USER_TOP` are rejected
+/// before the walk (the lower half is canonical by construction).
+pub unsafe fn translate_user(root: u64, virt: u64) -> Option<u64> {
+    if virt >= common::USER_TOP {
+        return None;
+    }
+    let idx = |shift: u32| ((virt >> shift) & 0x1ff) as usize;
+    let need = PRESENT | USER;
+    let l4 = ptable(root);
+    let e4 = l4[idx(39)];
+    if e4 & need != need {
+        return None;
+    }
+    let l3 = ptable(e4 & !0xfff);
+    let e3 = l3[idx(30)];
+    if e3 & need != need {
+        return None;
+    }
+    if e3 & HUGE != 0 {
+        // 1 GiB leaf: physical bits [51:30] + offset bits [29:0].
+        return Some((e3 & 0x000f_ffff_c000_0000) | (virt & 0x3fff_ffff));
+    }
+    let l2 = ptable(e3 & !0xfff);
+    let e2 = l2[idx(21)];
+    if e2 & need != need {
+        return None;
+    }
+    if e2 & HUGE != 0 {
+        // 2 MiB leaf: physical bits [51:21] + offset bits [20:0].
+        return Some((e2 & 0x000f_ffff_ffff_e000) | (virt & 0x1f_ffff));
+    }
+    let l1 = ptable(e2 & !0xfff);
+    let e1 = l1[idx(12)];
+    if e1 & need != need {
+        return None;
+    }
+    // Mask to physical bits [51:12] so NX and software bits cannot leak.
     Some((e1 & 0x000f_ffff_ffff_f000) | (virt & 0xfff))
 }
 

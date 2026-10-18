@@ -27,8 +27,12 @@ pub fn on_syscall(regs: *mut CpuRegs) {
 }
 
 /// SYS_WRITE(buf, len): copy bytes out of user memory and print them. User
-/// virtual addresses are not dereferenceable directly; walk the active (user)
-/// page tables through the physmap to translate, then copy page-sized chunks.
+/// virtual addresses are never dereferenced directly; walk the active (user)
+/// page tables through the physmap with `translate_user`, which requires the
+/// U/S bit at every level. The whole range is validated before anything is
+/// emitted so a rejected pointer cannot leak a single kernel/physmap byte and
+/// a partially valid buffer is rejected as a whole. Returns the number of
+/// bytes written, or `u64::MAX` (-1) for a bad pointer or oversized request.
 fn sys_write(ptr: u64, len: u64) -> u64 {
     if len == 0 {
         return 0;
@@ -36,16 +40,31 @@ fn sys_write(ptr: u64, len: u64) -> u64 {
     if len > MAX_WRITE_LEN {
         return u64::MAX;
     }
+    let Some(end) = ptr.checked_add(len) else {
+        return u64::MAX; // ptr + len overflowed the address space
+    };
+    if end > common::USER_TOP {
+        return u64::MAX; // touches the kernel half
+    }
     let cr3 = crate::process::current_cr3();
+
+    // Pass 1: every byte of the range must live in user-accessible pages.
+    let mut va = ptr;
+    while va < end {
+        if unsafe { crate::process::translate_user(cr3, va) }.is_none() {
+            return u64::MAX;
+        }
+        va += core::cmp::min(end - va, 0x1000 - (va & 0xfff));
+    }
+
+    // Pass 2: the mappings are stable (interrupt gate, single CPU), so the
+    // same translation is still valid and can be copied chunk by chunk.
     let mut copied = 0u64;
     let mut va = ptr;
-    let mut rest = len;
-    while rest > 0 {
-        let page_off = va & 0xfff;
-        let chunk = core::cmp::min(rest, 0x1000 - page_off);
-        let phys = match unsafe { crate::process::translate(cr3, va) } {
-            Some(p) => p,
-            None => break, // unmapped user pointer: stop early
+    while va < end {
+        let chunk = core::cmp::min(end - va, 0x1000 - (va & 0xfff));
+        let Some(phys) = (unsafe { crate::process::translate_user(cr3, va) }) else {
+            return u64::MAX;
         };
         let bytes = unsafe {
             core::slice::from_raw_parts(
@@ -55,7 +74,6 @@ fn sys_write(ptr: u64, len: u64) -> u64 {
         };
         print_bytes(bytes);
         va += chunk;
-        rest -= chunk;
         copied += chunk;
     }
     copied
