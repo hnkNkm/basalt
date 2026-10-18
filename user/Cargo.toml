@@ -29,3 +29,7 @@ path = "src/bin/echo.rs"
 [[bin]]
 name = "heap"
 path = "src/bin/heap.rs"
+
+[[bin]]
+name = "fdtest"
+path = "src/bin/fdtest.rs"
