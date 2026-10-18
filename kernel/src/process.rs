@@ -14,7 +14,8 @@ use crate::elf::Image;
 use crate::frames::{alloc_frame, free_frame};
 use crate::paging::{NX, PCD, PRESENT, WRITABLE};
 use common::{BootInfo, PAGE_SIZE, PHYSMAP_BASE};
-use core::arch::{asm, global_asm};
+use core::arch::asm;
+use core::cell::UnsafeCell;
 
 const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
@@ -67,7 +68,15 @@ struct Process {
     fb_size: u64,
 }
 
-static mut PROCESS: Process = Process {
+#[repr(transparent)]
+struct ProcessCell(UnsafeCell<Process>);
+// SAFETY: single-core kernel. The trampoline and the interrupt stubs keep IF
+// off while process state is touched, so there is no concurrent access.
+// repr(transparent) keeps the cell's address identical to the Process, which
+// the trampoline below writes at fixed offsets 0/8.
+unsafe impl Sync for ProcessCell {}
+
+static PROCESS: ProcessCell = ProcessCell(UnsafeCell::new(Process {
     tramp_saved_rsp: 0,
     tramp_saved_cr3: 0,
     pml4: 0,
@@ -76,12 +85,20 @@ static mut PROCESS: Process = Process {
     active: false,
     fb_addr: 0,
     fb_size: 0,
+}));
+
+// ABI pinning: the trampoline assembly stores the boot-stack rsp and kernel
+// CR3 at fixed offsets 0/8 of the PCB.
+const _: () = {
+    assert!(core::mem::offset_of!(Process, tramp_saved_rsp) == 0);
+    assert!(core::mem::offset_of!(Process, tramp_saved_cr3) == 8);
 };
 
 /// Sole access point for the PCB (single-threaded kernel; the stubs keep IF
-/// off, so there is no concurrency around process state).
+/// off, so there is no concurrency around process state). The UnsafeCell
+/// pointer avoids creating references to a `static mut`.
 fn pcb() -> &'static mut Process {
-    unsafe { &mut *core::ptr::addr_of_mut!(PROCESS) }
+    unsafe { &mut *PROCESS.0.get() }
 }
 
 /// Set boot constants and allocate the permanent double-fault IST stack.
@@ -96,11 +113,13 @@ pub fn init(bi: &BootInfo) {
         let phys = alloc_frame().expect("process: out of frames for the DF stack");
         unsafe {
             ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
-            crate::paging::map_page(
+            if let Err(e) = crate::paging::map_page(
                 DF_STACK_TOP - (i + 1) * 0x1000,
                 phys,
                 PRESENT | WRITABLE | NX,
-            );
+            ) {
+                panic!("process: {}", e);
+            }
         }
     }
     crate::gdt::set_ist0(DF_STACK_TOP);
@@ -134,56 +153,77 @@ fn new_user_pml4() -> Option<u64> {
 }
 
 /// Map one 4 KiB page into the table set rooted at `root`, creating
-/// intermediate tables from fresh frames where needed.
-unsafe fn map_user(root: u64, virt: u64, phys: u64, flags: u64) {
+/// intermediate tables from fresh frames where needed. Returns Err on OOM or
+/// when the leaf is already present; an existing leaf PTE is never
+/// overwritten. `virt` is guaranteed to be in the lower half by the ELF/user
+/// stack callers, so touching the shared PML4 slots would be a bug.
+unsafe fn map_user(root: u64, virt: u64, phys: u64, flags: u64) -> Result<(), &'static str> {
     let p4 = ((virt >> 39) & 0x1ff) as usize;
     let p3 = ((virt >> 30) & 0x1ff) as usize;
     let p2 = ((virt >> 21) & 0x1ff) as usize;
     let p1 = ((virt >> 12) & 0x1ff) as usize;
+    // Slots 256 (physmap) and 511 (kernel) are shared with the kernel tables
+    // and must never be modified from the user-space builder.
+    assert!(
+        p4 != 256 && p4 != 511,
+        "process: user map touched a shared PML4 slot"
+    );
 
     let l4 = ptable(root);
     if l4[p4] & PRESENT == 0 {
-        let np = alloc_frame().expect("process: out of frames for user page tables");
+        let np = alloc_frame().ok_or("out of frames for user page tables")?;
         ptable(np).fill(0);
         l4[p4] = np | PRESENT | WRITABLE | USER;
     }
     let l3 = ptable(l4[p4] & !0xfff);
     if l3[p3] & PRESENT == 0 {
-        let np = alloc_frame().expect("process: out of frames for user page tables");
+        let np = alloc_frame().ok_or("out of frames for user page tables")?;
         ptable(np).fill(0);
         l3[p3] = np | PRESENT | WRITABLE | USER;
     }
     let l2 = ptable(l3[p3] & !0xfff);
     if l2[p2] & PRESENT == 0 {
-        let np = alloc_frame().expect("process: out of frames for user page tables");
+        let np = alloc_frame().ok_or("out of frames for user page tables")?;
         ptable(np).fill(0);
         l2[p2] = np | PRESENT | WRITABLE | USER;
     }
     let l1 = ptable(l2[p2] & !0xfff);
+    if l1[p1] & PRESENT != 0 {
+        return Err("user page already mapped");
+    }
     l1[p1] = (phys & !0xfff) | flags;
+    Ok(())
 }
 
 /// Map one 2 MiB page into the table set rooted at `root` (framebuffer).
 /// Device memory: the leaf gets DEV_NOFREE so `destroy` never frees it.
-unsafe fn map_user_2m(root: u64, virt: u64, phys: u64, flags: u64) {
+unsafe fn map_user_2m(root: u64, virt: u64, phys: u64, flags: u64) -> Result<(), &'static str> {
     let p4 = ((virt >> 39) & 0x1ff) as usize;
     let p3 = ((virt >> 30) & 0x1ff) as usize;
     let p2 = ((virt >> 21) & 0x1ff) as usize;
+    assert!(
+        p4 != 256 && p4 != 511,
+        "process: user map touched a shared PML4 slot"
+    );
 
     let l4 = ptable(root);
     if l4[p4] & PRESENT == 0 {
-        let np = alloc_frame().expect("process: out of frames for user page tables");
+        let np = alloc_frame().ok_or("out of frames for user page tables")?;
         ptable(np).fill(0);
         l4[p4] = np | PRESENT | WRITABLE | USER;
     }
     let l3 = ptable(l4[p4] & !0xfff);
     if l3[p3] & PRESENT == 0 {
-        let np = alloc_frame().expect("process: out of frames for user page tables");
+        let np = alloc_frame().ok_or("out of frames for user page tables")?;
         ptable(np).fill(0);
         l3[p3] = np | PRESENT | WRITABLE | USER;
     }
     let l2 = ptable(l3[p3] & !0xfff);
+    if l2[p2] & PRESENT != 0 {
+        return Err("user 2M page already mapped");
+    }
     l2[p2] = (phys & !0x1f_ffff) | flags | PRESENT | HUGE | DEV_NOFREE;
+    Ok(())
 }
 
 /// Translate a virtual address through a 4-level table set (accessed via the
@@ -201,7 +241,7 @@ pub unsafe fn translate(root: u64, virt: u64) -> Option<u64> {
         return None;
     }
     if e3 & HUGE != 0 {
-        return Some((e3 & 0x000f_ffff_c000_0000) | (virt & 0x3f_ffff_ffff));
+        return Some((e3 & 0x000f_ffff_c000_0000) | (virt & 0x3fff_ffff));
     }
     let l2 = ptable(e3 & !0xfff);
     let e2 = l2[idx(21)];
@@ -218,6 +258,50 @@ pub unsafe fn translate(root: u64, virt: u64) -> Option<u64> {
     }
     // Mask to physical address bits [51:12]: flag bits (NX at 63, etc.) must
     // not leak into the result, or PHYSMAP_BASE + phys overflows bit 63.
+    Some((e1 & 0x000f_ffff_ffff_f000) | (virt & 0xfff))
+}
+
+/// Translate a *user* virtual address through the table set rooted at `root`.
+/// Unlike `translate`, every level must be present **and** user-accessible:
+/// the kernel, physmap and other supervisor mappings are invisible to ring 3,
+/// so a user-supplied pointer can never be used to read them. Huge (1 GiB and
+/// 2 MiB) leaves are handled; addresses at or above `USER_TOP` are rejected
+/// before the walk (the lower half is canonical by construction).
+pub unsafe fn translate_user(root: u64, virt: u64) -> Option<u64> {
+    if virt >= common::USER_TOP {
+        return None;
+    }
+    let idx = |shift: u32| ((virt >> shift) & 0x1ff) as usize;
+    let need = PRESENT | USER;
+    let l4 = ptable(root);
+    let e4 = l4[idx(39)];
+    if e4 & need != need {
+        return None;
+    }
+    let l3 = ptable(e4 & !0xfff);
+    let e3 = l3[idx(30)];
+    if e3 & need != need {
+        return None;
+    }
+    if e3 & HUGE != 0 {
+        // 1 GiB leaf: physical bits [51:30] + offset bits [29:0].
+        return Some((e3 & 0x000f_ffff_c000_0000) | (virt & 0x3fff_ffff));
+    }
+    let l2 = ptable(e3 & !0xfff);
+    let e2 = l2[idx(21)];
+    if e2 & need != need {
+        return None;
+    }
+    if e2 & HUGE != 0 {
+        // 2 MiB leaf: physical bits [51:21] + offset bits [20:0].
+        return Some((e2 & 0x000f_ffff_ffff_e000) | (virt & 0x1f_ffff));
+    }
+    let l1 = ptable(e2 & !0xfff);
+    let e1 = l1[idx(12)];
+    if e1 & need != need {
+        return None;
+    }
+    // Mask to physical bits [51:12] so NX and software bits cannot leak.
     Some((e1 & 0x000f_ffff_ffff_f000) | (virt & 0xfff))
 }
 
@@ -353,7 +437,8 @@ pub fn run(path: &str) {
         }
     };
 
-    if unsafe { build_user_as(pml4, &img, &data) }.is_err() {
+    if let Err(e) = unsafe { build_user_as(pml4, &img, &data) } {
+        print!("run: {}\n", e);
         unsafe { destroy(pml4) };
         return;
     }
@@ -362,13 +447,13 @@ pub fn run(path: &str) {
     // leaks between runs), mapped at the fixed KERNEL_STACK_TOP window in the
     // kernel tables and therefore visible from the user tables via PML4[511].
     // The previous run's mapping was cleared + invlpg'd by cleanup_kstack, so
-    // paging::map_page cannot hit its "already mapped" panic.
+    // paging::map_page cannot hit its already-mapped error.
     let mut kstack = [0u64; KERNEL_STACK_PAGES as usize];
     let mut mapped = 0usize;
     for i in 0..KERNEL_STACK_PAGES as usize {
         let Some(phys) = alloc_frame() else {
             // Roll back the frames mapped so far (otherwise the leftover PTEs
-            // would trip paging::map_page's remap panic on the next run).
+            // would trip map_page's already-mapped error on the next run).
             unsafe { unmap_kstack(&kstack, mapped) };
             print!("run: out of frames\n");
             unsafe { destroy(pml4) };
@@ -376,11 +461,17 @@ pub fn run(path: &str) {
         };
         unsafe {
             ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
-            crate::paging::map_page(
+            if let Err(e) = crate::paging::map_page(
                 KERNEL_STACK_TOP - (i as u64 + 1) * 0x1000,
                 phys,
                 PRESENT | WRITABLE | NX,
-            );
+            ) {
+                free_frame(phys);
+                unmap_kstack(&kstack, mapped);
+                print!("run: {}\n", e);
+                destroy(pml4);
+                return;
+            }
         }
         kstack[i] = phys;
         mapped += 1;
@@ -396,14 +487,14 @@ pub fn run(path: &str) {
 }
 
 /// Build the user address space (ELF segments, user stack, framebuffer).
-/// Prints the problem and returns Err on failure; the caller then destroys
-/// the partially built space.
-unsafe fn build_user_as(pml4: u64, img: &Image, data: &[u8]) -> Result<(), ()> {
+/// Returns a `run:` error string instead of printing/panicking; the caller
+/// always destroys the partially built space. A frame allocated here but not
+/// yet linked into the tables is freed before returning an error.
+unsafe fn build_user_as(pml4: u64, img: &Image, data: &[u8]) -> Result<(), &'static str> {
     // PT_LOAD segments: RX for code, RW|NX / R|NX for data, zero-filled tails.
     for seg in &img.segments {
         if (seg.file_offset & 0xfff) != (seg.vaddr & 0xfff) {
-            print!("run: segment file/vaddr page offset mismatch\n");
-            return Err(());
+            return Err("segment file/vaddr page offset mismatch");
         }
         let flags = if seg.flags & 1 != 0 {
             PRESENT | USER // PF_X: executable, read-only
@@ -415,28 +506,25 @@ unsafe fn build_user_as(pml4: u64, img: &Image, data: &[u8]) -> Result<(), ()> {
         let pages = (seg.memsz + 0xfff) / 0x1000;
         for i in 0..pages {
             let Some(phys) = alloc_frame() else {
-                print!("run: out of frames\n");
-                return Err(());
+                return Err("out of frames");
             };
             ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
-            map_user(pml4, seg.vaddr + i * 0x1000, phys, flags);
+            if let Err(e) = map_user(pml4, seg.vaddr + i * 0x1000, phys, flags) {
+                free_frame(phys);
+                return Err(e);
+            }
         }
         let file_end = seg.file_offset + seg.filesz;
         if file_end as usize > data.len() {
-            print!("run: segment out of file bounds\n");
-            return Err(());
+            return Err("segment out of file bounds");
         }
         let src = &data[seg.file_offset as usize..file_end as usize];
         for (i, chunk) in src.chunks(PAGE_SIZE as usize).enumerate() {
             let vpage = seg.vaddr + (i as u64) * 0x1000;
-            let phys = match translate(pml4, vpage) {
-                Some(p) => p & !0xfff,
-                None => {
-                    print!("run: internal error: unmapped segment page\n");
-                    return Err(());
-                }
+            let Some(phys) = translate(pml4, vpage) else {
+                return Err("internal error: unmapped segment page");
             };
-            ((PHYSMAP_BASE + phys) as *mut u8)
+            ((PHYSMAP_BASE + (phys & !0xfff)) as *mut u8)
                 .copy_from_nonoverlapping(chunk.as_ptr(), chunk.len());
         }
     }
@@ -444,16 +532,18 @@ unsafe fn build_user_as(pml4: u64, img: &Image, data: &[u8]) -> Result<(), ()> {
     // User stack (grows down from USER_STACK_TOP).
     for i in 0..USER_STACK_PAGES {
         let Some(phys) = alloc_frame() else {
-            print!("run: out of frames\n");
-            return Err(());
+            return Err("out of frames");
         };
         ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
-        map_user(
+        if let Err(e) = map_user(
             pml4,
             USER_STACK_TOP - (i + 1) * 0x1000,
             phys,
             PRESENT | WRITABLE | USER | NX,
-        );
+        ) {
+            free_frame(phys);
+            return Err(e);
+        }
     }
 
     // Framebuffer 1:1, cache-disabled, NX: print! needs it while user tables
@@ -461,10 +551,12 @@ unsafe fn build_user_as(pml4: u64, img: &Image, data: &[u8]) -> Result<(), ()> {
     let p = pcb();
     let (fb_addr, fb_size) = (p.fb_addr, p.fb_size);
     if fb_addr != 0 && fb_size != 0 {
-        let fb_end = fb_addr + fb_size;
+        let Some(fb_end) = fb_addr.checked_add(fb_size) else {
+            return Err("framebuffer address overflow");
+        };
         let mut page = fb_addr & !0x1f_ffff;
         while page < fb_end {
-            map_user_2m(pml4, page, page, PRESENT | WRITABLE | PCD | NX);
+            map_user_2m(pml4, page, page, PRESENT | WRITABLE | PCD | NX)?;
             page += 0x20_0000;
         }
     }
@@ -484,8 +576,8 @@ pub unsafe fn exit_current() -> ! {
 /// Ring-3 fault: log it and abandon the process. Never returns to the
 /// interrupt stub — the whole stub frame (register block, error code, iretq
 /// frame) is discarded along with the process kernel stack.
-pub fn kill_current(regs: *const crate::idt::CpuRegs, vector: u32) -> ! {
-    crate::exceptions::log_fault(regs, vector, "process: fault");
+pub fn kill_current(frame: *const crate::idt::InterruptFrame, vector: u32) -> ! {
+    crate::exceptions::log_fault(frame, vector, "process: fault");
     unsafe { abandon() }
 }
 

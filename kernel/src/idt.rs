@@ -6,6 +6,7 @@
 //! kill the process and unwind back into the shell (process::abandon).
 
 use core::arch::asm;
+use core::cell::UnsafeCell;
 /// Register block as pushed by the stubs (ascending addresses from `rsp`).
 #[repr(C)]
 pub struct CpuRegs {
@@ -26,6 +27,35 @@ pub struct CpuRegs {
     pub rax: u64,
 }
 
+/// Complete stack frame left by every IDT stub: the saved general registers,
+/// the error code (CPU-pushed, or synthetic 0 for vectors without one) and
+/// the iretq frame. For ring-0 entries the CPU pushes no RSP/SS, so those two
+/// fields are only meaningful for privilege-change frames; only `cs` is read
+/// when routing a fault that may have come from ring 0.
+#[repr(C)]
+pub struct InterruptFrame {
+    pub regs: CpuRegs,
+    pub error: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+// The entry stubs hard-code this layout. Keep the field offsets pinned: a
+// change here must be mirrored in the `global_asm!` push order below.
+const _: () = {
+    assert!(core::mem::offset_of!(CpuRegs, rax) == 14 * 8);
+    assert!(core::mem::offset_of!(InterruptFrame, regs) == 0);
+    assert!(core::mem::offset_of!(InterruptFrame, error) == 15 * 8);
+    assert!(core::mem::offset_of!(InterruptFrame, rip) == 16 * 8);
+    assert!(core::mem::offset_of!(InterruptFrame, cs) == 17 * 8);
+    assert!(core::mem::offset_of!(InterruptFrame, rflags) == 18 * 8);
+    assert!(core::mem::offset_of!(InterruptFrame, rsp) == 19 * 8);
+    assert!(core::mem::offset_of!(InterruptFrame, ss) == 20 * 8);
+};
+
 const IDT_ENTRIES: usize = 129;
 
 #[inline(always)]
@@ -39,14 +69,18 @@ fn entry(offset: u64, dpl: u64, ist: u64) -> u64 {
         | ((offset >> 16 & 0xffff) << 48) // offset bits 16-31
 }
 
-/// Saved CS from the iretq frame that follows the register block (and the
-/// error-code slot) on the stub stack. Low 2 bits = RPL of the interrupted
-/// code, i.e. 3 when the exception came from ring 3.
-pub fn saved_cs(regs: *const CpuRegs) -> u64 {
-    unsafe { *(regs as *const u64).add(17) }
+/// Saved CS from the iretq frame. Low 2 bits = RPL of the interrupted code,
+/// i.e. 3 when the exception came from ring 3.
+pub fn saved_cs(frame: *const InterruptFrame) -> u64 {
+    // SAFETY: callers pass the frame pointer produced by the IDT stubs.
+    unsafe { (*frame).cs }
 }
 
-static mut IDT: [u64; IDT_ENTRIES * 2] = [0; IDT_ENTRIES * 2];
+struct IdtCell(UnsafeCell<[u64; IDT_ENTRIES * 2]>);
+// SAFETY: the IDT is written once in `init` before `lidt` and afterwards is
+// only read by the CPU (single core, no concurrent mutation).
+unsafe impl Sync for IdtCell {}
+static IDT: IdtCell = IdtCell(UnsafeCell::new([0; IDT_ENTRIES * 2]));
 // lidt expects a 10-byte operand: [limit: u16][base: u64 contiguous at +2].
 #[repr(C, packed)]
 struct Descriptor {
@@ -55,6 +89,7 @@ struct Descriptor {
 }
 
 pub fn init() {
+    let idt = IDT.0.get();
     unsafe {
         for v in 0..IDT_ENTRIES {
             // Vectors 48..=0x7f have no stubs: leave their gates non-present.
@@ -68,19 +103,19 @@ pub fn init() {
             let ist = if v == 8 { 1 } else { 0 };
             // Long-mode gates are 16 bytes: the 32-bit-style dword pair plus
             // a second dword with the handler's high 32 address bits.
-            IDT[v * 2] = entry(offset, if v == 0x80 { 3 } else { 0 }, ist);
-            IDT[v * 2 + 1] = (offset >> 32) & 0xffffffff;
+            (*idt)[v * 2] = entry(offset, if v == 0x80 { 3 } else { 0 }, ist);
+            (*idt)[v * 2 + 1] = (offset >> 32) & 0xffffffff;
         }
         let d = Descriptor {
             limit: (IDT_ENTRIES * 16 - 1) as u16,
-            base: IDT.as_ptr() as u64,
+            base: idt as u64,
         };
         asm!("lidt [{}]", in(reg) &d, options(nostack));
     }
 }
 
-/// Physical (link-time) addresses of the stub symbols; the stubs are defined
-/// in the `global_asm!` block below.
+// Physical (link-time) addresses of the stub symbols; the stubs are defined
+// in the `global_asm!` block below.
 extern "sysv64" {
     fn isr0();
     fn isr1();
@@ -191,22 +226,22 @@ unsafe fn stub_addr(v: usize) -> u64 {
 
 /// Rust-side common handler called by every stub.
 #[unsafe(no_mangle)]
-extern "sysv64" fn handle_interrupt(regs: *mut CpuRegs, vector: u32) {
+extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) {
     if vector == 0x80 {
-        crate::syscall::on_syscall(regs);
+        crate::syscall::on_syscall(frame);
     } else if vector == 14 {
         // Page fault: kept resumable. A future demand-paging resolve that
         // maps the faulting page and simply returns makes the stub's epilogue
         // iretq re-execute the faulting instruction. Today every fault is
         // fatal: ring-3 faults kill the process, ring-0 faults halt.
-        crate::exceptions::on_page_fault(regs);
+        crate::exceptions::on_page_fault(frame);
     } else if vector < 32 {
-        if saved_cs(regs) & 3 == 3 {
+        if saved_cs(frame) & 3 == 3 {
             // Fault from ring 3: kill the process, keep the shell alive.
-            crate::process::kill_current(regs, vector);
+            crate::process::kill_current(frame, vector);
         } else {
             // Fault in the kernel: log and halt.
-            crate::exceptions::on_exception(regs, vector);
+            crate::exceptions::on_exception(frame, vector);
         }
     } else {
         let irq = vector - 32;

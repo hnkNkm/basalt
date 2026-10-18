@@ -112,7 +112,10 @@ pub fn init() {
     }
     let abar_phys = (bar5 & !0xfff) as u64;
     unsafe {
-        paging::map_page(ABAR_VIRT, abar_phys, PRESENT | WRITABLE | PCD | NX);
+        if let Err(e) = paging::map_page(ABAR_VIRT, abar_phys, PRESENT | WRITABLE | PCD | NX) {
+            print!("[os] ahci: {}\n", e);
+            return;
+        }
         ABAR = ABAR_VIRT;
     }
 

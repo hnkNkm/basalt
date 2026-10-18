@@ -32,6 +32,43 @@ use common::{
 const BOOT_STACK_PAGES: u64 = 64; // 256 KiB
 const BOOTINFO_PAGES: u64 = 16; // 64 KiB (struct + compacted memory map)
 
+/// MSR + control-register bits needed before the final page tables are used.
+const IA32_EFER: u32 = 0xc000_0080;
+const EFER_NXE: u64 = 1 << 11;
+const CR0_WP: u64 = 1 << 16;
+
+/// Enable IA32_EFER.NXE. The kernel tables below set NX on the physmap,
+/// framebuffer, boot stack and read-only data; do not rely on OVMF having
+/// left the bit enabled.
+unsafe fn enable_nxe() {
+    let lo: u32;
+    let hi: u32;
+    asm!(
+        "rdmsr",
+        in("ecx") IA32_EFER,
+        out("eax") lo,
+        out("edx") hi,
+        options(nomem, nostack, preserves_flags)
+    );
+    let efer = (((hi as u64) << 32) | lo as u64) | EFER_NXE;
+    asm!(
+        "wrmsr",
+        in("ecx") IA32_EFER,
+        in("eax") efer as u32,
+        in("edx") (efer >> 32) as u32,
+        options(nomem, nostack, preserves_flags)
+    );
+}
+
+/// Enable CR0.WP so supervisor writes honour read-only PTEs. Once the
+/// kernel's CR3 is active this makes kernel `.text`/`.rodata` genuinely
+/// read-only (see the W^X contract at the kernel mapping below).
+unsafe fn enable_write_protect() {
+    let cr0: u64;
+    asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+    asm!("mov cr0, {}", in(reg) cr0 | CR0_WP, options(nomem, nostack, preserves_flags));
+}
+
 #[entry]
 fn efi_main() -> Status {
     // Disable the 5-minute UEFI watchdog.
@@ -39,6 +76,9 @@ fn efi_main() -> Status {
 
     serial::init();
     serial::write_str("boot: os loader starting\n");
+    // The kernel tables set NX bits; make sure the CPU honours them before
+    // the final CR3 (and every NX PTE) is used.
+    unsafe { enable_nxe() };
 
     // ---------------------------------------------------------------- GOP
     let gop_handle = boot::get_handle_for_protocol::<GraphicsOutput>()
@@ -168,15 +208,26 @@ fn efi_main() -> Status {
     // Physical-memory window over all RAM.
     page::map_physmap(&tables, max_ram);
 
-    // Kernel image at the higher half (RW; the whole image is executable —
-    // a per-segment NX split isn't worth the extra table pressure here).
-    for i in 0..span_pages {
-        page::map_4k(
-            &tables,
-            min_v + i * PAGE_SIZE,
-            kernel_phys + i * PAGE_SIZE,
-            page::PRESENT | page::WRITABLE,
-        );
+    // Kernel image: one mapping per PT_LOAD, with permissions taken from the
+    // segment flags rust-lld derives from kernel/linker.ld. W^X contract:
+    //   .text            PF_R|PF_X -> PRESENT            (RX, no NX)
+    //   .rodata          PF_R      -> PRESENT|NX         (read-only)
+    //   .data/.bss/.got  PF_R|PF_W -> PRESENT|WRITABLE|NX
+    // Padding inside a section's last page inherits that section's
+    // permissions; no page is ever both writable and executable.
+    for seg in &image.segments {
+        let mut flags = page::PRESENT;
+        if seg.flags & 2 != 0 {
+            flags |= page::WRITABLE;
+        }
+        if seg.flags & 1 == 0 {
+            flags |= page::NX;
+        }
+        let pages = (seg.memsz + PAGE_SIZE - 1) / PAGE_SIZE;
+        for i in 0..pages {
+            let virt = seg.vaddr + i * PAGE_SIZE;
+            page::map_4k(&tables, virt, kernel_phys + (virt - min_v), flags);
+        }
     }
     for i in 0..bi_pages {
         page::map_4k(
@@ -295,6 +346,9 @@ fn efi_main() -> Status {
     // --------------------------------------------------------------- jump
     let entry_virt = image.entry;
     serial::write_str("boot: jumping to kernel\n");
+    // From here on supervisor writes to read-only pages fault. All image and
+    // page-table writes are done, so this is the last possible moment.
+    unsafe { enable_write_protect() };
     unsafe {
         asm!(
             "cli",

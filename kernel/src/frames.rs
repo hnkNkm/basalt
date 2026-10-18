@@ -2,6 +2,7 @@
 //! through the physmap window. Bit set = frame in use.
 
 use common::{BootInfo, PAGE_SIZE, PHYSMAP_BASE, MEMTYPE_CONVENTIONAL};
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_HINT: AtomicU64 = AtomicU64::new(0);
@@ -11,7 +12,17 @@ pub struct Frames {
     total_frames: u64,
 }
 
-static mut FRAMES: Option<Frames> = None;
+struct FramesCell(UnsafeCell<Option<Frames>>);
+// SAFETY: single-core kernel; the frame bitmap is only touched from normal
+// kernel code (interrupt handlers never allocate frames) and every access
+// goes through this cell's raw pointer.
+unsafe impl Sync for FramesCell {}
+static FRAMES: FramesCell = FramesCell(UnsafeCell::new(None));
+
+/// Raw access to the global allocator state (initialized once by `init`).
+fn frames() -> &'static mut Option<Frames> {
+    unsafe { &mut *FRAMES.0.get() }
+}
 
 /// Initialize from the boot-info memory map + preallocated bitmap.
 pub fn init(bi: &BootInfo) {
@@ -40,9 +51,7 @@ pub fn init(bi: &BootInfo) {
             }
         }
     }
-    unsafe {
-        FRAMES = Some(f);
-    }
+    *frames() = Some(f);
 }
 
 impl Frames {
@@ -65,40 +74,34 @@ impl Frames {
 
 /// Allocate one physical frame, returning its physical address.
 pub fn alloc_frame() -> Option<u64> {
-    unsafe {
-        let f = FRAMES.as_mut().expect("frames: not initialized");
-        let start = NEXT_HINT.load(Ordering::Relaxed).min(f.total_frames);
-        for i in 0..f.total_frames {
-            let frame = (start + i) % f.total_frames;
-            if !f.get(frame) {
-                f.set(frame, true);
-                NEXT_HINT.store(frame + 1, Ordering::Relaxed);
-                return Some(frame * PAGE_SIZE);
-            }
+    let f = frames().as_mut().expect("frames: not initialized");
+    let start = NEXT_HINT.load(Ordering::Relaxed).min(f.total_frames);
+    for i in 0..f.total_frames {
+        let frame = (start + i) % f.total_frames;
+        if !f.get(frame) {
+            f.set(frame, true);
+            NEXT_HINT.store(frame + 1, Ordering::Relaxed);
+            return Some(frame * PAGE_SIZE);
         }
-        None
     }
+    None
 }
 
 /// Return a frame to the free pool.
 pub fn free_frame(phys: u64) {
-    unsafe {
-        let f = FRAMES.as_mut().expect("frames: not initialized");
-        let frame = phys / PAGE_SIZE;
-        f.set(frame, false);
-    }
+    let f = frames().as_mut().expect("frames: not initialized");
+    let frame = phys / PAGE_SIZE;
+    f.set(frame, false);
 }
 
 /// (free, used, total frames) for `meminfo`.
 pub fn stats() -> (u64, u64, u64) {
-    unsafe {
-        let f = FRAMES.as_ref().expect("frames: not initialized");
-        let mut free = 0u64;
-        for frame in 0..f.total_frames {
-            if !f.get(frame) {
-                free += 1;
-            }
+    let f = frames().as_ref().expect("frames: not initialized");
+    let mut free = 0u64;
+    for frame in 0..f.total_frames {
+        if !f.get(frame) {
+            free += 1;
         }
-        (free, f.total_frames - free, f.total_frames)
     }
+    (free, f.total_frames - free, f.total_frames)
 }

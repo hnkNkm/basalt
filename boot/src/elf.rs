@@ -50,6 +50,9 @@ pub struct Segment {
     pub vaddr: u64,
     pub filesz: u64,
     pub memsz: u64,
+    /// Raw p_flags (PF_X=1, PF_W=2, PF_R=4). Used to map the kernel with
+    /// W^X permissions instead of one RW span.
+    pub flags: u32,
 }
 
 pub fn parse(img: &[u8]) -> KernelImage<'_> {
@@ -74,11 +77,19 @@ pub fn parse(img: &[u8]) -> KernelImage<'_> {
             if ph.offset as usize + ph.filesz as usize > img.len() {
                 panic!("boot: PT_LOAD segment out of file bounds");
             }
+            if ph.vaddr & 0xfff != 0 {
+                // The image is mapped page by page at its link-time vaddr.
+                panic!("boot: PT_LOAD segment is not page aligned");
+            }
+            if ph.filesz > ph.memsz {
+                panic!("boot: PT_LOAD segment filesz > memsz");
+            }
             segments.push(Segment {
                 file_offset: ph.offset,
                 vaddr: ph.vaddr,
                 filesz: ph.filesz,
                 memsz: ph.memsz,
+                flags: ph.flags,
             });
         }
     }
