@@ -101,13 +101,13 @@ Build outputs go to `target/` and `build/`; both are ignored. There is no `cargo
 - Concurrency:
   - `spin::Mutex` for heap/console (`static HEAP`, `static CONSOLE`).
   - Atomics for IRQ-shared state: PIT ticks (`AtomicU64`), keyboard ring indices (`AtomicUsize`), readiness flags (`AtomicBool`).
-  - Single-threaded mutable state (`frames::FRAMES`, `fat::FAT`, `process::PROCESS`) is `static mut` behind a private accessor and justified by a comment; do not add locks there without revisiting the interrupt/CR3 assumptions.
+  - Single-threaded mutable state has no lock: `frames::FRAMES` and `process::PROCESS` are `UnsafeCell` cells (`ProcessCell` for the PCB) reached through a private raw-pointer accessor, while `fat::FAT`/`FAT_CACHE`/`BOUNCE` are `static mut` read via `&raw const`/`&raw mut` — never through a plain `static mut` reference. This is justified by the single-core kernel and the documented IF/CR3 assumptions; do not add locks without revisiting them.
 - Unsafe/memory:
   - All hardware access is `unsafe`; use `read_volatile`/`write_volatile` for MMIO and `Port` for PIO.
   - Access physical memory only via the physmap alias. DMA buffers must come from the frame allocator.
   - Interrupt handlers and teardown paths must not allocate. `process::abandon` documents ordering constraints (CR3 first, then destroy, then RSP restore) — preserve them. It resets the fd table before the CR3 switch; dropping FAT `Vec`s only deallocates.
 - ABI/layout:
-  - `#[repr(C)]` for shared structs. `Process` reserves its first two fields at offsets 0/8 for the assembly trampoline and keeps the fd table at offset 16; `CpuRegs` offsets (error code at 15, RIP at 16) are hard-coded in `exceptions.rs`/`process.rs`. Changing stub assembly or these structs requires updating the offsets.
+  - `#[repr(C)]` for shared structs. `Process` reserves its first two fields at offsets 0/8 for the assembly trampoline and keeps the fd table at offset 16. IDT stubs hand over the typed `idt::InterruptFrame` (`CpuRegs` + error code + iretq fields); its layout is pinned by `const` `offset_of!` assertions in `idt.rs` and consumed through the typed struct in `exceptions.rs`/`process.rs`. Changing stub assembly or these structs requires updating the assertions.
   - New descriptors/TSS fields use `#[repr(C, packed)]` and the raw hardware layout.
 - Inline assembly: use explicit `options(...)` (`nomem`, `nostack`, `preserves_flags`, `noreturn`) as done in `port.rs`, `irq.rs`, and the IDT stubs.
 - Naming: modules are lowercase singular; init functions are `init`; interrupt entry points are `on_*` (`on_tick`, `on_irq`, `on_page_fault`, `on_syscall`); hardware constants are `SCREAMING_SNAKE_CASE`; selectors end in `_SEL`.
