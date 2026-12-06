@@ -24,6 +24,7 @@ mod ioapic;
 mod irq;
 mod keyboard;
 mod paging;
+mod path;
 mod pic;
 mod pit;
 mod port;

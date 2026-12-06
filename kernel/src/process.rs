@@ -27,6 +27,7 @@ use crate::fd::FdTable;
 use crate::frames::{self, alloc_frame, free_frame};
 use crate::gdt::{USER_CODE_SEL, USER_DATA_SEL};
 use crate::idt::InterruptFrame;
+use crate::path::Cwd;
 use crate::paging::{NX, PCD, PRESENT, WRITABLE};
 use crate::vma::VmaTable;
 use common::{
@@ -192,6 +193,10 @@ struct Process {
     /// from IRQ1 (Ctrl-C) or `SYS_KILL`; enforced only by
     /// `enforce_pending_kill` just before the slot would resume in ring 3.
     pending_kill: Option<u64>,
+    /// Current directory: an absolute, lexically normalized path
+    /// (`path::resolve_path`). Inherited by `spawn` and `fork`, kept by
+    /// `exec`; a new `run` process starts at `/`.
+    cwd: Cwd,
 }
 
 impl Process {
@@ -211,6 +216,7 @@ impl Process {
             kstack_mapped: false,
             frame_rsp: 0,
             pending_kill: None,
+            cwd: Cwd::root(),
         }
     }
 }
@@ -1097,7 +1103,7 @@ pub fn run(paths: &[&str]) {
         s.batch_code = [0; MAX_PROCS];
     }
     for (n, &path) in paths.iter().enumerate() {
-        match load(path, &[path.as_bytes()], 0, None) {
+        match load(path, &[path.as_bytes()], 0, None, Cwd::root()) {
             Ok(l) => {
                 print!("run: loaded '{}' pid={} entry={:#x}\n", path, l.pid, l.entry);
                 sched().batch_pid[n] = l.pid;
@@ -1168,9 +1174,10 @@ struct Loaded {
 }
 
 /// Load `path` into the first free slot as a Runnable process with the given
-/// `argv` on its stack (`rdi = argc`, `rsi = argv`) and parent pid `ppid`
-/// (0 = none). `inherit` is the parent's std fds 0/1/2 (cloned by reference
-/// by `spawn`); `None` (kernel `run`) installs fresh stdin/stdout/stderr.
+/// `argv` on its stack (`rdi = argc`, `rsi = argv`), parent pid `ppid`
+/// (0 = none) and current directory `cwd`. `inherit` is the parent's std fds
+/// 0/1/2 (cloned by reference by `spawn`); `None` (kernel `run`) installs
+/// fresh stdin/stdout/stderr.
 /// Callable from the shell (before the scheduler starts) and from
 /// the `spawn` syscall (ring 0, IF=0, the parent's CR3 active): everything is
 /// built through the physmap and the new PML4, never by switching CR3, and
@@ -1183,6 +1190,7 @@ fn load(
     argv: &[&[u8]],
     ppid: u64,
     inherit: Option<[Option<crate::fd::FileRef>; 3]>,
+    cwd: Cwd,
 ) -> Result<Loaded, LoadErr> {
     let data = crate::fat::read_file(path).ok_or(LoadErr::NoFile)?;
     let img: Image = crate::elf::parse(&data).map_err(LoadErr::BadElf)?;
@@ -1219,24 +1227,10 @@ fn load(
         }
     };
 
-    // Synthetic user iretq frame at the top of the slot's kernel stack:
-    // zeroed registers (except argc/argv), user CS/SS with RPL 3, IF on.
+    // Synthetic user iretq frame at the top of the slot's kernel stack.
     let frame = (stack_top(slot) - core::mem::size_of::<InterruptFrame>() as u64)
         as *mut InterruptFrame;
-    unsafe {
-        core::ptr::write_bytes(
-            frame as *mut u8,
-            0,
-            core::mem::size_of::<InterruptFrame>(),
-        );
-        (*frame).regs.rdi = argv.len() as u64;
-        (*frame).regs.rsi = user_rsp; // argv array sits at the initial rsp
-        (*frame).rip = img.entry;
-        (*frame).cs = USER_CODE_SEL as u64 | 3;
-        (*frame).rflags = 0x202;
-        (*frame).rsp = user_rsp;
-        (*frame).ss = USER_DATA_SEL as u64 | 3;
-    }
+    unsafe { init_user_frame(frame, img.entry, user_rsp, argv.len()) };
 
     let pid = {
         let s = sched();
@@ -1257,6 +1251,7 @@ fn load(
     p.brk = USER_HEAP_BASE;
     p.stack_low = USER_STACK_INITIAL_LOW;
     p.vmas.clear();
+    p.cwd = cwd;
     // The table was emptied by `destroy_slot`; installing replaces nothing.
     p.fds = FdTable::new();
     p.fds.install_std(inherit.unwrap_or_else(crate::fd::fresh_std));
@@ -1323,11 +1318,116 @@ unsafe fn write_user_args(pml4: u64, argv: &[&[u8]]) -> Result<u64, &'static str
 /// left allocated; the parent's other processes are untouched). The child is
 /// Runnable; the caller keeps running.
 pub fn spawn(path: &str, argv: &[&[u8]]) -> Option<u64> {
-    let (ppid, std) = {
+    let (ppid, std, cwd) = {
         let p = pcb();
-        (p.pid, p.fds.clone_std())
+        (p.pid, p.fds.clone_std(), p.cwd)
     };
-    load(path, argv, ppid, Some(std)).ok().map(|l| l.pid)
+    load(path, argv, ppid, Some(std), cwd).ok().map(|l| l.pid)
+}
+
+/// The running process's current directory (a copy; `Cwd` is plain data).
+pub fn cwd() -> Cwd {
+    pcb().cwd
+}
+
+/// `SYS_CHDIR` back end: `cwd` is an already resolved, existing directory.
+pub fn set_cwd(cwd: Cwd) {
+    pcb().cwd = cwd;
+}
+
+/// Write a fresh user-mode `iretq` frame at `frame`: every register zero
+/// except `rdi = argc` and `rsi = argv` (the array sits at the initial rsp),
+/// user CS/SS with RPL 3, RFLAGS 0x202 (IF on, DF/AC/everything else clear).
+/// Used for a new slot (`load`) and, in place, for the syscall frame of an
+/// exec'ing process.
+unsafe fn init_user_frame(frame: *mut InterruptFrame, entry: u64, user_rsp: u64, argc: usize) {
+    core::ptr::write_bytes(frame as *mut u8, 0, core::mem::size_of::<InterruptFrame>());
+    (*frame).regs.rdi = argc as u64;
+    (*frame).regs.rsi = user_rsp;
+    (*frame).rip = entry;
+    (*frame).cs = USER_CODE_SEL as u64 | 3;
+    (*frame).rflags = 0x202;
+    (*frame).rsp = user_rsp;
+    (*frame).ss = USER_DATA_SEL as u64 | 3;
+}
+
+/// `SYS_EXEC` back end: replace the calling process's image with `path`
+/// (already resolved; `argv` copied and limit-checked by the syscall layer).
+/// Returns false, with the caller completely untouched, when anything fails;
+/// on true the syscall frame at `frame` has been rewritten to start the new
+/// image (`init_user_frame`) and the caller just resumes it.
+///
+/// Phase 1 builds a complete new user address space (new PML4, ELF segments,
+/// stack with argv, framebuffer leaf) without touching the process: the
+/// file is read and validated, every frame comes from the allocator, and a
+/// failure only `destroy`s the half-built new tables. Phase 2 cannot fail: the
+/// PCB switches to the new PML4 and per-image state (heap window, break,
+/// stack_low, VMAs) is reset, CR3 is loaded, the OLD tables are destroyed
+/// (refcount-aware: frames shared with a forked relative are only released)
+/// and the frame is rewritten. pid, ppid, fds, cwd, foreground membership and
+/// `pending_kill` live in the slot and are deliberately kept (no
+/// close-on-exec yet).
+///
+/// Why freeing the old address space here is safe (AGENTS.md invariants 3, 6,
+/// 11-15): invariant 3 asks that neither the freed CR3 is active nor the freed
+/// kernel stack is in use. CR3 is switched to the new PML4 BEFORE `destroy`,
+/// so the old root is inactive. The kernel stack we are running on is not
+/// freed at all, and it stays mapped across the switch: it lives in
+/// PML4[511], copied into the new PML4 by `new_user_pml4`, and `destroy` skips
+/// slots 256 and 511 (so neither the physmap nor any stack is touched). This
+/// runs in the caller's syscall with IF=0 (no timer can observe the slot
+/// between the PCB update and the CR3 load, so `activate`/`fork` always see
+/// a PML4 that matches CR3); `destroy` only uses `frames::{release,
+/// free_frame}`, which are lock-free and allocation-free (invariant 6), and
+/// the shared-frame owner counts stay exact (invariant 14). Huge leaves are
+/// framebuffer-only and skipped (15). The only FAT access is the read-only
+/// `read_file` before phase 2, the same context as `spawn` (11a, 13). Nothing
+/// after the switch dereferences a user pointer: path and argv were copied
+/// into kernel memory by the syscall layer, and `frame` is on the kernel
+/// stack. Open files (12) are not touched.
+pub fn exec(frame: *mut InterruptFrame, path: &str, argv: &[&[u8]]) -> bool {
+    let Some(data) = crate::fat::read_file(path) else {
+        return false;
+    };
+    let Ok(img) = crate::elf::parse(&data) else {
+        return false;
+    };
+    let Some(new_pml4) = new_user_pml4() else {
+        return false;
+    };
+    let (fb_addr, fb_size) = {
+        let s = sched();
+        (s.fb_addr, s.fb_size)
+    };
+    if unsafe { build_user_as(new_pml4, &img, &data, fb_addr, fb_size) }.is_err() {
+        unsafe { destroy(new_pml4) };
+        return false;
+    }
+    let user_rsp = match unsafe { write_user_args(new_pml4, argv) } {
+        Ok(v) => v,
+        Err(_) => {
+            unsafe { destroy(new_pml4) };
+            return false;
+        }
+    };
+
+    // Phase 2: no failure past this point.
+    let old_pml4 = {
+        let p = pcb();
+        let old = p.pml4;
+        p.pml4 = new_pml4;
+        p.heap_base = USER_HEAP_BASE;
+        p.brk = USER_HEAP_BASE;
+        p.stack_low = USER_STACK_INITIAL_LOW;
+        p.vmas.clear();
+        old
+    };
+    unsafe {
+        asm!("mov cr3, {0}", in(reg) new_pml4, options(nostack));
+        destroy(old_pml4);
+        init_user_frame(frame, img.entry, user_rsp, argv.len());
+    }
+    true
 }
 
 /// Allocate a zeroed page-table frame for the child.
@@ -1431,9 +1531,9 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     let Some(slot) = sched().slots.iter().position(|p| p.state == State::Free) else {
         return FAIL;
     };
-    let (ppid, parent_pml4, heap_base, brk, stack_low, vmas) = {
+    let (ppid, parent_pml4, heap_base, brk, stack_low, vmas, cwd) = {
         let p = pcb();
-        (p.pid, p.pml4, p.heap_base, p.brk, p.stack_low, p.vmas)
+        (p.pid, p.pml4, p.heap_base, p.brk, p.stack_low, p.vmas, p.cwd)
     };
     let child_pml4 = match unsafe { fork_tables(parent_pml4) } {
         Ok(v) => v,
@@ -1473,6 +1573,7 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     c.brk = brk;
     c.stack_low = stack_low;
     c.vmas = vmas;
+    c.cwd = cwd;
     c.fds = fds;
     c.state = State::Runnable;
     // Commit: the parent's writable pages become copy-on-write as well, and
@@ -1570,6 +1671,7 @@ unsafe fn destroy_slot(slot: usize) {
     p.brk = 0;
     p.stack_low = 0;
     p.vmas.clear();
+    p.cwd = Cwd::root();
     p.pending_kill = None;
 }
 

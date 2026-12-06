@@ -136,6 +136,27 @@ pub const SYS_MPROTECT: u64 = 26;
 /// descriptors (same numbers, same open-file objects) with the parent.
 pub const SYS_FORK: u64 = 27;
 
+/// `exec(path, argv, argc)`: replace the calling process's image with the ELF
+/// at `path` (POSIX `execve`-style; `argv`/`argc` as for `SYS_SPAWN`, same
+/// limits). The new address space is built completely before the old one is
+/// touched, so on ANY failure (bad pointer, missing file, invalid ELF, out of
+/// frames) the result is `u64::MAX` and the caller continues unchanged. On
+/// success it does not return: the process restarts at the new entry as
+/// `_start(argc, argv)` with pid, parent, ALL open descriptors (there is no
+/// close-on-exec), current directory and foreground membership kept.
+pub const SYS_EXEC: u64 = 28;
+/// `chdir(path)`: set the current directory. `path` is resolved against the
+/// current directory (`.`/`..`/duplicate slashes normalized lexically; `..`
+/// stops at `/`). 0, or `u64::MAX` when the path is missing, not a
+/// directory, or its normalized form is longer than `CWD_MAX`.
+pub const SYS_CHDIR: u64 = 29;
+/// `getcwd(buf, len)`: write the NUL-terminated absolute current directory
+/// (at most `CWD_MAX` = 255 bytes) to `buf` and return its length without the NUL;
+/// `u64::MAX` when `len` is too small or `buf` is not writable user memory.
+pub const SYS_GETCWD: u64 = 30;
+/// Longest current-directory path in bytes (without the NUL).
+pub const CWD_MAX: usize = 255;
+
 /// `prot` bits. Only `PROT_READ` and `PROT_READ | PROT_WRITE` are accepted;
 /// `PROT_EXEC` is defined so it can be rejected (W^X).
 pub const PROT_READ: u64 = 1;
