@@ -28,8 +28,12 @@ use common::{
 
 const SYSCALL_ERR: u64 = u64::MAX;
 
-/// Upper bound for one `write` (same as the old sys_write limit).
-const MAX_WRITE_LEN: u64 = 1 << 20;
+/// Upper bound for one `write` to stdout/stderr: the whole call runs with
+/// IF=0 at serial speed, so a huge console write would stall timers and
+/// keyboard for as long. Files and pipes have no per-call cap: a file write
+/// is copied and written in 4 KiB chunks and is bounded by the volume (and
+/// the 4 GiB FAT file size), a pipe takes one 4 KiB chunk per call anyway.
+const MAX_CONSOLE_WRITE_LEN: u64 = 1 << 20;
 
 /// One `read` returns at most this many bytes; user programs loop for more.
 const MAX_READ_LEN: u64 = 4096;
@@ -323,10 +327,13 @@ enum SysIo {
 
 /// `write(fd, buf, len)`: stdout/stderr, writable FAT descriptors (the data
 /// lands in the descriptor's buffer; the disk is written when the last
-/// reference closes) and pipe write ends. The whole user range is validated
-/// first, then copied page-by-page through the physmap and handed to the fd
-/// layer. A pipe takes ONE chunk of at most 4096 bytes per call and returns
-/// that (possibly partial) count; it blocks only when nothing fits, so callers
+/// reference closes) and pipe write ends. A file or console range is
+/// validated in full first, then copied in 4 KiB chunks through the physmap
+/// and handed to the fd layer; when a later chunk fails after some were
+/// written, the call returns the bytes written so far (the descriptor's
+/// position already moved past them), and -1 only when nothing was written.
+/// A pipe takes ONE chunk of at most 4096 bytes per call and returns that
+/// (possibly partial) count; it blocks only when nothing fits, so callers
 /// loop (`ulib::write_all`).
 fn sys_write(fd: u64, ptr: u64, len: u64) -> SysIo {
     let Ok(file) = process::fds().get(fd) else {
@@ -339,17 +346,15 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysIo {
             Err(_) => SYSCALL_ERR,
         });
     }
-    if len > MAX_WRITE_LEN {
+    if file.is_console() && len > MAX_CONSOLE_WRITE_LEN {
         return SysIo::Done(SYSCALL_ERR);
     }
-    if process::validate_user_range(ptr, len, false).is_err() {
-        return SysIo::Done(SYSCALL_ERR);
-    }
-
     let mut buf = [0u8; MAX_READ_LEN as usize];
     if file.is_pipe() {
         let chunk = core::cmp::min(len, buf.len() as u64) as usize;
-        if process::copy_from_user(&mut buf[..chunk], ptr).is_err() {
+        if process::validate_user_range(ptr, chunk as u64, false).is_err()
+            || process::copy_from_user(&mut buf[..chunk], ptr).is_err()
+        {
             return SysIo::Done(SYSCALL_ERR);
         }
         return match file.write(&buf[..chunk]) {
@@ -358,16 +363,25 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysIo {
             Err(_) => SysIo::Done(SYSCALL_ERR),
         };
     }
+    if process::validate_user_range(ptr, len, false).is_err() {
+        return SysIo::Done(SYSCALL_ERR);
+    }
     let mut done = 0u64;
     while done < len {
         let chunk = core::cmp::min(len - done, buf.len() as u64) as usize;
-        if process::copy_from_user(&mut buf[..chunk], ptr + done).is_err() {
-            return SysIo::Done(SYSCALL_ERR);
+        let wrote = match process::copy_from_user(&mut buf[..chunk], ptr + done) {
+            Ok(()) => match file.write(&buf[..chunk]) {
+                Ok(Io::Done(n)) if n > 0 => n as u64,
+                _ => 0,
+            },
+            Err(_) => 0,
+        };
+        if wrote == 0 {
+            // Report what already landed: a retry of the whole call would
+            // duplicate it.
+            return SysIo::Done(if done > 0 { done } else { SYSCALL_ERR });
         }
-        match file.write(&buf[..chunk]) {
-            Ok(Io::Done(n)) => done += n as u64,
-            _ => return SysIo::Done(SYSCALL_ERR),
-        }
+        done += wrote;
     }
     SysIo::Done(done)
 }

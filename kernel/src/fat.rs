@@ -835,25 +835,34 @@ fn checkpoint() {
 }
 
 /// Undo the FAT changes since the last checkpoint: restore every touched
-/// sector in the cache from its pre-image (never marking modified data
-/// clean) and then, best effort, rewrite those sectors to EVERY FAT copy:
-/// `flush_fat` may have written some sectors, and the first copy before the
-/// others, when it failed. A copy that cannot be rewritten is logged.
+/// sector in the cache from its pre-image and then, best effort, rewrite
+/// those sectors to EVERY FAT copy: `flush_fat` may have written some
+/// sectors, and the first copy before the others, when it failed. A pre-image
+/// can hold changes that were never flushed (an earlier `write_at`; the
+/// checkpoint drops pre-images without flushing), so a restored sector is
+/// marked clean only once ALL its copies were rewritten; otherwise it stays
+/// dirty and a later `flush_fat` writes it again. A copy that cannot be
+/// rewritten is logged.
 fn rollback() {
     let f = fat();
     let b = bounce();
     let snaps = core::mem::take(snap_mut());
     for (s, pre) in &snaps {
         cache_mut()[s * 512..(s + 1) * 512].copy_from_slice(pre);
-        dirty_mut()[*s] = false;
+        dirty_mut()[*s] = true;
     }
     for (s, pre) in &snaps {
         unsafe { alias(b).copy_from_nonoverlapping(pre.as_ptr(), 512) };
+        let mut all = true;
         for k in 0..f.nfats {
             let lba = f.fat_start + (k * f.fat_sectors + s) as u64;
             if !ahci::write_lba(lba, 1, b) {
                 print!("[os] fat: rollback could not restore FAT copy {} sector {}\n", k, s);
+                all = false;
             }
+        }
+        if all {
+            dirty_mut()[*s] = false;
         }
     }
     unsafe { NEXT_FREE = 2 };
@@ -1372,6 +1381,11 @@ struct Node {
     /// The entry was deleted while the node was open: no entry update, and the
     /// chain is freed by the last `close`.
     unlinked: bool,
+    /// `unlinked`, but the entry's removal failed part-way or was not flushed:
+    /// the entry may still be on disk and point at this node's chains, so
+    /// they are never freed (a leak instead of a dangling entry) and the
+    /// node never writes the entry again (the slot may be reused).
+    leaked: bool,
     /// `first`/`size` differ from the entry, or chains wait in `pending_free`.
     dirty: bool,
     /// Bumped whenever the chain is replaced (`O_TRUNC`): invalidates cursors.
@@ -1478,6 +1492,7 @@ pub fn open_file(path: &str, create: bool, trunc: bool) -> Result<FileId, &'stat
     let idx = match find_node(lba, off) {
         Some(i) => i,
         None => {
+            validate_chain(first, size)?;
             let n = Some(Node {
                 lba,
                 off,
@@ -1485,6 +1500,7 @@ pub fn open_file(path: &str, create: bool, trunc: bool) -> Result<FileId, &'stat
                 size,
                 opens: 0,
                 unlinked: false,
+                leaked: false,
                 dirty: false,
                 epoch: 1,
                 pending_free: Vec::new(),
@@ -1514,6 +1530,47 @@ pub fn open_file(path: &str, create: bool, trunc: bool) -> Result<FileId, &'stat
         n.dirty = true;
     }
     Ok(id)
+}
+
+/// A file of `size` bytes must have a chain of at least ceil(size / cluster)
+/// distinct clusters from `first`. The FAT is cached in memory, so walk it
+/// once when the node is created (Brent's cycle detection, O(1) memory; the
+/// walk goes on up to three times past that count, because Brent needs up to
+/// that many steps to see a cycle that repeats a cluster inside it). A
+/// corrupted chain (cycle, early end, no first cluster) is an error instead
+/// of data served from repeated clusters.
+fn validate_chain(first: u32, size: u32) -> Result<(), &'static str> {
+    if size == 0 {
+        return Ok(());
+    }
+    let cb = cbytes() as u64;
+    let need = (size as u64 + cb - 1) / cb;
+    if !valid_cluster(first) {
+        return Err("fat: file has no cluster chain");
+    }
+    let limit = need * 3 + 3;
+    let (mut cl, mut mark, mut power, mut lam, mut n) = (first, first, 1u64, 0u64, 1u64);
+    while n < limit {
+        let nx = fat_entry(cl);
+        if !valid_cluster(nx) {
+            break;
+        }
+        if nx == mark {
+            return Err("fat: cyclic cluster chain");
+        }
+        cl = nx;
+        n += 1;
+        lam += 1;
+        if lam == power {
+            mark = cl;
+            power *= 2;
+            lam = 0;
+        }
+    }
+    if n < need {
+        return Err("fat: chain ends before the file does");
+    }
+    Ok(())
 }
 
 /// The cluster that holds chain index `idx`, walking from `cur` (when it is
@@ -1550,6 +1607,10 @@ fn locate(
 /// The cluster after `w`: the existing successor, or (with `alloc`) a new
 /// cluster linked behind it.
 fn chain_next(w: Walk, alloc: bool) -> Result<Walk, &'static str> {
+    if w.idx + 1 >= fat().clusters {
+        // More clusters than the volume has: a cycle in a corrupted chain.
+        return Err("fat: chain longer than the volume");
+    }
     let nx = fat_entry(w.cl);
     if valid_cluster(nx) {
         return Ok(Walk {
@@ -1793,18 +1854,26 @@ fn read_entry(lba: u64, off: usize) -> Result<RawEntry, &'static str> {
 /// never leaves the directory entry pointing at freed or reused ones: flush
 /// the FAT copies (data was written before); write the directory entry (first
 /// cluster, size, modify stamp); FLUSH CACHE; only then free the chains
-/// truncation left behind and flush the FAT again; FLUSH CACHE. Does nothing
-/// when nothing changed. The file counts as clean afterwards even on an error
-/// (reported once, not retried). An unlinked file has no entry to update.
+/// truncation left behind and flush the FAT again; FLUSH CACHE. Every path
+/// that wrote the FAT ends with a FLUSH CACHE (an unlinked file has no entry
+/// but its FAT sectors are made durable too). Does nothing when nothing
+/// changed. On an error the file stays dirty and the chains stay pending, so
+/// a later `commit` or the last `close` retries; the error is reported by
+/// this call. A `leaked` node has no entry that may be updated or chains that
+/// may be freed: it only becomes clean.
 pub fn commit(id: FileId) -> Result<(), &'static str> {
     let n = node(id);
     if !n.dirty {
         return Ok(());
     }
     n.dirty = false;
+    if n.leaked {
+        n.pending_free = Vec::new();
+        return Ok(());
+    }
     let (lba, off, first, size, unlinked) = (n.lba, n.off, n.first, n.size, n.unlinked);
     let old = core::mem::take(&mut n.pending_free);
-    transaction(|| {
+    let r = transaction(|| {
         flush_fat()?;
         if !unlinked {
             let mut e = read_entry(lba, off)?;
@@ -1826,9 +1895,19 @@ pub fn commit(id: FileId) -> Result<(), &'static str> {
         if freed {
             flush_fat()?; // a failure here rolls back to "old chain allocated": a leak
             device_flush()?;
+        } else if unlinked {
+            device_flush()?; // the FAT sectors flush_fat wrote
         }
         Ok(())
-    })
+    });
+    if r.is_err() {
+        let n = node(id);
+        n.dirty = true;
+        let mut pending = old;
+        pending.append(&mut n.pending_free);
+        n.pending_free = pending;
+    }
+    r
 }
 
 /// Drop one use of the file: `commit` it, and when it was the last use free
@@ -1841,7 +1920,7 @@ pub fn close(id: FileId) -> Result<(), &'static str> {
         return r;
     }
     let n = nodes()[id.0].take().expect("fat: stale file id");
-    if !n.unlinked {
+    if !n.unlinked || n.leaked {
         return r;
     }
     let r2 = transaction(|| {
@@ -1874,11 +1953,18 @@ pub fn unlink(path: &str) -> Result<(), &'static str> {
         }
         let first = entry_cluster(e);
         let open = find_node(t.slots[i].lba, t.slots[i].off);
-        mark_deleted(&t.slots, i)?;
+        // Remove the entry durably (0xE5, FLUSH) BEFORE an open node may free
+        // the chain at its last close. If that fails the entry may or may not
+        // be gone: the node is detached from it either way (never updated
+        // again, its slot can be reused) and `leaked` keeps the chains
+        // allocated.
+        let removed = mark_deleted(&t.slots, i).and_then(|()| device_flush());
         if let Some(k) = open {
-            nodes()[k].as_mut().expect("fat: stale node").unlinked = true;
+            let n = nodes()[k].as_mut().expect("fat: stale node");
+            n.unlinked = true;
+            n.leaked = removed.is_err();
         }
-        device_flush()?;
+        removed?;
         if open.is_none() && valid_cluster(first) {
             free_chain(first);
             flush_fat()?;

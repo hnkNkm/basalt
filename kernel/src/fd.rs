@@ -403,6 +403,11 @@ impl OpenFile {
         )
     }
 
+    /// True for stdout/stderr.
+    pub fn is_console(&self) -> bool {
+        matches!(&*self.kind.borrow(), FileKind::Stdout | FileKind::Stderr)
+    }
+
     /// Read up to `dst.len()` bytes. Stdin without a complete line and an
     /// empty pipe with writers report `Io::Block` (nothing consumed).
     /// Descriptor 0 otherwise returns at a newline or a full buffer; FAT

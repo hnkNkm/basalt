@@ -19,12 +19,12 @@
 
 use core::arch::asm;
 use ulib::{
-    close, dup, dup2, exit, fork, getdents, getpid, kill, lseek, mkdir, open_cstr, pipe,
-    raw_syscall, read, rmdir, sigaction_raw, stat, unlink, wait, wait_nohang, write, DirEnt, Stat,
-    KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END,
-    SEEK_SET, SIGKILL, SIGUSR1, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_GETCWD,
-    SYS_GETDENTS, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_SIGRETURN, SYS_STAT,
-    SYS_UNLINK, SYS_WAIT, SYS_WRITE, chdir,
+    close, dup, dup2, exit, fork, getdents, getpid, kill, lseek, mkdir, mmap, munmap, open_cstr,
+    pipe, raw_syscall, read, rmdir, sigaction_raw, stat, unlink, wait, wait_nohang, write, DirEnt,
+    Stat, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_READ,
+    PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGUSR1, STDIN_FILENO, STDOUT_FILENO,
+    SYS_CHDIR, SYS_EXEC, SYS_GETCWD, SYS_GETDENTS, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ,
+    SYS_RMDIR, SYS_SIGRETURN, SYS_STAT, SYS_UNLINK, SYS_WAIT, SYS_WRITE, chdir,
 };
 
 
@@ -694,6 +694,46 @@ pub extern "C" fn _start() -> ! {
         check(wait(child as u64, Some(&mut sst)) == child && sst == 139, 271);
         s += 1;
     }
+
+    // One `write` call of 2 MiB to a file and to a pipe is not capped: the
+    // file takes all of it (a position-independent pattern, spot-checked after
+    // reopening); a pipe end takes one 4096-byte chunk per call; stdout is
+    // still capped at 1 MiB per call (rejected, nothing printed). A FAT error
+    // half-way (partial count) needs fault injection and is not tested.
+    const TWO_MIB: usize = 2 << 20;
+    let mbuf = mmap(TWO_MIB as u64, PROT_READ | PROT_WRITE);
+    check(mbuf > 0, 272);
+    let mb = unsafe { core::slice::from_raw_parts_mut(mbuf as *mut u8, TWO_MIB) };
+    let mut k = 0;
+    while k < TWO_MIB {
+        mb[k] = (k ^ (k >> 12)) as u8;
+        k += 1;
+    }
+    let wf = open_cstr(c"fdt.two", O_WRONLY | O_CREAT | O_TRUNC);
+    check(wf >= 3, 273);
+    check(write(wf as u64, mb) == TWO_MIB as i64, 274);
+    check(lseek(wf as u64, 0, SEEK_END) == TWO_MIB as i64, 275);
+    check(close(wf as u64) == 0, 276);
+    check(stat(c"fdt.two", &mut st) == 0 && st.size == TWO_MIB as u64, 277);
+    let rf = open_cstr(c"fdt.two", O_RDONLY);
+    check(rf >= 3, 278);
+    let offs = [0usize, (1 << 20) + 13, TWO_MIB - 4096];
+    let mut oi = 0;
+    while oi < offs.len() {
+        let mut spot = [0u8; 4096];
+        check(lseek(rf as u64, offs[oi] as u64, SEEK_SET) == offs[oi] as i64, 279);
+        check(read(rf as u64, &mut spot) == 4096, 280);
+        check(spot[..] == mb[offs[oi]..offs[oi] + 4096], 281);
+        oi += 1;
+    }
+    check(close(rf as u64) == 0, 282);
+    check(unlink(c"fdt.two") == 0, 283);
+    let (pr, pw) = pipe().unwrap_or((0, 0));
+    check(pr >= 3 && pw >= 3, 284);
+    check(write(pw as u64, mb) == 4096, 285);
+    check(close(pr as u64) == 0 && close(pw as u64) == 0, 286);
+    check(unsafe { raw_syscall(SYS_WRITE, STDOUT_FILENO, mbuf as u64, TWO_MIB as u64) } == ERR, 287);
+    check(munmap(mbuf as u64, TWO_MIB as u64) == 0, 288);
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)
