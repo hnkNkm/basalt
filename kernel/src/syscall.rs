@@ -1,4 +1,4 @@
-//! `int 0x80` syscall interface for the single ring-3 process.
+//! `int 0x80` syscall interface for ring-3 processes.
 //!
 //! ABI v2: rax = syscall number, rdi/rsi/rdx = arguments 1/2/3, return value
 //! in rax. Errors are `u64::MAX` (-1); `read` returns 0 at EOF. The syscall
@@ -10,12 +10,16 @@
 //! level) before the first byte is copied. A rejected pointer therefore cannot
 //! emit a single kernel/physmap byte.
 
+use crate::fd::{self, Io};
 use crate::idt::InterruptFrame;
 use crate::print;
-use crate::process;
+use crate::process::{self, Wait, WaitResult};
+use alloc::vec::Vec;
 use common::{
-    O_RDONLY, SYS_BRK, SYS_CLOSE, SYS_EXIT, SYS_LSEEK, SYS_OPEN, SYS_READ, SYS_WRITE,
-    STDERR_FILENO, STDOUT_FILENO,
+    DirEnt, Stat, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SYS_BRK,
+    SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXIT, SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN,
+    SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_SETFG, SYS_SLEEP, SYS_SPAWN, SYS_STAT, SYS_TIME, SYS_UNLINK,
+    SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
 };
 
 const SYSCALL_ERR: u64 = u64::MAX;
@@ -29,93 +33,266 @@ const MAX_READ_LEN: u64 = 4096;
 /// Longest path accepted by `open`, including the terminating NUL.
 const MAX_PATH_LEN: usize = 256;
 
+/// Length of the `int 0x80` encoding (`CD 80`). A restarted syscall rewinds
+/// the saved user `rip` by this much so the process re-executes the `int`.
+const SYSCALL_INSN_LEN: u64 = 2;
+
+/// What the dispatcher does after a syscall returns.
+pub enum Flow {
+    /// Resume the calling process at the same frame.
+    Resume,
+    /// `SYS_EXIT(code)`: terminate the slot and switch to the next process
+    /// (or the shell).
+    Exit(u64),
+    /// Block the caller on the given reason and switch away at syscall exit.
+    /// The syscall has already set up the resume state: `Wait::Stdin` and
+    /// `Wait::Child` leave `rax` (the syscall number) and rewind `rip` so the
+    /// syscall re-runs on wakeup; `Wait::Sleep` has `rax = 0` already and
+    /// resumes after the `int`.
+    Block(Wait),
+    /// `SYS_YIELD`: `rax = 0` is already set; switch to the next Runnable
+    /// slot (resume at once when there is none).
+    Yield,
+}
+
 /// Called from the IDT common handler for vector 0x80. `frame` points at the
-/// stub's saved register block on the process kernel stack. Returns true when
-/// the same frame should resume; false means SYS_EXIT, so the dispatcher
-/// terminates the slot and switches to the next process (or the shell).
-pub fn on_syscall(frame: *mut InterruptFrame) -> bool {
+/// stub's saved register block on the process kernel stack.
+pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
     let regs = unsafe { &mut (*frame).regs };
     match regs.rax {
-        SYS_EXIT => return false,
-        SYS_WRITE => regs.rax = sys_write(regs.rdi, regs.rsi, regs.rdx),
-        SYS_READ => regs.rax = sys_read(regs.rdi, regs.rsi, regs.rdx),
+        SYS_EXIT => return Flow::Exit(regs.rdi),
+        SYS_WRITE => match sys_write(regs.rdi, regs.rsi, regs.rdx) {
+            SysIo::Done(v) => regs.rax = v,
+            SysIo::Block(wait) => {
+                // A full pipe: nothing was consumed; re-execute the `int`
+                // after a reader drained it (or the last reader closed).
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Block(wait);
+            }
+        },
+        SYS_READ => match sys_read(regs.rdi, regs.rsi, regs.rdx) {
+            SysIo::Done(v) => regs.rax = v,
+            SysIo::Block(wait) => {
+                // Restart semantics: nothing was consumed, rax still holds
+                // SYS_READ and the args are intact; re-execute the `int`.
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Block(wait);
+            }
+        },
         SYS_OPEN => regs.rax = sys_open(regs.rdi, regs.rsi),
         SYS_CLOSE => regs.rax = sys_close(regs.rdi),
         SYS_LSEEK => regs.rax = sys_lseek(regs.rdi, regs.rsi, regs.rdx),
         SYS_BRK => regs.rax = sys_brk(regs.rdi),
+        SYS_SLEEP => {
+            let ms = regs.rdi;
+            regs.rax = 0;
+            if ms != 0 {
+                return Flow::Block(Wait::Sleep {
+                    until_tick: sleep_deadline(ms),
+                });
+            }
+        }
+        SYS_GETPID => regs.rax = process::current_pid(),
+        SYS_SPAWN => regs.rax = sys_spawn(regs.rdi, regs.rsi, regs.rdx),
+        SYS_WAIT => match process::wait_child(regs.rdi, regs.rsi) {
+            WaitResult::Reaped(pid) => regs.rax = pid,
+            WaitResult::Error => regs.rax = SYSCALL_ERR,
+            WaitResult::Block(want) => {
+                // Restart semantics, as for `read(0)`: re-execute the `int`
+                // after a matching child exits.
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Block(Wait::Child(want));
+            }
+        },
+        SYS_GETDENTS => regs.rax = sys_getdents(regs.rdi, regs.rsi, regs.rdx),
+        SYS_STAT => regs.rax = sys_stat(regs.rdi, regs.rsi),
+        SYS_YIELD => {
+            regs.rax = 0;
+            return Flow::Yield;
+        }
+        SYS_UPTIME => regs.rax = crate::pit::ticks() * 1000 / crate::pit::HZ,
+        SYS_TIME => regs.rax = crate::rtc::unix_time(),
+        SYS_SETFG => {
+            regs.rax = if process::set_foreground(regs.rdi) {
+                0
+            } else {
+                SYSCALL_ERR
+            }
+        }
+        SYS_KILL => {
+            regs.rax = if process::kill_pid(regs.rdi) {
+                0
+            } else {
+                SYSCALL_ERR
+            }
+        }
+        SYS_UNLINK => regs.rax = sys_path_op(regs.rdi, crate::fat::unlink),
+        SYS_MKDIR => regs.rax = sys_path_op(regs.rdi, crate::fat::mkdir),
+        SYS_RMDIR => regs.rax = sys_path_op(regs.rdi, crate::fat::rmdir),
+        SYS_DUP => regs.rax = sys_dup(regs.rdi),
+        SYS_DUP2 => regs.rax = sys_dup2(regs.rdi, regs.rsi),
+        SYS_PIPE => regs.rax = sys_pipe(regs.rdi),
         n => {
             print!("syscall: unknown syscall {}\n", n);
             regs.rax = SYSCALL_ERR;
         }
     }
-    true
+    Flow::Resume
 }
 
-/// `write(fd, buf, len)`: only stdout/stderr are writable (FAT is read-only).
-/// The whole user range is validated first, then copied page-by-page through
-/// the physmap and emitted via the fd layer.
-fn sys_write(fd: u64, ptr: u64, len: u64) -> u64 {
-    if fd != STDOUT_FILENO && fd != STDERR_FILENO {
+/// `spawn(path, argv, argc)`: copy the path and argv out of the caller (every
+/// pointer validated by the `copy_*_from_user` helpers) and start the child.
+/// Limits: `argc <= MAX_ARGC`, each string `< MAX_ARG_LEN` bytes plus NUL,
+/// `MAX_ARGV_BYTES` of strings in total. Any failure returns -1 and consumes
+/// no slot. `argv` is ignored when `argc == 0`.
+fn sys_spawn(path_ptr: u64, argv_ptr: u64, argc: u64) -> u64 {
+    if argc > process::MAX_ARGC as u64 {
         return SYSCALL_ERR;
     }
+    let argc = argc as usize;
+    let Ok(path_bytes) = process::copy_cstr_from_user(path_ptr, MAX_PATH_LEN) else {
+        return SYSCALL_ERR;
+    };
+    let Ok(path) = core::str::from_utf8(&path_bytes) else {
+        return SYSCALL_ERR;
+    };
+
+    let mut args: Vec<Vec<u8>> = Vec::with_capacity(argc);
+    if argc > 0 {
+        let mut raw = [0u8; process::MAX_ARGC * 8];
+        if process::copy_from_user(&mut raw[..argc * 8], argv_ptr).is_err() {
+            return SYSCALL_ERR;
+        }
+        let mut total = 0usize;
+        for i in 0..argc {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&raw[i * 8..i * 8 + 8]);
+            let Ok(s) = process::copy_cstr_from_user(u64::from_le_bytes(word), process::MAX_ARG_LEN)
+            else {
+                return SYSCALL_ERR;
+            };
+            total += s.len() + 1;
+            if total > process::MAX_ARGV_BYTES {
+                return SYSCALL_ERR;
+            }
+            args.push(s);
+        }
+    }
+    let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
+    process::spawn(path, &refs).unwrap_or(SYSCALL_ERR)
+}
+
+/// PIT tick at which a `sleep(ms)` ends: the duration rounded up to whole
+/// ticks (so at least one tick for any `ms > 0`), saturating.
+fn sleep_deadline(ms: u64) -> u64 {
+    let ticks = ms.saturating_mul(crate::pit::HZ).div_ceil(1000);
+    crate::pit::ticks().saturating_add(ticks)
+}
+
+/// Outcome of a `read`/`write`: a result for `rax`, or block the caller (the
+/// dispatcher rewinds `rip` so the syscall is re-executed on wake-up).
+enum SysIo {
+    Done(u64),
+    Block(Wait),
+}
+
+/// `write(fd, buf, len)`: stdout/stderr, writable FAT descriptors (the data
+/// lands in the descriptor's buffer; the disk is written when the last
+/// reference closes) and pipe write ends. The whole user range is validated
+/// first, then copied page-by-page through the physmap and handed to the fd
+/// layer. A pipe takes ONE chunk of at most 4096 bytes per call and returns
+/// that (possibly partial) count; it blocks only when nothing fits, so callers
+/// loop (`ulib::write_all`).
+fn sys_write(fd: u64, ptr: u64, len: u64) -> SysIo {
+    let Ok(file) = process::fds().get(fd) else {
+        return SysIo::Done(SYSCALL_ERR);
+    };
     if len == 0 {
-        return 0;
+        // Nothing to copy; still reject a descriptor that cannot be written.
+        return SysIo::Done(match file.write(&[]) {
+            Ok(_) => 0,
+            Err(_) => SYSCALL_ERR,
+        });
     }
     if len > MAX_WRITE_LEN {
-        return SYSCALL_ERR;
+        return SysIo::Done(SYSCALL_ERR);
     }
     if process::validate_user_range(ptr, len).is_err() {
-        return SYSCALL_ERR;
+        return SysIo::Done(SYSCALL_ERR);
     }
 
     let mut buf = [0u8; MAX_READ_LEN as usize];
+    if file.is_pipe() {
+        let chunk = core::cmp::min(len, buf.len() as u64) as usize;
+        if process::copy_from_user(&mut buf[..chunk], ptr).is_err() {
+            return SysIo::Done(SYSCALL_ERR);
+        }
+        return match file.write(&buf[..chunk]) {
+            Ok(Io::Done(n)) => SysIo::Done(n as u64),
+            Ok(Io::Block(wait)) => SysIo::Block(wait),
+            Err(_) => SysIo::Done(SYSCALL_ERR),
+        };
+    }
     let mut done = 0u64;
     while done < len {
         let chunk = core::cmp::min(len - done, buf.len() as u64) as usize;
         if process::copy_from_user(&mut buf[..chunk], ptr + done).is_err() {
-            return SYSCALL_ERR;
+            return SysIo::Done(SYSCALL_ERR);
         }
-        match process::fds().write(fd, &buf[..chunk]) {
-            Ok(n) => done += n as u64,
-            Err(_) => return SYSCALL_ERR,
+        match file.write(&buf[..chunk]) {
+            Ok(Io::Done(n)) => done += n as u64,
+            _ => return SysIo::Done(SYSCALL_ERR),
         }
     }
-    done
+    SysIo::Done(done)
 }
 
-/// `read(fd, buf, len)`: descriptor 0 blocks until a newline/full buffer; FAT
-/// descriptors return file bytes and 0 at EOF. Requests are capped at 4096
-/// bytes per call (documented in the README); the user loops for more.
-fn sys_read(fd: u64, ptr: u64, len: u64) -> u64 {
+/// `read(fd, buf, len)`: descriptor 0 returns a line (or a full buffer) once
+/// one is queued; with no complete line it blocks and consumes nothing. FAT
+/// descriptors return file bytes and 0 at EOF. A pipe returns what is queued,
+/// blocks while it is empty and has writers, and returns 0 once empty with
+/// no writer left. Requests are capped at 4096 bytes per call (documented in
+/// the README); the user loops for more.
+fn sys_read(fd: u64, ptr: u64, len: u64) -> SysIo {
     let len = core::cmp::min(len, MAX_READ_LEN);
     if len == 0 {
-        return 0;
+        return SysIo::Done(0);
     }
     if process::validate_user_range(ptr, len).is_err() {
-        return SYSCALL_ERR;
+        return SysIo::Done(SYSCALL_ERR);
     }
+    let Ok(file) = process::fds().get(fd) else {
+        return SysIo::Done(SYSCALL_ERR);
+    };
 
     let mut buf = [0u8; MAX_READ_LEN as usize];
     let dst = &mut buf[..len as usize];
-    let n = match process::fds().read(fd, dst) {
-        Ok(n) => n,
-        Err(_) => return SYSCALL_ERR,
+    let n = match file.read(dst) {
+        Ok(Io::Done(n)) => n,
+        Ok(Io::Block(wait)) => return SysIo::Block(wait),
+        Err(_) => return SysIo::Done(SYSCALL_ERR),
     };
     if n == 0 {
-        return 0; // FAT EOF
+        return SysIo::Done(0); // EOF
     }
     if process::copy_to_user(ptr, &dst[..n]).is_err() {
-        return SYSCALL_ERR;
+        return SysIo::Done(SYSCALL_ERR);
     }
-    n as u64
+    SysIo::Done(n as u64)
 }
 
 /// `open(path, flags)`: copy a NUL-terminated path (max 256 bytes) and open a
-/// read-only FAT snapshot. Only `O_RDONLY` is accepted today.
+/// read-only FAT file snapshot or a directory snapshot for `getdents`
+/// (`O_RDONLY` alone), or a writable file (`O_WRONLY` plus any of `O_CREAT`,
+/// `O_TRUNC`, `O_APPEND`). Exactly one of `O_RDONLY`/`O_WRONLY` is required;
+/// every other bit pattern is rejected.
 fn sys_open(ptr: u64, flags: u64) -> u64 {
-    if flags != O_RDONLY {
-        return SYSCALL_ERR;
-    }
+    const WRITE_BITS: u64 = O_CREAT | O_TRUNC | O_APPEND;
+    let writable = match flags & (O_RDONLY | O_WRONLY) {
+        O_RDONLY if flags == O_RDONLY => false,
+        O_WRONLY if flags & !(O_WRONLY | WRITE_BITS) == 0 => true,
+        _ => return SYSCALL_ERR,
+    };
     let bytes = match process::copy_cstr_from_user(ptr, MAX_PATH_LEN) {
         Ok(b) => b,
         Err(_) => return SYSCALL_ERR,
@@ -123,24 +300,160 @@ fn sys_open(ptr: u64, flags: u64) -> u64 {
     let Ok(path) = core::str::from_utf8(&bytes) else {
         return SYSCALL_ERR;
     };
-    match process::fds().open_fat(path) {
+    let r = if writable {
+        process::fds().open_write(path, flags)
+    } else {
+        process::fds().open_path(path)
+    };
+    match r {
         Ok(fd) => fd,
         Err(_) => SYSCALL_ERR,
     }
 }
 
-/// `close(fd)`; closing 0/1/2 is allowed and later operations fail.
-fn sys_close(fd: u64) -> u64 {
-    match process::fds().close(fd) {
+/// `unlink`/`mkdir`/`rmdir(path)`: copy the path, run the FAT operation,
+/// 0 on success and -1 on any failure (bad pointer, missing path, a name that
+/// is neither a valid 8.3 nor a valid long file name, directory not empty, ...).
+fn sys_path_op(ptr: u64, op: fn(&str) -> Result<(), &'static str>) -> u64 {
+    let Ok(bytes) = process::copy_cstr_from_user(ptr, MAX_PATH_LEN) else {
+        return SYSCALL_ERR;
+    };
+    let Ok(path) = core::str::from_utf8(&bytes) else {
+        return SYSCALL_ERR;
+    };
+    match op(path) {
         Ok(()) => 0,
         Err(_) => SYSCALL_ERR,
     }
 }
 
-/// `lseek(fd, offset, whence)` for FAT descriptors.
+/// `close(fd)`; closing 0/1/2 is allowed and later operations fail. The slot's
+/// reference is removed first and released with no table borrow live: when it
+/// was the last one, a writable file is flushed (an error is -1) and a pipe
+/// end closes (waking the other side).
+fn sys_close(fd: u64) -> u64 {
+    let taken = process::fds().take(fd);
+    match taken {
+        Ok(f) => match fd::release(f) {
+            Ok(()) => 0,
+            Err(_) => SYSCALL_ERR,
+        },
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `dup(oldfd)`: the lowest free descriptor for the same open file.
+fn sys_dup(old: u64) -> u64 {
+    match process::fds().dup(old) {
+        Ok(fd) => fd,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `dup2(oldfd, newfd)`: `newfd` is closed first (its reference released after
+/// the table borrow ends: it may flush a file or close a pipe end);
+/// `oldfd == newfd` is a no-op returning `newfd`; a bad fd is -1.
+fn sys_dup2(old: u64, new: u64) -> u64 {
+    let r = process::fds().dup2(old, new);
+    match r {
+        Ok((fd, displaced)) => {
+            if let Some(d) = displaced {
+                let _ = fd::release(d); // nobody left to tell about a flush error
+            }
+            fd
+        }
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `pipe(fds)`: create a pipe and store its read and write descriptors (two
+/// u64) at the user pointer. The pointer is validated before anything is
+/// created; two free descriptors are needed.
+fn sys_pipe(ptr: u64) -> u64 {
+    if process::validate_user_range(ptr, 16).is_err() {
+        return SYSCALL_ERR;
+    }
+    let Ok((r, w)) = fd::new_pipe() else {
+        return SYSCALL_ERR;
+    };
+    let installed = process::fds().install_pipe(r, w);
+    let (rfd, wfd) = match installed {
+        Ok(p) => p,
+        Err(ends) => {
+            drop(ends); // outside the table borrow
+            return SYSCALL_ERR;
+        }
+    };
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&rfd.to_le_bytes());
+    out[8..].copy_from_slice(&wfd.to_le_bytes());
+    if process::copy_to_user(ptr, &out).is_err() {
+        for n in [rfd, wfd] {
+            let taken = process::fds().take(n);
+            if let Ok(f) = taken {
+                let _ = fd::release(f);
+            }
+        }
+        return SYSCALL_ERR;
+    }
+    0
+}
+
+/// `lseek(fd, offset, whence)` for FAT descriptors (pipes are not seekable).
 fn sys_lseek(fd: u64, offset: u64, whence: u64) -> u64 {
-    match process::fds().lseek(fd, offset, whence) {
+    let Ok(file) = process::fds().get(fd) else {
+        return SYSCALL_ERR;
+    };
+    match file.lseek(offset, whence) {
         Ok(pos) => pos,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `getdents(fd, buf, len)`: copy as many whole `DirEnt` records as fit in
+/// `len` bytes (and remain) to the user buffer. Returns the byte count, 0 at
+/// the end of the directory, -1 for a non-directory fd, a bad buffer, or a
+/// `len` below one record. The whole destination range is validated before
+/// anything is written, and entries are consumed only after the copy
+/// succeeded, so a failed call can be retried.
+fn sys_getdents(fd: u64, ptr: u64, len: u64) -> u64 {
+    const ENT: usize = core::mem::size_of::<DirEnt>();
+    if len < ENT as u64 {
+        return SYSCALL_ERR;
+    }
+    let max = (len / ENT as u64) as usize;
+    let Ok(file) = process::fds().get(fd) else {
+        return SYSCALL_ERR;
+    };
+    // `copy_to_user` validates the whole range before writing a byte; the
+    // entries are consumed only when it succeeded.
+    match file.getdents(max, |bytes| process::copy_to_user(ptr, bytes).is_ok()) {
+        Ok(n) => (n * ENT) as u64,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `stat(path, out)`: the output pointer is validated before any FAT work.
+/// Returns 0 and writes a `Stat`, or -1 for a missing path or bad pointer.
+fn sys_stat(path_ptr: u64, out_ptr: u64) -> u64 {
+    if process::validate_user_range(out_ptr, core::mem::size_of::<Stat>() as u64).is_err() {
+        return SYSCALL_ERR;
+    }
+    let Ok(bytes) = process::copy_cstr_from_user(path_ptr, MAX_PATH_LEN) else {
+        return SYSCALL_ERR;
+    };
+    let Ok(path) = core::str::from_utf8(&bytes) else {
+        return SYSCALL_ERR;
+    };
+    let Some((size, is_dir)) = crate::fat::stat(path) else {
+        return SYSCALL_ERR;
+    };
+    let kind = if is_dir { KIND_DIR } else { KIND_FILE };
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&(size as u64).to_le_bytes());
+    out[8..].copy_from_slice(&(kind as u64).to_le_bytes());
+    match process::copy_to_user(out_ptr, &out) {
+        Ok(()) => 0,
         Err(_) => SYSCALL_ERR,
     }
 }

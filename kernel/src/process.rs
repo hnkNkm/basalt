@@ -7,9 +7,18 @@
 //! the frame RSP to resume from, so the scheduler can switch frames by
 //! returning another slot's saved RSP. Slot kernel stacks live in the shared
 //! PML4[511] window and are visible from every user address space, so a CR3
-//! switch never unmaps the stack the switch runs on. A slot's resources are
-//! freed only after switching back to the boot stack and kernel CR3
-//! (`cleanup_all_dead`), never while its stack is still in use.
+//! switch never unmaps the stack the switch runs on.
+//!
+//! Lifecycle: a process exits (or is killed) into `Zombie` when its parent
+//! (`ppid`, a pid) is still live, otherwise into `Dead`. A parent reaps a
+//! Zombie with `wait` (`wait_child`), on its *own* kernel stack and CR3; the
+//! slot's user AS, kernel stack and fds are freed then. Dead slots (orphans,
+//! Zombies whose parent exited) are freed lazily by `reap_dead` from the next
+//! `load`/`wait` of a running process, so a long-lived process (the user
+//! shell) never exhausts the slots. Whatever is still Dead or Zombie when the
+//! batch ends is freed in bulk by `cleanup_all_dead`, after switching back to
+//! the boot stack and kernel CR3. A slot's resources are never freed while
+//! its stack or CR3 is in use (`destroy_slot`).
 use crate::print;
 
 use alloc::vec::Vec;
@@ -56,10 +65,33 @@ const KERNEL_STACK_TOP: u64 = 0xffff_ffff_ff00_0000;
 const KERNEL_STACK_PAGES: u64 = 8;
 const KERNEL_STACK_STRIDE: u64 = 0x2_0000;
 
-/// Number of process slots (and the `run` argument limit).
-const MAX_PROCS: usize = 4;
+/// Number of process slots (and the `run` argument limit). Eight slots'
+/// kernel stacks occupy `[0xffffffffff000000 - 7*0x20000 - 0x8000,
+/// 0xffffffffff000000)` = `0xfffffffffef18000..0xffffffffff000000`: inside
+/// the single 2 MiB page-table range `0xfffffffffee00000..0xffffffffff000000`
+/// (so no extra page tables), far above the AHCI ABAR (`0xffffffffc0000000`)
+/// and the heap, and below the DF stack (`0xffffffffff0fc000..`).
+const MAX_PROCS: usize = 8;
 /// `Sched::current` sentinel: no process owns the CPU (shell context).
 const NO_CURRENT: usize = MAX_PROCS;
+
+/// argv limits for a new process (enforced on the `spawn` path): at most this
+/// many arguments, each at most `MAX_ARG_LEN` bytes including the NUL, and at
+/// most `MAX_ARGV_BYTES` bytes of strings in total (NULs included).
+pub const MAX_ARGC: usize = 16;
+pub const MAX_ARG_LEN: usize = 256;
+pub const MAX_ARGV_BYTES: usize = 4096;
+
+/// Exit status recorded for a ring-3 fault kill is `FAULT_STATUS_BASE + vector`
+/// (128 + 14 = 142 for a page fault), mirroring the shell convention of
+/// 128 + signal. A program can still `exit` with the same number; the status
+/// is a single u64, not a tagged union.
+const FAULT_STATUS_BASE: u64 = 128;
+
+/// Exit status of a process interrupted by Ctrl-C (128 + SIGINT 2).
+const SIGINT_STATUS: u64 = 130;
+/// Exit status of a process ended by `SYS_KILL` (128 + SIGKILL 9).
+const SIGKILL_STATUS: u64 = 137;
 
 /// Double-fault handler stack (IST1): 4 pages just above the kernel stack
 /// window. Mapped once into the kernel tables and shared with every user
@@ -68,16 +100,61 @@ const NO_CURRENT: usize = MAX_PROCS;
 const DF_STACK_TOP: u64 = 0xffff_ffff_ff10_0000;
 const DF_STACK_PAGES: u64 = 4;
 
+/// Why a Blocked slot is not schedulable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    /// `read(0)` found no complete line; woken by any keyboard IRQ and the
+    /// syscall is re-executed (the caller rewound `rip`).
+    Stdin,
+    /// `sleep`; woken by the timer once `pit::ticks() >= until_tick`. The
+    /// syscall already completed (`rax = 0`), so no re-execution.
+    Sleep { until_tick: u64 },
+    /// `wait(pid)`: children exist but none is a Zombie yet. `0` = any child,
+    /// otherwise that child's pid. Woken when a matching child exits; the
+    /// syscall is re-executed (the caller rewound `rip`).
+    Child(u64),
+    /// `read` on an empty pipe that still has writers; woken (by
+    /// `wake_pipe`) when data arrives or the last writer closes. The
+    /// syscall is re-executed.
+    PipeRead(u64),
+    /// `write` to a full pipe that still has readers; woken when it is
+    /// drained or the last reader closes. The syscall is re-executed.
+    PipeWrite(u64),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Free,
     Runnable,
     Running,
+    Blocked(Wait),
+    /// Exited with a live parent: only `pid`, `ppid`, `exit_code` and the
+    /// still-allocated resources remain until the parent reaps it.
+    Zombie,
     Dead,
+}
+
+impl State {
+    /// Runnable, Running or Blocked: the process can still execute.
+    fn is_live(self) -> bool {
+        matches!(self, State::Runnable | State::Running | State::Blocked(_))
+    }
 }
 
 struct Process {
     state: State,
+    /// Process id: monotonic from 1, never reused within a boot (0 = no
+    /// process; cleared when the slot is freed).
+    pid: u64,
+    /// Parent's pid, 0 when started by the kernel shell's `run` or after the
+    /// parent exited (orphan). Pids are never reused, so a stale `ppid` can
+    /// never name a different process.
+    ppid: u64,
+    /// Exit status recorded when the process dies: the `rdi` passed to
+    /// `SYS_EXIT`, or `FAULT_STATUS_BASE + vector` for a ring-3 fault kill.
+    /// Teardown does not clear it (`wait_child` reads it before freeing);
+    /// `load` resets it for the next occupant. `run` uses `Sched::batch_code`.
+    exit_code: u64,
     /// Physical address of the user PML4 (0 when the slot is free).
     pml4: u64,
     /// Per-process file descriptors (std fds are installed on creation).
@@ -93,12 +170,19 @@ struct Process {
     /// Saved IDT-frame RSP to resume from: a synthetic iretq frame before the
     /// first run, then the frame captured on every preemptive switch.
     frame_rsp: u64,
+    /// Deferred kill: the exit status to terminate this process with. Set
+    /// from IRQ1 (Ctrl-C) or `SYS_KILL`; enforced only by
+    /// `enforce_pending_kill` just before the slot would resume in ring 3.
+    pending_kill: Option<u64>,
 }
 
 impl Process {
     const fn new() -> Self {
         Process {
             state: State::Free,
+            pid: 0,
+            ppid: 0,
+            exit_code: 0,
             pml4: 0,
             fds: FdTable::new(),
             heap_base: 0,
@@ -107,6 +191,7 @@ impl Process {
             kstack: [0; KERNEL_STACK_PAGES as usize],
             kstack_mapped: false,
             frame_rsp: 0,
+            pending_kill: None,
         }
     }
 }
@@ -115,9 +200,22 @@ struct Sched {
     slots: [Process; MAX_PROCS],
     /// Index of the Running slot, or `NO_CURRENT` while the shell runs.
     current: usize,
+    /// PID given to the next loaded process (starts at 1, only increases).
+    next_pid: u64,
     /// Framebuffer location (boot constant, set once by `init`).
     fb_addr: u64,
     fb_size: u64,
+    /// Pids loaded by the current `run` batch (0 = unused entry) and their
+    /// exit status, recorded by `terminate_current`. `run` reports from here
+    /// because a batch process's slot may already be reaped and reused.
+    batch_pid: [u64; MAX_PROCS],
+    batch_code: [u64; MAX_PROCS],
+    /// Pids of the foreground set Ctrl-C interrupts (0 = unused entry; all
+    /// zero = none: Ctrl-C is then delivered to stdin as 0x03). `run` fills it
+    /// with every loaded pid; `SYS_SETFG` clears it (pid 0) or adds one pid
+    /// (a pipeline's stages). A dead pid simply matches nothing (pids are
+    /// never reused).
+    fg: [u64; MAX_PROCS],
 }
 
 struct SchedCell(UnsafeCell<Sched>);
@@ -127,8 +225,12 @@ unsafe impl Sync for SchedCell {}
 static SCHED: SchedCell = SchedCell(UnsafeCell::new(Sched {
     slots: [const { Process::new() }; MAX_PROCS],
     current: NO_CURRENT,
+    next_pid: 1,
     fb_addr: 0,
     fb_size: 0,
+    batch_pid: [0; MAX_PROCS],
+    batch_code: [0; MAX_PROCS],
+    fg: [0; MAX_PROCS],
 }));
 
 /// Boot-stack rsp / kernel CR3 saved by `scheduler_start` and consumed by
@@ -630,7 +732,8 @@ unsafe fn clear_pte(root: u64, virt: u64) {
 /// Shell command `run <file>...`: load one process per path into a free slot
 /// and run them round-robin until every one is dead. With one path this is
 /// the same blocking `run` as before; the shell call resumes after the last
-/// process exits or faults.
+/// process (including anything the batch spawned) exits or faults. Each
+/// process starts with `argc = 1`, `argv[0] = path`.
 pub fn run(paths: &[&str]) {
     if paths.is_empty() {
         print!("usage: run <file>\n");
@@ -653,10 +756,23 @@ pub fn run(paths: &[&str]) {
         return;
     }
 
-    for &path in paths {
-        if !load_one(path) {
-            destroy_all_slots();
-            return;
+    // Pids in load order, for the exit-status report below.
+    {
+        let s = sched();
+        s.batch_pid = [0; MAX_PROCS];
+        s.batch_code = [0; MAX_PROCS];
+    }
+    for (n, &path) in paths.iter().enumerate() {
+        match load(path, &[path.as_bytes()], 0, None) {
+            Ok(l) => {
+                print!("run: loaded '{}' pid={} entry={:#x}\n", path, l.pid, l.entry);
+                sched().batch_pid[n] = l.pid;
+            }
+            Err(e) => {
+                e.report(path);
+                destroy_all_slots();
+                return;
+            }
         }
     }
 
@@ -671,66 +787,106 @@ pub fn run(paths: &[&str]) {
     let (pml4, frame) = {
         let s = sched();
         s.current = first;
+        s.fg = s.batch_pid;
         s.slots[first].state = State::Running;
         crate::gdt::set_rsp0(stack_top(first));
         (s.slots[first].pml4, s.slots[first].frame_rsp)
     };
     unsafe { scheduler_start(pml4, frame) };
     // scheduler_start returns only after finish_scheduler's cleanup restored
-    // the shell context and reset every slot to Free.
+    // the shell context and reset every slot to Free. Every batch process
+    // is dead (it had no parent, so it never became a Zombie); its status
+    // was recorded in `batch_code` when it exited. Report abnormal exits.
+    for (n, &path) in paths.iter().enumerate() {
+        let code = sched().batch_code[n];
+        if code != 0 {
+            print!("run: '{}' exited with status {}\n", path, code);
+        }
+    }
 }
 
-/// Load `path` into the first free slot. Prints the same `run:` diagnostics
-/// as the old single-process loader; on failure no slot state is published.
-fn load_one(path: &str) -> bool {
-    let data = match crate::fat::read_file(path) {
-        Some(d) => d,
-        None => {
-            print!("run: no such file: '{}'\n", path);
-            return false;
+/// Why `load` failed. `run` prints it as a `run:` diagnostic; `spawn` only
+/// reports failure to its caller.
+enum LoadErr {
+    NoFile,
+    BadElf(&'static str),
+    NoSlot,
+    NoFrames,
+    Other(&'static str),
+}
+
+impl LoadErr {
+    fn report(&self, path: &str) {
+        match self {
+            LoadErr::NoFile => print!("run: no such file: '{}'\n", path),
+            LoadErr::BadElf(e) => print!("run: invalid ELF ({}): '{}'\n", e, path),
+            LoadErr::NoSlot => print!("run: no free process slot\n"),
+            LoadErr::NoFrames => print!("run: out of frames\n"),
+            LoadErr::Other(e) => print!("run: {}\n", e),
         }
-    };
-    let img: Image = match crate::elf::parse(&data) {
-        Ok(i) => i,
-        Err(e) => {
-            print!("run: invalid ELF ({}): '{}'\n", e, path);
-            return false;
-        }
-    };
-    let slot = match sched().slots.iter().position(|p| p.state == State::Free) {
-        Some(i) => i,
-        None => {
-            print!("run: no free process slot\n");
-            return false;
-        }
-    };
-    let pml4 = match new_user_pml4() {
-        Some(p) => p,
-        None => {
-            print!("run: out of frames\n");
-            return false;
-        }
-    };
+    }
+}
+
+struct Loaded {
+    slot: usize,
+    pid: u64,
+    entry: u64,
+}
+
+/// Load `path` into the first free slot as a Runnable process with the given
+/// `argv` on its stack (`rdi = argc`, `rsi = argv`) and parent pid `ppid`
+/// (0 = none). `inherit` is the parent's std fds 0/1/2 (cloned by reference
+/// by `spawn`); `None` (kernel `run`) installs fresh stdin/stdout/stderr.
+/// Callable from the shell (before the scheduler starts) and from
+/// the `spawn` syscall (ring 0, IF=0, the parent's CR3 active): everything is
+/// built through the physmap and the new PML4, never by switching CR3, and
+/// the shared PML4[511] (copied from whichever root is active) already holds
+/// the kernel tables the kernel-stack mapping extends. On failure nothing is
+/// published and only this one slot's partial state is released (the
+/// `inherit` references just drop: the parent still holds the objects).
+fn load(
+    path: &str,
+    argv: &[&[u8]],
+    ppid: u64,
+    inherit: Option<[Option<crate::fd::FileRef>; 3]>,
+) -> Result<Loaded, LoadErr> {
+    let data = crate::fat::read_file(path).ok_or(LoadErr::NoFile)?;
+    let img: Image = crate::elf::parse(&data).map_err(LoadErr::BadElf)?;
+    reap_dead();
+    let slot = sched()
+        .slots
+        .iter()
+        .position(|p| p.state == State::Free)
+        .ok_or(LoadErr::NoSlot)?;
+    let pml4 = new_user_pml4().ok_or(LoadErr::NoFrames)?;
     let (fb_addr, fb_size) = {
         let s = sched();
         (s.fb_addr, s.fb_size)
     };
     if let Err(e) = unsafe { build_user_as(pml4, &img, &data, fb_addr, fb_size) } {
-        print!("run: {}\n", e);
         unsafe { destroy(pml4) };
-        return false;
+        return Err(LoadErr::Other(e));
     }
     let kstack = match unsafe { map_slot_kstack(slot) } {
         Ok(frames) => frames,
         Err(e) => {
-            print!("run: {}\n", e);
             unsafe { destroy(pml4) };
-            return false;
+            return Err(LoadErr::Other(e));
+        }
+    };
+    let user_rsp = match unsafe { write_user_args(pml4, argv) } {
+        Ok(v) => v,
+        Err(e) => {
+            unsafe {
+                unmap_stack_pages(stack_top(slot), &kstack, KERNEL_STACK_PAGES as usize);
+                destroy(pml4);
+            }
+            return Err(LoadErr::Other(e));
         }
     };
 
     // Synthetic user iretq frame at the top of the slot's kernel stack:
-    // zeroed registers, user CS/SS with RPL 3, IF on, user stack top.
+    // zeroed registers (except argc/argv), user CS/SS with RPL 3, IF on.
     let frame = (stack_top(slot) - core::mem::size_of::<InterruptFrame>() as u64)
         as *mut InterruptFrame;
     unsafe {
@@ -739,14 +895,26 @@ fn load_one(path: &str) -> bool {
             0,
             core::mem::size_of::<InterruptFrame>(),
         );
+        (*frame).regs.rdi = argv.len() as u64;
+        (*frame).regs.rsi = user_rsp; // argv array sits at the initial rsp
         (*frame).rip = img.entry;
         (*frame).cs = USER_CODE_SEL as u64 | 3;
         (*frame).rflags = 0x202;
-        (*frame).rsp = USER_STACK_TOP;
+        (*frame).rsp = user_rsp;
         (*frame).ss = USER_DATA_SEL as u64 | 3;
     }
 
+    let pid = {
+        let s = sched();
+        let pid = s.next_pid;
+        s.next_pid += 1;
+        pid
+    };
     let p = &mut sched().slots[slot];
+    p.pid = pid;
+    p.ppid = ppid;
+    p.exit_code = 0;
+    p.pending_kill = None;
     p.pml4 = pml4;
     p.kstack = kstack;
     p.kstack_mapped = true;
@@ -754,11 +922,82 @@ fn load_one(path: &str) -> bool {
     p.heap_base = USER_HEAP_BASE;
     p.brk = USER_HEAP_BASE;
     p.stack_low = USER_STACK_INITIAL_LOW;
-    p.fds.reset();
-    p.fds.open_std();
+    // The table was emptied by `destroy_slot`; installing replaces nothing.
+    p.fds = FdTable::new();
+    p.fds.install_std(inherit.unwrap_or_else(crate::fd::fresh_std));
     p.state = State::Runnable;
-    print!("run: loaded '{}' entry={:#x}\n", path, img.entry);
-    true
+    Ok(Loaded {
+        slot,
+        pid,
+        entry: img.entry,
+    })
+}
+
+/// Copy `src` to user address `va` in the (inactive) address space `root`
+/// through the physmap, page by page. Every page must already be mapped.
+unsafe fn copy_to_pml4(root: u64, mut va: u64, mut src: &[u8]) -> Result<(), &'static str> {
+    while !src.is_empty() {
+        let phys = translate(root, va).ok_or("internal error: unmapped argv page")?;
+        let n = core::cmp::min(src.len(), (0x1000 - (va & 0xfff)) as usize);
+        ((PHYSMAP_BASE + phys) as *mut u8).copy_from_nonoverlapping(src.as_ptr(), n);
+        va += n as u64;
+        src = &src[n..];
+    }
+    Ok(())
+}
+
+/// Lay out `argv` on the new process's initial user stack (already mapped in
+/// `pml4`): the NUL-terminated strings at the very top, then a 16-byte aligned,
+/// NULL-terminated array of pointers to them. Returns the initial user rsp,
+/// which is also the address of that array (`argv`). Limits are enforced by
+/// the `spawn` syscall; the argc and total-size checks here only protect the
+/// stack from an internal caller bug.
+unsafe fn write_user_args(pml4: u64, argv: &[&[u8]]) -> Result<u64, &'static str> {
+    if argv.len() > MAX_ARGC {
+        return Err("too many arguments");
+    }
+    let mut ptrs = [0u64; MAX_ARGC + 1];
+    let mut sp = USER_STACK_TOP;
+    let mut total = 0usize;
+    for (i, a) in argv.iter().enumerate() {
+        total += a.len() + 1;
+        if total > MAX_ARGV_BYTES {
+            return Err("argument list too long");
+        }
+        sp -= a.len() as u64 + 1;
+        copy_to_pml4(pml4, sp, a)?;
+        copy_to_pml4(pml4, sp + a.len() as u64, &[0])?;
+        ptrs[i] = sp;
+    }
+    let n = argv.len() + 1; // argv[argc] = NULL (ptrs[argc] is already 0)
+    sp = (sp & !0xf) - n as u64 * 8;
+    sp &= !0xf;
+    let mut bytes = [0u8; (MAX_ARGC + 1) * 8];
+    for i in 0..n {
+        bytes[i * 8..i * 8 + 8].copy_from_slice(&ptrs[i].to_le_bytes());
+    }
+    copy_to_pml4(pml4, sp, &bytes[..n * 8])?;
+    Ok(sp)
+}
+
+/// `SYS_SPAWN` back end: start `path` as a child of the calling process with
+/// `argv` (already copied and limit-checked by the syscall layer). The child
+/// inherits the parent's fds 0, 1 and 2 BY REFERENCE (the same open-file
+/// objects, so a pipe or redirected file is shared); fds 3 and above are not
+/// inherited. Returns the child's pid, or `None` on any failure (nothing is
+/// left allocated; the parent's other processes are untouched). The child is
+/// Runnable; the caller keeps running.
+pub fn spawn(path: &str, argv: &[&[u8]]) -> Option<u64> {
+    let (ppid, std) = {
+        let p = pcb();
+        (p.pid, p.fds.clone_std())
+    };
+    load(path, argv, ppid, Some(std)).ok().map(|l| l.pid)
+}
+
+/// `SYS_GETPID`.
+pub fn current_pid() -> u64 {
+    pcb().pid
 }
 
 /// Map `slot`'s 32 KiB kernel stack into the kernel tables. Frames are
@@ -791,8 +1030,10 @@ unsafe fn map_slot_kstack(
     Ok(frames)
 }
 
-/// Clear + invlpg + free `count` kernel-stack pages at `top`. The kernel CR3
-/// must be active and nothing may be executing on the stack.
+/// Clear + invlpg + free `count` kernel-stack pages at `top`. The pages are
+/// cleared through whichever root is active: PML4[511] is shared by every
+/// address space, so the walk reaches the same kernel page tables. Nothing
+/// may be executing on the stack.
 unsafe fn unmap_stack_pages(
     top: u64,
     frames: &[u64; KERNEL_STACK_PAGES as usize],
@@ -807,8 +1048,10 @@ unsafe fn unmap_stack_pages(
     }
 }
 
-/// Release one slot's user address space, kernel stack and fds. Must run with
-/// the kernel CR3 active and not on that slot's kernel stack.
+/// Release one slot's user address space, kernel stack and fds. The slot's
+/// own PML4 must not be the active CR3 and its kernel stack must not be in
+/// use (see `wait_child`, `reap_dead` and `cleanup_all_dead` for why each
+/// caller satisfies that). `pid` and `ppid` are cleared; `exit_code` is kept.
 unsafe fn destroy_slot(slot: usize) {
     let (pml4, frames, mapped) = {
         let p = &sched().slots[slot];
@@ -820,15 +1063,24 @@ unsafe fn destroy_slot(slot: usize) {
     if mapped {
         unmap_stack_pages(stack_top(slot), &frames, KERNEL_STACK_PAGES as usize);
     }
+    // Take the fd table out and drop it with no scheduler borrow live: the
+    // last reference to an open file flushes a writable FAT file (AHCI I/O)
+    // and closing a pipe end wakes the other side (`wake_pipe` -> `sched()`).
+    // Both are fine here (syscall or boot-stack teardown context with IF=0,
+    // never an interrupt handler).
+    let fds = core::mem::replace(&mut sched().slots[slot].fds, FdTable::new());
+    drop(fds);
     let p = &mut sched().slots[slot];
-    p.fds.reset();
     p.state = State::Free;
     p.pml4 = 0;
     p.kstack_mapped = false;
     p.frame_rsp = 0;
+    p.pid = 0;
+    p.ppid = 0;
     p.heap_base = 0;
     p.brk = 0;
     p.stack_low = 0;
+    p.pending_kill = None;
 }
 
 /// Roll back a partially loaded batch (no slot ever ran).
@@ -958,13 +1210,16 @@ fn activate(next: usize) -> *mut InterruptFrame {
     frame_rsp as *mut InterruptFrame
 }
 
-/// IRQ0 hook: user-mode round-robin. Called after the EOI and tick accounting.
+/// IRQ0 hook: user-mode round-robin. Called after the EOI, tick accounting
+/// and `wake_sleepers`.
 ///
 /// Only ring-3 frames are switched. A ring-0 frame may hold global locks
 /// (heap/console, FAT cache/bounce, AHCI command state) or a per-slot
 /// `&mut FdTable`/`Sched` borrow, so preempting it could deadlock or corrupt
-/// state. A process blocked in `fd::read` therefore keeps the CPU until the
-/// read returns (or the process exits); it does not yield to other slots.
+/// state. Blocking is therefore never done mid-kernel: a syscall that cannot
+/// complete returns `Flow::Block` and the switch happens at syscall exit
+/// (`block_current`). The idle loop in `schedule` runs in ring 0 and is not
+/// preempted either.
 /// Returns the frame unchanged for ring 0 and when no other Runnable slot
 /// exists, preserving the single-process behavior.
 pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
@@ -975,6 +1230,21 @@ pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     if cur >= MAX_PROCS {
         return frame;
     }
+    switch_to_next(frame)
+}
+
+/// `SYS_YIELD` back end: the timer's round-robin choice applied to the
+/// syscall frame. Runs with IF=0 at syscall exit with no ring-0 state live
+/// (the same condition as `block_current`). With no other Runnable slot the
+/// caller resumes at once.
+pub fn yield_current(frame: *mut InterruptFrame) -> *mut InterruptFrame {
+    switch_to_next(frame)
+}
+
+/// Park the Running slot (as Runnable, resuming at `frame`) and activate the
+/// next Runnable one; `frame` itself when nothing else can run.
+fn switch_to_next(frame: *mut InterruptFrame) -> *mut InterruptFrame {
+    let cur = sched().current;
     let next = {
         let s = sched();
         if s.slots[cur].state != State::Running {
@@ -990,23 +1260,442 @@ pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     activate(next)
 }
 
-/// Mark the current slot Dead and switch to the next Runnable slot, or return
-/// to the shell when none is left. The dead slot's AS/kstack/fds are freed
-/// later by `cleanup_all_dead`, never while its stack is in use.
-pub fn terminate_current(_frame: *mut InterruptFrame) -> *mut InterruptFrame {
+/// Exit status for a ring-3 fault on `vector`.
+pub fn fault_status(vector: u32) -> u64 {
+    FAULT_STATUS_BASE + vector as u64
+}
+
+/// Mark slot `i` (live) for a deferred kill with `code`; a Blocked slot is
+/// made Runnable so the scheduler reaches it (the kill itself is carried out
+/// by `enforce_pending_kill` when it is about to resume). The first mark wins.
+/// Only flips fields: safe from IRQ context (no allocation, no locks).
+fn mark_kill(s: &mut Sched, i: usize, code: u64) {
+    let p = &mut s.slots[i];
+    if !p.state.is_live() {
+        return;
+    }
+    if p.pending_kill.is_none() {
+        p.pending_kill = Some(code);
+    }
+    if matches!(p.state, State::Blocked(_)) {
+        p.state = State::Runnable;
+    }
+}
+
+/// IRQ1 hook for Ctrl-C. When the foreground set is non-empty and the
+/// scheduler is running, mark every live member and all their live
+/// descendants (ppid links) for a deferred kill with status 130 and return
+/// true; the key is consumed. Otherwise return false and the keyboard queues
+/// 0x03 as ordinary input.
+pub fn on_interrupt_key() -> bool {
+    let s = sched();
+    if s.current >= MAX_PROCS || s.fg.iter().all(|&p| p == 0) {
+        return false;
+    }
+    // Slot indices of the live foreground members, then the transitive
+    // closure over live children, as a bitmask.
+    let mut set: u32 = 0;
+    for &pid in s.fg.iter().filter(|&&p| p != 0) {
+        if let Some(i) = s.slots.iter().position(|p| p.pid == pid && p.state.is_live()) {
+            set |= 1 << i;
+        }
+    }
+    if set == 0 {
+        return true; // only stale foreground pids: swallow the key
+    }
+    loop {
+        let mut grew = false;
+        for i in 0..MAX_PROCS {
+            let q = &s.slots[i];
+            if set & (1 << i) != 0 || !q.state.is_live() || q.ppid == 0 {
+                continue;
+            }
+            if (0..MAX_PROCS).any(|j| set & (1 << j) != 0 && s.slots[j].pid == q.ppid) {
+                set |= 1 << i;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    for i in 0..MAX_PROCS {
+        if set & (1 << i) != 0 {
+            mark_kill(s, i, SIGINT_STATUS);
+        }
+    }
+    true
+}
+
+/// `SYS_SETFG`: 0 clears the foreground set; otherwise `pid` (the caller or
+/// one of its children, live or not yet reaped) is ADDED to it, so a
+/// pipeline's stages can all be interrupted together. Entries of dead
+/// processes are dropped when the set is full; false when `pid` is not
+/// allowed or there is no room.
+pub fn set_foreground(pid: u64) -> bool {
+    let me = pcb().pid;
+    let s = sched();
+    if pid == 0 {
+        s.fg = [0; MAX_PROCS];
+        return true;
+    }
+    if pid != me && !s.slots.iter().any(|p| p.pid == pid && p.ppid == me) {
+        return false;
+    }
+    if s.fg.contains(&pid) {
+        return true;
+    }
+    for e in s.fg.iter_mut() {
+        if *e != 0 && !s.slots.iter().any(|p| p.pid == *e && p.state.is_live()) {
+            *e = 0;
+        }
+    }
+    match s.fg.iter_mut().find(|e| **e == 0) {
+        Some(e) => {
+            *e = pid;
+            true
+        }
+        None => false,
+    }
+}
+
+/// `SYS_KILL`: mark `pid` for a deferred kill with status 137. False for pid
+/// 0, an unknown pid, or a process that already exited (Zombie/Dead/Free).
+pub fn kill_pid(pid: u64) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let s = sched();
+    match s
+        .slots
+        .iter()
+        .position(|p| p.pid == pid && p.state.is_live())
+    {
+        Some(i) => {
+            mark_kill(s, i, SIGKILL_STATUS);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The single enforcement point for deferred kills, called at the very end of
+/// `handle_interrupt` with the frame the stub is about to resume. If that
+/// frame belongs to the Running slot, is a ring-3 frame, and the slot has a
+/// `pending_kill`, terminate it instead (looping, since the slot we switch to
+/// may carry a pending kill too). Returns the frame to resume.
+///
+/// Why `terminate_current` is safe here, for every way a slot is about to
+/// resume (IRQ1/IRQ0 landing in the target, a syscall exit including
+/// `kill(self)`, a woken Blocked target after `block_current`/`schedule`):
+/// - Ring 3 only. A ring-0 frame (an IRQ nested on the idle loop in
+///   `schedule`) is never touched: the kernel holds locks/borrows there. A
+///   slot is marked while it is outside ring 0 (IF=0 for the whole syscall,
+///   so IRQ1 cannot mark a process mid-syscall), and a marked Blocked slot
+///   is made Runnable, so it always reaches a ring-3 resume.
+/// - This is the same context as the `Flow::Exit` path: IF=0, end of the
+///   handler, no `&mut` borrow or lock live (every hook above has returned),
+///   `terminate_current` -> `schedule` activates another slot or idles/
+///   unwinds exactly as for `exit`.
+/// - `activate` may already have loaded the target's CR3 while we still run on
+///   the *previous* slot's kernel stack (PML4[511] makes both stacks visible
+///   under either CR3). That is harmless: terminating only flips states, the
+///   target's frame is never popped, and nothing is freed. Freeing happens
+///   only in `wait_child`/`reap_dead` (from a Running process's syscall) and
+///   `cleanup_all_dead` (on the boot stack). None can run before the stub
+///   switches rsp off the previous stack, because the previous slot's state
+///   (Zombie/Dead/Blocked/Runnable) never makes it eligible to free itself and
+///   no other context executes on this single CPU until the iretq.
+/// - The dead target's CR3 is not active once `terminate_current` returns
+///   (`schedule` -> `activate` switched to the next slot, or
+///   `finish_scheduler` moved to the kernel CR3), satisfying `destroy`'s
+///   "own PML4 not active" requirement for whoever reaps it later.
+pub fn enforce_pending_kill(mut frame: *mut InterruptFrame) -> *mut InterruptFrame {
+    loop {
+        let s = sched();
+        let cur = s.current;
+        if cur >= MAX_PROCS
+            || s.slots[cur].state != State::Running
+            || crate::idt::saved_cs(frame) & 3 != 3
+        {
+            return frame;
+        }
+        let Some(code) = s.slots[cur].pending_kill else {
+            return frame;
+        };
+        frame = terminate_current(code);
+    }
+}
+
+/// Record `code` as the current slot's exit status, then switch to the next
+/// Runnable slot, or return to the shell when none is left.
+///
+/// - The exiting process's children are orphaned (`ppid = 0`) and its
+///   Zombie children become Dead (freed by `reap_dead` or, at batch end,
+///   `cleanup_all_dead`).
+/// - With a live parent (Runnable/Running/Blocked, found by pid) the slot
+///   becomes a Zombie and a parent blocked in a matching `wait` is made
+///   Runnable; otherwise the slot is Dead.
+///
+/// Closing the process's file descriptors happens HERE, at exit, not at reap:
+/// the fd table is moved out of the slot and dropped before anything else, so
+/// a pipe's last write end closes (a reader sees EOF while the parent has not
+/// reaped the zombie yet), a dirty writable FAT file is flushed, and readers
+/// or writers blocked on a closed pipe are woken. Every caller reaches this
+/// from ring 3 with IF=0 and no kernel state live: `Flow::Exit` (syscall
+/// epilogue), a ring-3 fault, and `enforce_pending_kill` (acts only on a
+/// ring-3 resume frame; for an IRQ the interrupted code was user code, and
+/// IRQ0/IRQ1 already sent their EOI). So no kernel lock, FAT operation or fd
+/// borrow can be live, and the drop is as safe as in syscall context. A
+/// writable-file flush polls AHCI with interrupts off and can cost lost PIT
+/// ticks; that is acceptable. The dying slot's own kernel stack is still
+/// valid (`schedule` switches away only below).
+///
+/// Nothing else is freed here: the slot's stack is still in use, as
+/// `schedule` may idle on it, and the address space goes at reap
+/// (`destroy_slot`, whose table drop is then an empty no-op).
+pub fn terminate_current(code: u64) -> *mut InterruptFrame {
     let cur = sched().current;
     assert!(
         cur < MAX_PROCS,
         "process: terminate without a current process"
     );
-    let next = {
+    // No scheduler borrow may be live across the drop (`wake_pipe` calls
+    // `sched()`).
+    let fds = core::mem::replace(&mut sched().slots[cur].fds, FdTable::new());
+    drop(fds);
+    {
         let s = sched();
-        s.slots[cur].state = State::Dead;
-        pick_next(s, cur)
+        let pid = s.slots[cur].pid;
+        let ppid = s.slots[cur].ppid;
+        for (i, q) in s.slots.iter_mut().enumerate() {
+            if i != cur && q.pid != 0 && q.ppid == pid {
+                q.ppid = 0;
+                if q.state == State::Zombie {
+                    q.state = State::Dead;
+                }
+            }
+        }
+        let parent = if ppid != 0 {
+            s.slots
+                .iter()
+                .position(|q| q.pid == ppid && q.state.is_live())
+        } else {
+            None
+        };
+        s.slots[cur].exit_code = code;
+        if let Some(k) = s.batch_pid.iter().position(|&b| b == pid && b != 0) {
+            s.batch_code[k] = code;
+        }
+        match parent {
+            Some(pi) => {
+                s.slots[cur].state = State::Zombie;
+                if let State::Blocked(Wait::Child(w)) = s.slots[pi].state {
+                    if w == 0 || w == pid {
+                        s.slots[pi].state = State::Runnable;
+                    }
+                }
+            }
+            None => s.slots[cur].state = State::Dead,
+        }
+    }
+    schedule(cur)
+}
+
+/// Outcome of `wait_child`.
+pub enum WaitResult {
+    /// A child was reaped; its pid (the syscall result).
+    Reaped(u64),
+    /// Matching children exist but none has exited: block as `Wait::Child`
+    /// (the syscall layer rewinds `rip` so `wait` is re-executed on wakeup).
+    Block(u64),
+    /// No matching child, or the status pointer is invalid (nothing reaped).
+    Error,
+}
+
+/// `SYS_WAIT` back end: reap a Zombie child of the calling process (`want`
+/// = its pid, or 0 for any child), writing its exit status to `status_ptr`
+/// unless that is 0.
+///
+/// The reap frees the child's user AS, kernel stack and fds *here*, on the
+/// parent's kernel stack with the parent's CR3 active (`destroy` requires
+/// only that the child's PML4 is not the active one). The child's kernel
+/// stack is provably unused:
+/// 1. A slot becomes Zombie only in `terminate_current`, which then calls
+///    `schedule(child)`. That either `activate`s another slot (the stub
+///    switches rsp to its frame and the child's stack is never touched
+///    again; a Zombie is never Runnable, so `pick_next` never resumes its
+///    saved frame) or idles on the child's stack with `sti; hlt; cli`.
+/// 2. We are executing the *parent's* syscall, i.e. the parent is Running.
+///    On a single CPU another slot only runs once that `schedule` call
+///    returned (it returns only by switching frames), so any idle loop that
+///    used the child's stack has already finished. IRQ handlers nested on
+///    that stack never switch away (ring-0 frames are not preempted) and
+///    have returned too.
+/// 3. The child's PTEs are cleared with `invlpg` (`unmap_stack_pages`),
+///    because the old stack was last touched after the CR3 switch in
+///    `activate` and may sit in the TLB under the parent's CR3.
+pub fn wait_child(want: u64, status_ptr: u64) -> WaitResult {
+    reap_dead();
+    let me = pcb().pid;
+    let mut zombie = None;
+    let mut live_child = false;
+    for (i, q) in sched().slots.iter().enumerate() {
+        if q.pid == 0 || q.ppid != me || (want != 0 && q.pid != want) {
+            continue;
+        }
+        if q.state == State::Zombie {
+            zombie.get_or_insert(i);
+        } else if q.state.is_live() {
+            live_child = true;
+        }
+    }
+    if let Some(i) = zombie {
+        let (cpid, code) = (sched().slots[i].pid, sched().slots[i].exit_code);
+        // Write the status first: a bad pointer fails the call and leaves
+        // the zombie in place.
+        if status_ptr != 0 && copy_to_user(status_ptr, &code.to_le_bytes()).is_err() {
+            return WaitResult::Error;
+        }
+        unsafe { destroy_slot(i) };
+        return WaitResult::Reaped(cpid);
+    }
+    if live_child {
+        WaitResult::Block(want)
+    } else {
+        WaitResult::Error
+    }
+}
+
+/// Free every `Dead` slot except the running one: orphans that exited, and
+/// Zombies whose parent exited. Called from the syscall context of a Running
+/// process (`load`, i.e. `spawn`, and `wait_child`) so a long-lived process
+/// never runs out of slots. A no-op in shell context (`current ==
+/// NO_CURRENT`: no scheduler is running, so no slot is Dead).
+///
+/// Same argument as the Zombie reap in `wait_child`:
+/// 1. A slot becomes Dead only in `terminate_current` (or when its parent
+///    exits), and `terminate_current` then calls `schedule(dead)`, which
+///    either `activate`s another slot (the Dead slot's saved frame is never
+///    resumed: only Runnable slots are picked) or idles on the dead slot's
+///    kernel stack with `sti; hlt; cli`.
+/// 2. We are executing the *caller's* syscall, so the caller is Running. On
+///    a single CPU another slot runs only after that `schedule` call
+///    switched away, so any idle loop on a Dead slot's stack has finished,
+///    as have the ring-0 IRQ handlers nested on it (never preempted).
+///    The current slot is skipped: it is Running, never Dead.
+/// 3. The reap runs on the caller's own kernel stack and CR3; the Dead
+///    slot's PML4 is not the active one, and `unmap_stack_pages` issues
+///    `invlpg` for its kernel-stack PTEs because that stack was last used
+///    after a CR3 switch and may be cached in the TLB.
+fn reap_dead() {
+    let cur = sched().current;
+    if cur >= MAX_PROCS {
+        return;
+    }
+    for i in 0..MAX_PROCS {
+        if i != cur && sched().slots[i].state == State::Dead {
+            unsafe { destroy_slot(i) };
+        }
+    }
+}
+
+/// Block the current slot on `wait` and switch away. `frame` (the syscall
+/// stub's saved frame on this slot's kernel stack) becomes the slot's resume
+/// point, so whatever the caller left in `rax`/`rip` is what runs on wakeup.
+/// Runs with IF=0 at syscall exit, so no ring-0 state is live in the slot.
+pub fn block_current(frame: *mut InterruptFrame, wait: Wait) -> *mut InterruptFrame {
+    let cur = sched().current;
+    assert!(cur < MAX_PROCS, "process: block without a current process");
+    {
+        let p = &mut sched().slots[cur];
+        p.frame_rsp = frame as u64;
+        p.state = State::Blocked(wait);
+    }
+    schedule(cur)
+}
+
+/// Pick the next slot to run after `cur` stopped running (it is Blocked,
+/// Zombie or Dead; the round-robin scan also reconsiders `cur` itself once
+/// woken).
+///
+/// With nothing Runnable but some slot Blocked, idle here: `sti; hlt; cli`
+/// on the current kernel stack until an IRQ handler (`wake_stdin`,
+/// `wake_sleepers`) makes a slot Runnable. This stack may belong to a Zombie
+/// or Dead slot; that is safe because such a slot is freed only by its
+/// parent's `wait` or by `reap_dead` (both run only in a Running process's
+/// syscall, which cannot happen until this call has switched away) or by
+/// `cleanup_all_dead` after `finish_scheduler`. `finish_scheduler` runs
+/// only when no slot is Runnable, Running or Blocked (Zombies and Dead
+/// slots are not live). IRQ0 arriving while idle sees a ring-0
+/// frame and does not switch. No `Sched` borrow is held across the `hlt`.
+fn schedule(cur: usize) -> *mut InterruptFrame {
+    loop {
+        if let Some(next) = pick_next(sched(), cur) {
+            return activate(next);
+        }
+        let any_blocked = sched()
+            .slots
+            .iter()
+            .any(|p| matches!(p.state, State::Blocked(_)));
+        if !any_blocked {
+            finish_scheduler();
+        }
+        crate::irq::idle_once();
+    }
+}
+
+/// IRQ1 hook: new input may complete a blocked `read(0)`; make every
+/// stdin waiter Runnable (it re-checks readiness and re-blocks if needed).
+pub fn wake_stdin() {
+    let s = sched();
+    if s.current >= MAX_PROCS {
+        return; // no scheduler running: nothing can be Blocked
+    }
+    for p in s.slots.iter_mut() {
+        if p.state == State::Blocked(Wait::Stdin) {
+            p.state = State::Runnable;
+        }
+    }
+}
+
+/// A pipe end changed state: make every process blocked on pipe `id` that can
+/// now proceed Runnable (`writers` = wake blocked writers, after a drain or
+/// when the last reader closed; otherwise blocked readers, after a write or
+/// when the last writer closed). They re-check and re-block if needed. Called
+/// from syscall/teardown context only (never an interrupt handler) with no
+/// `Sched` borrow live; it only flips `State`.
+pub fn wake_pipe(id: u64, writers: bool) {
+    let s = sched();
+    if s.current >= MAX_PROCS {
+        return; // no scheduler running: nothing can be Blocked
+    }
+    let target = if writers {
+        Wait::PipeWrite(id)
+    } else {
+        Wait::PipeRead(id)
     };
-    match next {
-        Some(next) => activate(next),
-        None => finish_scheduler(),
+    for p in s.slots.iter_mut() {
+        if p.state == State::Blocked(target) {
+            p.state = State::Runnable;
+        }
+    }
+}
+
+/// IRQ0 hook (after the tick is counted, before `on_timer`'s ring-0 early
+/// return): wake sleepers whose deadline has passed.
+pub fn wake_sleepers() {
+    let s = sched();
+    if s.current >= MAX_PROCS {
+        return;
+    }
+    let now = crate::pit::ticks();
+    for p in s.slots.iter_mut() {
+        if let State::Blocked(Wait::Sleep { until_tick }) = p.state {
+            if until_tick <= now {
+                p.state = State::Runnable;
+            }
+        }
     }
 }
 
@@ -1014,7 +1703,7 @@ pub fn terminate_current(_frame: *mut InterruptFrame) -> *mut InterruptFrame {
 /// frame RSP, or unwinds to the shell through `finish_scheduler`.
 pub fn kill_current(frame: *const InterruptFrame, vector: u32) -> *mut InterruptFrame {
     crate::exceptions::log_fault(frame, vector, "process: fault");
-    terminate_current(frame as *mut InterruptFrame)
+    terminate_current(fault_status(vector))
 }
 
 /// No Runnable slot remains: restore the shell's boot-stack rsp and kernel
@@ -1058,8 +1747,9 @@ fn finish_scheduler() -> ! {
     }
 }
 
-/// Free every slot left behind by the finished batch. Runs on the boot stack
-/// with the kernel CR3 active and IF=0.
+/// Free every slot left behind by the finished batch: Dead slots and any
+/// Zombie nobody reaped. Runs on the boot stack with the kernel CR3 active and
+/// IF=0, after every slot's stack was abandoned.
 unsafe extern "sysv64" fn cleanup_all_dead() {
     for i in 0..MAX_PROCS {
         if sched().slots[i].state != State::Free {
@@ -1067,6 +1757,7 @@ unsafe extern "sysv64" fn cleanup_all_dead() {
         }
     }
     sched().current = NO_CURRENT;
+    sched().fg = [0; MAX_PROCS];
 }
 
 core::arch::global_asm!(

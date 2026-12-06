@@ -81,6 +81,7 @@
           pkgs.qemu # qemu-system-x86_64 (TCG で動作)
           ovmfX64 # UEFI ファームウェア (X64, 4MB)
           pkgs.mtools # mformat / mcopy で FAT イメージ作成
+          pkgs.dosfstools # fsck.fat -n でディスクイメージを検証 (test.sh)
           pkgs.coreutils # timeout
         ];
 

@@ -69,6 +69,13 @@ fn snapshot() -> (u32, u32, u32, u32, u32, u32) {
     )
 }
 
+/// Wall clock as Unix epoch seconds. The RTC is assumed to hold UTC (QEMU's
+/// default); there is no timezone handling.
+pub fn unix_time() -> u64 {
+    let (y, mo, d, h, mi, s) = now();
+    common::epoch_from_civil(y as i64, mo, d, h, mi, s)
+}
+
 /// Current time: (year, month, day, hour, minute, second). Year is 20xx.
 pub fn now() -> (u32, u32, u32, u32, u32, u32) {
     let mut a = snapshot();

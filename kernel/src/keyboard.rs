@@ -42,6 +42,20 @@ impl Ring {
         self.head.store(next, Ordering::Release);
     }
 
+    fn input_ready(&self, len: usize) -> bool {
+        let t = self.tail.load(Ordering::Relaxed);
+        let h = self.head.load(Ordering::Acquire);
+        let count = h.wrapping_sub(t) & 63;
+        if count == 0 {
+            return false;
+        }
+        if count >= len || count == 63 {
+            return true;
+        }
+        let buf = unsafe { &*self.buf.get() };
+        (0..count).any(|i| matches!(buf[(t + i) & 63], b'\n' | CTRL_C))
+    }
+
     fn pop(&self) -> Option<u8> {
         let t = self.tail.load(Ordering::Relaxed);
         let h = self.head.load(Ordering::Acquire);
@@ -56,6 +70,12 @@ impl Ring {
 
 static SHIFT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static EXTENDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CTRL_L: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CTRL_R: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// ETX, the byte Ctrl-C delivers to stdin when no foreground process claims
+/// the interrupt. Like a newline it completes a blocking `read(0)`.
+pub const CTRL_C: u8 = 0x03;
 
 /// IRQ1 handler: translate scancodes to characters and queue them.
 pub fn on_irq() {
@@ -68,24 +88,52 @@ pub fn on_irq() {
         return;
     }
     if EXTENDED.swap(false, Ordering::Relaxed) {
-        return; // ignore extended keys (arrows etc.) for now
-    }
-    if sc & 0x80 != 0 {
-        if sc == 0xaa || sc == 0xb6 {
-            SHIFT.store(false, Ordering::Relaxed);
+        // Only right Ctrl (E0 1D / E0 9D) matters; other extended keys
+        // (arrows etc.) are ignored for now.
+        match sc {
+            0x1d => CTRL_R.store(true, Ordering::Relaxed),
+            0x9d => CTRL_R.store(false, Ordering::Relaxed),
+            _ => {}
         }
         return;
     }
+    if sc & 0x80 != 0 {
+        match sc {
+            0xaa | 0xb6 => SHIFT.store(false, Ordering::Relaxed),
+            0x9d => CTRL_L.store(false, Ordering::Relaxed),
+            _ => {}
+        }
+        return;
+    }
+    let ctrl = CTRL_L.load(Ordering::Relaxed) || CTRL_R.load(Ordering::Relaxed);
     match sc {
         0x2a | 0x36 => SHIFT.store(true, Ordering::Relaxed),
+        0x1d => CTRL_L.store(true, Ordering::Relaxed),
         0x0e => RING.push(0x08), // backspace
         0x1c => RING.push(b'\n'),
+        // Ctrl+C: interrupt the foreground process, or queue ETX as input.
+        0x2e if ctrl => {
+            if !crate::process::on_interrupt_key() {
+                RING.push(CTRL_C);
+            }
+        }
         _ => {
             if let Some(c) = lookup(sc, SHIFT.load(Ordering::Relaxed)) {
-                RING.push(c);
+                // Other Ctrl+letter combinations are dropped.
+                if !(ctrl && c.is_ascii_alphabetic()) {
+                    RING.push(c);
+                }
             }
         }
     }
+}
+
+/// Non-consuming readiness query for a blocking line read of up to `len`
+/// bytes: true when the ring holds a newline, at least `len` bytes, or is
+/// full (a full ring drops further input, so waiting longer would never help).
+/// Consumer side only (IF=0 syscall context).
+pub fn input_ready(len: usize) -> bool {
+    RING.input_ready(len)
 }
 
 /// Poll for the next translated character (shell side).

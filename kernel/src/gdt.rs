@@ -18,9 +18,11 @@ pub const USER_CODE_SEL: u16 = 0x18;
 pub const USER_DATA_SEL: u16 = 0x20;
 pub const TSS_SEL: u16 = 0x28;
 
-/// 104-byte 64-bit TSS. Only RSP0 matters here: on a ring 3 -> ring 0 switch
-/// (int 0x80 or an interrupt) the CPU pushes the user stack frame at TSS.RSP0.
-/// Field offsets are the unaligned hardware layout (RSP0 at byte 4).
+/// 104-byte 64-bit TSS. Two fields matter here: RSP0, the stack the CPU
+/// switches to on a ring 3 -> ring 0 transition (int 0x80 or an interrupt;
+/// the frame is pushed there), and `ist[0]` = IST1, the double-fault stack
+/// vector 8 uses (set via `set_ist0`). Field offsets are the unaligned
+/// hardware layout (RSP0 at byte 4).
 #[repr(C, packed)]
 pub struct TaskStateSegment {
     _reserved0: u32,       // 0
@@ -28,7 +30,7 @@ pub struct TaskStateSegment {
     pub rsp1: u64,         // 12
     pub rsp2: u64,         // 20
     _reserved1: u64,       // 28
-    pub ist: [u64; 7],     // 36..92 (unused, no IST gates)
+    pub ist: [u64; 7],     // 36..92 (ist[0] = IST1: #DF stack; others unused)
     _reserved2: [u8; 10],  // 92..102
     pub iopb: u16,         // 102
 }

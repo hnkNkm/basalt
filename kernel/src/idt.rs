@@ -232,10 +232,11 @@ unsafe fn stub_addr(v: usize) -> u64 {
 #[unsafe(no_mangle)]
 extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> u64 {
     let resumed: *mut InterruptFrame = if vector == 0x80 {
-        if crate::syscall::on_syscall(frame) {
-            frame
-        } else {
-            crate::process::terminate_current(frame)
+        match crate::syscall::on_syscall(frame) {
+            crate::syscall::Flow::Resume => frame,
+            crate::syscall::Flow::Exit(code) => crate::process::terminate_current(code),
+            crate::syscall::Flow::Block(wait) => crate::process::block_current(frame, wait),
+            crate::syscall::Flow::Yield => crate::process::yield_current(frame),
         }
     } else if vector == 14 {
         crate::exceptions::on_page_fault(frame)
@@ -255,10 +256,12 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
                 // interrupts after the switch.
                 crate::pic::send_eoi(0);
                 crate::pit::on_tick();
+                crate::process::wake_sleepers();
                 crate::process::on_timer(frame)
             }
             1 => {
                 crate::keyboard::on_irq();
+                crate::process::wake_stdin();
                 crate::pic::send_eoi(1);
                 frame
             }
@@ -268,7 +271,7 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
             }
         }
     };
-    resumed as u64
+    crate::process::enforce_pending_kill(resumed) as u64
 }
 
 core::arch::global_asm!(
@@ -298,6 +301,13 @@ core::arch::global_asm!(
     "    push r15",
     "    mov rdi, rsp",
     "    mov esi, \\num",
+    // An interrupt gate clears IF but not DF, and `memmove` (kernel and
+    // ulib) runs `std; rep movsb; cld`, so an IRQ landing inside that window
+    // arrives with DF=1. The SysV ABI requires DF=0 at every call, and the
+    // handler's `rep movsb`/`stosb` (memcpy/memset) would run backwards.
+    // `cld` touches no frame state: the interrupted context's DF is saved in
+    // the pushed RFLAGS and restored by `iretq`.
+    "    cld",
     "    call handle_interrupt",
     "    mov rsp, rax", // frame to resume (same slot or the scheduler's pick)
     "    pop r15",

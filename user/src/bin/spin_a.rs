@@ -31,8 +31,3 @@ pub extern "C" fn _start() -> ! {
     puts("spin A done\n");
     exit(0)
 }
-
-#[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    loop {}
-}

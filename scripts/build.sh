@@ -21,6 +21,29 @@ cp target/x86_64-user/release/heap build/esp/heap.elf
 cp target/x86_64-user/release/fdtest build/esp/fdtest.elf
 cp target/x86_64-user/release/spin_a build/esp/spin_a.elf
 cp target/x86_64-user/release/spin_b build/esp/spin_b.elf
+cp target/x86_64-user/release/panic build/esp/panic.elf
+cp target/x86_64-user/release/sleep build/esp/sleep.elf
+cp target/x86_64-user/release/args build/esp/args.elf
+cp target/x86_64-user/release/spawnt build/esp/spawnt.elf
+cp target/x86_64-user/release/pipet build/esp/pipet.elf
+cp target/x86_64-user/release/sh build/esp/sh.elf
+cp target/x86_64-user/release/ls build/esp/ls.elf
+cp target/x86_64-user/release/cat build/esp/cat.elf
+cp target/x86_64-user/release/malloct build/esp/malloct.elf
+cp target/x86_64-user/release/date build/esp/date.elf
+cp target/x86_64-user/release/uptime build/esp/uptime.elf
+cp target/x86_64-user/release/yieldt build/esp/yieldt.elf
+cp target/x86_64-user/release/busy build/esp/busy.elf
+cp target/x86_64-user/release/kill build/esp/kill.elf
+cp target/x86_64-user/release/killt build/esp/killt.elf
+cp target/x86_64-user/release/wr build/esp/wr.elf
+cp target/x86_64-user/release/rm build/esp/rm.elf
+cp target/x86_64-user/release/mkdir build/esp/mkdir.elf
+cp target/x86_64-user/release/rmdir build/esp/rmdir.elf
+cp target/x86_64-user/release/cp build/esp/cp.elf
+cp target/x86_64-user/release/wrnc build/esp/wrnc.elf
+cp target/x86_64-user/release/wc build/esp/wc.elf
+cp target/x86_64-user/release/grep build/esp/grep.elf
 
 # FAT image: 64 MiB, geometry C=130 H=16 S=63 (only mtools cares; OVMF boots
 # it via block I/O).
@@ -32,6 +55,8 @@ mmd -i build/os.img ::EFI/BOOT
 mcopy -i build/os.img build/esp/EFI/BOOT/BOOTX64.EFI ::EFI/BOOT/BOOTX64.EFI
 mcopy -i build/os.img build/esp/kernel.elf ::kernel.elf
 mcopy -i build/os.img scripts/demo.txt ::demo.txt
+# A long file name: mtools stores LFN entries plus a LONG-F~1.TXT alias.
+mcopy -i build/os.img scripts/demo.txt ::long-file-name.txt
 mcopy -i build/os.img build/esp/crash.elf ::CRASH.ELF
 mcopy -i build/os.img build/esp/hello.elf ::HELLO.ELF
 mcopy -i build/os.img build/esp/probe.elf ::PROBE.ELF
@@ -40,5 +65,28 @@ mcopy -i build/os.img build/esp/heap.elf ::HEAP.ELF
 mcopy -i build/os.img build/esp/fdtest.elf ::FDTEST.ELF
 mcopy -i build/os.img build/esp/spin_a.elf ::SPIN_A.ELF
 mcopy -i build/os.img build/esp/spin_b.elf ::SPIN_B.ELF
+mcopy -i build/os.img build/esp/panic.elf ::PANIC.ELF
+mcopy -i build/os.img build/esp/sleep.elf ::SLEEP.ELF
+mcopy -i build/os.img build/esp/args.elf ::ARGS.ELF
+mcopy -i build/os.img build/esp/spawnt.elf ::SPAWNT.ELF
+mcopy -i build/os.img build/esp/pipet.elf ::PIPET.ELF
+mcopy -i build/os.img build/esp/sh.elf ::SH.ELF
+mcopy -i build/os.img build/esp/ls.elf ::LS.ELF
+mcopy -i build/os.img build/esp/cat.elf ::CAT.ELF
+mcopy -i build/os.img build/esp/malloct.elf ::MALLOCT.ELF
+mcopy -i build/os.img build/esp/date.elf ::DATE.ELF
+mcopy -i build/os.img build/esp/uptime.elf ::UPTIME.ELF
+mcopy -i build/os.img build/esp/yieldt.elf ::YIELDT.ELF
+mcopy -i build/os.img build/esp/busy.elf ::BUSY.ELF
+mcopy -i build/os.img build/esp/kill.elf ::KILL.ELF
+mcopy -i build/os.img build/esp/killt.elf ::KILLT.ELF
+mcopy -i build/os.img build/esp/wr.elf ::WR.ELF
+mcopy -i build/os.img build/esp/rm.elf ::RM.ELF
+mcopy -i build/os.img build/esp/mkdir.elf ::MKDIR.ELF
+mcopy -i build/os.img build/esp/rmdir.elf ::RMDIR.ELF
+mcopy -i build/os.img build/esp/cp.elf ::CP.ELF
+mcopy -i build/os.img build/esp/wrnc.elf ::WRNC.ELF
+mcopy -i build/os.img build/esp/wc.elf ::WC.ELF
+mcopy -i build/os.img build/esp/grep.elf ::GREP.ELF
 
 echo "build: OK (build/os.img)"

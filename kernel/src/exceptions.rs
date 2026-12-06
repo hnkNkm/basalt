@@ -88,7 +88,7 @@ pub fn on_page_fault(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         // The CPU pushed the fault frame at TSS.RSP0 on this slot's kernel
         // stack; the scheduler either switches to another frame or unwinds
         // to the shell when this was the last process.
-        crate::process::terminate_current(frame)
+        crate::process::terminate_current(crate::process::fault_status(14))
     } else {
         crate::irq::halt_forever()
     }

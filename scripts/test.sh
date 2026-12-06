@@ -23,8 +23,8 @@ MONITOR=build/monitor.fifo
 BOOT_TIMEOUT=180   # seconds to reach the kernel banner + shell prompt
 PROMPT_TIMEOUT=30  # seconds for one command to return to the prompt
 SPIN_TIMEOUT=120  # seconds for the two-process round-robin run under TCG
-KEY_DELAY=0.15     # seconds between emulated key presses
-TOTAL_TIMEOUT=240  # hard cap for the whole QEMU run
+KEY_DELAY=0.1      # seconds between emulated key presses
+TOTAL_TIMEOUT=360  # hard cap for the whole QEMU run
 
 rm -f "$LOG" "$QEMU_LOG" "$MONITOR"
 mkfifo "$MONITOR"
@@ -77,7 +77,7 @@ wait_log_count() {
             echo "test: FAIL - timed out after ${limit}s waiting for $label" >&2
             return 1
         fi
-        sleep 0.2
+        sleep 0.1
     done
 }
 
@@ -94,13 +94,16 @@ key_for() {
         '/') printf 'slash\n' ;;
         '-') printf 'minus\n' ;;
         '_') printf 'shift-minus\n' ;;
+        '|') printf 'shift-backslash\n' ;;
+        '>') printf 'shift-dot\n' ;;
+        '<') printf 'shift-comma\n' ;;
         *) printf '%s\n' "$1" ;;
     esac
 }
 
-# Type a command through the emulated PS/2 keyboard, then press Enter.
+# send_text TEXT: type TEXT through the emulated PS/2 keyboard without Enter.
 # Keys need a little spacing so the IRQ-driven ring never overflows on TCG.
-send_keys() {
+send_text() {
     rest=$1
     while [ -n "$rest" ]; do
         ch=$(printf '%.1s' "$rest")
@@ -108,7 +111,19 @@ send_keys() {
         printf 'sendkey %s\n' "$(key_for "$ch")" >&3
         sleep "$KEY_DELAY"
     done
+}
+
+# Type a command, then press Enter.
+send_keys() {
+    send_text "$1"
     printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+}
+
+# send_ctrl_c: Ctrl-C through the monitor (the keyboard driver sees Ctrl down,
+# C down, C up, Ctrl up).
+send_ctrl_c() {
+    printf 'sendkey ctrl-c\n' >&3
     sleep "$KEY_DELAY"
 }
 
@@ -127,7 +142,7 @@ wait_prompt() {
             echo "test: FAIL - timed out after ${limit}s waiting for prompt after '$label'" >&2
             return 1
         fi
-        sleep 0.2
+        sleep 0.1
     done
 }
 
@@ -138,22 +153,240 @@ run_cmd() {
     wait_prompt $((before + 1)) "$1" "${2:-$PROMPT_TIMEOUT}"
 }
 
-# run_interactive CMD READY_PATTERN INPUT: type CMD, wait until READY_PATTERN
-# has matched one more line (the program started and is blocked on stdin),
-# type INPUT + Enter, then wait for the next prompt.
+# run_interactive CMD READY_PATTERN INPUT [READY_TIMEOUT]: type CMD, wait until
+# READY_PATTERN has matched one more line (the program started and is blocked
+# on stdin, or some other process finished), type INPUT + Enter, then wait for
+# the next prompt. READY_TIMEOUT defaults to PROMPT_TIMEOUT.
 run_interactive() {
     before=$(prompt_count)
     ready_before=$(log_count "$2")
     send_keys "$1"
-    wait_log_count "$2" $((ready_before + 1)) "'$1' to start" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count "$2" $((ready_before + 1)) "'$1' to start" "${4:-$PROMPT_TIMEOUT}" || return 1
     send_keys "$3"
     wait_prompt $((before + 1)) "$1"
 }
 
+# --- User-space shell (sh.elf) helpers -------------------------------------
+# Inside sh the kernel's `^> ` prompt is gone; sh prints `$ ` instead. Every
+# prompt line starts with `$ ` (the typed command follows on the same line),
+# so counting `^\$ ` lines counts prompts.
+sh_prompt_count() {
+    log_count '^\$ '
+}
+
+# wait_sh_prompt WANT LABEL [TIMEOUT]: bounded wait until at least WANT sh
+# prompts have been printed.
+wait_sh_prompt() {
+    want=$1
+    label=$2
+    limit=${3:-$PROMPT_TIMEOUT}
+    deadline=$(( $(date +%s) + limit ))
+    while [ "$(sh_prompt_count)" -lt "$want" ]; do
+        if ! qemu_alive; then
+            echo "test: FAIL - QEMU exited while waiting for sh prompt after '$label'" >&2
+            return 1
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            echo "test: FAIL - timed out after ${limit}s waiting for sh prompt after '$label'" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+}
+
+# sh_start: type `run sh.elf` at the kernel prompt, wait for sh's first `$ `.
+sh_start() {
+    before=$(sh_prompt_count)
+    send_keys "run sh.elf"
+    wait_sh_prompt $((before + 1)) "run sh.elf"
+}
+
+# sh_cmd LINE [TIMEOUT]: type LINE at the sh prompt, wait for the next `$ `.
+sh_cmd() {
+    before=$(sh_prompt_count)
+    send_keys "$1"
+    wait_sh_prompt $((before + 1)) "$1" "${2:-$PROMPT_TIMEOUT}"
+}
+
+# sh_cmd_input LINE INPUT [TIMEOUT]: like sh_cmd for a program that reads
+# stdin. sh is blocked in `wait` (it consumed only up to LINE's newline), so
+# INPUT + Enter is read by the child even if it is typed before the child
+# reached its `read`.
+sh_cmd_input() {
+    before=$(sh_prompt_count)
+    send_keys "$1"
+    send_keys "$2"
+    wait_sh_prompt $((before + 1)) "$1" "${3:-$PROMPT_TIMEOUT}"
+}
+
+# sh_cmd_orphan LINE PATTERN [TIMEOUT]: like sh_cmd for a program that leaves
+# an orphan behind (spawnt -> sleep.elf), then wait until PATTERN has matched
+# one more line (the orphan's `sleep: ok`). Without this the orphan's output
+# lands in the middle of the next command line being typed.
+sh_cmd_orphan() {
+    before_orphan=$(log_count "$2")
+    sh_cmd "$1" "${3:-$PROMPT_TIMEOUT}" || return 1
+    wait_log_count "$2" $((before_orphan + 1)) "orphan output '$2' after '$1'" "$PROMPT_TIMEOUT"
+}
+
+# sh_exit: type `exit` (status 0), wait for the kernel prompt.
+sh_exit() {
+    before=$(prompt_count)
+    send_keys "exit"
+    wait_prompt $((before + 1)) "exit (sh)"
+}
+
+# sh_interrupt LINE [PATTERN]: type LINE (a command that never ends by
+# itself), wait until PATTERN has matched one more line (its "I am running"
+# marker) or, without PATTERN, 1 s so a sleeper is certainly blocked, send
+# Ctrl-C, then wait for sh's next `$ `.
+sh_interrupt() {
+    before=$(sh_prompt_count)
+    marker_before=0
+    if [ -n "${2:-}" ]; then
+        marker_before=$(log_count "$2")
+    fi
+    send_keys "$1"
+    if [ -n "${2:-}" ]; then
+        wait_log_count "$2" $((marker_before + 1)) "'$1' to start" "$PROMPT_TIMEOUT" || return 1
+    else
+        sleep 1
+    fi
+    send_ctrl_c
+    wait_sh_prompt $((before + 1)) "$1 + Ctrl-C"
+}
+
+# sh_ctrl_c_session: Ctrl-C and kill coverage inside sh (used by the warm-up
+# and the measured session, so the measured one allocates nothing new).
+sh_ctrl_c_session() {
+    # A CPU hog that makes no syscalls, and a sleeper blocked in the kernel.
+    sh_interrupt "busy" '^busy: start$' || return 1
+    sh_interrupt "sleep 100000" || return 1
+    # Ctrl-C at the prompt discards the partial line: `ech` + ^C must not
+    # combine with the next command.
+    before=$(sh_prompt_count)
+    echo_before=$(log_count '^\$ ech$')
+    send_text "ech"
+    wait_log_count '^\$ ech$' $((echo_before + 1)) "the partial line 'ech'" "$PROMPT_TIMEOUT" || return 1
+    send_ctrl_c
+    wait_sh_prompt $((before + 1)) "ech + Ctrl-C" || return 1
+    sh_cmd "echo ok" || return 1
+    sh_cmd "killt" || return 1
+    sh_cmd "kill 9999" || return 1
+}
+
+# sh_write_warmup: the write-path programs once, in the warm-up session, so
+# their ELF snapshots, the write buffers and the large `cp` have grown the
+# kernel heap before the measured session's baseline.
+sh_write_warmup() {
+    sh_cmd "wr note.txt hello disk" || return 1
+    sh_cmd "wr -a note.txt more" || return 1
+    sh_cmd "cp note.txt copy.txt" || return 1
+    sh_cmd "mkdir sub" || return 1
+    sh_cmd "wr sub/a.txt x" || return 1
+    sh_cmd "rm sub/a.txt" || return 1
+    sh_cmd "rmdir sub" || return 1
+    sh_cmd "rm copy.txt" || return 1
+    sh_cmd "wrnc leak.txt gone" || return 1
+    sh_cmd "rm leak.txt" || return 1
+    # Long names (LFN create/delete paths, long directory names).
+    sh_cmd "wr my-long-note.txt hi" || return 1
+    sh_cmd "mkdir long-dir-name" || return 1
+    sh_cmd "wr long-dir-name/inner-file.txt y" || return 1
+    sh_cmd "rm long-dir-name/inner-file.txt" || return 1
+    sh_cmd "rmdir long-dir-name" || return 1
+    sh_cmd "rm my-long-note.txt" || return 1
+    sh_cmd "cat long-file-name.txt" || return 1
+    # Redirection and pipes (program snapshots, pipe buffers, the pipe-full
+    # writer blocking of a big `cat`, the abort path).
+    sh_cmd "echo hello pipe > p.txt" || return 1
+    sh_cmd "cat p.txt | wc" || return 1
+    sh_cmd "cat demo.txt | grep ll | wc" || return 1
+    sh_cmd "cat kernel.elf | wc" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "pipet" 40 || return 1
+    sh_cmd "nosuch | wc" || return 1
+    sh_cmd "cp kernel.elf k2.elf" "$SPIN_TIMEOUT" || return 1
+}
+
+# sh_write_session: the measured write session. Ends with NOTE.TXT (two
+# lines), K2.ELF (a copy of the 130+ KB kernel image: more than 256 sectors)
+# and no COPY.TXT / SUB / LEAK.TXT; the host-side checks after QEMU exits
+# verify exactly that state on the disk image.
+sh_write_session() {
+    sh_cmd "wr note.txt hello disk" || return 1
+    sh_cmd "cat note.txt" || return 1
+    sh_cmd "wr -a note.txt more" || return 1
+    sh_cmd "cat note.txt" || return 1
+    sh_cmd "ls note.txt" || return 1
+    sh_cmd "cp note.txt copy.txt" || return 1
+    sh_cmd "cat copy.txt" || return 1
+    sh_cmd "mkdir sub" || return 1
+    sh_cmd "wr sub/a.txt x" || return 1
+    sh_cmd "ls sub" || return 1
+    sh_cmd "rmdir sub" || return 1
+    sh_cmd "rm sub/a.txt" || return 1
+    sh_cmd "rmdir sub" || return 1
+    sh_cmd "ls sub" || return 1
+    sh_cmd "rm copy.txt" || return 1
+    sh_cmd "rm nosuch" || return 1
+    # Data written but never closed must still reach the disk when the
+    # process is torn down.
+    sh_cmd "wrnc leak.txt gone" || return 1
+    sh_cmd "cat leak.txt" || return 1
+    sh_cmd "rm leak.txt" || return 1
+    sh_cmd "cp kernel.elf k2.elf" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "ls kernel.elf" || return 1
+    sh_cmd "ls k2.elf" || return 1
+    # Long file names. build.sh put demo.txt on the image as
+    # `long-file-name.txt` (mtools writes the LFN entries); create and remove
+    # long names and a long directory; `kept-long-name.txt` and `long-dir-name`
+    # (with `inner-file.txt`) stay for the host-side checks.
+    sh_cmd "cat long-file-name.txt" || return 1
+    sh_cmd "wr my-long-note.txt hi" || return 1
+    sh_cmd "cat my-long-note.txt" || return 1
+    sh_cmd "ls my-long-note.txt" || return 1
+    sh_cmd "mkdir long-dir-name" || return 1
+    sh_cmd "wr long-dir-name/inner-file.txt y" || return 1
+    sh_cmd "ls long-dir-name" || return 1
+    sh_cmd "rm my-long-note.txt" || return 1
+    sh_cmd "ls my-long-note.txt" || return 1
+    sh_cmd "wr kept-long-name.txt kept" || return 1
+    sh_cmd "ls kept-long-name.txt" || return 1
+    # fd inheritance, redirection and pipelines. `p.txt` stays (two lines)
+    # for the host-side checks.
+    sh_cmd "echo hello pipe > p.txt" || return 1
+    sh_cmd "cat p.txt" || return 1
+    sh_cmd "echo more >> p.txt" || return 1
+    sh_cmd "cat p.txt" || return 1
+    sh_cmd "cat p.txt | wc" || return 1
+    sh_cmd "cat demo.txt | grep line" || return 1
+    sh_cmd "wc < demo.txt" || return 1
+    sh_cmd "cat demo.txt | grep ll | wc" || return 1
+    # ~160 KB through a 4 KiB pipe: the writer blocks on a full pipe, the
+    # reader on an empty one, then EOF.
+    sh_cmd "cat kernel.elf | wc" "$SPIN_TIMEOUT" || return 1
+    # Hardening regression: the parent reads a child's pipe output to EOF
+    # BEFORE it waits, so the exited child's write end must be closed at exit,
+    # not at reap. Without it, pipet blocks until the timeout.
+    sh_cmd "pipet" 40 || return 1
+    # Ctrl-C kills every stage (busy's output goes into the pipe, so there is
+    # no marker: sh_interrupt waits 1 s), nothing may leak.
+    sh_interrupt "busy | wc" || return 1
+    sh_cmd "nosuch | wc" || return 1
+    sh_cmd "echo after pipes" || return 1
+}
+
 drive_shell() {
-    # Wait for the kernel banner, then the shell's ready line and its first
-    # prompt; only then is the keyboard safe to use.
+    # Boot order: kernel banner -> init line -> sh greeting -> sh's first `$ `
+    # (the auto-started user shell) -> a short session -> `exit` -> the
+    # kernel's ready banner and first `> `; only then is the kernel shell's
+    # keyboard use safe.
     wait_for_log "^\[os\] kernel 0\.1\.0 up" "the kernel banner" "$BOOT_TIMEOUT" || return 1
+    wait_for_log "^\[os\] init: starting sh\.elf$" "the init line" "$BOOT_TIMEOUT" || return 1
+    wait_for_log "^sh: type 'help'" "the sh greeting" "$BOOT_TIMEOUT" || return 1
+    wait_sh_prompt 1 "boot (auto-started sh)" "$BOOT_TIMEOUT" || return 1
+    sh_cmd "echo booted" || return 1
+    send_keys "exit"
     wait_for_log "ready. Type" "the shell ready banner" "$BOOT_TIMEOUT" || return 1
     wait_for_log "^> " "the initial shell prompt" "$BOOT_TIMEOUT" || return 1
 
@@ -172,6 +405,7 @@ drive_shell() {
     run_cmd "run no-such-file" || return 1
     run_cmd "bogus" || return 1
     run_cmd "cat /demo.txt" || return 1
+    run_cmd "cat long-file-name.txt" || return 1
 
     run_cmd "run hello.elf" || return 1
     run_cmd "uptime" || return 1
@@ -186,9 +420,37 @@ drive_shell() {
     run_interactive "run echo.elf" "run: loaded .echo\.elf." "warmup" || return 1
     run_cmd "run heap.elf" || return 1
     run_cmd "run fdtest.elf" || return 1
+    # panic.elf is warmed up here for the same reason (new ELF snapshot).
+    run_cmd "run panic.elf" || return 1
     # The first two-process run grows the heap for both ELF snapshots; do it
     # before the baseline meminfo.
     run_cmd "run spin_a.elf spin_b.elf" "$SPIN_TIMEOUT" || return 1
+    # Warm up the new ELFs and the blocking paths (echo blocked on stdin while
+    # spin_b runs; sleep alone idles the CPU; sleep next to a busy process).
+    run_interactive "run echo.elf spin_b.elf" "^spin B done$" "ok2" "$SPIN_TIMEOUT" || return 1
+    run_cmd "run sleep.elf" || return 1
+    run_cmd "run sleep.elf spin_a.elf" "$SPIN_TIMEOUT" || return 1
+    # Warm up spawn/wait (loads args.elf, panic.elf and sleep.elf from inside a
+    # process; the orphaned sleep child outlives spawnt).
+    run_cmd "run spawnt.elf" "$SPIN_TIMEOUT" || return 1
+    # Warm up the user shell (sh.elf's own ELF snapshot, spawn from a shell
+    # with an orphan outliving its parent, the exit-status path). This session
+    # ends with `exit 3` so the kernel's `run:` status line covers the batch
+    # status of a process whose children were reaped lazily.
+    sh_start || return 1
+    sh_cmd "echo hi" || return 1
+    sh_cmd "ls" || return 1
+    sh_cmd "cat demo.txt" || return 1
+    sh_cmd "malloct" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "date" || return 1
+    sh_cmd "uptime" || return 1
+    sh_cmd "yieldt" "$SPIN_TIMEOUT" || return 1
+    sh_ctrl_c_session || return 1
+    sh_write_warmup || return 1
+    sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
+    before=$(prompt_count)
+    send_keys "exit 3"
+    wait_prompt $((before + 1)) "exit 3 (sh)" || return 1
 
     run_cmd "meminfo" || return 1
 
@@ -217,6 +479,101 @@ drive_shell() {
     run_cmd "run hello.elf" || return 1
     run_cmd "meminfo" || return 1
     run_cmd "run hello.elf" || return 1
+    run_cmd "meminfo" || return 1
+
+    # Panic -> exit(101): the program must not hang `run`, and every frame
+    # must come back (meminfo before/after a warmed-up run).
+    run_cmd "run panic.elf" || return 1
+    run_cmd "meminfo" || return 1
+
+    # Blocking stdin must not starve other processes: echo blocks on read(0)
+    # while spin_b runs to completion; only then is the line typed. Frames
+    # must come back after each warmed-up run (meminfo before/after).
+    run_interactive "run echo.elf spin_b.elf" "^spin B done$" "ok2" "$SPIN_TIMEOUT" || return 1
+    run_cmd "meminfo" || return 1
+
+    # sleep alone: the kernel idles (sti; hlt) until the timer wakes it.
+    run_cmd "run sleep.elf" || return 1
+    run_cmd "meminfo" || return 1
+
+    # sleep beside a busy process: both finish before the prompt returns.
+    run_cmd "run sleep.elf spin_a.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "meminfo" || return 1
+
+    # spawn/wait/argv/orphan: every frame (children's AS and kernel stacks,
+    # the orphan's too) must come back.
+    run_cmd "run spawnt.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "meminfo" || return 1
+
+    # User-space shell (measured session, between meminfo pairs): builtins,
+    # external programs (`<word>.elf`) with argv and exit statuses, a missing
+    # program, a panicking one, a stdin reader (the child owns stdin while sh
+    # waits), ls/cat as external programs, then spawnt repeatedly in one
+    # session (see the slot arithmetic at the loop).
+    sh_start || return 1
+    sh_cmd "echo hi" || return 1
+    sh_cmd "pid" || return 1
+    sh_cmd "help" || return 1
+    sh_cmd "hello" || return 1
+    sh_cmd "args x y" || return 1
+    sh_cmd "nosuch" || return 1
+    sh_cmd "panic" || return 1
+    sh_cmd_input "echo.elf" "zz" || return 1
+    sh_cmd "ls" || return 1
+    sh_cmd "ls efi/boot" || return 1
+    sh_cmd "ls demo.txt" || return 1
+    sh_cmd "ls nosuch" || return 1
+    sh_cmd "cat demo.txt" || return 1
+    sh_cmd "cat nosuch" || return 1
+    # User heap allocator (brk-backed `alloc`) and its out-of-memory path.
+    sh_cmd "malloct" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "malloct oom" || return 1
+    # Time and yield syscalls: wall clock, uptime before/after `sleep 50`, and
+    # two processes alternating through `yield`.
+    sh_cmd "date" || return 1
+    sh_cmd "uptime" || return 1
+    sh_cmd "sleep 50" || return 1
+    sh_cmd "uptime" || return 1
+    sh_cmd "yieldt" "$SPIN_TIMEOUT" || return 1
+    # Ctrl-C and kill: see sh_ctrl_c_session.
+    sh_ctrl_c_session || return 1
+    sh_write_session || return 1
+    # Dead-slot reaping proof. 8 slots - 1 (sh) = 7 usable. spawnt itself
+    # needs 1 and, at its peak, one live child (args, panic, then the sleep
+    # orphan) = 2 free slots. Every run leaves one orphaned sleep.elf that
+    # ends up Dead; without reaping that slot leaks (sh reaps spawnt, the
+    # orphan has no parent). Run n starts with n-1 leaked slots, so it needs
+    # 7 - (n-1) >= 2, i.e. n <= 6: run 7 is the first that fails (its child
+    # spawn gets no slot -> `spawntest: FAIL`). With reaping all 7 pass.
+    i=0
+    while [ "$i" -lt 7 ]; do
+        sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
+        i=$((i + 1))
+    done
+    sh_exit || return 1
+    run_cmd "meminfo" || return 1
+
+    # Kernel shell: Ctrl-C cancels a typed line (`^C`), and interrupts the
+    # foreground `run` process (status 130). Every frame must come back.
+    before=$(prompt_count)
+    echo_before=$(log_count '^> ech$')
+    send_text "ech"
+    wait_log_count '^> ech$' $((echo_before + 1)) "the partial kernel line 'ech'" "$PROMPT_TIMEOUT" || return 1
+    send_ctrl_c
+    wait_prompt $((before + 1)) "ech + Ctrl-C (kernel)" || return 1
+    run_cmd "echo cancelled" || return 1
+    before=$(prompt_count)
+    busy_before=$(log_count '^busy: start$')
+    send_keys "run busy.elf"
+    wait_log_count '^busy: start$' $((busy_before + 1)) "run busy.elf to start" "$PROMPT_TIMEOUT" || return 1
+    send_ctrl_c
+    wait_prompt $((before + 1)) "run busy.elf + Ctrl-C" || return 1
+    run_cmd "meminfo" || return 1
+
+    # Teardown flush on the boot stack: `run wrnc.elf` writes WRNC.TXT and
+    # exits without close; the batch-end cleanup must flush it.
+    run_cmd "run wrnc.elf" || return 1
+    run_cmd "cat wrnc.txt" || return 1
     run_cmd "meminfo" || return 1
 
     # Ring-3 crash: null-pointer page fault must kill only the process and
@@ -431,10 +788,480 @@ if ! awk '/process: fault/{c=NR} /^alive$/{if (c && NR > c) ok=1} END{exit ok?0:
     status=1
 fi
 
+if ! awk '/^> run panic\.elf$/{cmd=NR; loaded=0; msg=0; st=0} /^run: loaded .panic\.elf./{if (cmd) loaded=1} /^panic$/{if (loaded) msg=NR} /^run: .panic\.elf. exited with status 101$/{if (msg && NR > msg) st=NR} /^> /{if (st && NR > st) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - panic.elf did not print 'panic', report 'exited with status 101' and return to the prompt in order"
+    status=1
+fi
+
+if ! awk '/^> /{inrun = ($0 ~ /^> run (hello|fdtest)\.elf$/); if (inrun) seen++} inrun && /exited with status/{bad=1} END{exit (seen>=2 && !bad)?0:1}' "$LOG"; then
+    echo "test: FAIL - a clean exit (hello.elf/fdtest.elf) printed 'exited with status' or was not run"
+    status=1
+fi
+
+if ! awk '/^> run crash\.elf$/{c=1} c && /^run: .crash\.elf. exited with status 142$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - crash.elf did not report 'exited with status 142' (128 + page fault)"
+    status=1
+fi
+
+# Starvation fix: spin_b must finish while echo is still blocked on stdin
+# (the line is typed only after `spin B done`), then echo prints it. Checked
+# for every `run echo.elf spin_b.elf` (warm-up and measured).
+if ! awk '/^> run echo\.elf spin_b\.elf$/{cmd=NR; doneb=0; echoed=0; runs++; next} cmd && /^spin B done$/{doneb=NR} /^ok2$/{if (cmd) { if (doneb) echoed=NR; else bad=1 }} /^> /{if (cmd && echoed && NR > echoed) {ok++; cmd=0}} END{exit (runs>=2 && ok==runs && !bad)?0:1}' "$LOG"; then
+    echo "test: FAIL - echo.elf blocked on stdin starved spin_b.elf (or never echoed 'ok2' after 'spin B done')"
+    status=1
+fi
+
+if ! awk '/^> run sleep\.elf$/{cmd=NR; seen=0; runs++; next} cmd && /^sleep: ok$/{seen=NR} /^> /{if (cmd && seen && NR > seen) {ok++; cmd=0}} END{exit (runs>=2 && ok==runs)?0:1}' "$LOG"; then
+    echo "test: FAIL - sleep.elf did not print 'sleep: ok' before the prompt returned"
+    status=1
+fi
+
+if ! awk '/^> run sleep\.elf spin_a\.elf$/{cmd=NR; s=0; a=0; runs++; next} cmd && /^sleep: ok$/{s=NR} cmd && /^spin A done$/{a=NR} /^> /{if (cmd && s && a) {ok++}; cmd=0} END{exit (runs>=2 && ok==runs)?0:1}' "$LOG"; then
+    echo "test: FAIL - sleep.elf + spin_a.elf did not both finish before the prompt returned"
+    status=1
+fi
+
+# spawn/wait: args.elf sees argc=3 and its argv, and spawnt reports the SAME
+# pid as the child it reaped with status 7; the orphaned sleep.elf child
+# finishes before the prompt returns. Checked for the warm-up and measured run.
+if ! awk '/^> run spawnt\.elf$/{cmd=NR; st=0; n=0; runs++; next} cmd && /^args: pid=[0-9]+ argc=3$/{split($0,a,/[= ]/); n=a[3]; st=1; next} cmd && st==1 && /^args\.elf$/{st=2; next} cmd && st==2 && /^foo$/{st=3; next} cmd && st==3 && /^bar$/{st=4; next} cmd && st==4 && /^spawntest: child pid=[0-9]+ status=7$/{split($0,b,/[= ]/); if (b[4]==n) st=5; next} cmd && st==5 && /^spawntest: ok$/{st=6; next} cmd && st==6 && /^sleep: ok$/{st=7; next} /^> /{if (cmd && st==7) ok++; cmd=0} END{exit (runs>=2 && ok==runs)?0:1}' "$LOG"; then
+    echo "test: FAIL - spawntest did not show args (argc=3, args.elf/foo/bar), matching child pid with status 7, 'spawntest: ok' and the orphan's 'sleep: ok' in order"
+    status=1
+fi
+
+if grep -q "spawntest: FAIL" "$LOG"; then
+    echo "test: FAIL - spawntest reported a failing check"
+    status=1
+fi
+
+# Boot order: banner -> init line -> sh greeting -> `$ ` -> the auto-started
+# session's `echo booted` -> `exit` -> the kernel's ready banner -> `> `.
+if ! awk '/^\[os\] kernel 0\.1\.0 up/{st=1; next} st==1 && /^\[os\] init: starting sh\.elf$/{st=2; next} st==2 && /^sh: type .help. for commands/{st=3; next} st==3 && /^\$ /{st=4} st==4 && /^\$ echo booted$/{st=5; next} st==5 && /^booted$/{st=6; next} st==6 && /^\$ exit$/{st=7; next} st==7 && /ready\. Type/{st=8; next} st==8 && /^> /{st=9} END{exit (st==9)?0:1}' "$LOG"; then
+    echo "test: FAIL - boot order was not banner -> init -> sh greeting -> '\$ ' -> echo booted -> exit -> kernel ready -> '> '"
+    status=1
+fi
+
+# The auto-started sh must not report an exit status (plain `exit`), and the
+# kernel `ready` banner is printed exactly once, after it.
+if ! awk '/^\[os\] init: starting sh\.elf$/{ini=NR} /^run: .sh\.elf. exited with status/{if (ini && !seen_ready) bad=1} /ready\. Type/{seen_ready=1; n++} END{exit (!bad && n==1)?0:1}' "$LOG"; then
+    echo "test: FAIL - the auto-started sh exited with a non-zero status, or the kernel ready banner was not printed exactly once"
+    status=1
+fi
+
+# --- User-space shell. Session 1 is the warm-up, session 2 the measured one;
+# every awk below is scoped to the measured session (`ins`: between the second
+# `> run sh.elf` and the next kernel prompt). sh's output lines start at a line
+# start because sh echoes its own Enter.
+SHS='/^> run sh\.elf$/{runs++; ins=(runs==2); next} /^> /{ins=0}'
+
+if ! awk "$SHS"' ins && /^\$ echo hi$/{c=NR} ins && c && NR>c && /^hi$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'echo hi' did not print 'hi'"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ pid$/{c=NR} ins && c && NR==c+1 && /^[0-9]+$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'pid' did not print a number"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ help$/{c=NR} ins && c && NR>c && /^builtins:/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'help' did not list the builtins"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ hello$/{c=NR} ins && c && NR>c && /^hello from user mode$/{h=NR} ins && h && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'hello' did not run hello.elf and return to the prompt"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ args x y$/{st=1; next} ins && st==1 && /^args: pid=[0-9]+ argc=3$/{st=2; next} ins && st==2 && /^args$/{st=3; next} ins && st==3 && /^x$/{st=4; next} ins && st==4 && /^y$/{st=5; next} ins && st==5 && /^sh: args: exited with status 7$/{st=6; next} ins && st==6 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'args x y' did not show argc=3, args/x/y, 'exited with status 7' and a prompt in order"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ nosuch$/{c=NR} ins && c && NR>c && /^sh: nosuch: not found$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'nosuch' was not reported as 'not found'"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ panic$/{st=1; next} ins && st==1 && /^panic$/{st=2; next} ins && st==2 && /^sh: panic: exited with status 101$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'panic' did not print 'panic' then 'exited with status 101' and a prompt"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ echo\.elf$/{st=1; next} ins && st==1 && /^zz$/{st=2; next} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: echo.elf did not echo the typed 'zz' (child must own stdin) and return to the prompt"
+    status=1
+fi
+
+# ls/cat as external programs. Each block is scoped from the command line to
+# the next prompt.
+if ! awk "$SHS"' ins && /^\$ ls$/{c=1; next} ins && c && /^\$ /{c=0} c && /^KERNEL\.ELF +[0-9]+$/{k=1} c && /^DEMO\.TXT +73$/{d=1} c && /^EFI +<DIR>$/{e=1} END{exit (k && d && e)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ls' did not list KERNEL.ELF, 'DEMO.TXT 73' and 'EFI <DIR>'"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ ls efi\/boot$/{c=1; next} ins && c && /^\$ /{c=0} c && /^BOOTX64\.EFI +[0-9]+$/{ok=1} c && /^(\.|\.\.) /{bad=1} END{exit (ok && !bad)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ls efi/boot' did not list BOOTX64.EFI (or listed . / ..)"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ ls demo\.txt$/{c=1; n=0; next} ins && c && /^\$ /{c=0} c{n++} c && /^DEMO\.TXT +73$/{ok=1} END{exit (ok && n==1)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ls demo.txt' did not print exactly the single 'DEMO.TXT 73' entry"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ ls nosuch$/{st=1; next} ins && st==1 && /^ls: nosuch: not found$/{st=2; next} ins && st==2 && /^sh: ls: exited with status 1$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ls nosuch' did not print 'ls: nosuch: not found' then 'exited with status 1'"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ cat demo\.txt$/{st=1; next} ins && st==1 && /^hello from the ESP/{st=2} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'cat demo.txt' did not print 'hello from the ESP' and return to the prompt"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ cat nosuch$/{st=1; next} ins && st==1 && /^cat: nosuch: not found$/{st=2; next} ins && st==2 && /^sh: cat: exited with status 1$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'cat nosuch' did not print 'cat: nosuch: not found' then 'exited with status 1'"
+    status=1
+fi
+
+# User heap allocator: all numbered checks pass; an impossible allocation
+# (`malloct oom`) panics through the default alloc-error path, status 101.
+if ! awk "$SHS"' ins && /^\$ malloct$/{st=1; next} ins && st==1 && /^malloc: ok$/{st=2; next} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'malloct' did not print 'malloc: ok' and return to the prompt"
+    status=1
+fi
+
+if grep -q "malloc: FAIL" "$LOG"; then
+    echo "test: FAIL - malloct reported a failing check"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ malloct oom$/{st=1; next} ins && st==1 && /^panic$/{st=2; next} ins && st==2 && /^sh: malloct: exited with status 101$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'malloct oom' did not panic with 'exited with status 101' (alloc-error path)"
+    status=1
+fi
+
+# Time syscalls: `date` has the kernel built-in's format with a plausible
+# year; `uptime` before/after `sleep 50` must strictly increase (compared
+# numerically). The user `date` is not compared with the kernel built-in's
+# date part: a run that straddles UTC midnight would flake.
+if ! awk "$SHS"' ins && /^\$ date$/{c=NR} ins && c && NR==c+1 && /^date: 20[0-9][0-9]-[01][0-9]-[0-3][0-9] [0-2][0-9]:[0-5][0-9]:[0-5][0-9]$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'date' did not print 'date: YYYY-MM-DD HH:MM:SS'"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ uptime$/{n++; c=NR; next} ins && c && NR==c+1 && /^up [0-9]+\.[0-9][0-9] s$/{v[n]=$2+0; got[n]=1} ins && n==1 && /^sleep: ok$/{s=1} END{exit (got[1] && got[2] && s && v[2] > v[1])?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: the second 'uptime' (after 'sleep 50') was not strictly greater than the first"
+    status=1
+fi
+
+# yield: the parent (P) and child (C) alternate without a timer tick, 20
+# markers each, then `yield: ok`.
+if ! awk "$SHS"' ins && /^\$ yieldt$/{y=1; seq=""; next} ins && y && /^[PC]$/{seq=seq $0} ins && y && /^yield: ok$/{ok=1; y=0} END{exit (ok && index(seq,"PC") && index(seq,"CP") && length(seq)==40)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'yieldt' did not alternate P/C (20 each) and print 'yield: ok'"
+    status=1
+fi
+
+if grep -q "yield: FAIL" "$LOG"; then
+    echo "test: FAIL - yieldt reported a failing check"
+    status=1
+fi
+
+# Dead-slot reaping: seven spawnt runs in one sh session (see the arithmetic
+# at the loop in drive_shell), all ok. The only other legitimate "not found"
+# lines in the session are the write session's `ls sub` after `rmdir sub` and
+# `ls my-long-note.txt` after `rm my-long-note.txt`.
+if ! awk "$SHS"' ins && /^spawntest: ok$/{n++} ins && /spawntest: FAIL/{bad=1} ins && /not found/ && !/nosuch/ && !/^ls: sub: not found$/ && !/^ls: my-long-note\.txt: not found$/{bad=1} END{exit (n==7 && !bad)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: seven spawnt runs in one session did not all print 'spawntest: ok' (Dead slots not reaped?) or a program other than 'nosuch' was 'not found'"
+    status=1
+fi
+
+# exit returns to the kernel prompt, with status 0 (no `run:` status line);
+# the warm-up session's `exit 3` is reported by the kernel.
+if ! awk '/^> run sh\.elf$/{runs++; ins=(runs==2); next} /^> /{if (ins) back=1; ins=0} ins && /^run: .sh\.elf. exited with status/{bad=1} END{exit (runs==2 && back && !bad)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'exit' did not return to the kernel prompt with status 0"
+    status=1
+fi
+
+if ! awk '/^> run sh\.elf$/{runs++; ins=(runs==1); next} ins && /^run: .sh\.elf. exited with status 3$/{ok=1} /^> /{ins=0} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'exit 3' did not end the warm-up session with 'run: 'sh.elf' exited with status 3'"
+    status=1
+fi
+
+if ! awk '/^> run sh\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs>=2 && after=="") after=v} END{exit (before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - free frame count changed around the measured sh.elf session"
+    status=1
+fi
+
+# --- Ctrl-C and kill (measured session, then the kernel shell). Exit statuses:
+# 130 = Ctrl-C (128 + SIGINT), 137 = kill (128 + SIGKILL).
+if ! awk "$SHS"' ins && /^\$ busy$/{st=1; next} ins && st==1 && /^busy: start$/{st=2; next} ins && st==2 && /^sh: busy: exited with status 130$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: Ctrl-C did not end 'busy' (busy: start -> 'exited with status 130' -> prompt)"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ sleep 100000$/{st=1; next} ins && st==1 && /^sh: sleep: exited with status 130$/{st=2; next} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: Ctrl-C did not end the blocked 'sleep 100000' with status 130"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ ech\^C$/{st=1; next} ins && st==1 && /^\$ echo ok$/{st=2; next} ins && st==2 && /^ok$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: Ctrl-C at the prompt did not print '^C', discard the line and keep sh usable (echo ok)"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ killt$/{st=1; next} ins && st==1 && /^killt: ok$/{st=2; next} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: killt did not print 'killt: ok' and return to the prompt"
+    status=1
+fi
+
+if grep -q "killt: FAIL" "$LOG"; then
+    echo "test: FAIL - killt reported a failing check"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ kill 9999$/{st=1; next} ins && st==1 && /^kill: 9999: no such process$/{st=2; next} ins && st==2 && /^sh: kill: exited with status 1$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'kill 9999' did not print 'kill: 9999: no such process' then 'exited with status 1'"
+    status=1
+fi
+
+if ! awk '/^> ech\^C$/{st=1; next} st==1 && /^> echo cancelled$/{st=2; next} st==2 && /^cancelled$/{st=3; next} st==3 && /^> /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - kernel shell: Ctrl-C did not print '^C' and cancel the typed line"
+    status=1
+fi
+
+if ! awk '/^> run busy\.elf$/{st=1; next} st==1 && /^run: loaded .busy\.elf./{st=2; next} st==2 && /^busy: start$/{st=3; next} st==3 && /^run: .busy\.elf. exited with status 130$/{st=4; next} st==4 && /^> /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - kernel shell: Ctrl-C did not end 'run busy.elf' with 'exited with status 130' and a prompt"
+    status=1
+fi
+
+# --- Write path (measured sh session): sh_expect OCC CMD PATTERN...: the OCC-th
+# prompt line `$ CMD` of the measured session is followed by exactly one line per
+# PATTERN (anchored regexes), then the next prompt line. Patterns travel through
+# the environment so awk does not mangle their backslashes.
+sh_expect() {
+    occ=$1
+    cmd=$2
+    shift 2
+    if ! SH_PATS=$(printf '%s\n' "$@") SH_CMD=$cmd SH_OCC=$occ SH_NP=$# awk '
+        BEGIN { np = ENVIRON["SH_NP"] + 0; occ = ENVIRON["SH_OCC"] + 0; cmd = "$ " ENVIRON["SH_CMD"]; split(ENVIRON["SH_PATS"], P, "\n") }
+        /^> run sh\.elf$/ { runs++; ins = (runs == 2); next }
+        /^> / { ins = 0 }
+        ins && $0 == cmd { if (++seen == occ) { st = 1; idx = 0 } else if (st == 1) { st = 0 } ; next }
+        ins && st == 1 {
+            if (idx < np) { if ($0 ~ P[idx + 1]) idx++; else st = 0 }
+            else { if ($0 ~ /^\$ /) ok = 1; st = 0 }
+        }
+        END { exit ok ? 0 : 1 }' "$LOG"; then
+        echo "test: FAIL - sh: occurrence $occ of '$cmd' did not print the expected lines ($*) followed by a prompt"
+        status=1
+    fi
+}
+
+sh_expect 1 "wr note.txt hello disk"
+sh_expect 1 "cat note.txt" '^hello disk$'
+sh_expect 1 "wr -a note.txt more"
+sh_expect 2 "cat note.txt" '^hello disk$' '^more$'
+sh_expect 1 "ls note.txt" '^NOTE\.TXT +16$'
+sh_expect 1 "cp note.txt copy.txt"
+sh_expect 1 "cat copy.txt" '^hello disk$' '^more$'
+sh_expect 1 "mkdir sub"
+sh_expect 1 "wr sub/a.txt x"
+sh_expect 1 "ls sub" '^A\.TXT +2$'
+sh_expect 1 "rmdir sub" '^rmdir: sub: directory not empty$' '^sh: rmdir: exited with status 1$'
+sh_expect 1 "rm sub/a.txt"
+sh_expect 2 "rmdir sub"
+sh_expect 2 "ls sub" '^ls: sub: not found$' '^sh: ls: exited with status 1$'
+sh_expect 1 "rm copy.txt"
+sh_expect 1 "rm nosuch" '^rm: nosuch: not found$' '^sh: rm: exited with status 1$'
+sh_expect 1 "wrnc leak.txt gone"
+sh_expect 1 "cat leak.txt" '^gone$'
+sh_expect 1 "rm leak.txt"
+sh_expect 1 "cp kernel.elf k2.elf"
+
+# Long file names (VFAT) in the measured session.
+if ! awk "$SHS"' ins && /^\$ ls$/{c=1; next} ins && c && /^\$ /{c=0} c && /^long-file-name\.txt +73$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ls' did not list the long name 'long-file-name.txt' with size 73"
+    status=1
+fi
+if ! awk "$SHS"' ins && /^\$ cat long-file-name\.txt$/{st=1; next} ins && st==1 && /^hello from the ESP/{st=2} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'cat long-file-name.txt' did not print 'hello from the ESP'"
+    status=1
+fi
+if ! awk '/^> cat long-file-name\.txt$/{st=1; next} st==1 && /^hello from the ESP/{st=2} st==2 && /^> /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - kernel shell: 'cat long-file-name.txt' did not print 'hello from the ESP'"
+    status=1
+fi
+sh_expect 1 "wr my-long-note.txt hi"
+sh_expect 1 "cat my-long-note.txt" '^hi$'
+sh_expect 1 "ls my-long-note.txt" '^my-long-note\.txt +3$'
+sh_expect 1 "mkdir long-dir-name"
+sh_expect 1 "wr long-dir-name/inner-file.txt y"
+sh_expect 1 "ls long-dir-name" '^inner-file\.txt +2$'
+sh_expect 1 "rm my-long-note.txt"
+sh_expect 2 "ls my-long-note.txt" '^ls: my-long-note\.txt: not found$' '^sh: ls: exited with status 1$'
+sh_expect 1 "wr kept-long-name.txt kept"
+sh_expect 1 "ls kept-long-name.txt" '^kept-long-name\.txt +5$'
+
+# Redirection and pipelines (measured session).
+sh_expect 1 "echo hello pipe > p.txt"
+sh_expect 1 "cat p.txt" '^hello pipe$'
+sh_expect 1 "echo more >> p.txt"
+sh_expect 2 "cat p.txt" '^hello pipe$' '^more$'
+sh_expect 1 "cat p.txt | wc" '^2 3 16$'
+sh_expect 1 "cat demo.txt | grep line" '^This is line three\.$'
+sh_expect 1 "wc < demo.txt" '^3 14 73$'
+sh_expect 1 "cat demo.txt | grep ll | wc" '^2 10 53$'
+sh_expect 1 "pipet" '^pipet: ok$'
+if grep -q "pipet: FAIL" "$LOG"; then
+    echo "test: FAIL - pipet reported a failing check (fds not closed at process exit?)"
+    status=1
+fi
+sh_expect 1 "busy | wc" '^sh: wc: exited with status 130$'
+sh_expect 1 "nosuch | wc" '^sh: nosuch: not found$'
+sh_expect 1 "echo after pipes" '^after pipes$'
+# `cat kernel.elf | wc` counts exactly the bytes `ls kernel.elf` reports.
+if ! awk "$SHS"' ins && /^\$ ls kernel\.elf$/{k=1; next} ins && k && /^KERNEL\.ELF +[0-9]+$/{match($0, /[0-9]+$/); a=substr($0, RSTART)+0; k=0} ins && /^\$ cat kernel\.elf \| wc$/{w=1; next} ins && w && /^[0-9]+ [0-9]+ [0-9]+$/{b=$3+0; w=0} END{exit (a>131072 && a==b)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'cat kernel.elf | wc' did not count the byte size 'ls kernel.elf' shows (pipe full/EOF handling)"
+    status=1
+fi
+
+# K2.ELF is a copy of KERNEL.ELF: equal sizes, and larger than 256 sectors
+# (131072 bytes), i.e. at least one full 256-sector WRITE DMA command.
+if ! awk "$SHS"' ins && /^\$ ls kernel\.elf$/{k=1; next} ins && k && /^KERNEL\.ELF +[0-9]+$/{match($0, /[0-9]+$/); a=substr($0, RSTART)+0; k=0} ins && /^\$ ls k2\.elf$/{j=1; next} ins && j && /^K2\.ELF +[0-9]+$/{match($0, /[0-9]+$/); b=substr($0, RSTART)+0; j=0} END{exit (a>131072 && a==b)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ls k2.elf' did not show the same size as 'ls kernel.elf' (> 131072 bytes)"
+    status=1
+fi
+
+if ! grep -q "^\[os\] fat: bounce buffer 256 sectors$" "$LOG"; then
+    echo "test: FAIL - the FAT bounce buffer is not 256 sectors (32 consecutive frames): the 256-sector DMA path is not exercised"
+    status=1
+fi
+
+if grep -q "flush at teardown failed\|^\[os\] ahci: cmd" "$LOG"; then
+    echo "test: FAIL - an AHCI command or a teardown flush failed (see $LOG)"
+    status=1
+fi
+
+# Kernel shell: `run wrnc.elf` (no close) is flushed by the batch-end cleanup.
+if ! awk '/^> run wrnc\.elf$/{st=1; next} st==1 && /^run: loaded .wrnc\.elf./{st=2; next} st==2 && /^> cat wrnc\.txt$/{st=3; next} st==3 && /^teardown$/{st=4; next} st==4 && /^> /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - kernel shell: wrnc.elf's unclosed write did not reach the disk (cat wrnc.txt != teardown)"
+    status=1
+fi
+
+# --- Host-side verification of build/os.img after QEMU exited (mtools from
+# the devShell). Everything the guest wrote must be visible to an independent
+# FAT implementation, and both FAT copies must agree.
+IMG=build/os.img
+HOSTDIR=build/hostchk
+mkdir -p "$HOSTDIR"
+
+printf 'hello disk\nmore\n' > "$HOSTDIR/note.exp"
+if ! mtype -i "$IMG" ::NOTE.TXT > "$HOSTDIR/note.got" 2> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/note.exp" "$HOSTDIR/note.got"; then
+    echo "test: FAIL - host: mtype ::NOTE.TXT is not 'hello disk' + 'more'"
+    status=1
+fi
+
+printf 'teardown\n' > "$HOSTDIR/wrnc.exp"
+if ! mtype -i "$IMG" ::WRNC.TXT > "$HOSTDIR/wrnc.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/wrnc.exp" "$HOSTDIR/wrnc.got"; then
+    echo "test: FAIL - host: mtype ::WRNC.TXT is not 'teardown' (teardown flush)"
+    status=1
+fi
+
+printf 'hello pipe\nmore\n' > "$HOSTDIR/p.exp"
+if ! mtype -i "$IMG" ::P.TXT > "$HOSTDIR/p.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/p.exp" "$HOSTDIR/p.got"; then
+    echo "test: FAIL - host: mtype ::P.TXT is not 'hello pipe' + 'more' (redirection)"
+    status=1
+fi
+
+mdir -b -i "$IMG" :: > "$HOSTDIR/root.txt" 2>> "$HOSTDIR/mtools.err" || true
+for f in NOTE.TXT K2.ELF WRNC.TXT; do
+    if ! grep -qi "^::/$f\$" "$HOSTDIR/root.txt"; then
+        echo "test: FAIL - host: mdir :: does not list $f"
+        status=1
+    fi
+done
+for f in COPY.TXT SUB LEAK.TXT FDT.TMP FDTD; do
+    if grep -qi "^::/$f\$" "$HOSTDIR/root.txt"; then
+        echo "test: FAIL - host: mdir :: still lists $f"
+        status=1
+    fi
+done
+
+# Long names on the host side: mtools must see the LFN entries the guest
+# wrote (and fsck.fat below validates their checksums and orphans).
+printf 'kept\n' > "$HOSTDIR/kept.exp"
+if ! mtype -i "$IMG" ::kept-long-name.txt > "$HOSTDIR/kept.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/kept.exp" "$HOSTDIR/kept.got"; then
+    echo "test: FAIL - host: mtype ::kept-long-name.txt is not 'kept'"
+    status=1
+fi
+printf 'y\n' > "$HOSTDIR/inner.exp"
+if ! mtype -i "$IMG" ::long-dir-name/inner-file.txt > "$HOSTDIR/inner.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/inner.exp" "$HOSTDIR/inner.got"; then
+    echo "test: FAIL - host: mtype ::long-dir-name/inner-file.txt is not 'y'"
+    status=1
+fi
+mdir -i "$IMG" :: > "$HOSTDIR/root-long.txt" 2>> "$HOSTDIR/mtools.err" || true
+for f in kept-long-name.txt long-dir-name long-file-name.txt; do
+    if ! grep -q "$f" "$HOSTDIR/root-long.txt"; then
+        echo "test: FAIL - host: mdir :: does not show $f"
+        status=1
+    fi
+done
+if grep -q "my-long-note" "$HOSTDIR/root-long.txt"; then
+    echo "test: FAIL - host: mdir :: still shows my-long-note.txt"
+    status=1
+fi
+
+rm -f "$HOSTDIR/k2.elf"
+if ! mcopy -n -i "$IMG" ::K2.ELF "$HOSTDIR/k2.elf" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/k2.elf" build/esp/kernel.elf; then
+    echo "test: FAIL - host: ::K2.ELF extracted with mcopy differs from build/esp/kernel.elf"
+    status=1
+fi
+
+# FAT copies: offsets from the BPB (reserved sectors @14, FAT count @16,
+# sectors per FAT @22 for FAT16 or @36 for FAT32).
+bpb_num() { od -An -t "u$2" -j "$1" -N "$2" "$IMG" | tr -d ' '; }
+rsvd=$(bpb_num 14 2)
+nfats=$(bpb_num 16 1)
+fsz=$(bpb_num 22 2)
+if [ "$fsz" -eq 0 ]; then
+    fsz=$(bpb_num 36 4)
+fi
+dd if="$IMG" of="$HOSTDIR/fat0.bin" bs=512 skip="$rsvd" count="$fsz" 2> /dev/null
+k=1
+while [ "$k" -lt "$nfats" ]; do
+    dd if="$IMG" of="$HOSTDIR/fat$k.bin" bs=512 skip=$((rsvd + k * fsz)) count="$fsz" 2> /dev/null
+    if ! cmp -s "$HOSTDIR/fat0.bin" "$HOSTDIR/fat$k.bin"; then
+        echo "test: FAIL - host: FAT copy $k differs from FAT 0 (the guest must write every FAT copy)"
+        status=1
+    fi
+    k=$((k + 1))
+done
+if [ "$nfats" -lt 2 ]; then
+    echo "test: FAIL - host: the image has $nfats FAT copies (expected 2)"
+    status=1
+fi
+
+echo "host: NOTE.TXT=$(wc -c < "$HOSTDIR/note.got" | tr -d ' ') bytes, K2.ELF=$(wc -c < "$HOSTDIR/k2.elf" | tr -d ' ') bytes (cmp with kernel.elf ok), $nfats FAT copies x $fsz sectors identical"
+
+if command -v fsck.fat > /dev/null 2>&1; then
+    if ! fsck.fat -n "$IMG" > "$HOSTDIR/fsck.out" 2>&1; then
+        echo "test: FAIL - host: fsck.fat -n reports problems:"
+        cat "$HOSTDIR/fsck.out"
+        status=1
+    else
+        echo "host: fsck.fat -n: clean"
+    fi
+else
+    echo "host: fsck.fat not available (dosfstools not in this devShell); skipped"
+fi
+
 if [ "$status" -ne 0 ]; then
     echo "---- $LOG ----"
     cat "$LOG"
     exit 1
 fi
 
-echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + heap/fdtest + scheduler + leak + crash recovery verified)"
+echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + heap/fdtest + scheduler + leak + crash recovery + panic exit status + blocking stdin/sleep/idle + spawn/wait/argv verified + user-space shell and dead-slot reaping + Ctrl-C and kill + FAT write/unlink/mkdir/rmdir with host-side mtools verification + long file names + fd inheritance, dup/dup2, pipes, redirection and pipelines)"

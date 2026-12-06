@@ -1,141 +1,527 @@
-//! Per-process file descriptor table.
+//! Per-process file descriptor table over shared open-file objects.
 //!
-//! Standard descriptors 0/1/2 are installed by `process::run`. `read(0)`
-//! blocks until at least one byte arrives: it polls the keyboard IRQ ring and
-//! sleeps with `sti`/`hlt` when empty. No lock is held across that wait, and
-//! the only interrupt-side producer (the keyboard IRQ) never allocates, so a
-//! blocking read cannot deadlock the heap or the console. FAT descriptors are
-//! read-only snapshots loaded through `fat::read_file` (1 MiB cap) and own
-//! their `Vec`; closing (or `reset` on exit) frees it in syscall/teardown
-//! context, never in an interrupt handler.
+//! An fd slot is a counted reference (`Rc<OpenFile>`) to an open-file
+//! description, so `dup`, `dup2` and `spawn` (which hands fds 0/1/2 to the
+//! child) share the SAME object: position, pipe ends and write buffers are
+//! shared exactly like POSIX descriptors. `FdTable` only manages slots; all
+//! I/O goes through `OpenFile` (interior `RefCell`), so a syscall clones the
+//! `Rc` out of the table and works on it with no table or scheduler borrow
+//! live.
+//!
+//! SAFETY of `Rc`/`RefCell` here: the kernel runs on one CPU and every
+//! access to a process's fd table happens with IF=0 (interrupt and syscall
+//! gates) from code that holds no other reference into it: a syscall, or
+//! process termination (`process::terminate_current`, which drops the whole
+//! table). Termination is reached from a syscall (`exit`), a ring-3 fault, or
+//! the end of an interrupt handler that interrupted RING 3
+//! (`enforce_pending_kill`): the interrupted code was user code, so no kernel
+//! code with a live borrow of any fd table or open file was running, and the
+//! IRQ's EOI is already sent. The IRQ handlers themselves never touch fds.
+//! The non-atomic counts and the `RefCell` flags can therefore never be
+//! observed concurrently. The tables live inside `process::Sched`, whose cell
+//! is `unsafe impl Sync` on exactly that premise.
+//!
+//! Standard descriptors 0/1/2 are installed by `process::run` (fresh objects)
+//! or inherited from the parent by `spawn`; fds 3 and above are NOT
+//! inherited (an implicit close-on-spawn), which keeps pipe ends and a shell's
+//! saved descriptors out of children so EOF works. `read(0)` never waits here:
+//! when no complete line is queued (`keyboard::input_ready`) it consumes
+//! nothing and reports `Io::Block(Wait::Stdin)`, and the syscall layer blocks
+//! the process and restarts the syscall after the next keyboard IRQ. Read-only
+//! FAT descriptors are snapshots loaded through `fat::read_file` (1 MiB cap);
+//! directory descriptors are snapshots of `fat::list` (without `.`/`..`) as
+//! ready-to-copy `DirEnt` records.
+//!
+//! A writable FAT descriptor (`FileKind::FatW`) is a whole-file buffer (at
+//! most `fat::MAX_FILE`): `open` creates a missing file (`O_CREAT`) and
+//! preloads the existing contents unless `O_TRUNC`; `write`/`lseek` only touch
+//! the buffer; the data reaches the disk through `fat::write_file` when the
+//! LAST reference to the object goes away: at `close`, at an overwriting
+//! `dup2`, or when the process's table is dropped as the process terminates
+//! (exit, kill, fault: in `terminate_current`, before it switches away, not
+//! at reap). That flush polls AHCI with IF=0, so for its duration PIT ticks
+//! are lost (a large file costs uptime, nothing else).
+//! A file unlinked while open silently drops its data at the flush.
+//!
+//! Pipes (`FileKind::PipeRead`/`PipeWrite`) share one 4 KiB ring (`Pipe`) with
+//! reader and writer counts of live end objects. A read on an empty pipe
+//! blocks while writers exist (`Wait::PipeRead`, restart), then returns 0; a
+//! write stores as much as fits and returns the partial count, blocks only
+//! when nothing fits and readers exist (`Wait::PipeWrite`, restart), and fails
+//! with -1 when no reader is left. Dropping an end updates the count and wakes
+//! the other side (`process::wake_pipe`).
+//!
+//! Drop context: the last reference to an `OpenFile` is dropped in syscall
+//! context (`close`, `dup2`; `read`/`write` temporaries are never the last),
+//! in `spawn`'s failure path (never last: the parent still holds the
+//! objects), and when a process terminates (`process::terminate_current`:
+//! exit, kill, fault; from a syscall, a ring-3 fault, or the tail of an IRQ
+//! that interrupted ring 3, see the SAFETY note above). The `destroy_slot`
+//! drop at reap is only a fallback on an already empty table. IRQ1/IRQ0
+//! themselves only flip scheduler state (`wake_*`, `mark_kill`). The drop
+//! calls `process::wake_pipe`, so the table is moved out of its slot first and
+//! no scheduler borrow is live.
 //!
 //! Errors are `&'static str`; the syscall layer maps them to `u64::MAX` (-1).
 
+use crate::process::Wait;
+use alloc::rc::Rc;
+use alloc::string::String;
 use alloc::vec::Vec;
 use common::{
-    SEEK_CUR, SEEK_END, SEEK_SET, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO,
+    DirEnt, DIRENT_NAME_MAX, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_TRUNC, SEEK_CUR, SEEK_END,
+    SEEK_SET, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO,
 };
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Largest descriptor number the table can hold (0..MAX_FDS).
 pub const MAX_FDS: usize = 16;
 
-/// First descriptor handed out by `open_fat` (0/1/2 are the std fds).
+/// First descriptor handed out by `open_path` (0/1/2 are the std fds).
 const FIRST_FILE_FD: usize = STDERR_FILENO as usize + 1;
+
+/// Pipe ring size.
+const PIPE_CAP: usize = 4096;
+
+/// Source of pipe ids (they only name what a blocked process waits on).
+static NEXT_PIPE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Result of a transfer that may have to wait: `Done(n)` bytes transferred
+/// (0 = EOF for reads), or the reason to block; nothing was consumed then,
+/// so the syscall is simply restarted after the wake-up.
+pub enum Io {
+    Done(usize),
+    Block(Wait),
+}
+
+/// A pipe: one ring plus the number of live read and write end objects.
+pub struct Pipe {
+    id: u64,
+    buf: Vec<u8>,
+    head: usize,
+    len: usize,
+    readers: u32,
+    writers: u32,
+}
 
 pub enum FileKind {
     Stdin,
     Stdout,
     Stderr,
     Fat { data: Vec<u8>, pos: usize },
+    /// Writable file: whole-file buffer, flushed to disk when the last
+    /// reference drops.
+    FatW {
+        path: String,
+        data: Vec<u8>,
+        pos: usize,
+        /// `O_APPEND`: every write goes to the end.
+        append: bool,
+        /// Modified (or truncated) since open: needs a flush.
+        dirty: bool,
+    },
+    /// Directory snapshot; `pos` is the next entry `getdents` returns.
+    Dir { entries: Vec<DirEnt>, pos: usize },
+    PipeRead(Rc<RefCell<Pipe>>),
+    PipeWrite(Rc<RefCell<Pipe>>),
+}
+
+/// One open-file description (shared by every fd referring to it).
+pub struct OpenFile {
+    kind: RefCell<FileKind>,
+}
+
+/// A counted reference to an open file, as stored in fd slots.
+pub type FileRef = Rc<OpenFile>;
+
+fn new_ref(kind: FileKind) -> FileRef {
+    Rc::new(OpenFile {
+        kind: RefCell::new(kind),
+    })
+}
+
+/// Fresh stdin/stdout/stderr objects (kernel `run`).
+pub fn fresh_std() -> [Option<FileRef>; 3] {
+    [
+        Some(new_ref(FileKind::Stdin)),
+        Some(new_ref(FileKind::Stdout)),
+        Some(new_ref(FileKind::Stderr)),
+    ]
+}
+
+/// A new pipe: (read end, write end), each with one live end object.
+pub fn new_pipe() -> Result<(FileRef, FileRef), &'static str> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(PIPE_CAP)
+        .map_err(|_| "fd: out of memory")?;
+    buf.resize(PIPE_CAP, 0);
+    let pipe = Rc::new(RefCell::new(Pipe {
+        id: NEXT_PIPE_ID.fetch_add(1, Ordering::Relaxed),
+        buf,
+        head: 0,
+        len: 0,
+        readers: 1,
+        writers: 1,
+    }));
+    Ok((
+        new_ref(FileKind::PipeRead(pipe.clone())),
+        new_ref(FileKind::PipeWrite(pipe)),
+    ))
+}
+
+/// Give up one reference to an open file; if it was the last, run the
+/// teardown work (flush a writable file, close a pipe end) and report a flush
+/// error. Syscall/teardown context only.
+pub fn release(f: FileRef) -> Result<(), &'static str> {
+    if Rc::strong_count(&f) == 1 {
+        let r = f.flush();
+        drop(f);
+        r
+    } else {
+        drop(f);
+        Ok(())
+    }
 }
 
 pub struct FdTable {
-    slots: [Option<FileKind>; MAX_FDS],
+    slots: [Option<FileRef>; MAX_FDS],
 }
 
 impl FdTable {
-    /// Empty table; usable in the `Process` static initializer.
+    /// Empty table; usable in the `Process` static initializer. Dropping a
+    /// table drops its references (and so does the last-reference work).
     pub const fn new() -> Self {
         FdTable {
             slots: [const { None }; MAX_FDS],
         }
     }
 
-    /// Drop every descriptor (and the FAT file buffers behind them).
-    pub fn reset(&mut self) {
-        for slot in self.slots.iter_mut() {
-            *slot = None;
+    /// Install the standard descriptors (inherited or fresh). Existing
+    /// entries are replaced.
+    pub fn install_std(&mut self, std: [Option<FileRef>; 3]) {
+        let [i, o, e] = std;
+        self.slots[STDIN_FILENO as usize] = i;
+        self.slots[STDOUT_FILENO as usize] = o;
+        self.slots[STDERR_FILENO as usize] = e;
+    }
+
+    /// References to fds 0/1/2 for a child (`spawn`).
+    pub fn clone_std(&self) -> [Option<FileRef>; 3] {
+        [
+            self.slots[STDIN_FILENO as usize].clone(),
+            self.slots[STDOUT_FILENO as usize].clone(),
+            self.slots[STDERR_FILENO as usize].clone(),
+        ]
+    }
+
+    /// A counted reference to the open file behind `fd`.
+    pub fn get(&self, fd: u64) -> Result<FileRef, &'static str> {
+        match self.slots.get(fd as usize) {
+            Some(Some(f)) => Ok(f.clone()),
+            Some(None) => Err("fd: closed descriptor"),
+            None => Err("fd: bad descriptor"),
         }
     }
 
-    /// Install the standard descriptors. Existing entries are replaced.
-    pub fn open_std(&mut self) {
-        self.slots[STDIN_FILENO as usize] = Some(FileKind::Stdin);
-        self.slots[STDOUT_FILENO as usize] = Some(FileKind::Stdout);
-        self.slots[STDERR_FILENO as usize] = Some(FileKind::Stderr);
+    /// Remove `fd` from the table and hand its reference to the caller, who
+    /// must `release` it (outside any table borrow).
+    pub fn take(&mut self, fd: u64) -> Result<FileRef, &'static str> {
+        match self.slots.get_mut(fd as usize) {
+            Some(slot) => slot.take().ok_or("fd: closed descriptor"),
+            None => Err("fd: bad descriptor"),
+        }
     }
 
-    /// Open a FAT file read-only and return its descriptor. The whole file is
-    /// snapshotted into the heap (`fat::read_file` caps it at 1 MiB).
-    pub fn open_fat(&mut self, path: &str) -> Result<u64, &'static str> {
-        let data = crate::fat::read_file(path).ok_or("fd: cannot open file")?;
-        for i in FIRST_FILE_FD..MAX_FDS {
+    /// `dup`: another fd (the lowest free one) for the same open file.
+    pub fn dup(&mut self, old: u64) -> Result<u64, &'static str> {
+        let f = self.get(old)?;
+        for i in 0..MAX_FDS {
             if self.slots[i].is_none() {
-                self.slots[i] = Some(FileKind::Fat { data, pos: 0 });
+                self.slots[i] = Some(f);
                 return Ok(i as u64);
             }
         }
         Err("fd: no free descriptor")
     }
 
-    /// Read up to `dst.len()` bytes. Descriptor 0 blocks until a newline or a
-    /// full buffer; FAT descriptors return a short count at EOF (0).
-    pub fn read(&mut self, fd: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
-        if dst.is_empty() {
-            return Ok(0);
+    /// `dup2`: make `new` refer to `old`'s open file. Returns `new` and the
+    /// reference `new` held before (the caller must `release` it). `old ==
+    /// new` changes nothing.
+    pub fn dup2(&mut self, old: u64, new: u64) -> Result<(u64, Option<FileRef>), &'static str> {
+        let f = self.get(old)?;
+        if new as usize >= MAX_FDS {
+            return Err("fd: bad descriptor");
         }
-        match self.slots.get_mut(fd as usize) {
-            Some(Some(FileKind::Stdin)) => {
-                let mut n = 0;
-                loop {
-                    match crate::keyboard::pop() {
-                        Some(b) => {
-                            dst[n] = b;
-                            n += 1;
-                            if b == b'\n' || n == dst.len() {
-                                return Ok(n);
-                            }
-                        }
-                        None => {
-                            // Sleep for the next IRQ, then poll again. The
-                            // syscall gate entered with IF=0; restore that
-                            // before returning to the stub.
-                            crate::irq::enable_interrupts();
-                            crate::irq::hlt();
-                            crate::irq::disable_interrupts();
-                        }
-                    }
-                }
+        if old == new {
+            return Ok((new, None));
+        }
+        let displaced = self.slots[new as usize].replace(f);
+        Ok((new, displaced))
+    }
+
+    /// Put `f` into the first free file descriptor (3 and up).
+    fn install(&mut self, f: FileRef) -> Result<u64, &'static str> {
+        for i in FIRST_FILE_FD..MAX_FDS {
+            if self.slots[i].is_none() {
+                self.slots[i] = Some(f);
+                return Ok(i as u64);
             }
-            Some(Some(FileKind::Fat { data, pos })) => {
-                let n = core::cmp::min(dst.len(), data.len() - *pos);
-                dst[..n].copy_from_slice(&data[*pos..*pos + n]);
-                *pos += n;
+        }
+        Err("fd: no free descriptor")
+    }
+
+    /// Install both ends of a pipe in the two lowest free descriptors (any
+    /// number, 0 included); nothing is installed unless both fit.
+    ///
+    /// On failure the ends are handed back so the caller drops them outside
+    /// the table borrow (dropping a pipe end wakes processes).
+    pub fn install_pipe(
+        &mut self,
+        r: FileRef,
+        w: FileRef,
+    ) -> Result<(u64, u64), (FileRef, FileRef)> {
+        let mut free = (0..MAX_FDS).filter(|&i| self.slots[i].is_none());
+        let (Some(a), Some(b)) = (free.next(), free.next()) else {
+            return Err((r, w));
+        };
+        self.slots[a] = Some(r);
+        self.slots[b] = Some(w);
+        Ok((a as u64, b as u64))
+    }
+
+    /// Open a FAT file or directory read-only and return its descriptor. A
+    /// file is snapshotted into the heap (`fat::read_file` caps it at 1 MiB);
+    /// a directory becomes a `FileKind::Dir` snapshot of `fat::list` without
+    /// `.`/`..`.
+    pub fn open_path(&mut self, path: &str) -> Result<u64, &'static str> {
+        let kind = match crate::fat::read_file(path) {
+            Some(data) => FileKind::Fat { data, pos: 0 },
+            None => {
+                let list = crate::fat::list(path).ok_or("fd: cannot open path")?;
+                let mut entries = Vec::with_capacity(list.len());
+                for (name, size, is_dir) in &list {
+                    if name == "." || name == ".." {
+                        continue;
+                    }
+                    let mut e = DirEnt::EMPTY;
+                    e.size = *size;
+                    e.kind = if *is_dir { KIND_DIR } else { KIND_FILE };
+                    let n = core::cmp::min(name.len(), DIRENT_NAME_MAX);
+                    e.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+                    e.name_len = n as u8;
+                    entries.push(e);
+                }
+                FileKind::Dir { entries, pos: 0 }
+            }
+        };
+        self.install(new_ref(kind))
+    }
+
+    /// Open a regular FAT file for writing (`O_WRONLY` plus the `O_CREAT` /
+    /// `O_TRUNC` / `O_APPEND` bits of `flags`). A missing file is created on
+    /// disk right away (so errors surface here); an existing file is preloaded
+    /// unless `O_TRUNC`, and refused when it exceeds the buffer cap.
+    pub fn open_write(&mut self, path: &str, flags: u64) -> Result<u64, &'static str> {
+        if !self.slots[FIRST_FILE_FD..].iter().any(|s| s.is_none()) {
+            return Err("fd: no free descriptor");
+        }
+        crate::fat::open_write(path, flags & O_CREAT != 0)?;
+        let mut data = Vec::new();
+        if flags & O_TRUNC == 0 {
+            let (size, _) = crate::fat::stat(path).ok_or("fd: cannot stat")?;
+            if size as usize > crate::fat::MAX_FILE {
+                return Err("fd: file too large");
+            }
+            data = crate::fat::read_file(path).ok_or("fd: cannot read")?;
+        }
+        self.install(new_ref(FileKind::FatW {
+            path: String::from(path),
+            data,
+            pos: 0,
+            append: flags & O_APPEND != 0,
+            dirty: flags & O_TRUNC != 0,
+        }))
+    }
+}
+
+impl OpenFile {
+    /// Deliver up to `max` directory entries of a directory descriptor as raw
+    /// `DirEnt` bytes to `deliver`; they are consumed only when `deliver`
+    /// returns true (so a failed copy can be retried). Returns the number of
+    /// entries delivered (0 at the end of the directory).
+    pub fn getdents(
+        &self,
+        max: usize,
+        deliver: impl FnOnce(&[u8]) -> bool,
+    ) -> Result<usize, &'static str> {
+        let mut k = self.kind.borrow_mut();
+        match &mut *k {
+            FileKind::Dir { entries, pos } => {
+                let end = core::cmp::min(entries.len(), *pos + max);
+                let ents = &entries[*pos..end];
+                if ents.is_empty() {
+                    return Ok(0);
+                }
+                // SAFETY: `DirEnt` is `repr(C)` with no padding (size asserted
+                // in `common`), so all its bytes are initialized.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        ents.as_ptr() as *const u8,
+                        ents.len() * core::mem::size_of::<DirEnt>(),
+                    )
+                };
+                if !deliver(bytes) {
+                    return Err("fd: bad buffer");
+                }
+                let n = end - *pos;
+                *pos = end;
                 Ok(n)
             }
-            Some(Some(FileKind::Stdout)) | Some(Some(FileKind::Stderr)) => {
-                Err("fd: not readable")
-            }
-            Some(None) => Err("fd: closed descriptor"),
-            None => Err("fd: bad descriptor"),
+            _ => Err("fd: not a directory"),
         }
     }
 
-    /// Write bytes to stdout/stderr through the serial + console path.
-    /// FAT and stdin descriptors are not writable.
-    pub fn write(&mut self, fd: u64, src: &[u8]) -> Result<usize, &'static str> {
-        match self.slots.get_mut(fd as usize) {
-            Some(Some(FileKind::Stdout)) | Some(Some(FileKind::Stderr)) => {
-                print_bytes(src);
-                Ok(src.len())
+    /// True for a pipe end.
+    pub fn is_pipe(&self) -> bool {
+        matches!(
+            &*self.kind.borrow(),
+            FileKind::PipeRead(_) | FileKind::PipeWrite(_)
+        )
+    }
+
+    /// Read up to `dst.len()` bytes. Stdin without a complete line and an
+    /// empty pipe with writers report `Io::Block` (nothing consumed).
+    /// Descriptor 0 otherwise returns at a newline or a full buffer; FAT
+    /// descriptors return a short count at EOF (0); a pipe returns what is
+    /// queued, 0 once empty with no writers.
+    pub fn read(&self, dst: &mut [u8]) -> Result<Io, &'static str> {
+        if dst.is_empty() {
+            return Ok(Io::Done(0));
+        }
+        let mut k = self.kind.borrow_mut();
+        match &mut *k {
+            FileKind::Stdin => {
+                if !crate::keyboard::input_ready(dst.len()) {
+                    return Ok(Io::Block(Wait::Stdin));
+                }
+                // Ready: a newline lies within the first `dst.len()` bytes, or
+                // at least `dst.len()` bytes are queued, or the ring is full.
+                let mut n = 0;
+                while let Some(b) = crate::keyboard::pop() {
+                    dst[n] = b;
+                    n += 1;
+                    if b == b'\n' || b == crate::keyboard::CTRL_C || n == dst.len() {
+                        break;
+                    }
+                }
+                Ok(Io::Done(n))
             }
-            Some(Some(FileKind::Fat { .. })) => Err("fd: file is read-only"),
-            Some(Some(FileKind::Stdin)) => Err("fd: not writable"),
-            Some(None) => Err("fd: closed descriptor"),
-            None => Err("fd: bad descriptor"),
+            FileKind::Fat { data, pos } => {
+                let n = core::cmp::min(dst.len(), data.len() - *pos);
+                dst[..n].copy_from_slice(&data[*pos..*pos + n]);
+                *pos += n;
+                Ok(Io::Done(n))
+            }
+            FileKind::PipeRead(p) => {
+                let mut pp = p.borrow_mut();
+                if pp.len > 0 {
+                    let n = core::cmp::min(dst.len(), pp.len);
+                    let first = core::cmp::min(n, PIPE_CAP - pp.head);
+                    dst[..first].copy_from_slice(&pp.buf[pp.head..pp.head + first]);
+                    dst[first..n].copy_from_slice(&pp.buf[..n - first]);
+                    pp.head = (pp.head + n) % PIPE_CAP;
+                    pp.len -= n;
+                    let id = pp.id;
+                    drop(pp);
+                    crate::process::wake_pipe(id, true); // space for writers
+                    Ok(Io::Done(n))
+                } else if pp.writers == 0 {
+                    Ok(Io::Done(0)) // EOF
+                } else {
+                    Ok(Io::Block(Wait::PipeRead(pp.id)))
+                }
+            }
+            FileKind::Stdout | FileKind::Stderr => Err("fd: not readable"),
+            FileKind::Dir { .. } => Err("fd: is a directory"),
+            FileKind::FatW { .. } => Err("fd: write-only descriptor"),
+            FileKind::PipeWrite(_) => Err("fd: write end of a pipe"),
+        }
+    }
+
+    /// Write `src`: stdout/stderr through the serial + console path; a
+    /// writable FAT file into its buffer; a pipe as much as fits (a partial
+    /// count), `Io::Block` when it is full and has readers, an error when it
+    /// has none.
+    pub fn write(&self, src: &[u8]) -> Result<Io, &'static str> {
+        let mut k = self.kind.borrow_mut();
+        match &mut *k {
+            FileKind::Stdout | FileKind::Stderr => {
+                print_bytes(src);
+                Ok(Io::Done(src.len()))
+            }
+            FileKind::FatW {
+                data,
+                pos,
+                append,
+                dirty,
+                ..
+            } => {
+                if *append {
+                    *pos = data.len();
+                }
+                let end = pos
+                    .checked_add(src.len())
+                    .filter(|&e| e <= crate::fat::MAX_FILE)
+                    .ok_or("fd: file too large")?;
+                // Reserve first: an allocation failure must be a -1, never a
+                // kernel panic, and must leave the buffer untouched.
+                data.try_reserve(end.saturating_sub(data.len()))
+                    .map_err(|_| "fd: out of memory")?;
+                // Overwrite what exists past `pos`, append the rest.
+                let over = data.len().saturating_sub(*pos).min(src.len());
+                data[*pos..*pos + over].copy_from_slice(&src[..over]);
+                data.extend_from_slice(&src[over..]);
+                *pos = end;
+                *dirty = true;
+                Ok(Io::Done(src.len()))
+            }
+            FileKind::PipeWrite(p) => {
+                let mut pp = p.borrow_mut();
+                if src.is_empty() {
+                    return Ok(Io::Done(0));
+                }
+                if pp.readers == 0 {
+                    return Err("fd: broken pipe");
+                }
+                let space = PIPE_CAP - pp.len;
+                if space == 0 {
+                    return Ok(Io::Block(Wait::PipeWrite(pp.id)));
+                }
+                let n = core::cmp::min(space, src.len());
+                let tail = (pp.head + pp.len) % PIPE_CAP;
+                let first = core::cmp::min(n, PIPE_CAP - tail);
+                pp.buf[tail..tail + first].copy_from_slice(&src[..first]);
+                pp.buf[..n - first].copy_from_slice(&src[first..n]);
+                pp.len += n;
+                let id = pp.id;
+                drop(pp);
+                crate::process::wake_pipe(id, false); // data for readers
+                Ok(Io::Done(n))
+            }
+            FileKind::Fat { .. } | FileKind::Dir { .. } => Err("fd: file is read-only"),
+            FileKind::Stdin => Err("fd: not writable"),
+            FileKind::PipeRead(_) => Err("fd: read end of a pipe"),
         }
     }
 
     /// Reposition a FAT descriptor. `offset` is an unsigned byte count added
-    /// to the chosen origin; the result must lie within the file.
-    pub fn lseek(
-        &mut self,
-        fd: u64,
-        offset: u64,
-        whence: u64,
-    ) -> Result<u64, &'static str> {
-        match self.slots.get_mut(fd as usize) {
-            Some(Some(FileKind::Fat { data, pos })) => {
+    /// to the chosen origin; the result must lie within the file. Pipes and
+    /// everything else are not seekable.
+    pub fn lseek(&self, offset: u64, whence: u64) -> Result<u64, &'static str> {
+        let mut k = self.kind.borrow_mut();
+        match &mut *k {
+            FileKind::Fat { data, pos } | FileKind::FatW { data, pos, .. } => {
                 let base = match whence {
                     SEEK_SET => 0u64,
                     SEEK_CUR => *pos as u64,
@@ -149,21 +535,55 @@ impl FdTable {
                 *pos = new as usize;
                 Ok(new)
             }
-            Some(_) => Err("fd: not seekable"),
-            None => Err("fd: bad descriptor"),
+            _ => Err("fd: not seekable"),
         }
     }
 
-    /// Close a descriptor, dropping any FAT buffer. Closing 0/1/2 succeeds;
-    /// later operations on the slot fail as a closed descriptor.
-    pub fn close(&mut self, fd: u64) -> Result<(), &'static str> {
-        let Some(slot) = self.slots.get_mut(fd as usize) else {
-            return Err("fd: bad descriptor");
-        };
-        if slot.take().is_none() {
-            return Err("fd: closed descriptor");
+    /// Write a modified writable file to disk (a no-op for everything else).
+    /// The file counts as clean afterwards even when the write failed: the
+    /// error is reported once, not retried at drop.
+    fn flush(&self) -> Result<(), &'static str> {
+        let mut k = self.kind.borrow_mut();
+        match &mut *k {
+            FileKind::FatW {
+                path, data, dirty, ..
+            } if *dirty => {
+                *dirty = false;
+                crate::fat::write_file(path, data)
+            }
+            _ => Ok(()),
         }
-        Ok(())
+    }
+}
+
+impl Drop for OpenFile {
+    /// Last reference gone: flush a writable file (errors are logged: there
+    /// is nobody left to report them to), or close a pipe end and wake the
+    /// other side. Runs in syscall context or at process termination, never in an
+    /// interrupt handler's own work (see the module notes).
+    fn drop(&mut self) {
+        if let Err(e) = self.flush() {
+            crate::print!("[os] fd: flush at teardown failed: {}\n", e);
+        }
+        match self.kind.get_mut() {
+            FileKind::PipeRead(p) => {
+                let id = {
+                    let mut pp = p.borrow_mut();
+                    pp.readers -= 1;
+                    pp.id
+                };
+                crate::process::wake_pipe(id, true); // writers must see -1
+            }
+            FileKind::PipeWrite(p) => {
+                let id = {
+                    let mut pp = p.borrow_mut();
+                    pp.writers -= 1;
+                    pp.id
+                };
+                crate::process::wake_pipe(id, false); // readers must see EOF
+            }
+            _ => {}
+        }
     }
 }
 
