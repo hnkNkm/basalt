@@ -57,6 +57,26 @@ pub const SEEK_END: u64 = 2;
 
 /// UEFI memory-map type value for free, usable RAM (EfiConventionalMemory).
 pub const MEMTYPE_CONVENTIONAL: u32 = 7;
+/// UEFI memory-map types for boot-services code/data. They become ordinary
+/// free RAM once `ExitBootServices` has returned.
+pub const MEMTYPE_BOOT_SERVICES_CODE: u32 = 3;
+pub const MEMTYPE_BOOT_SERVICES_DATA: u32 = 4;
+
+/// Physical memory below this address is never handed to the frame
+/// allocator: frame 0 must stay unusable (`0` means "none" in several
+/// places, e.g. `Process::pml4`), and the legacy first MiB holds firmware
+/// structures (real-mode IVT/BDA, EBDA, VGA/option ROMs, SMM-adjacent areas)
+/// that firmware may type as boot-services data or conventional memory.
+pub const FREE_RAM_FLOOR: u64 = 0x10_0000;
+
+/// True for memory-map types the kernel frame allocator may own: conventional
+/// RAM plus reclaimed boot-services code/data. Boot (bitmap + physmap sizing)
+/// and kernel (`frames::init`) must agree on this set.
+pub const fn memtype_is_free_ram(ty: u32) -> bool {
+    ty == MEMTYPE_CONVENTIONAL
+        || ty == MEMTYPE_BOOT_SERVICES_CODE
+        || ty == MEMTYPE_BOOT_SERVICES_DATA
+}
 
 #[repr(C)]
 pub struct BootInfo {

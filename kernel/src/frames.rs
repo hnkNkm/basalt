@@ -1,7 +1,10 @@
 //! Physical frame allocator: bitmap over the UEFI memory map, accessed
 //! through the physmap window. Bit set = frame in use.
 
-use common::{BootInfo, PAGE_SIZE, PHYSMAP_BASE, MEMTYPE_CONVENTIONAL};
+use common::{
+    memtype_is_free_ram, BootInfo, FREE_RAM_FLOOR, MEMTYPE_BOOT_SERVICES_CODE,
+    MEMTYPE_BOOT_SERVICES_DATA, PAGE_SIZE, PHYSMAP_BASE,
+};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -38,20 +41,35 @@ pub fn init(bi: &BootInfo) {
         bitmap,
         total_frames: bi.bitmap_bytes * 8,
     };
-    // Free the conventional (usable RAM) regions.
+    // Free conventional RAM and reclaim UEFI boot-services code/data (the
+    // firmware is gone after ExitBootServices; the loader allocated
+    // everything the kernel still needs as LOADER_DATA, which stays used, and
+    // `gdt::init`/`idt::init` already replaced the firmware descriptor tables
+    // with IF=0 until `irq::init`). Frames below FREE_RAM_FLOOR are never
+    // freed. Runtime services, ACPI, MMIO, reserved and loader types stay used.
+    let floor_frame = FREE_RAM_FLOOR / PAGE_SIZE;
+    let mut reclaimed: u64 = 0;
     for i in 0..bi.memmap_count {
         let e = unsafe {
             &*((PHYSMAP_BASE + bi.memmap_phys + i * core::mem::size_of::<common::MemEntry>() as u64)
                 as *const common::MemEntry)
         };
-        if e.ty == MEMTYPE_CONVENTIONAL {
-            let start = e.phys / PAGE_SIZE;
+        if memtype_is_free_ram(e.ty) {
+            let start = (e.phys / PAGE_SIZE).max(floor_frame);
             let end = (e.phys + e.pages * PAGE_SIZE) / PAGE_SIZE;
+            let boot_services =
+                e.ty == MEMTYPE_BOOT_SERVICES_CODE || e.ty == MEMTYPE_BOOT_SERVICES_DATA;
             for frame in start..end.min(f.total_frames) {
                 f.set(frame, false);
+                if boot_services {
+                    reclaimed += 1;
+                }
             }
         }
     }
+    crate::serial::write_str("[os] frames: reclaimed ");
+    crate::write_u64(reclaimed);
+    crate::serial::write_str(" boot-services pages\n");
     *frames() = Some(f);
 }
 

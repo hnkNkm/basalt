@@ -25,7 +25,8 @@ use uefi::proto::media::file::{
 use uefi::mem::memory_map::MemoryMap;
 
 use common::{
-    BootInfo, MemEntry, BOOTINFO_VIRT, BOOT_STACK_TOP, MEMTYPE_CONVENTIONAL, PAGE_SIZE,
+    BootInfo, MemEntry, BOOTINFO_VIRT, BOOT_STACK_TOP, MEMTYPE_BOOT_SERVICES_CODE,
+    MEMTYPE_BOOT_SERVICES_DATA, MEMTYPE_CONVENTIONAL, memtype_is_free_ram, PAGE_SIZE,
     PHYSMAP_BASE,
 };
 
@@ -165,19 +166,27 @@ fn efi_main() -> Status {
 
     // -------------------------------------------------------- memory plan
     let pre_map = boot::memory_map(MemoryType::LOADER_DATA).expect("boot: memory map");
+    // The bitmap and physmap must cover every region the kernel will free:
+    // conventional RAM plus boot-services code/data (reclaimed after
+    // ExitBootServices), which can sit above the last conventional region.
     let mut max_ram: u64 = 0;
     let mut ram_pages: u64 = 0;
+    let mut bs_pages: u64 = 0;
     let mut map_entries = 0usize;
     for d in pre_map.entries() {
         map_entries += 1;
-        if d.ty.0 == MEMTYPE_CONVENTIONAL {
+        if memtype_is_free_ram(d.ty.0) {
             let end = d.phys_start + d.page_count * PAGE_SIZE;
             max_ram = max_ram.max(end);
-            ram_pages += d.page_count;
+            match d.ty.0 {
+                MEMTYPE_CONVENTIONAL => ram_pages += d.page_count,
+                MEMTYPE_BOOT_SERVICES_CODE | MEMTYPE_BOOT_SERVICES_DATA => bs_pages += d.page_count,
+                _ => {}
+            }
         }
     }
-    boot_print!("boot: max ram {:#x}, conventional {} pages, {} regions\n",
-        max_ram, ram_pages, map_entries);
+    boot_print!("boot: max ram {:#x}, conventional {} pages, boot-services {} pages, {} regions\n",
+        max_ram, ram_pages, bs_pages, map_entries);
 
     // Frame bitmap: one bit per 4 KiB frame below max_ram.
     let total_frames = max_ram / PAGE_SIZE;
