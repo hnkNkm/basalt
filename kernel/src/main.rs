@@ -10,6 +10,7 @@ extern crate alloc;
 mod ahci;
 mod elf;
 mod console;
+mod cpu;
 mod exceptions;
 mod fd;
 mod frames;
@@ -62,6 +63,7 @@ fn kernel_main(bi: &BootInfo) -> ! {
     serial::write_str("[os] kernel: frames up\n");
     heap::init();
     process::init(bi);
+    cpu::init(); // SMEP/SMAP/UMIP before any user process exists
 
     irq::init(); // PIC remap + PIT @100 Hz + sti
 

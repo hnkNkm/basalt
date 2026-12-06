@@ -308,6 +308,15 @@ core::arch::global_asm!(
     // `cld` touches no frame state: the interrupted context's DF is saved in
     // the pushed RFLAGS and restored by `iretq`.
     "    cld",
+    // RFLAGS.AC: ring 3 can set it, and an interrupt/trap gate does not
+    // clear it. With SMAP on, AC=1 lets ring 0 touch user pages, so clear it
+    // here, before any Rust code. `pushfq; btr; popfq` works on every CPU
+    // (`clac` is #UD without SMAP) and needs no init-time flag; it only
+    // changes the live RFLAGS: the user's AC stays in the saved frame and
+    // `iretq` restores it. IF is already 0 and `popfq` restores it as-is.
+    "    pushfq",
+    "    btr qword ptr [rsp], 18",
+    "    popfq",
     "    call handle_interrupt",
     "    mov rsp, rax", // frame to resume (same slot or the scheduler's pick)
     "    pop r15",
