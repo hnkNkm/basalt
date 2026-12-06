@@ -205,10 +205,11 @@ pub fn wait_nohang(pid: u64, status: Option<&mut u64>) -> i64 {
 }
 
 /// `kill(pid, sig)`: post signal `sig` (`SIGINT`, `SIGKILL`, `SIGUSR1`,
-/// `SIGTERM`, `SIGCHLD`; 0 means `SIGKILL`) to `pid`. The default action of
-/// all but `SIGCHLD` terminates the target with status 128 + `sig`. Returns
-/// 0, or -1 for pid 0, an unknown pid, a process that already exited or an
-/// unsupported signal.
+/// `SIGTERM`, `SIGCHLD`) to `pid`. The default action of all but `SIGCHLD`
+/// terminates the target with status 128 + `sig`. `sig == 0` posts nothing:
+/// it only asks whether `pid` is live (0) or not (-1). Returns 0, or -1 for
+/// pid 0, an unknown pid, a process that already exited or an unsupported
+/// signal. No permission model: any process may signal any live pid.
 pub fn kill(pid: u64, sig: u64) -> i64 {
     unsafe { raw_syscall(SYS_KILL, pid, sig, 0) as i64 }
 }

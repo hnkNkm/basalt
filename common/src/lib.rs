@@ -90,12 +90,15 @@ pub const SYS_TIME: u64 = 15;
 /// its children, or 0; anything else (or a full set) returns `u64::MAX`.
 /// Returns 0.
 pub const SYS_SETFG: u64 = 16;
-/// `kill(pid, sig)`: post signal `sig` (`rsi`; 0 means `SIGKILL`, so the
-/// old one-argument form keeps working) to `pid`. Delivery is deferred to a
-/// safe point in the kernel and happens before the target runs again in
+/// `kill(pid, sig)`: post signal `sig` (`rsi`) to `pid`. Delivery is deferred
+/// to a safe point in the kernel and happens before the target runs again in
 /// ring 3 (default actions terminate with status 128 + sig: SIGKILL = 137).
-/// Returns 0, or `u64::MAX` for pid 0, an unknown pid, a process that already
-/// exited, or a signal number the kernel does not support.
+/// Signal 0 is the POSIX existence probe: nothing is posted, and the result is
+/// 0 when `pid` is live (not a Zombie/Dead process), else `u64::MAX`. Returns
+/// 0, or `u64::MAX` for pid 0, an unknown pid, a process that already exited,
+/// or a signal number the kernel does not support. There is no permission
+/// model: any process may signal any live pid (single-user system; a shell's
+/// `kill` must reach its background jobs).
 pub const SYS_KILL: u64 = 17;
 /// `unlink(path)`: remove a file (not a directory); `rdi` = NUL-terminated
 /// path. Returns 0 or `u64::MAX`.
@@ -176,7 +179,8 @@ pub const SYS_SIGACTION: u64 = 31;
 /// kernel stored on the user stack (read at the current user `rsp`, which is
 /// just above the popped return address) after validating it: user CS/SS,
 /// `rip` and `rsp` below `USER_TOP`; RFLAGS is masked to the arithmetic flags,
-/// DF and AC with IF forced on. A frame that cannot be read or fails
+/// DF and AC with IF forced on (TF and RF are dropped on purpose: there is no
+/// debugger support, so a trap flag never survives a signal). A frame that cannot be read or fails
 /// validation kills the process with status `SIGFRAME_STATUS`. Does not
 /// return to its caller (the interrupted context resumes).
 pub const SYS_SIGRETURN: u64 = 32;

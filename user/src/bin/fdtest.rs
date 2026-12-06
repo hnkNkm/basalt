@@ -735,6 +735,25 @@ pub extern "C" fn _start() -> ! {
     check(unsafe { raw_syscall(SYS_WRITE, STDOUT_FILENO, mbuf as u64, TWO_MIB as u64) } == ERR, 287);
     check(munmap(mbuf as u64, TWO_MIB as u64) == 0, 288);
 
+    // `kill(pid, 0)` is the existence probe: it posts nothing. A sleeping
+    // child is live (0) and keeps running (no status yet); once killed with
+    // SIGKILL (137) and reaped, the probe says -1.
+    let kid = fork();
+    check(kid >= 0, 289);
+    if kid == 0 {
+        ulib::sleep_ms(100_000);
+        exit(0);
+    }
+    check(kill(kid as u64, 0) == 0, 290);
+    ulib::yield_now();
+    check(wait_nohang(kid as u64, None) == 0, 291); // still running
+    check(kill(kid as u64, 0) == 0, 292); // the probe did not kill it
+    check(kill(kid as u64, SIGKILL) == 0, 293);
+    let mut kst = 0u64;
+    check(wait(kid as u64, Some(&mut kst)) == kid && kst == 137, 294);
+    check(kill(kid as u64, 0) == -1, 295);
+    check(kill(0, 0) == -1, 296);
+
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)
 }

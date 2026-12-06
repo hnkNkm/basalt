@@ -527,7 +527,8 @@ struct Job {
     n: usize,
     pids: [u64; MAX_STAGES],
     done: [bool; MAX_STAGES],
-    /// Exit status of the last stage (valid once it is done).
+    /// Exit status of the last stage (valid once it is done; `STATUS_UNKNOWN`
+    /// when the stage vanished without a status being recorded).
     status: u64,
     name: [u8; NAME_MAX],
     name_len: usize,
@@ -542,6 +543,18 @@ const NO_JOB: Job = Job {
     name: [0; NAME_MAX],
     name_len: 0,
 };
+
+/// `Job::status` of a last stage that was found gone with no status.
+const STATUS_UNKNOWN: u64 = u64::MAX;
+
+/// Append a status to a line: the number, or `?` when it is unknown.
+fn add_status(l: &mut Line, s: u64) -> &mut Line {
+    if s == STATUS_UNKNOWN {
+        l.str("?")
+    } else {
+        l.num(s)
+    }
+}
 
 /// The job table. The shell is single-threaded (no signal handlers), so a
 /// plain static is the allocation-free home for it.
@@ -603,19 +616,25 @@ fn reap_jobs() {
                     if r == pid as i64 {
                         job_note(pid, st);
                     } else if r < 0 {
-                        jobs()[i].done[k] = true; // gone (reaped elsewhere)
+                        // Gone and no status recorded by whoever reaped it.
+                        jobs()[i].done[k] = true;
+                        if k == jobs()[i].n - 1 {
+                            jobs()[i].status = STATUS_UNKNOWN;
+                        }
                     }
                 }
                 k += 1;
             }
             if job_finished(&jobs()[i]) {
-                Line::new()
-                    .str("[")
-                    .num(i as u64 + 1)
-                    .str("] done (status ")
-                    .num(jobs()[i].status)
-                    .str(")\n")
-                    .flush();
+                add_status(
+                    Line::new()
+                        .str("[")
+                        .num(i as u64 + 1)
+                        .str("] done (status "),
+                    jobs()[i].status,
+                )
+                .str(")\n")
+                .flush();
                 jobs()[i] = NO_JOB;
             }
         }
@@ -697,13 +716,17 @@ fn run_fg(argv: &[&CStr]) {
         job_note(r as u64, st);
     }
     set_foreground(0);
+    if !job_finished(&jobs()[idx]) {
+        // `wait` failed while a stage may still run: keep the job (so
+        // `jobs`/`kill` can still reach it and the prompt reaper retries).
+        report(b"fg", "wait failed, the job is still running\n");
+        return;
+    }
     let (status, name_len) = (jobs()[idx].status, jobs()[idx].name_len);
     if status != 0 {
         write(STDOUT_FILENO, b"sh: ");
         write(STDOUT_FILENO, &jobs()[idx].name[..name_len]);
-        Line::new()
-            .str(": exited with status ")
-            .num(status)
+        add_status(Line::new().str(": exited with status "), status)
             .str("\n")
             .flush();
     }

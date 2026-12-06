@@ -1,6 +1,8 @@
 //! `kill [-SIG] <pid>`: send a signal to a process. `SIG` is a number or a
 //! name (`INT`, `KILL`, `USR1`, `TERM`, `CHLD`, with or without a `SIG`
-//! prefix); the default is `KILL` (exit status 137). Prints
+//! prefix); the default is `KILL` (exit status 137). `kill -0 <pid>` sends
+//! nothing: it only checks that the process is live (exit 0, no output).
+//! Prints
 //! `kill: <pid>: no such process` and exits 1 when the kernel rejects the pid
 //! or the signal, and `usage: kill [-SIG] <pid>` (exit 2) for bad arguments.
 

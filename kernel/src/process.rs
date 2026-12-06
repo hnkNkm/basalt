@@ -2198,12 +2198,14 @@ pub fn set_foreground(pid: u64) -> bool {
     }
 }
 
-/// `SYS_KILL`: post `sig` (0 = SIGKILL) to `pid`. False for pid 0, an
-/// unsupported signal, an unknown pid, or a process that already exited
-/// (Zombie/Dead/Free).
+/// `SYS_KILL`: post `sig` to `pid`. Signal 0 is the POSIX existence probe: it
+/// posts nothing and just reports whether `pid` is live (not Zombie/Dead/
+/// Free). False for pid 0, an unsupported signal, an unknown pid, or a
+/// process that already exited. There is no permission model: any process
+/// may signal any live pid (a single-user hobby OS; `kill.elf` must reach the
+/// shell's background jobs).
 pub fn kill_pid(pid: u64, sig: u64) -> bool {
-    let sig = if sig == 0 { SIGKILL } else { sig };
-    if pid == 0 || !sig_valid(sig) {
+    if pid == 0 || (sig != 0 && !sig_valid(sig)) {
         return false;
     }
     let s = sched();
@@ -2212,7 +2214,7 @@ pub fn kill_pid(pid: u64, sig: u64) -> bool {
         .iter()
         .position(|p| p.pid == pid && p.state.is_live())
     {
-        Some(i) => post_signal(s, i, sig),
+        Some(i) => sig == 0 || post_signal(s, i, sig),
         None => false,
     }
 }
@@ -2289,6 +2291,13 @@ unsafe fn setup_handler(frame: *mut InterruptFrame, sig: u64) -> Result<(), &'st
         (st.handler[sig as usize], st.restorer[sig as usize], st.active)
     };
     let f = &mut *frame;
+    // `rsp` is a user register: never do arithmetic on it unless it is a user
+    // address with room for the red zone, the frame and the alignment below
+    // it (safety must not depend on what happens to be mapped near
+    // `USER_TOP`). Anything else ends the process with 139.
+    if f.rsp >= USER_TOP || f.rsp < RED_ZONE + SIGFRAME_SIZE as u64 + 16 {
+        return Err("signal: bad user stack pointer");
+    }
     let top = f.rsp.checked_sub(RED_ZONE).ok_or("signal: no stack")?;
     let low = top.checked_sub(SIGFRAME_SIZE as u64).ok_or("signal: no stack")?;
     let a = (low & !0xf).checked_sub(8).ok_or("signal: no stack")?;
@@ -2321,7 +2330,9 @@ unsafe fn setup_handler(frame: *mut InterruptFrame, sig: u64) -> Result<(), &'st
 /// (ring 3 can set all of them itself with `popfq`; AC only matters to
 /// supervisor accesses under SMAP and the IDT stub clears it on every kernel
 /// entry). IF is forced on, bit 1 is the reserved always-1 bit; TF, NT, RF,
-/// VM, IOPL, VIF/VIP and ID are always cleared.
+/// VM, IOPL, VIF/VIP and ID are always cleared. Dropping TF and RF is
+/// deliberate: there is no debugger support, so a single-step trap flag is
+/// never carried across a signal.
 const SIGRET_RFLAGS_KEEP: u64 =
     (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 11) | (1 << 18);
 
