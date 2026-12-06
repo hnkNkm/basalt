@@ -25,6 +25,13 @@ cp target/x86_64-user/release/panic build/esp/panic.elf
 cp target/x86_64-user/release/sleep build/esp/sleep.elf
 cp target/x86_64-user/release/args build/esp/args.elf
 cp target/x86_64-user/release/spawnt build/esp/spawnt.elf
+cp target/x86_64-user/release/sh build/esp/sh.elf
+cp target/x86_64-user/release/ls build/esp/ls.elf
+cp target/x86_64-user/release/cat build/esp/cat.elf
+cp target/x86_64-user/release/malloct build/esp/malloct.elf
+cp target/x86_64-user/release/date build/esp/date.elf
+cp target/x86_64-user/release/uptime build/esp/uptime.elf
+cp target/x86_64-user/release/yieldt build/esp/yieldt.elf
 
 # FAT image: 64 MiB, geometry C=130 H=16 S=63 (only mtools cares; OVMF boots
 # it via block I/O).
@@ -48,5 +55,12 @@ mcopy -i build/os.img build/esp/panic.elf ::PANIC.ELF
 mcopy -i build/os.img build/esp/sleep.elf ::SLEEP.ELF
 mcopy -i build/os.img build/esp/args.elf ::ARGS.ELF
 mcopy -i build/os.img build/esp/spawnt.elf ::SPAWNT.ELF
+mcopy -i build/os.img build/esp/sh.elf ::SH.ELF
+mcopy -i build/os.img build/esp/ls.elf ::LS.ELF
+mcopy -i build/os.img build/esp/cat.elf ::CAT.ELF
+mcopy -i build/os.img build/esp/malloct.elf ::MALLOCT.ELF
+mcopy -i build/os.img build/esp/date.elf ::DATE.ELF
+mcopy -i build/os.img build/esp/uptime.elf ::UPTIME.ELF
+mcopy -i build/os.img build/esp/yieldt.elf ::YIELDT.ELF
 
 echo "build: OK (build/os.img)"

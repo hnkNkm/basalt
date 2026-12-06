@@ -57,3 +57,31 @@ path = "src/bin/args.rs"
 [[bin]]
 name = "spawnt"
 path = "src/bin/spawnt.rs"
+
+[[bin]]
+name = "sh"
+path = "src/bin/sh.rs"
+
+[[bin]]
+name = "ls"
+path = "src/bin/ls.rs"
+
+[[bin]]
+name = "cat"
+path = "src/bin/cat.rs"
+
+[[bin]]
+name = "malloct"
+path = "src/bin/malloct.rs"
+
+[[bin]]
+name = "date"
+path = "src/bin/date.rs"
+
+[[bin]]
+name = "uptime"
+path = "src/bin/uptime.rs"
+
+[[bin]]
+name = "yieldt"
+path = "src/bin/yieldt.rs"
