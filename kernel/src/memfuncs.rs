@@ -12,10 +12,11 @@ memcpy:
 
 .global memset
 memset:
-    mov rax, rdi
+    mov r8, rdi
+    mov eax, esi
     mov rcx, rdx
-    mov dl, sil
     rep stosb
+    mov rax, r8
     ret
 
 .global memcmp
