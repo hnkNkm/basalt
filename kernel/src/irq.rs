@@ -100,8 +100,15 @@ fn switch_to_apic(bi: &BootInfo) -> Result<(), &'static str> {
     }
     let madt = crate::acpi::parse(bi)?;
     crate::acpi::log(&madt);
-    crate::apic::enable(madt.lapic_addr)?;
-    crate::percpu::register(0, crate::apic::id());
+    // Interrupts off from the moment the LAPIC page is mapped until the boot
+    // CPU is registered: `percpu::this_index` fails closed for an unknown id.
+    let was_enabled = save_and_disable();
+    let enabled = crate::apic::enable(madt.lapic_addr);
+    if enabled.is_ok() {
+        crate::percpu::register(0, crate::apic::id());
+    }
+    restore(was_enabled);
+    enabled?;
     let prepared = (|| {
         let per_tick = crate::apic::calibrate()?;
         let chips = crate::ioapic::init(&madt)?;

@@ -38,10 +38,13 @@ pub struct Madt {
     pub ioapic_count: usize,
     pub overrides: [Override; MAX_OVERRIDES],
     pub override_count: usize,
-    /// Local APIC ids of the usable processors (MADT type 0 with the
-    /// enabled or online-capable flag), in table order. Includes the boot CPU.
+    /// Local APIC ids of the usable processors (MADT type 0 with the enabled
+    /// flag, bit 0), in table order. Includes the boot CPU.
     pub cpus: [u8; MAX_CPUS],
     pub cpu_count: usize,
+    /// Online-capable processors that are not enabled: not guaranteed ready
+    /// at boot, so they are not started (counted for the log).
+    pub cpus_ignored: usize,
 }
 
 const SDT_HEADER: usize = 36;
@@ -175,6 +178,7 @@ fn parse_madt(t: &[u8]) -> Result<Madt, &'static str> {
         override_count: 0,
         cpus: [0; MAX_CPUS],
         cpu_count: 0,
+        cpus_ignored: 0,
     };
     let mut off = SDT_HEADER + 8;
     while off + 2 <= t.len() {
@@ -208,12 +212,19 @@ fn parse_madt(t: &[u8]) -> Result<Madt, &'static str> {
                 }
             }
             // Processor local APIC: ACPI id, APIC id, flags (bit 0 enabled,
-            // bit 1 online-capable). x2APIC entries (type 9) are not used:
-            // the kernel runs the LAPIC in xAPIC mode.
+            // bit 1 online-capable). Only enabled processors are started: an
+            // online-capable one is not guaranteed ready at boot. x2APIC
+            // entries (type 9) are not used: the kernel runs the LAPIC in
+            // xAPIC mode.
             0 if len >= 8 => {
-                if le32(e, 4) & 3 != 0 && m.cpu_count < MAX_CPUS {
-                    m.cpus[m.cpu_count] = e[3];
-                    m.cpu_count += 1;
+                let flags = le32(e, 4);
+                if flags & 1 != 0 {
+                    if m.cpu_count < MAX_CPUS {
+                        m.cpus[m.cpu_count] = e[3];
+                        m.cpu_count += 1;
+                    }
+                } else if flags & 2 != 0 {
+                    m.cpus_ignored += 1;
                 }
             }
             // Local APIC address override: 64-bit base.

@@ -395,11 +395,21 @@ pub extern "sysv64" fn bkl_release() {
             continue;
         }
         let c = crate::percpu::cpu_at(i);
-        let kicked = c.kick.swap(false, Ordering::Relaxed);
-        let idle_wake = !woke_idle && c.idle.load(Ordering::Relaxed);
+        let kicked = c.kick.load(Ordering::Relaxed);
+        let idle_wake = !woke_idle && c.idle.load(Ordering::Relaxed) && !c.woken.load(Ordering::Relaxed);
         if kicked || (done && i == 0) || idle_wake {
-            woke_idle |= idle_wake;
-            crate::apic::send_ipi(c.apic_id.load(Ordering::Relaxed), crate::irq::VEC_RESCHED);
+            // The IPI may fail (ICR busy): then the obligations stay (the
+            // kick flag is only cleared once it was sent) and the next
+            // release or the CPU's tick retries.
+            if crate::apic::send_ipi(c.apic_id.load(Ordering::Relaxed), crate::irq::VEC_RESCHED) {
+                c.kick.store(false, Ordering::Relaxed);
+                if idle_wake {
+                    // This idle CPU now has its wake-up: a second Runnable
+                    // slot goes to another idle CPU.
+                    c.woken.store(true, Ordering::Relaxed);
+                    woke_idle = true;
+                }
+            }
         }
     }
 }

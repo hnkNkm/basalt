@@ -407,7 +407,10 @@ pub fn on_irq() {
 /// recovery path; only the boot CPU uses the TPR-gated `sti; hlt` wait.
 fn wait_done(port: u32) -> bool {
     let done = || prd(port, PX_CI) & 1 == 0 && prd(port, PX_TFD) & 0x89 == 0;
-    if !IRQ_MODE.load(Ordering::Relaxed) || !crate::percpu::is_bsp() {
+    if !crate::percpu::is_bsp() {
+        return spin_timed(done);
+    }
+    if !IRQ_MODE.load(Ordering::Relaxed) {
         return spin(done);
     }
     if done() {
@@ -497,6 +500,31 @@ fn spin(done: impl Fn() -> bool) -> bool {
         if done() {
             return true;
         }
+    }
+    false
+}
+
+/// An AP's wait: poll with the same recovery path, bounded by the same ~10 s as
+/// the boot CPU's (`WAIT_TIMEOUT_TICKS` ticks) on a clock that works with IF=0:
+/// this CPU's own periodic LAPIC timer. Its current count falls from the
+/// per-tick reload value, so a rise between two reads is one wrap = one tick;
+/// a loop iteration is far shorter than a tick. `SPIN_LIMIT` stays as a second
+/// bound in case the timer does not run.
+fn spin_timed(done: impl Fn() -> bool) -> bool {
+    let mut last = crate::apic::timer_current();
+    let mut wraps = 0u64;
+    for _ in 0..SPIN_LIMIT {
+        if done() {
+            return true;
+        }
+        let c = crate::apic::timer_current();
+        if c > last {
+            wraps += 1;
+            if wraps >= WAIT_TIMEOUT_TICKS {
+                return false;
+            }
+        }
+        last = c;
     }
     false
 }

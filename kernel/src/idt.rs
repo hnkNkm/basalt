@@ -348,6 +348,9 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
             release: 0,
         };
     }
+    if vector == 2 || vector == 18 {
+        crate::exceptions::on_fatal_nobkl(vector);
+    }
     let idx = crate::percpu::this_index();
     let cpu = crate::percpu::cpu_at(idx);
     let bsp = idx == 0;
@@ -370,9 +373,11 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
             return Resume { frame: frame as u64, release: 0 };
         }
     }
-    if !ring3
-        && !holds
-        && cpu.idle.load(Ordering::Relaxed)
+    let idle_entry = !ring3 && !holds && cpu.idle.load(Ordering::Relaxed);
+    if idle_entry && (vector == crate::irq::VEC_RESCHED || vector == crate::irq::VEC_TIMER) {
+        cpu.woken.store(false, Ordering::Relaxed);
+    }
+    if idle_entry
         && (vector == crate::irq::VEC_RESCHED || (vector == crate::irq::VEC_TIMER && !bsp))
         && !crate::process::work_pending()
     {
@@ -380,7 +385,19 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
     }
     let took = !holds;
     if took {
-        crate::bkl::lock();
+        if idle_entry && !bsp {
+            // An idle AP never queues for the lock: it could end up spinning
+            // (IF=0) behind a boot CPU that holds it for the whole time the
+            // kernel shell runs. On failure it just resumes its idle frame;
+            // no wake-up is lost: the holder recomputes the hints and kicks
+            // an idle CPU at its release (`bkl_release`), and this CPU's own
+            // next 10 ms tick retries.
+            if !crate::bkl::try_lock() {
+                return Resume { frame: frame as u64, release: 0 };
+            }
+        } else {
+            crate::bkl::lock();
+        }
         cpu.holds.store(true, Ordering::Relaxed);
         crate::percpu::sync_kgen(cpu);
         crate::process::bkl_acquired(cpu.current.load(Ordering::Relaxed));

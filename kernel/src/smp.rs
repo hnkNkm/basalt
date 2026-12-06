@@ -48,12 +48,15 @@ static ONLINE: AtomicUsize = AtomicUsize::new(1);
 /// Index of the AP being started (written before its SIPI).
 static AP_INDEX: AtomicUsize = AtomicUsize::new(0);
 
+static MADT_IGNORED: AtomicUsize = AtomicUsize::new(0);
+
 /// Remember the MADT's processors (called when the APIC path commits).
 pub fn set_madt(m: &Madt) {
     for i in 0..m.cpu_count {
         MADT_IDS[i].store(m.cpus[i], Ordering::Relaxed);
     }
     MADT_COUNT.store(m.cpu_count, Ordering::Relaxed);
+    MADT_IGNORED.store(m.cpus_ignored, Ordering::Relaxed);
 }
 
 /// More than one CPU is running.
@@ -199,7 +202,8 @@ fn rdmsr(msr: u32) -> u64 {
 }
 
 /// Highest 4 KiB page below 640 KiB (and not page 0) that lies completely
-/// inside a conventional-memory entry of the UEFI memory map.
+/// inside a conventional-memory entry of the UEFI memory map. Conventional
+/// only: that excludes the EBDA and every reserved/ROM range.
 fn pick_page(bi: &BootInfo) -> Option<u64> {
     const LOW_LIMIT: u64 = 0xa_0000;
     let mut best: Option<u64> = None;
@@ -279,7 +283,14 @@ fn wait_ticks(n: u64) {
 /// `percpu::init_bsp` and `fat::init`.
 pub fn start(bi: &BootInfo) {
     let n = MADT_COUNT.load(Ordering::Relaxed);
-    if !crate::irq::apic_mode() || n <= 1 {
+    if !crate::irq::apic_mode() {
+        return;
+    }
+    let ignored = MADT_IGNORED.load(Ordering::Relaxed);
+    if ignored != 0 {
+        crate::print!("[os] smp: {} online-capable but not enabled cpu(s) ignored\n", ignored);
+    }
+    if n <= 1 {
         return;
     }
     let bsp_id = percpu::cpu_at(0).apic_id.load(Ordering::Relaxed);
@@ -326,7 +337,9 @@ pub fn start(bi: &BootInfo) {
     for k in 0..nap {
         let idx = ONLINE.load(Ordering::Relaxed);
         let apic_id = aps[k];
-        percpu::register(idx, apic_id);
+        // The AP registers itself (`percpu::register`) only after it won the
+        // Starting -> Online race below; here only the id IPIs need.
+        percpu::set_apic_id(idx, apic_id);
         if let Err(e) = percpu::setup_stacks(idx) {
             crate::print!("[os] smp: cpu {} (apic id {}) skipped: {}\n", idx, apic_id, e);
             all_ok = false;
@@ -340,11 +353,12 @@ pub fn start(bi: &BootInfo) {
         }
         let cpu = percpu::cpu_at(idx);
         cpu.online.store(false, Ordering::Release);
+        cpu.state.store(percpu::CPU_STARTING, Ordering::Release);
 
         let sipi = (base >> 12) as u8;
         let mut ok = crate::apic::send_init(apic_id);
         wait_ticks(2); // >= 10 ms: INIT settles
-        let deadline = crate::timer::ticks() + 100; // 1 s
+        let deadline = crate::timer::ticks() + 300; // 3 s (costs time only on failure)
         let mut sent = 0;
         while ok && !cpu.online.load(Ordering::Acquire) && crate::timer::ticks() < deadline {
             if sent < 2 {
@@ -355,7 +369,31 @@ pub fn start(bi: &BootInfo) {
                 crate::irq::hlt();
             }
         }
-        if !ok || !cpu.online.load(Ordering::Acquire) {
+        let mut up = cpu.online.load(Ordering::Acquire);
+        if !up {
+            // Timeout (or a failed IPI): race a late AP for the state. The
+            // winner decides: if the BSP wins (Starting -> Failed) a late AP
+            // finds Failed and halts, unregistered; if the AP won in the
+            // meantime it is finishing its init (nothing in it waits), so
+            // give it a moment.
+            if cpu
+                .state
+                .compare_exchange(
+                    percpu::CPU_STARTING,
+                    percpu::CPU_FAILED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                let until = crate::timer::ticks() + 100;
+                while !cpu.online.load(Ordering::Acquire) && crate::timer::ticks() < until {
+                    crate::irq::hlt();
+                }
+                up = cpu.online.load(Ordering::Acquire);
+            }
+        }
+        if !up {
             crate::print!("[os] smp: cpu {} (apic id {}) did not start\n", idx, apic_id);
             all_ok = false;
             break;
@@ -364,7 +402,8 @@ pub fn start(bi: &BootInfo) {
     }
 
     if all_ok {
-        // Every AP is past the trampoline: the identity tables are ours alone.
+        // Every AP is past the trampoline: the identity tables are ours alone. (When
+    // any AP failed they stay allocated: it may still run on them.)
         for &f in &temp.frames {
             crate::frames::free_frame(f);
         }
@@ -378,11 +417,26 @@ extern "sysv64" fn ap_entry() -> ! {
     // SAFETY: the kernel CR3 maps this code and stack (same kernel half).
     unsafe { asm!("mov cr3, {}", in(reg) percpu::kernel_cr3(), options(nostack)) };
     let idx = AP_INDEX.load(Ordering::Acquire);
+    let cpu = percpu::cpu_at(idx);
+    // Race the boot CPU's timeout for the state BEFORE anything observable
+    // (registering, the LAPIC timer, IF): the loser halts, unregistered.
+    if cpu
+        .state
+        .compare_exchange(
+            percpu::CPU_STARTING,
+            percpu::CPU_ONLINE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        percpu::halt_this_cpu();
+    }
+    percpu::register(idx, cpu.apic_id.load(Ordering::Relaxed));
     unsafe { asm!("fninit", options(nomem, nostack)) };
     crate::gdt::load_cpu(idx);
     crate::idt::load();
     crate::apic::ap_init();
-    let cpu = percpu::cpu_at(idx);
     cpu.current.store(percpu::CUR_IDLE, Ordering::Relaxed);
     cpu.idle.store(true, Ordering::Relaxed);
     cpu.kgen.store(percpu::KGEN.load(Ordering::Acquire), Ordering::Relaxed);

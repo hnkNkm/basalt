@@ -243,9 +243,17 @@ fn send_icr(dest: u8, low: u32) -> bool {
     true
 }
 
-/// Fixed-vector IPI (edge, level-assert).
-pub fn send_ipi(dest: u8, vector: u32) {
-    send_icr(dest, 0x4000 | vector);
+/// Fixed-vector IPI (edge, level-assert). False when the ICR stayed busy (the
+/// IPI was NOT sent; the caller keeps its obligation and retries later).
+pub fn send_ipi(dest: u8, vector: u32) -> bool {
+    send_icr(dest, 0x4000 | vector)
+}
+
+/// Current count of this CPU's LAPIC timer (counts down from the per-tick
+/// reload value; a rise between two reads means one tick elapsed). Needs no
+/// interrupts, so it is a clock for IF=0 waits.
+pub fn timer_current() -> u32 {
+    reg_read(REG_TIMER_CUR)
 }
 
 /// INIT IPI (assert) to `dest`.

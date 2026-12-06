@@ -48,6 +48,16 @@ pub fn lock() {
     }
 }
 
+/// Take the lock only if it is free right now; no ticket is taken on failure
+/// (a ticket nobody serves would wedge every later `lock()` behind a CPU that
+/// went back to idling). CAS of `NEXT` from the value `SERVING` shows: it
+/// succeeds only when no ticket is outstanding. Must be called with IF=0.
+pub fn try_lock() -> bool {
+    let s = SERVING.load(Ordering::Relaxed);
+    NEXT.compare_exchange(s, s.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+}
+
 /// Release the lock; the caller holds it.
 pub fn unlock() {
     SERVING.store(SERVING.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);

@@ -52,7 +52,21 @@ pub struct Cpu {
     pub idle_frame: AtomicU64,
     /// Timer ticks that interrupted ring 3 on this CPU (statistics).
     pub ring3_ticks: AtomicU64,
+    /// Bring-up state (`CPU_*`): the AP and the boot CPU race for it with a
+    /// CAS when the AP is late, so exactly one of them wins.
+    pub state: AtomicU8,
+    /// A reschedule IPI was sent to this idle CPU and it has not entered the
+    /// kernel since: the sender picks another idle CPU for the next Runnable
+    /// slot.
+    pub woken: AtomicBool,
 }
+
+/// `Cpu::state`: not started / SIPI sent, AP not yet in / AP running / the
+/// boot CPU gave up on it (a late AP finds this and halts).
+pub const CPU_OFF: u8 = 0;
+pub const CPU_STARTING: u8 = 1;
+pub const CPU_ONLINE: u8 = 2;
+pub const CPU_FAILED: u8 = 3;
 
 impl Cpu {
     const fn new(boot: bool) -> Cpu {
@@ -66,6 +80,8 @@ impl Cpu {
             kgen: AtomicU64::new(0),
             idle_frame: AtomicU64::new(0),
             ring3_ticks: AtomicU64::new(0),
+            state: AtomicU8::new(if boot { CPU_ONLINE } else { CPU_OFF }),
+            woken: AtomicBool::new(false),
         }
     }
 }
@@ -119,13 +135,25 @@ pub fn kernel_cr3() -> u64 {
     KERNEL_CR3.load(Ordering::Relaxed)
 }
 
-/// This CPU's index (0 until the LAPIC is mapped and the CPU is registered).
+/// Stop this CPU for good (IF=0).
+pub fn halt_this_cpu() -> ! {
+    loop {
+        // SAFETY: `cli; hlt` has no memory effects.
+        unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) };
+    }
+}
+
+/// This CPU's index. 0 while the LAPIC is not mapped (early boot, the PIC/PIT
+/// fallback). Once it is mapped every CPU that gets here MUST be registered
+/// (the boot CPU in `irq::switch_to_apic`, right after mapping, with
+/// interrupts off; an AP in `ap_entry`): an unknown APIC id fails closed and
+/// halts the CPU instead of borrowing the boot CPU's state.
 pub fn this_index() -> usize {
     if !crate::apic::mapped() {
         return 0;
     }
     match APIC_TO_INDEX[crate::apic::id() as usize].load(Ordering::Relaxed) {
-        NO_INDEX => 0,
+        NO_INDEX => halt_this_cpu(),
         i => i as usize,
     }
 }
@@ -146,6 +174,13 @@ pub fn is_bsp() -> bool {
 pub fn register(index: usize, apic_id: u8) {
     CPUS[index].apic_id.store(apic_id, Ordering::Relaxed);
     APIC_TO_INDEX[apic_id as usize].store(index as u8, Ordering::Relaxed);
+}
+
+/// Note CPU `index`'s APIC id (for IPIs) without making it resolvable: the
+/// AP registers itself only after it won the `CPU_STARTING -> CPU_ONLINE`
+/// race.
+pub fn set_apic_id(index: usize, apic_id: u8) {
+    CPUS[index].apic_id.store(apic_id, Ordering::Relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -204,9 +239,10 @@ pub fn setup_stacks(i: usize) -> Result<u64, &'static str> {
     Ok(f)
 }
 
-/// Where a CPU that boots on CPU `i`'s idle stack starts its `rsp`.
+/// Where a CPU that boots on CPU `i`'s idle stack starts its `rsp`: the SysV
+/// entry state of a function (`rsp` = 8 mod 16, as right after a `call`).
 pub fn ap_stack_top(i: usize) -> u64 {
-    CPUS[i].idle_frame.load(Ordering::Relaxed) - 0x100
+    CPUS[i].idle_frame.load(Ordering::Relaxed) - 0x100 - 8
 }
 
 /// Boot CPU: remember the kernel CR3 and give it an idle stack + frame. Call
