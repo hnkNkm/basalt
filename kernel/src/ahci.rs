@@ -383,7 +383,7 @@ pub fn on_irq() {
 /// - TPR is raised to `WAIT_TPR` (0x30): classes 0..=3, hence timer 32 and
 ///   keyboard 33, stay pending in the IRR; only class 4 gets through.
 /// - Class 4 holds exactly two vectors, both "pure" (`idt::pure_vector`: MMIO
-///   and atomics only, no `Sched`, no `enforce_pending_kill` tail): 0x40, the
+///   and atomics only, no `Sched`, no `deliver_signals` tail): 0x40, the
 ///   AHCI MSI, and 0x41, a watchdog tick. The LAPIC timer is pointed at 0x41
 ///   for the duration of the wait, which gives the wait a clock that does not
 ///   depend on the masked vector 32: a timer tick is counted (none is lost)

@@ -26,12 +26,14 @@ use crate::elf::Image;
 use crate::fd::FdTable;
 use crate::frames::{self, alloc_frame, free_frame};
 use crate::gdt::{USER_CODE_SEL, USER_DATA_SEL};
-use crate::idt::InterruptFrame;
+use crate::idt::{CpuRegs, InterruptFrame};
 use crate::path::Cwd;
 use crate::paging::{NX, PCD, PRESENT, WRITABLE};
 use crate::vma::VmaTable;
 use common::{
-    BootInfo, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, PAGE_SIZE, PHYSMAP_BASE, PROT_READ, PROT_WRITE,
+    BootInfo, SigFrame, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE, PHYSMAP_BASE,
+    PROT_READ, PROT_WRITE, SIGCHLD, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGTERM,
+    SIGUSR1, SIG_DFL, SIG_IGN, USER_TOP, WNOHANG,
 };
 use core::arch::asm;
 use core::cell::UnsafeCell;
@@ -104,10 +106,9 @@ pub const MAX_ARGV_BYTES: usize = 4096;
 /// is a single u64, not a tagged union.
 const FAULT_STATUS_BASE: u64 = 128;
 
-/// Exit status of a process interrupted by Ctrl-C (128 + SIGINT 2).
-const SIGINT_STATUS: u64 = 130;
-/// Exit status of a process ended by `SYS_KILL` (128 + SIGKILL 9).
-const SIGKILL_STATUS: u64 = 137;
+// A default signal action that terminates ends the process with status
+// `FAULT_STATUS_BASE + signo` (SIGINT 130, SIGKILL 137, SIGUSR1 138, SIGTERM
+// 143).
 
 /// Double-fault handler stack (IST1): 4 pages just above the kernel stack
 /// window. Mapped once into the kernel tables and shared with every user
@@ -189,10 +190,11 @@ struct Process {
     /// Saved IDT-frame RSP to resume from: a synthetic iretq frame before the
     /// first run, then the frame captured on every preemptive switch.
     frame_rsp: u64,
-    /// Deferred kill: the exit status to terminate this process with. Set
-    /// from IRQ1 (Ctrl-C) or `SYS_KILL`; enforced only by
-    /// `enforce_pending_kill` just before the slot would resume in ring 3.
-    pending_kill: Option<u64>,
+    /// Signals: pending set, handlers, signals being handled (see
+    /// `SigState`). Posted from IRQ1 (Ctrl-C), `SYS_KILL` and the exit of a
+    /// child (SIGCHLD); acted on only by `deliver_signals` just before the
+    /// slot would resume in ring 3.
+    sig: SigState,
     /// Current directory: an absolute, lexically normalized path
     /// (`path::resolve_path`). Inherited by `spawn` and `fork`, kept by
     /// `exec`; a new `run` process starts at `/`.
@@ -215,11 +217,68 @@ impl Process {
             kstack: [0; KERNEL_STACK_PAGES as usize],
             kstack_mapped: false,
             frame_rsp: 0,
-            pending_kill: None,
+            sig: SigState::new(),
             cwd: Cwd::root(),
         }
     }
 }
+
+/// Per-process signal state. Signals are `common::SIG*` numbers (1..NSIG), the
+/// masks hold bit `1 << signo`. Plain `Copy` data (no allocation: it is used
+/// from the IRQ tail).
+#[derive(Clone, Copy)]
+struct SigState {
+    /// Posted, not yet delivered. Never contains a signal whose disposition
+    /// is "ignore" (`post_signal` drops those) except after a later
+    /// `sigaction` changed it (cleared there).
+    pending: u32,
+    /// Signals whose handler is running (blocked until `sigreturn`); the only
+    /// blocking there is, and never contains SIGKILL.
+    active: u32,
+    /// `SIG_DFL` (0), `SIG_IGN` (1) or a user handler address, per signal.
+    handler: [u64; NSIG],
+    /// User address of the handler's return trampoline, per signal.
+    restorer: [u64; NSIG],
+}
+
+impl SigState {
+    const fn new() -> Self {
+        SigState {
+            pending: 0,
+            active: 0,
+            handler: [SIG_DFL; NSIG],
+            restorer: [0; NSIG],
+        }
+    }
+
+    /// `exec`: handlers point into the old image, so they revert to the
+    /// default; "ignore" and pending signals are kept (as in POSIX).
+    fn on_exec(&mut self) {
+        for i in 0..NSIG {
+            if self.handler[i] > SIG_IGN {
+                self.handler[i] = SIG_DFL;
+            }
+            self.restorer[i] = 0;
+        }
+        self.active = 0;
+    }
+
+    /// Posting `sig` does nothing: it is ignored explicitly, or by default
+    /// (SIGCHLD). SIGKILL is never ignored.
+    fn ignores(&self, sig: u64) -> bool {
+        let h = self.handler[sig as usize];
+        sig != SIGKILL && (h == SIG_IGN || (h == SIG_DFL && sig == SIGCHLD))
+    }
+}
+
+/// A signal number the kernel supports.
+fn sig_valid(sig: u64) -> bool {
+    matches!(sig, SIGINT | SIGKILL | SIGUSR1 | SIGTERM | SIGCHLD)
+}
+
+/// Bit mask of every supported signal.
+const SIG_MASK: u32 =
+    (1 << SIGINT) | (1 << SIGKILL) | (1 << SIGUSR1) | (1 << SIGTERM) | (1 << SIGCHLD);
 
 struct Sched {
     slots: [Process; MAX_PROCS],
@@ -1242,7 +1301,7 @@ fn load(
     p.pid = pid;
     p.ppid = ppid;
     p.exit_code = 0;
-    p.pending_kill = None;
+    p.sig = SigState::new();
     p.pml4 = pml4;
     p.kstack = kstack;
     p.kstack_mapped = true;
@@ -1364,8 +1423,9 @@ unsafe fn init_user_frame(frame: *mut InterruptFrame, entry: u64, user_rsp: u64,
 /// PCB switches to the new PML4 and per-image state (heap window, break,
 /// stack_low, VMAs) is reset, CR3 is loaded, the OLD tables are destroyed
 /// (refcount-aware: frames shared with a forked relative are only released)
-/// and the frame is rewritten. pid, ppid, fds, cwd, foreground membership and
-/// `pending_kill` live in the slot and are deliberately kept (no
+/// and the frame is rewritten. pid, ppid, fds, cwd, foreground membership,
+/// pending signals and "ignore" dispositions live in the slot and are
+/// deliberately kept (handlers revert to the default; no
 /// close-on-exec yet).
 ///
 /// Why freeing the old address space here is safe (AGENTS.md invariants 3, 6,
@@ -1421,6 +1481,7 @@ pub fn exec(frame: *mut InterruptFrame, path: &str, argv: &[&[u8]]) -> bool {
         p.brk = USER_HEAP_BASE;
         p.stack_low = USER_STACK_INITIAL_LOW;
         p.vmas.clear();
+        p.sig.on_exec();
         old
     };
     unsafe {
@@ -1555,6 +1616,9 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
         (*cframe).regs.rax = 0;
     }
     let fds = pcb().fds.clone_all();
+    // Handlers and the blocked set are inherited, pending signals are not.
+    let mut sig = pcb().sig;
+    sig.pending = 0;
     let pid = {
         let s = sched();
         let pid = s.next_pid;
@@ -1565,7 +1629,7 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     c.pid = pid;
     c.ppid = ppid;
     c.exit_code = 0;
-    c.pending_kill = None;
+    c.sig = sig;
     c.pml4 = child_pml4;
     c.kstack = kstack;
     c.kstack_mapped = true;
@@ -1673,7 +1737,7 @@ unsafe fn destroy_slot(slot: usize) {
     p.stack_low = 0;
     p.vmas.clear();
     p.cwd = Cwd::root();
-    p.pending_kill = None;
+    p.sig = SigState::new();
 }
 
 /// Roll back a partially loaded batch (no slot ever ran).
@@ -1898,28 +1962,36 @@ pub fn fault_status(vector: u32) -> u64 {
     FAULT_STATUS_BASE + vector as u64
 }
 
-/// Mark slot `i` (live) for a deferred kill with `code`; a Blocked slot is
-/// made Runnable so the scheduler reaches it (the kill itself is carried out
-/// by `enforce_pending_kill` when it is about to resume). The first mark wins.
-/// Only flips fields: safe from IRQ context (no allocation, no locks).
-fn mark_kill(s: &mut Sched, i: usize, code: u64) {
+/// Post signal `sig` to slot `i` (live): it is dropped when its disposition
+/// ignores it, otherwise marked pending and, when the slot is Blocked and the
+/// signal is not blocked by a running handler (SIGKILL always), made Runnable
+/// so the scheduler reaches it: the signal itself is acted on by
+/// `deliver_signals` when the slot is about to resume (a restartable wait
+/// then re-executes after the handler, `sleep` returns early). Only flips
+/// fields: safe from IRQ context (no allocation, no locks). Returns false
+/// for a slot that is not live.
+fn post_signal(s: &mut Sched, i: usize, sig: u64) -> bool {
     let p = &mut s.slots[i];
     if !p.state.is_live() {
-        return;
+        return false;
     }
-    if p.pending_kill.is_none() {
-        p.pending_kill = Some(code);
+    if p.sig.ignores(sig) {
+        return true;
     }
-    if matches!(p.state, State::Blocked(_)) {
+    let bit = 1u32 << sig;
+    p.sig.pending |= bit;
+    if matches!(p.state, State::Blocked(_)) && (sig == SIGKILL || p.sig.active & bit == 0) {
         p.state = State::Runnable;
     }
+    true
 }
 
 /// IRQ1 hook for Ctrl-C. When the foreground set is non-empty and the
-/// scheduler is running, mark every live member and all their live
-/// descendants (ppid links) for a deferred kill with status 130 and return
-/// true; the key is consumed. Otherwise return false and the keyboard queues
-/// 0x03 as ordinary input.
+/// scheduler is running, post SIGINT to every live member and all their live
+/// descendants (ppid links) and return true; the key is consumed (a program
+/// with a SIGINT handler survives, the default action ends it with status
+/// 130). Otherwise return false and the keyboard queues 0x03 as ordinary
+/// input.
 pub fn on_interrupt_key() -> bool {
     let s = sched();
     if s.current >= MAX_PROCS || s.fg.iter().all(|&p| p == 0) {
@@ -1954,7 +2026,7 @@ pub fn on_interrupt_key() -> bool {
     }
     for i in 0..MAX_PROCS {
         if set & (1 << i) != 0 {
-            mark_kill(s, i, SIGINT_STATUS);
+            post_signal(s, i, SIGINT);
         }
     }
     true
@@ -1992,10 +2064,12 @@ pub fn set_foreground(pid: u64) -> bool {
     }
 }
 
-/// `SYS_KILL`: mark `pid` for a deferred kill with status 137. False for pid
-/// 0, an unknown pid, or a process that already exited (Zombie/Dead/Free).
-pub fn kill_pid(pid: u64) -> bool {
-    if pid == 0 {
+/// `SYS_KILL`: post `sig` (0 = SIGKILL) to `pid`. False for pid 0, an
+/// unsupported signal, an unknown pid, or a process that already exited
+/// (Zombie/Dead/Free).
+pub fn kill_pid(pid: u64, sig: u64) -> bool {
+    let sig = if sig == 0 { SIGKILL } else { sig };
+    if pid == 0 || !sig_valid(sig) {
         return false;
     }
     let s = sched();
@@ -2004,46 +2078,218 @@ pub fn kill_pid(pid: u64) -> bool {
         .iter()
         .position(|p| p.pid == pid && p.state.is_live())
     {
-        Some(i) => {
-            mark_kill(s, i, SIGKILL_STATUS);
-            true
-        }
+        Some(i) => post_signal(s, i, sig),
         None => false,
     }
 }
 
-/// The single enforcement point for deferred kills, called at the very end of
+/// `SYS_SIGACTION`: set the caller's disposition of `sig`. False (nothing
+/// changed) for SIGKILL, an unsupported signal, or a handler/restorer that is
+/// not a user address (`>= USER_TOP`; a real handler also needs a restorer
+/// other than 0/1). Changing a disposition to "ignore" drops a pending
+/// instance of that signal.
+pub fn sigaction(sig: u64, handler: u64, restorer: u64) -> bool {
+    if !sig_valid(sig) || sig == SIGKILL {
+        return false;
+    }
+    if handler > SIG_IGN && (handler >= USER_TOP || restorer <= SIG_IGN || restorer >= USER_TOP) {
+        return false;
+    }
+    let st = &mut pcb().sig;
+    st.handler[sig as usize] = handler;
+    st.restorer[sig as usize] = if handler > SIG_IGN { restorer } else { 0 };
+    if st.ignores(sig) {
+        st.pending &= !(1u32 << sig);
+    }
+    true
+}
+
+/// Bytes below the user `rsp` that are left alone when a handler frame is
+/// built (the SysV red zone).
+const RED_ZONE: u64 = 128;
+
+/// Map the stack pages a signal frame at `[a, a + len)` touches that are not
+/// present yet, but only inside the stack growth window (below `stack_low`,
+/// down to `USER_STACK_FLOOR`): same allocation as the demand fault
+/// (`try_demand_page`: zeroed `PRESENT|WRITABLE|USER|NX` frame, no heap, no
+/// lock), done explicitly because kernel copies never fault (invariant 1).
+/// Any other missing page is left alone, so the following `copy_to_user`
+/// fails.
+unsafe fn ensure_stack_pages(a: u64, len: u64) -> Result<(), &'static str> {
+    let p = pcb();
+    let cr3 = current_cr3();
+    let mut page = (a + len - 1) & !0xfff;
+    let lo = a & !0xfff;
+    loop {
+        if translate_user(cr3, page, false).is_none()
+            && page < p.stack_low
+            && page >= USER_STACK_FLOOR
+        {
+            let phys = alloc_frame().ok_or("out of frames for a signal frame page")?;
+            ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
+            if let Err(e) = map_user(p.pml4, page, phys, PRESENT | WRITABLE | USER | NX) {
+                free_frame(phys);
+                return Err(e);
+            }
+            p.stack_low = page;
+            asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags));
+        }
+        if page == lo {
+            return Ok(());
+        }
+        page -= 0x1000;
+    }
+}
+
+/// Run `sig`'s user handler on the interrupted context in `frame` (the ring-3
+/// resume frame of the current slot): write a `SigFrame` (return address =
+/// the registered restorer, the saved registers and iretq fields, the signal
+/// and the previously blocked set) 128 bytes below the user `rsp`, with its
+/// `ret` slot at 8 mod 16, then point the frame at the handler (`rdi` =
+/// signo, `rsi = rdx = 0`, RFLAGS 0x202 so DF is clear) and block `sig` until
+/// `sigreturn`. The copy is `copy_to_user`: write-validated, breaking
+/// copy-on-write. Nothing is changed when it fails.
+unsafe fn setup_handler(frame: *mut InterruptFrame, sig: u64) -> Result<(), &'static str> {
+    let (handler, restorer, old_active) = {
+        let st = &pcb().sig;
+        (st.handler[sig as usize], st.restorer[sig as usize], st.active)
+    };
+    let f = &mut *frame;
+    let top = f.rsp.checked_sub(RED_ZONE).ok_or("signal: no stack")?;
+    let low = top.checked_sub(SIGFRAME_SIZE as u64).ok_or("signal: no stack")?;
+    let a = (low & !0xf).checked_sub(8).ok_or("signal: no stack")?;
+    ensure_stack_pages(a, SIGFRAME_SIZE as u64)?;
+    let sf = SigFrame {
+        ret: restorer,
+        regs: core::ptr::read(&f.regs as *const CpuRegs as *const [u64; 15]),
+        rip: f.rip,
+        cs: f.cs,
+        rflags: f.rflags,
+        rsp: f.rsp,
+        ss: f.ss,
+        signo: sig,
+        old_mask: old_active as u64,
+        reserved: 0,
+    };
+    let bytes = core::slice::from_raw_parts(&sf as *const SigFrame as *const u8, SIGFRAME_SIZE);
+    copy_to_user(a, bytes)?;
+    f.rip = handler;
+    f.rsp = a;
+    f.rflags = 0x202;
+    f.regs.rdi = sig;
+    f.regs.rsi = 0;
+    f.regs.rdx = 0;
+    pcb().sig.active |= 1u32 << sig;
+    Ok(())
+}
+
+/// RFLAGS bits a restored context may carry: CF PF AF ZF SF DF OF and AC
+/// (ring 3 can set all of them itself with `popfq`; AC only matters to
+/// supervisor accesses under SMAP and the IDT stub clears it on every kernel
+/// entry). IF is forced on, bit 1 is the reserved always-1 bit; TF, NT, RF,
+/// VM, IOPL, VIF/VIP and ID are always cleared.
+const SIGRET_RFLAGS_KEEP: u64 =
+    (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 11) | (1 << 18);
+
+/// `SYS_SIGRETURN`: restore the context a `SigFrame` describes. The body
+/// (everything after the popped return address) is read at the user `rsp`
+/// with `copy_from_user`, so a stack pointer that is unmapped, a kernel
+/// address or not readable just makes this return false. A body is accepted
+/// only with user CS/SS selectors exactly (`USER_CODE_SEL|3`,
+/// `USER_DATA_SEL|3`), `rip` and `rsp` below `USER_TOP` and a supported signal
+/// number; RFLAGS is masked (`SIGRET_RFLAGS_KEEP`, IF forced). Then `frame`
+/// (the syscall frame, so every register including `rax` is replaced) gets
+/// the saved context and the blocked set becomes the saved one. False = the
+/// frame was refused and NOTHING changed: the caller kills the process with
+/// `SIGFRAME_STATUS`. Pure field and copy work on the kernel stack, same
+/// context as any syscall.
+pub fn sigreturn(frame: *mut InterruptFrame) -> bool {
+    const WORDS: usize = SIGFRAME_SIZE / 8 - 1; // everything after `ret`
+    let mut raw = [0u8; WORDS * 8];
+    let rsp = unsafe { (*frame).rsp };
+    if copy_from_user(&mut raw, rsp).is_err() {
+        return false;
+    }
+    let mut w = [0u64; WORDS];
+    for (i, c) in raw.chunks_exact(8).enumerate() {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(c);
+        w[i] = u64::from_le_bytes(b);
+    }
+    // Indices into the body: 15 registers, then rip cs rflags rsp ss signo
+    // old_mask reserved (see `common::SigFrame`).
+    let (rip, cs, rflags, user_rsp, ss, signo, old_mask) = (w[15], w[16], w[17], w[18], w[19], w[20], w[21]);
+    if cs != USER_CODE_SEL as u64 | 3
+        || ss != USER_DATA_SEL as u64 | 3
+        || rip >= USER_TOP
+        || user_rsp >= USER_TOP
+        || !sig_valid(signo)
+    {
+        return false;
+    }
+    unsafe {
+        let f = &mut *frame;
+        core::ptr::copy_nonoverlapping(
+            w.as_ptr() as *const u8,
+            &mut f.regs as *mut CpuRegs as *mut u8,
+            15 * 8,
+        );
+        f.error = 0;
+        f.rip = rip;
+        f.cs = cs;
+        f.rflags = (rflags & SIGRET_RFLAGS_KEEP) | 0x202;
+        f.rsp = user_rsp;
+        f.ss = ss;
+    }
+    pcb().sig.active = (old_mask as u32) & SIG_MASK & !(1u32 << SIGKILL);
+    true
+}
+
+/// The single delivery point for signals, called at the very end of
 /// `handle_interrupt` with the frame the stub is about to resume. If that
-/// frame belongs to the Running slot, is a ring-3 frame, and the slot has a
-/// `pending_kill`, terminate it instead (looping, since the slot we switch to
-/// may carry a pending kill too). Returns the frame to resume.
+/// frame belongs to the Running slot and is a ring-3 frame, act on its
+/// pending signals: SIGKILL first (never blocked), then the lowest pending
+/// signal that no running handler blocks. Ignored (the disposition changed
+/// after posting): dropped. Default action: terminate with `128 + signo`
+/// (SIGCHLD defaults to ignore). Handler: `setup_handler` and resume in the
+/// handler (one handler per return to ring 3; further signals wait for the
+/// `sigreturn`); if its frame cannot be written the process is terminated
+/// with `SIGFRAME_STATUS`. Loops, since the slot we switch to after a
+/// termination may have signals pending too. Returns the frame to resume.
 ///
-/// Why `terminate_current` is safe here, for every way a slot is about to
-/// resume (IRQ1/IRQ0 landing in the target, a syscall exit including
-/// `kill(self)`, a woken Blocked target after `block_current`/`schedule`):
+/// Why this is safe for every way a slot is about to resume (IRQ1/IRQ0
+/// landing in the target, a syscall exit including `kill(self)`, a woken
+/// Blocked target after `block_current`/`schedule`):
 /// - Ring 3 only. A ring-0 frame (an IRQ nested on the idle loop in
 ///   `schedule`) is never touched: the kernel holds locks/borrows there. A
-///   slot is marked while it is outside ring 0 (IF=0 for the whole syscall,
-///   so IRQ1 cannot mark a process mid-syscall), and a marked Blocked slot
-///   is made Runnable, so it always reaches a ring-3 resume.
-/// - This is the same context as the `Flow::Exit` path: IF=0, end of the
-///   handler, no `&mut` borrow or lock live (every hook above has returned),
-///   `terminate_current` -> `schedule` activates another slot or idles/
-///   unwinds exactly as for `exit`.
-/// - `activate` may already have loaded the target's CR3 while we still run on
-///   the *previous* slot's kernel stack (PML4[511] makes both stacks visible
-///   under either CR3). That is harmless: terminating only flips states, the
-///   target's frame is never popped, and nothing is freed. Freeing happens
-///   only in `wait_child`/`reap_dead` (from a Running process's syscall) and
-///   `cleanup_all_dead` (on the boot stack). None can run before the stub
-///   switches rsp off the previous stack, because the previous slot's state
-///   (Zombie/Dead/Blocked/Runnable) never makes it eligible to free itself and
-///   no other context executes on this single CPU until the iretq.
-/// - The dead target's CR3 is not active once `terminate_current` returns
-///   (`schedule` -> `activate` switched to the next slot, or
-///   `finish_scheduler` moved to the kernel CR3), satisfying `destroy`'s
-///   "own PML4 not active" requirement for whoever reaps it later.
-pub fn enforce_pending_kill(mut frame: *mut InterruptFrame) -> *mut InterruptFrame {
+///   slot is posted while it is outside ring 0 (IF=0 for the whole syscall,
+///   so IRQ1 cannot post to a process mid-syscall), and a Blocked slot with a
+///   deliverable signal is made Runnable, so it always reaches a ring-3
+///   resume.
+/// - No kernel lock or borrow is live: every hook above has returned, so this
+///   is the same context as the `Flow::Exit` path (IF=0, end of the handler),
+///   which `terminate_current` already relies on.
+/// - Building a handler frame only needs lock-free, heap-free operations:
+///   `ensure_stack_pages` uses `alloc_frame`/`map_user` (the demand-fault
+///   path), `copy_to_user` is `translate_user` + physmap copies (it may
+///   `cow_break`, also lock-free), and the `SigFrame` is a kernel-stack
+///   local. The target's CR3 is already active when this runs (`activate`
+///   loaded it; the previous slot's kernel stack stays visible through the
+///   shared PML4[511]), so `current_cr3` names the right address space. The
+///   only state touched is the target's own `InterruptFrame` (on its own
+///   kernel stack) and its `SigState`.
+/// - Terminating is as safe as before: `activate` may already have loaded the
+///   target's CR3 while we still run on the *previous* slot's kernel stack
+///   (PML4[511] makes both stacks visible under either CR3); terminating only
+///   flips states, the target's frame is never popped and nothing is freed.
+///   Freeing happens only in `wait_child`/`reap_dead` (a Running process's
+///   syscall, impossible before the stub switches rsp off the previous stack)
+///   and `cleanup_all_dead` (on the boot stack). The dead target's CR3 is not
+///   active once `terminate_current` returns (`schedule` -> `activate`
+///   switched to the next slot, or `finish_scheduler` moved to the kernel
+///   CR3), satisfying `destroy`'s "own PML4 not active" requirement for
+///   whoever reaps it later.
+pub fn deliver_signals(mut frame: *mut InterruptFrame) -> *mut InterruptFrame {
     loop {
         let s = sched();
         let cur = s.current;
@@ -2053,10 +2299,25 @@ pub fn enforce_pending_kill(mut frame: *mut InterruptFrame) -> *mut InterruptFra
         {
             return frame;
         }
-        let Some(code) = s.slots[cur].pending_kill else {
+        let st = &mut s.slots[cur].sig;
+        if st.pending & (1u32 << SIGKILL) != 0 {
+            frame = terminate_current(FAULT_STATUS_BASE + SIGKILL);
+            continue;
+        }
+        let ready = st.pending & !st.active;
+        if ready == 0 {
             return frame;
-        };
-        frame = terminate_current(code);
+        }
+        let sig = ready.trailing_zeros() as u64;
+        st.pending &= !(1u32 << sig);
+        match st.handler[sig as usize] {
+            _ if st.ignores(sig) => {}
+            SIG_DFL => frame = terminate_current(FAULT_STATUS_BASE + sig),
+            _ => match unsafe { setup_handler(frame, sig) } {
+                Ok(()) => return frame,
+                Err(_) => frame = terminate_current(SIGFRAME_STATUS),
+            },
+        }
     }
 }
 
@@ -2076,7 +2337,7 @@ pub fn enforce_pending_kill(mut frame: *mut InterruptFrame) -> *mut InterruptFra
 /// reaped the zombie yet), a dirty writable FAT file is flushed, and readers
 /// or writers blocked on a closed pipe are woken. Every caller reaches this
 /// from ring 3 with IF=0 and no kernel state live: `Flow::Exit` (syscall
-/// epilogue), a ring-3 fault, and `enforce_pending_kill` (acts only on a
+/// epilogue), a ring-3 fault, and `deliver_signals` (acts only on a
 /// ring-3 resume frame; for an IRQ the interrupted code was user code, and
 /// IRQ0/IRQ1 already sent their EOI). So no kernel lock, FAT operation or fd
 /// borrow can be live, and the drop is as safe as in syscall context. A
@@ -2128,6 +2389,9 @@ pub fn terminate_current(code: u64) -> *mut InterruptFrame {
                         s.slots[pi].state = State::Runnable;
                     }
                 }
+                // SIGCHLD (default: ignored); a handler wakes a parent that
+                // is blocked elsewhere too (its wait restarts afterwards).
+                post_signal(s, pi, SIGCHLD);
             }
             None => s.slots[cur].state = State::Dead,
         }
@@ -2142,7 +2406,10 @@ pub enum WaitResult {
     /// Matching children exist but none has exited: block as `Wait::Child`
     /// (the syscall layer rewinds `rip` so `wait` is re-executed on wakeup).
     Block(u64),
-    /// No matching child, or the status pointer is invalid (nothing reaped).
+    /// `WNOHANG`: matching children exist but none has exited (result 0).
+    NoneYet,
+    /// No matching child, the status pointer is invalid, or unknown flags
+    /// (nothing reaped).
     Error,
 }
 
@@ -2168,7 +2435,10 @@ pub enum WaitResult {
 /// 3. The child's PTEs are cleared with `invlpg` (`unmap_stack_pages`),
 ///    because the old stack was last touched after the CR3 switch in
 ///    `activate` and may sit in the TLB under the parent's CR3.
-pub fn wait_child(want: u64, status_ptr: u64) -> WaitResult {
+pub fn wait_child(want: u64, status_ptr: u64, flags: u64) -> WaitResult {
+    if flags & !WNOHANG != 0 {
+        return WaitResult::Error;
+    }
     reap_dead();
     let me = pcb().pid;
     let mut zombie = None;
@@ -2194,7 +2464,11 @@ pub fn wait_child(want: u64, status_ptr: u64) -> WaitResult {
         return WaitResult::Reaped(cpid);
     }
     if live_child {
-        WaitResult::Block(want)
+        if flags & WNOHANG != 0 {
+            WaitResult::NoneYet
+        } else {
+            WaitResult::Block(want)
+        }
     } else {
         WaitResult::Error
     }

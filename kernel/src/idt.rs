@@ -246,7 +246,7 @@ unsafe fn stub_addr(v: usize) -> u64 {
 /// Vectors that may be taken while kernel code holds a live `&mut` into the
 /// scheduler/fd state (the AHCI wait enables IF with TPR raised, see
 /// `ahci.rs`): they touch only MMIO and atomics, and return the incoming frame
-/// WITHOUT the `enforce_pending_kill` tail (which reads `Sched`).
+/// WITHOUT the `deliver_signals` tail (which reads `Sched`).
 fn pure_vector(vector: u32, frame: *mut InterruptFrame) -> u64 {
     match vector {
         // AHCI MSI (APIC mode): collect and clear the port status, then EOI.
@@ -339,7 +339,7 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
             _ => return pure_vector(vector, frame),
         }
     };
-    crate::process::enforce_pending_kill(resumed) as u64
+    crate::process::deliver_signals(resumed) as u64
 }
 
 core::arch::global_asm!(

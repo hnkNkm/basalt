@@ -14,7 +14,7 @@
 //! process termination (`process::terminate_current`, which drops the whole
 //! table). Termination is reached from a syscall (`exit`), a ring-3 fault, or
 //! the end of an interrupt handler that interrupted RING 3
-//! (`enforce_pending_kill`): the interrupted code was user code, so no kernel
+//! (`deliver_signals`): the interrupted code was user code, so no kernel
 //! code with a live borrow of any fd table or open file was running, and the
 //! IRQ's EOI is already sent. The IRQ handlers themselves never touch fds.
 //! The non-atomic counts and the `RefCell` flags can therefore never be

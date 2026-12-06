@@ -22,7 +22,8 @@ use common::{
     SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FORK, SYS_GETCWD,
     SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN, SYS_MMAP, SYS_MPROTECT,
     SYS_MUNMAP, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_SETFG, SYS_SLEEP, SYS_SPAWN, SYS_STAT, SYS_TIME,
-    SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
+    SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD, SYS_SIGACTION, SYS_SIGRETURN,
+    SIGFRAME_STATUS,
 };
 
 const SYSCALL_ERR: u64 = u64::MAX;
@@ -73,6 +74,16 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         sys_exec(frame);
         return Flow::Resume;
     }
+    // `sigreturn` replaces the whole frame (every register, rip, rsp), so it
+    // also runs before the register borrow. A frame it refuses kills the
+    // process (nothing was changed).
+    if nr == SYS_SIGRETURN {
+        return if process::sigreturn(frame) {
+            Flow::Resume
+        } else {
+            Flow::Exit(SIGFRAME_STATUS)
+        };
+    }
     let regs = unsafe { &mut (*frame).regs };
     match regs.rax {
         SYS_EXIT => return Flow::Exit(regs.rdi),
@@ -109,7 +120,8 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         }
         SYS_GETPID => regs.rax = process::current_pid(),
         SYS_SPAWN => regs.rax = sys_spawn(regs.rdi, regs.rsi, regs.rdx),
-        SYS_WAIT => match process::wait_child(regs.rdi, regs.rsi) {
+        SYS_WAIT => match process::wait_child(regs.rdi, regs.rsi, regs.rdx) {
+            WaitResult::NoneYet => regs.rax = 0,
             WaitResult::Reaped(pid) => regs.rax = pid,
             WaitResult::Error => regs.rax = SYSCALL_ERR,
             WaitResult::Block(want) => {
@@ -135,7 +147,14 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
             }
         }
         SYS_KILL => {
-            regs.rax = if process::kill_pid(regs.rdi) {
+            regs.rax = if process::kill_pid(regs.rdi, regs.rsi) {
+                0
+            } else {
+                SYSCALL_ERR
+            }
+        }
+        SYS_SIGACTION => {
+            regs.rax = if process::sigaction(regs.rdi, regs.rsi, regs.rdx) {
                 0
             } else {
                 SYSCALL_ERR

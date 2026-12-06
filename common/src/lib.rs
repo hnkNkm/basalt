@@ -52,11 +52,16 @@ pub const SYS_GETPID: u64 = 8;
 /// `u64::MAX`. The child starts Runnable with `_start(argc, argv)` in
 /// `rdi`/`rsi`; the caller keeps running.
 pub const SYS_SPAWN: u64 = 9;
-/// `wait(pid, status)`; `rdi` = child pid or 0 for any child, `rsi` = user
-/// pointer for the 8-byte exit status or 0. Blocks until a matching child has
+/// `wait(pid, status, flags)`; `rdi` = child pid or 0 for any child, `rsi` =
+/// user pointer for the 8-byte exit status or 0, `rdx` = flags (0 or
+/// `WNOHANG`; any other bit is an error). Blocks until a matching child has
 /// exited, reaps it and returns its pid; `u64::MAX` when there is no matching
-/// child or the status pointer is invalid.
+/// child or the status pointer is invalid. With `WNOHANG` it returns 0 instead
+/// of blocking when matching children exist but none has exited. A signal
+/// that interrupts the blocked wait runs its handler and the wait restarts.
 pub const SYS_WAIT: u64 = 10;
+/// `wait` flag: do not block (see `SYS_WAIT`).
+pub const WNOHANG: u64 = 1;
 /// `getdents(fd, buf, len)`; `rdi` = directory fd, `rsi` = user buffer of
 /// `DirEnt` records, `rdx` = buffer length in bytes. Returns the number of
 /// bytes written (a multiple of `size_of::<DirEnt>()`), 0 at the end of the
@@ -85,10 +90,12 @@ pub const SYS_TIME: u64 = 15;
 /// its children, or 0; anything else (or a full set) returns `u64::MAX`.
 /// Returns 0.
 pub const SYS_SETFG: u64 = 16;
-/// `kill(pid)`: terminate `pid` with exit status 137 (128 + SIGKILL). The
-/// kill is deferred to a safe point in the kernel and takes effect before the
-/// target runs again in ring 3. Returns 0, or `u64::MAX` for pid 0, an
-/// unknown pid or a process that already exited.
+/// `kill(pid, sig)`: post signal `sig` (`rsi`; 0 means `SIGKILL`, so the
+/// old one-argument form keeps working) to `pid`. Delivery is deferred to a
+/// safe point in the kernel and happens before the target runs again in
+/// ring 3 (default actions terminate with status 128 + sig: SIGKILL = 137).
+/// Returns 0, or `u64::MAX` for pid 0, an unknown pid, a process that already
+/// exited, or a signal number the kernel does not support.
 pub const SYS_KILL: u64 = 17;
 /// `unlink(path)`: remove a file (not a directory); `rdi` = NUL-terminated
 /// path. Returns 0 or `u64::MAX`.
@@ -156,6 +163,65 @@ pub const SYS_CHDIR: u64 = 29;
 pub const SYS_GETCWD: u64 = 30;
 /// Longest current-directory path in bytes (without the NUL).
 pub const CWD_MAX: usize = 255;
+
+/// `sigaction(sig, handler, restorer)`: set the disposition of `sig`
+/// (`SIGINT`, `SIGUSR1`, `SIGTERM`, `SIGCHLD`; `SIGKILL` and unknown numbers
+/// are -1). `handler` is `SIG_DFL` (0), `SIG_IGN` (1) or the user address of
+/// `extern "C" fn(signo)`; for a real handler `restorer` is the user address
+/// of the trampoline that executes `SYS_SIGRETURN` (the handler's return
+/// address). Both addresses must be below `USER_TOP` (anything else is -1). 0
+/// on success. While a handler runs its signal is blocked (stays pending).
+pub const SYS_SIGACTION: u64 = 31;
+/// `sigreturn()`: end of a signal handler. Restores the `SigFrame` body the
+/// kernel stored on the user stack (read at the current user `rsp`, which is
+/// just above the popped return address) after validating it: user CS/SS,
+/// `rip` and `rsp` below `USER_TOP`; RFLAGS is masked to the arithmetic flags,
+/// DF and AC with IF forced on. A frame that cannot be read or fails
+/// validation kills the process with status `SIGFRAME_STATUS`. Does not
+/// return to its caller (the interrupted context resumes).
+pub const SYS_SIGRETURN: u64 = 32;
+
+/// Signal numbers (Linux values). SIGKILL cannot be caught or ignored.
+pub const SIGINT: u64 = 2;
+pub const SIGKILL: u64 = 9;
+pub const SIGUSR1: u64 = 10;
+pub const SIGTERM: u64 = 15;
+pub const SIGCHLD: u64 = 17;
+/// One more than the largest signal number (disposition tables are indexed by
+/// signal number).
+pub const NSIG: usize = 18;
+/// `sigaction` handler values: default action, ignore.
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
+/// Exit status of a process killed because its signal frame could not be
+/// written (no stack) or a `sigreturn` frame was unreadable or invalid
+/// (128 + 11, the SIGSEGV convention).
+pub const SIGFRAME_STATUS: u64 = 139;
+
+/// The frame the kernel builds on the user stack to run a signal handler
+/// (`SYS_SIGACTION`). `ret` sits at the handler's initial `rsp`, which is
+/// 8 mod 16 (the SysV state right after a `call`); the handler's `ret` pops
+/// it, so `SYS_SIGRETURN` runs with `rsp` pointing at `regs`. Everything after
+/// `ret` is the saved context in `CpuRegs` order (`r15` first, `rax` last)
+/// followed by the iretq fields; `signo` is the signal being handled and
+/// `old_mask` the set of signals blocked before it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SigFrame {
+    pub ret: u64,
+    pub regs: [u64; 15],
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+    pub signo: u64,
+    pub old_mask: u64,
+    pub reserved: u64,
+}
+
+pub const SIGFRAME_SIZE: usize = core::mem::size_of::<SigFrame>();
+const _: () = assert!(SIGFRAME_SIZE == 24 * 8);
 
 /// `prot` bits. Only `PROT_READ` and `PROT_READ | PROT_WRITE` are accepted;
 /// `PROT_EXEC` is defined so it can be rejected (W^X).
