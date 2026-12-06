@@ -70,7 +70,9 @@ pub const SYS_STAT: u64 = 12;
 /// (round-robin, the same choice as the timer tick). Returns 0; resumes at
 /// once when no other process is Runnable.
 pub const SYS_YIELD: u64 = 13;
-/// `uptime()`: milliseconds since boot (PIT ticks x 10 at 100 Hz).
+/// `uptime()`: milliseconds since boot, `timer::ticks() * 1000 / HZ` (10 ms
+/// granularity at 100 Hz; the tick comes from the local APIC timer in APIC mode
+/// and from the PIT in the PIC fallback).
 pub const SYS_UPTIME: u64 = 14;
 /// `time()`: wall clock as Unix epoch seconds. The kernel reads the CMOS RTC
 /// and assumes it holds UTC (QEMU's default), converting with

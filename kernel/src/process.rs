@@ -399,7 +399,8 @@ pub fn mmap(hint: u64, len: u64, prot: u64) -> Result<u64, &'static str> {
 }
 
 /// `SYS_MUNMAP`: remove `[addr, addr + len)` from the areas (all-or-nothing:
-/// a split needs a free table entry) and free every present page in it.
+/// a split needs a free table entry), free every present page in it, then
+/// give back the page-table frames the range no longer needs (`reclaim_tables`).
 pub fn munmap(addr: u64, len: u64) -> Result<(), &'static str> {
     let (start, end) = window_range(addr, len)?;
     let p = pcb();
@@ -424,7 +425,71 @@ pub fn munmap(addr: u64, len: u64) -> Result<(), &'static str> {
             page += 0x1000;
         }
     }
+    // SAFETY: the process's own PML4 is active (syscall context).
+    if unsafe { reclaim_tables(p.pml4, start, end) } {
+        // Freed PT/PD/PDPT frames may still be named by cached paging-structure
+        // entries (PDE/PDPTE caches), which a per-page `invlpg` of the leaves
+        // does not reliably drop for ranges whose leaves were never present.
+        // A frame reused as anything else would then be walked as a table, so
+        // flush everything (CR3 reload) before this call returns.
+        unsafe { asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack, preserves_flags)) };
+    }
     Ok(())
+}
+
+fn table_empty(t: &[u64; 512]) -> bool {
+    t.iter().all(|&e| e == 0)
+}
+
+/// Free the page-table frames under `[start, end)` that are now completely
+/// empty, bottom up: a PT whose 512 entries are zero (its PD entry is
+/// cleared), then the PD, then the PDPT the same way. Returns whether
+/// anything was freed. Only user slots (< 256) are looked at, never PML4
+/// itself and never the slots shared with the kernel (256, 511). The range is
+/// inside the mmap window, whose PTs/PDs are not shared with the ELF, heap or
+/// stack (those sit in PDPT entries 0 and 1), and a table that still holds any
+/// entry is kept, so emptiness is sufficient. `destroy` only walks what is
+/// still linked, so nothing is freed twice. Page-table frames are never
+/// shared between processes (fork builds its own), so `free_frame` is right.
+unsafe fn reclaim_tables(root: u64, start: u64, end: u64) -> bool {
+    let mut freed = false;
+    let l4 = ptable(root);
+    let mut g = start & !0x3fff_ffff; // one PDPT entry = 1 GiB
+    while g < end {
+        let i4 = ((g >> 39) & 0x1ff) as usize;
+        let i3 = ((g >> 30) & 0x1ff) as usize;
+        let e4 = l4[i4];
+        if i4 < 256 && e4 & PRESENT != 0 {
+            let l3 = ptable(e4 & PTE_ADDR);
+            let e3 = l3[i3];
+            if e3 & PRESENT != 0 && e3 & HUGE == 0 {
+                let l2 = ptable(e3 & PTE_ADDR);
+                let hi = (g + 0x4000_0000).min(end);
+                let mut r = g.max(start & !0x1f_ffff);
+                while r < hi {
+                    let i2 = ((r >> 21) & 0x1ff) as usize;
+                    let e2 = l2[i2];
+                    if e2 & PRESENT != 0 && e2 & HUGE == 0 && table_empty(ptable(e2 & PTE_ADDR)) {
+                        l2[i2] = 0;
+                        free_frame(e2 & PTE_ADDR);
+                        freed = true;
+                    }
+                    r += 0x20_0000;
+                }
+                if table_empty(l2) {
+                    l3[i3] = 0;
+                    free_frame(e3 & PTE_ADDR);
+                    freed = true;
+                    if table_empty(l3) {
+                        l4[i4] = 0;
+                        free_frame(e4 & PTE_ADDR);
+                    }
+                }
+            }
+        }
+        g += 0x4000_0000;
+    }
+    freed
 }
 
 /// `SYS_MPROTECT`: change the protection of `[addr, addr + len)`, which must
@@ -915,10 +980,27 @@ unsafe fn destroy(pml4: u64) {
     free_frame(pml4);
 }
 
+/// Log (once, serial only: teardown contexts must not take the console lock)
+/// that `destroy` met a huge user leaf it does not own.
+fn note_huge_leaf() {
+    static SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !SEEN.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        crate::serial::write_str("[os] process: skipping a user huge leaf that is not the framebuffer\n");
+    }
+}
+
+/// User huge leaves are framebuffer-only (`DEV_NOFREE` 2 MiB, `map_user_2m`);
+/// RAM is always mapped as counted 4 KiB leaves. A 1 GiB leaf or a 2 MiB leaf
+/// without `DEV_NOFREE` cannot be produced by the kernel; `destroy` never frees
+/// or walks one (it would not know its frames' owners), it only skips and logs.
 unsafe fn destroy_pdpt(pdpt: u64) {
     let l3 = ptable(pdpt);
     for p3 in 0..512usize {
         if l3[p3] & PRESENT == 0 {
+            continue;
+        }
+        if l3[p3] & HUGE != 0 {
+            note_huge_leaf();
             continue;
         }
         let pd = l3[p3] & !0xfff;
@@ -934,10 +1016,10 @@ unsafe fn destroy_pd(pd: u64) {
             continue;
         }
         if l2[p2] & HUGE != 0 {
-            // 2 MiB leaf. Device maps (framebuffer) carry DEV_NOFREE and are
-            // never returned to the allocator; plain RAM leafs are.
+            // 2 MiB leaf: only the framebuffer (`DEV_NOFREE`, device memory,
+            // never returned to the allocator). Anything else is skipped.
             if l2[p2] & DEV_NOFREE == 0 {
-                free_frame(l2[p2] & 0x000f_ffff_ffff_e000);
+                note_huge_leaf();
             }
             continue;
         }
