@@ -1192,8 +1192,8 @@ fn load(
     inherit: Option<[Option<crate::fd::FileRef>; 3]>,
     cwd: Cwd,
 ) -> Result<Loaded, LoadErr> {
-    let data = crate::fat::read_file(path).ok_or(LoadErr::NoFile)?;
-    let img: Image = crate::elf::parse(&data).map_err(LoadErr::BadElf)?;
+    let mut file = ElfFile::open(path).ok_or(LoadErr::NoFile)?;
+    let img: Image = file.parse().map_err(LoadErr::BadElf)?;
     reap_dead();
     let slot = sched()
         .slots
@@ -1205,7 +1205,7 @@ fn load(
         let s = sched();
         (s.fb_addr, s.fb_size)
     };
-    if let Err(e) = unsafe { build_user_as(pml4, &img, &data, fb_addr, fb_size) } {
+    if let Err(e) = unsafe { build_user_as(pml4, &img, &mut file, fb_addr, fb_size) } {
         unsafe { destroy(pml4) };
         return Err(LoadErr::Other(e));
     }
@@ -1381,15 +1381,16 @@ unsafe fn init_user_frame(frame: *mut InterruptFrame, entry: u64, user_rsp: u64,
 /// free_frame}`, which are lock-free and allocation-free (invariant 6), and
 /// the shared-frame owner counts stay exact (invariant 14). Huge leaves are
 /// framebuffer-only and skipped (15). The only FAT access is the read-only
-/// `read_file` before phase 2, the same context as `spawn` (11a, 13). Nothing
+/// `ElfFile` before phase 2 (header, then each segment streamed into the new
+/// frames), the same context as `spawn` (11a, 13). Nothing
 /// after the switch dereferences a user pointer: path and argv were copied
 /// into kernel memory by the syscall layer, and `frame` is on the kernel
 /// stack. Open files (12) are not touched.
 pub fn exec(frame: *mut InterruptFrame, path: &str, argv: &[&[u8]]) -> bool {
-    let Some(data) = crate::fat::read_file(path) else {
+    let Some(mut file) = ElfFile::open(path) else {
         return false;
     };
-    let Ok(img) = crate::elf::parse(&data) else {
+    let Ok(img) = file.parse() else {
         return false;
     };
     let Some(new_pml4) = new_user_pml4() else {
@@ -1399,7 +1400,7 @@ pub fn exec(frame: *mut InterruptFrame, path: &str, argv: &[&[u8]]) -> bool {
         let s = sched();
         (s.fb_addr, s.fb_size)
     };
-    if unsafe { build_user_as(new_pml4, &img, &data, fb_addr, fb_size) }.is_err() {
+    if unsafe { build_user_as(new_pml4, &img, &mut file, fb_addr, fb_size) }.is_err() {
         unsafe { destroy(new_pml4) };
         return false;
     }
@@ -1685,14 +1686,51 @@ fn destroy_all_slots() {
     sched().current = NO_CURRENT;
 }
 
+/// The executable being loaded: an open FAT file read through `read_at`
+/// (nothing of it is held in the heap; each segment page is read straight into
+/// its frame). The file is closed when this guard drops, on every path.
+struct ElfFile {
+    id: crate::fat::FileId,
+    cur: crate::fat::Cursor,
+}
+
+impl ElfFile {
+    fn open(path: &str) -> Option<ElfFile> {
+        let id = crate::fat::open_file(path, false, false).ok()?;
+        Some(ElfFile {
+            id,
+            cur: crate::fat::Cursor::new(),
+        })
+    }
+
+    /// Read exactly `buf.len()` bytes at `off`.
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> bool {
+        matches!(crate::fat::read_at(self.id, &mut self.cur, off, buf), Ok(n) if n == buf.len())
+    }
+
+    fn parse(&mut self) -> Result<Image, &'static str> {
+        let len = crate::fat::size(self.id);
+        crate::elf::parse(len, &mut |off, buf| self.read(off, buf))
+    }
+}
+
+impl Drop for ElfFile {
+    fn drop(&mut self) {
+        // A read-only open has nothing to commit; the result is irrelevant.
+        let _ = crate::fat::close(self.id);
+    }
+}
+
 /// Build the user address space (ELF segments, user stack, framebuffer).
 /// Returns a `run:` error string instead of printing/panicking; the caller
 /// always destroys the partially built space. A frame allocated here but not
-/// yet linked into the tables is freed before returning an error.
+/// yet linked into the tables is freed before returning an error. Segment
+/// bytes are read from `file` one page at a time straight into the frames
+/// (`elf::parse` already checked every file range against the file size).
 unsafe fn build_user_as(
     pml4: u64,
     img: &Image,
-    data: &[u8],
+    file: &mut ElfFile,
     fb_addr: u64,
     fb_size: u64,
 ) -> Result<(), &'static str> {
@@ -1719,18 +1757,21 @@ unsafe fn build_user_as(
                 return Err(e);
             }
         }
-        let file_end = seg.file_offset + seg.filesz;
-        if file_end as usize > data.len() {
-            return Err("segment out of file bounds");
-        }
-        let src = &data[seg.file_offset as usize..file_end as usize];
-        for (i, chunk) in src.chunks(PAGE_SIZE as usize).enumerate() {
-            let vpage = seg.vaddr + (i as u64) * 0x1000;
+        let mut done = 0u64;
+        while done < seg.filesz {
+            let chunk = core::cmp::min(PAGE_SIZE, seg.filesz - done);
+            let vpage = seg.vaddr + done;
             let Some(phys) = translate(pml4, vpage) else {
                 return Err("internal error: unmapped segment page");
             };
-            ((PHYSMAP_BASE + (phys & !0xfff)) as *mut u8)
-                .copy_from_nonoverlapping(chunk.as_ptr(), chunk.len());
+            let dst = core::slice::from_raw_parts_mut(
+                (PHYSMAP_BASE + (phys & !0xfff)) as *mut u8,
+                chunk as usize,
+            );
+            if !file.read(seg.file_offset + done, dst) {
+                return Err("image read failed");
+            }
+            done += chunk;
         }
     }
 

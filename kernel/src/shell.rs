@@ -129,15 +129,12 @@ fn exec(line: &str) {
                 } else if !crate::fat::mounted() {
                     print!("fat: not mounted\n");
                 } else {
-                    match crate::fat::read_file(path) {
-                        Some(data) if data.is_ascii() => {
-                            match core::str::from_utf8(&data) {
-                                Ok(s) => print!("{}", s),
-                                Err(_) => hex_preview(&data),
-                            }
+                    match crate::fat::open_file(path, false, false) {
+                        Ok(id) => {
+                            cat_stream(id);
+                            let _ = crate::fat::close(id);
                         }
-                        Some(data) => hex_preview(&data),
-                        None => print!("cat: no such file: '{}'\n", path),
+                        Err(_) => print!("cat: no such file: '{}'\n", path),
                     }
                 }
             }
@@ -189,14 +186,58 @@ fn meminfo() {
     );
 }
 
-/// Non-UTF8 or binary data: print length + first bytes as hex.
-fn hex_preview(data: &[u8]) {
-    print!("(binary, {} bytes):", data.len());
-    for b in data.iter().take(16) {
+/// Binary data: print the total length + the first bytes as hex.
+fn hex_preview(first: &[u8], total: u64) {
+    print!("(binary, {} bytes):", total);
+    for b in first.iter().take(16) {
         print!(" {:02x}", b);
     }
-    if data.len() > 16 {
+    if total > 16 {
         print!(" ...");
     }
     print!("\n");
+}
+
+/// Text: printable ASCII plus newline, carriage return and tab.
+fn is_text(chunk: &[u8]) -> bool {
+    chunk
+        .iter()
+        .all(|&b| b == b'\n' || b == b'\r' || b == b'\t' || (0x20..0x7f).contains(&b))
+}
+
+/// `cat` without a whole-file buffer: the file is read in 4 KiB chunks. The
+/// first chunk decides text or binary (a binary file prints only the hex
+/// preview of its first bytes and its true size); later non-text bytes of a
+/// text-looking file are printed as `?`.
+fn cat_stream(id: crate::fat::FileId) {
+    let total = crate::fat::size(id);
+    let mut cur = crate::fat::Cursor::new();
+    let mut buf = [0u8; 4096];
+    let mut off = 0u64;
+    loop {
+        let n = match crate::fat::read_at(id, &mut cur, off, &mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                print!("cat: read error: {}\n", e);
+                return;
+            }
+        };
+        if n == 0 {
+            return;
+        }
+        if off == 0 && !is_text(&buf[..n]) {
+            hex_preview(&buf[..n], total);
+            return;
+        }
+        for b in buf[..n].iter_mut() {
+            if !(*b == b'\n' || *b == b'\r' || *b == b'\t' || (0x20..0x7f).contains(&*b)) {
+                *b = b'?';
+            }
+        }
+        // Every byte is ASCII now, so this is always Ok.
+        if let Ok(s) = core::str::from_utf8(&buf[..n]) {
+            print!("{}", s);
+        }
+        off += n as u64;
+    }
 }

@@ -179,9 +179,10 @@ pub const STDERR_FILENO: u64 = 2;
 /// `open` flags. Exactly one of `O_RDONLY` / `O_WRONLY` must be given
 /// (`O_RDONLY` alone; the others only with `O_WRONLY`).
 pub const O_RDONLY: u64 = 1;
-/// Open for writing. The file is held in a whole-file buffer (max 1 MiB) and
-/// written to disk on `close` (or when the process's descriptors are torn
-/// down).
+/// Open for writing. Data is written through to disk as it is written (no
+/// whole-file buffer, no size cap beyond FAT's own); the size and first
+/// cluster are committed when the last reference to the open file goes away
+/// (`close`, or when the process's descriptors are torn down).
 pub const O_WRONLY: u64 = 2;
 /// Create the file if it does not exist (an 8.3 name, or a long file name
 /// stored with LFN entries and a generated alias).

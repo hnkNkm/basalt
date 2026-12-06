@@ -27,21 +27,29 @@
 //! saved descriptors out of children so EOF works. `read(0)` never waits here:
 //! when no complete line is queued (`keyboard::input_ready`) it consumes
 //! nothing and reports `Io::Block(Wait::Stdin)`, and the syscall layer blocks
-//! the process and restarts the syscall after the next keyboard IRQ. Read-only
-//! FAT descriptors are snapshots loaded through `fat::read_file` (1 MiB cap);
-//! directory descriptors are snapshots of `fat::list` (without `.`/`..`) as
-//! ready-to-copy `DirEnt` records.
+//! the process and restarts the syscall after the next keyboard IRQ. FAT file
+//! descriptors (`FileKind::File`) stream: nothing of the file is held in the
+//! kernel heap, `read`/`write` go to `fat::{read_at, write_at}` at the
+//! object's position `pos` (shared by `dup`s, private to separate `open`s) with
+//! a `fat::Cursor` chain cache. Directory descriptors are snapshots of
+//! `fat::list` (without `.`/`..`) as ready-to-copy `DirEnt` records.
 //!
-//! A writable FAT descriptor (`FileKind::FatW`) is a whole-file buffer (at
-//! most `fat::MAX_FILE`): `open` creates a missing file (`O_CREAT`) and
-//! preloads the existing contents unless `O_TRUNC`; `write`/`lseek` only touch
-//! the buffer; the data reaches the disk through `fat::write_file` when the
-//! LAST reference to the object goes away: at `close`, at an overwriting
-//! `dup2`, or when the process's table is dropped as the process terminates
-//! (exit, kill, fault: in `terminate_current`, before it switches away, not
-//! at reap). That flush polls AHCI with IF=0, so for its duration PIT ticks
-//! are lost (a large file costs uptime, nothing else).
-//! A file unlinked while open silently drops its data at the flush.
+//! `open` with `O_WRONLY` creates a missing file (`O_CREAT`), empties an
+//! existing one (`O_TRUNC`, the old data stays on disk until the commit) and
+//! otherwise writes in place; `O_APPEND` moves `pos` to the live end before
+//! every write. Data is written through to disk as it is written; the file's
+//! metadata (size, first cluster) is made durable by `fat::commit`, which runs
+//! when the LAST reference to the object goes away: at `close`, at an
+//! overwriting `dup2`, or when the process's table is dropped as the process
+//! terminates (exit, kill, fault: in `terminate_current`, before it switches
+//! away, not at reap), and ends with the object's `fat::close`. Those I/O
+//! calls poll AHCI with IF=0, so for their duration PIT ticks are lost (a
+//! large file costs uptime, nothing else). Several descriptors opened on the
+//! same file share one live size and chain inside `fat` (a reader sees what
+//! any writer has written so far; `stat` shows the size of the last commit);
+//! a file unlinked while open stays readable and writable until the last
+//! close, then its clusters are freed. `lseek` accepts offsets up to the LIVE
+//! size; there is no `O_RDWR`: a descriptor is read-only or write-only.
 //!
 //! Pipes (`FileKind::PipeRead`/`PipeWrite`) share one 4 KiB ring (`Pipe`) with
 //! reader and writer counts of live end objects. A read on an empty pipe
@@ -66,7 +74,6 @@
 
 use crate::process::Wait;
 use alloc::rc::Rc;
-use alloc::string::String;
 use alloc::vec::Vec;
 use common::{
     DirEnt, DIRENT_NAME_MAX, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_TRUNC, SEEK_CUR, SEEK_END,
@@ -109,17 +116,16 @@ pub enum FileKind {
     Stdin,
     Stdout,
     Stderr,
-    Fat { data: Vec<u8>, pos: usize },
-    /// Writable file: whole-file buffer, flushed to disk when the last
-    /// reference drops.
-    FatW {
-        path: String,
-        data: Vec<u8>,
-        pos: usize,
-        /// `O_APPEND`: every write goes to the end.
+    /// A FAT file; see the module notes. `pos` is the byte offset of the
+    /// next transfer.
+    File {
+        id: crate::fat::FileId,
+        cur: crate::fat::Cursor,
+        pos: u64,
+        readable: bool,
+        writable: bool,
+        /// `O_APPEND`: every write goes to the live end.
         append: bool,
-        /// Modified (or truncated) since open: needs a flush.
-        dirty: bool,
     },
     /// Directory snapshot; `pos` is the next entry `getdents` returns.
     Dir { entries: Vec<DirEnt>, pos: usize },
@@ -297,13 +303,22 @@ impl FdTable {
     }
 
     /// Open a FAT file or directory read-only and return its descriptor. A
-    /// file is snapshotted into the heap (`fat::read_file` caps it at 1 MiB);
-    /// a directory becomes a `FileKind::Dir` snapshot of `fat::list` without
-    /// `.`/`..`.
+    /// file is opened for streaming reads (`fat::open_file`); a directory
+    /// becomes a `FileKind::Dir` snapshot of `fat::list` without `.`/`..`.
     pub fn open_path(&mut self, path: &str) -> Result<u64, &'static str> {
-        let kind = match crate::fat::read_file(path) {
-            Some(data) => FileKind::Fat { data, pos: 0 },
-            None => {
+        if !self.slots[FIRST_FILE_FD..].iter().any(|s| s.is_none()) {
+            return Err("fd: no free descriptor");
+        }
+        let kind = match crate::fat::open_file(path, false, false) {
+            Ok(id) => FileKind::File {
+                id,
+                cur: crate::fat::Cursor::new(),
+                pos: 0,
+                readable: true,
+                writable: false,
+                append: false,
+            },
+            Err(_) => {
                 let list = crate::fat::list(path).ok_or("fd: cannot open path")?;
                 let mut entries = Vec::with_capacity(list.len());
                 for (name, size, is_dir) in &list {
@@ -326,27 +341,19 @@ impl FdTable {
 
     /// Open a regular FAT file for writing (`O_WRONLY` plus the `O_CREAT` /
     /// `O_TRUNC` / `O_APPEND` bits of `flags`). A missing file is created on
-    /// disk right away (so errors surface here); an existing file is preloaded
-    /// unless `O_TRUNC`, and refused when it exceeds the buffer cap.
+    /// disk right away (so errors surface here).
     pub fn open_write(&mut self, path: &str, flags: u64) -> Result<u64, &'static str> {
         if !self.slots[FIRST_FILE_FD..].iter().any(|s| s.is_none()) {
             return Err("fd: no free descriptor");
         }
-        crate::fat::open_write(path, flags & O_CREAT != 0)?;
-        let mut data = Vec::new();
-        if flags & O_TRUNC == 0 {
-            let (size, _) = crate::fat::stat(path).ok_or("fd: cannot stat")?;
-            if size as usize > crate::fat::MAX_FILE {
-                return Err("fd: file too large");
-            }
-            data = crate::fat::read_file(path).ok_or("fd: cannot read")?;
-        }
-        self.install(new_ref(FileKind::FatW {
-            path: String::from(path),
-            data,
+        let id = crate::fat::open_file(path, flags & O_CREAT != 0, flags & O_TRUNC != 0)?;
+        self.install(new_ref(FileKind::File {
+            id,
+            cur: crate::fat::Cursor::new(),
             pos: 0,
+            readable: false,
+            writable: true,
             append: flags & O_APPEND != 0,
-            dirty: flags & O_TRUNC != 0,
         }))
     }
 }
@@ -423,10 +430,18 @@ impl OpenFile {
                 }
                 Ok(Io::Done(n))
             }
-            FileKind::Fat { data, pos } => {
-                let n = core::cmp::min(dst.len(), data.len() - *pos);
-                dst[..n].copy_from_slice(&data[*pos..*pos + n]);
-                *pos += n;
+            FileKind::File {
+                id,
+                cur,
+                pos,
+                readable,
+                ..
+            } => {
+                if !*readable {
+                    return Err("fd: write-only descriptor");
+                }
+                let n = crate::fat::read_at(*id, cur, *pos, dst)?;
+                *pos += n as u64;
                 Ok(Io::Done(n))
             }
             FileKind::PipeRead(p) => {
@@ -450,7 +465,6 @@ impl OpenFile {
             }
             FileKind::Stdout | FileKind::Stderr => Err("fd: not readable"),
             FileKind::Dir { .. } => Err("fd: is a directory"),
-            FileKind::FatW { .. } => Err("fd: write-only descriptor"),
             FileKind::PipeWrite(_) => Err("fd: write end of a pipe"),
         }
     }
@@ -466,30 +480,22 @@ impl OpenFile {
                 print_bytes(src);
                 Ok(Io::Done(src.len()))
             }
-            FileKind::FatW {
-                data,
+            FileKind::File {
+                id,
+                cur,
                 pos,
+                writable,
                 append,
-                dirty,
                 ..
             } => {
-                if *append {
-                    *pos = data.len();
+                if !*writable {
+                    return Err("fd: file is read-only");
                 }
-                let end = pos
-                    .checked_add(src.len())
-                    .filter(|&e| e <= crate::fat::MAX_FILE)
-                    .ok_or("fd: file too large")?;
-                // Reserve first: an allocation failure must be a -1, never a
-                // kernel panic, and must leave the buffer untouched.
-                data.try_reserve(end.saturating_sub(data.len()))
-                    .map_err(|_| "fd: out of memory")?;
-                // Overwrite what exists past `pos`, append the rest.
-                let over = data.len().saturating_sub(*pos).min(src.len());
-                data[*pos..*pos + over].copy_from_slice(&src[..over]);
-                data.extend_from_slice(&src[over..]);
-                *pos = end;
-                *dirty = true;
+                if *append {
+                    *pos = crate::fat::size(*id);
+                }
+                crate::fat::write_at(*id, cur, *pos, src)?;
+                *pos += src.len() as u64;
                 Ok(Io::Done(src.len()))
             }
             FileKind::PipeWrite(p) => {
@@ -515,7 +521,7 @@ impl OpenFile {
                 crate::process::wake_pipe(id, false); // data for readers
                 Ok(Io::Done(n))
             }
-            FileKind::Fat { .. } | FileKind::Dir { .. } => Err("fd: file is read-only"),
+            FileKind::Dir { .. } => Err("fd: file is read-only"),
             FileKind::Stdin => Err("fd: not writable"),
             FileKind::PipeRead(_) => Err("fd: read end of a pipe"),
         }
@@ -527,36 +533,33 @@ impl OpenFile {
     pub fn lseek(&self, offset: u64, whence: u64) -> Result<u64, &'static str> {
         let mut k = self.kind.borrow_mut();
         match &mut *k {
-            FileKind::Fat { data, pos } | FileKind::FatW { data, pos, .. } => {
+            FileKind::File { id, pos, .. } => {
+                let size = crate::fat::size(*id);
                 let base = match whence {
                     SEEK_SET => 0u64,
-                    SEEK_CUR => *pos as u64,
-                    SEEK_END => data.len() as u64,
+                    SEEK_CUR => *pos,
+                    SEEK_END => size,
                     _ => return Err("fd: bad whence"),
                 };
                 let new = base.checked_add(offset).ok_or("fd: seek overflow")?;
-                if new > data.len() as u64 {
+                if new > size {
                     return Err("fd: seek out of range");
                 }
-                *pos = new as usize;
+                *pos = new;
                 Ok(new)
             }
             _ => Err("fd: not seekable"),
         }
     }
 
-    /// Write a modified writable file to disk (a no-op for everything else).
-    /// The file counts as clean afterwards even when the write failed: the
-    /// error is reported once, not retried at drop.
+    /// Make a writable file's metadata durable (`fat::commit`; a no-op for
+    /// everything else and when nothing changed). The file counts as clean
+    /// afterwards even when the commit failed: the error is reported once,
+    /// not retried at drop.
     fn flush(&self) -> Result<(), &'static str> {
-        let mut k = self.kind.borrow_mut();
-        match &mut *k {
-            FileKind::FatW {
-                path, data, dirty, ..
-            } if *dirty => {
-                *dirty = false;
-                crate::fat::write_file(path, data)
-            }
+        let k = self.kind.borrow();
+        match &*k {
+            FileKind::File { id, writable, .. } if *writable => crate::fat::commit(*id),
             _ => Ok(()),
         }
     }
@@ -587,6 +590,11 @@ impl Drop for OpenFile {
                     pp.id
                 };
                 crate::process::wake_pipe(id, false); // readers must see EOF
+            }
+            FileKind::File { id, .. } => {
+                if let Err(e) = crate::fat::close(*id) {
+                    crate::print!("[os] fd: close failed: {}\n", e);
+                }
             }
             _ => {}
         }

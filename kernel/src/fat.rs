@@ -1,11 +1,16 @@
-//! FAT16/FAT32 over `ahci::{read,write}_lba`: mount, lookup and whole-file
-//! reads, long file names, plus write support (create/truncate, unlink, mkdir, rmdir).
+//! FAT16/FAT32 over `ahci::{read,write}_lba`: mount, lookup, streaming file
+//! I/O (`open_file`/`read_at`/`write_at`/`commit`/`close`), long file names,
+//! plus write support (create/truncate, unlink, mkdir, rmdir).
 //! Supports bare-FAT images (BPB at LBA 0) and MBR partition layouts. FAT 0 is
 //! cached in the heap.
 //!
-//! All disk transfers bounce through one shared physical frame (alloc_frame);
-//! results are copied via the physmap alias. At most 8 sectors per command, so
-//! no contiguity requirement exists beyond that one frame.
+//! All disk transfers bounce through one shared physical buffer (up to 32
+//! consecutive frames = 256 sectors, at least one frame = 8 sectors); results
+//! are copied via the physmap alias. File data is never held in the heap:
+//! `read_at`/`write_at` move at most one bounce buffer per AHCI command and
+//! merge physically consecutive clusters into one command, so memory use does
+//! not depend on the file size (a file is limited by FAT: a `u32` size and the
+//! free clusters).
 //!
 //! Write model (single CPU, every operation runs to completion with IF=0 in
 //! syscall or process-termination context, never inside an IRQ handler's own
@@ -15,11 +20,15 @@
 //!   the sector), writes data clusters, then `flush_fat` (every dirty sector
 //!   to ALL FAT copies), then the directory entry (read-modify-write of its
 //!   sector), then `ahci::flush` (FLUSH CACHE).
-//! - Order, so that a failure leaks clusters but never leaves an entry
-//!   pointing at freed ones: `write_file` allocates and writes the NEW chain,
-//!   flushes the FAT, writes the entry, and only then frees the old chain
-//!   (second FAT flush); `unlink`/`rmdir` mark the entry (and its LFN slots)
-//!   deleted FIRST and free the chain afterwards.
+//! - Open files (see "Streaming files"): `write_at` writes DATA through to
+//!   disk at once but only changes the FAT CACHE and the in-memory file
+//!   state; the FAT sectors, the directory entry (size, first cluster) and
+//!   FLUSH CACHE follow in `commit` (called when an fd's last reference
+//!   drops), in the order data -> FAT -> entry -> FLUSH, and only after the
+//!   entry is written are the clusters of a truncated old chain freed (second
+//!   FAT flush). `unlink`/`rmdir` mark the entry (and its LFN slots) deleted
+//!   FIRST and free the chain afterwards (an unlinked file that is still open
+//!   keeps its chain until the last close).
 //! - A failure `rollback`s to the last `checkpoint`: the cache is restored
 //!   from the pre-images (changed data is never marked clean without being
 //!   written) and the pre-images are best-effort rewritten to every FAT copy,
@@ -41,12 +50,6 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use common::PHYSMAP_BASE;
-
-/// Cap for file reads (1 MiB).
-const MAX_READ: usize = 1 << 20;
-
-/// Largest file a writable descriptor can hold (whole-file buffer).
-pub const MAX_FILE: usize = 1 << 20;
 
 /// Drive layout info.
 struct Fat {
@@ -657,35 +660,6 @@ pub fn stat(path: &str) -> Option<(u32, bool)> {
     ))
 }
 
-/// Read a file into the heap, capped at MAX_READ bytes.
-pub fn read_file(path: &str) -> Option<Vec<u8>> {
-    let comps: Vec<&str> = path
-        .split('/')
-        .filter(|c| !c.is_empty() && *c != ".")
-        .collect();
-    let (name, rest) = comps.split_last()?;
-    let dir = open_dir(&rest.join("/"))?;
-    let slots = dir_slots(dir)?;
-    let e = &slots[find_slot(&slots, name)?].e;
-    if e[11] & ATTR_DIRECTORY != 0 {
-        return None;
-    }
-    let size =
-        u32::from_le_bytes([e[28], e[29], e[30], e[31]]) as usize;
-    let size = size.min(MAX_READ);
-    let mut c = entry_cluster(e);
-    let mut out = Vec::with_capacity(size);
-    let mut guard = 0;
-    while out.len() < size && !is_eoc(c) && c >= 2 && guard < 1 << 20 {
-        let data = read_cluster(c)?;
-        let take = (size - out.len()).min(data.len());
-        out.extend_from_slice(&data[..take]);
-        c = fat_entry(c);
-        guard += 1;
-    }
-    Some(out)
-}
-
 // ---------------------------------------------------------------------------
 // Write support
 // ---------------------------------------------------------------------------
@@ -855,8 +829,8 @@ fn flush_fat() -> Result<(), &'static str> {
 /// clusters, never leave an entry pointing at freed ones.
 fn checkpoint() {
     // Release the storage, not just the contents: a long-lived Vec placed in
-    // the middle of the heap would fragment the large free blocks the
-    // whole-file buffers need and make the heap grow on later runs.
+    // the middle of the heap would fragment its free blocks and make the heap
+    // grow on later runs.
     *snap_mut() = Vec::new();
 }
 
@@ -1355,75 +1329,501 @@ fn device_flush() -> Result<(), &'static str> {
     }
 }
 
-/// Make sure `path` can be written: it exists as a file, or (with `create`)
-/// an empty file is created in its parent directory (an 8.3 name, or a long
-/// name with LFN entries and a generated alias).
-pub fn open_write(path: &str, create: bool) -> Result<(), &'static str> {
-    transaction(|| {
-        let t = resolve(path)?;
-        if let Some(i) = t.idx {
-            return if t.slots[i].e[11] & ATTR_DIRECTORY != 0 {
-                Err("fat: is a directory")
-            } else {
-                Ok(())
-            };
+// ---------------------------------------------------------------------------
+// Streaming files
+// ---------------------------------------------------------------------------
+//
+// An open file is a `Node` in a small registry, shared by every descriptor
+// that has the same directory entry open (so they see one size and one chain),
+// plus a per-descriptor `Cursor` that remembers the last cluster visited
+// (sequential access walks the chain only once). Nothing here holds file data.
+//
+// What a concurrent reader sees: the node's LIVE size and chain, i.e. every
+// byte any descriptor has written so far (written through to disk before the
+// size moves), also before that descriptor closed. `stat`/`list` and the
+// directory entry show the size as of the last `commit` (close of an fd of
+// the file). `O_TRUNC` empties the node for everybody at once and keeps the
+// old chain allocated (`pending_free`) until `commit` has written the entry
+// that points at the new one. `unlink` of an open file removes the entry but
+// the chain lives until the last `close` (readers and writers keep working).
+//
+// What a crash or I/O error in the middle of a write can leave: overwrites and
+// appends write DATA in place before any metadata (a torn overwrite, a longer
+// run of new data than the size in the entry says); clusters appended to an
+// existing file are linked in the FAT cache and reach the disk with the next
+// `flush_fat`, so the on-disk chain can then be longer than the entry's size
+// (fsck.fat reports and fixes that); a truncating rewrite leaves the old file
+// intact until `commit` (the new chain is leaked instead).
+
+/// `open_file` error for a path that names a directory.
+pub const ERR_IS_DIR: &str = "fat: is a directory";
+
+/// One open directory entry.
+struct Node {
+    /// Position of the 8.3 entry (`dir lba`, offset): the identity of the file.
+    lba: u64,
+    off: usize,
+    /// Live first cluster (0 = none) and size; differ from the entry on disk
+    /// while `dirty`.
+    first: u32,
+    size: u32,
+    /// Descriptors (open-file objects) using the node.
+    opens: u32,
+    /// The entry was deleted while the node was open: no entry update, and the
+    /// chain is freed by the last `close`.
+    unlinked: bool,
+    /// `first`/`size` differ from the entry, or chains wait in `pending_free`.
+    dirty: bool,
+    /// Bumped whenever the chain is replaced (`O_TRUNC`): invalidates cursors.
+    epoch: u32,
+    /// First clusters of chains to free once `commit` wrote the entry.
+    pending_free: Vec<u32>,
+}
+
+static mut NODES: Vec<Option<Node>> = Vec::new();
+
+fn nodes() -> &'static mut Vec<Option<Node>> {
+    unsafe { (&raw mut NODES).as_mut().unwrap() }
+}
+
+/// An open file (an index into the node registry; valid until `close`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FileId(usize);
+
+fn node(id: FileId) -> &'static mut Node {
+    nodes()[id.0].as_mut().expect("fat: stale file id")
+}
+
+/// Live size of an open file.
+pub fn size(id: FileId) -> u64 {
+    node(id).size as u64
+}
+
+/// Per-descriptor chain position cache (the cluster holding file bytes
+/// `idx * cluster_bytes ..`); `cl == 0` = nothing cached.
+#[derive(Clone, Copy)]
+pub struct Cursor {
+    epoch: u32,
+    idx: u32,
+    cl: u32,
+}
+
+impl Cursor {
+    pub const fn new() -> Cursor {
+        Cursor {
+            epoch: 0,
+            idx: 0,
+            cl: 0,
         }
-        if !create {
-            return Err("fat: no such file");
+    }
+}
+
+/// A position in a chain: cluster `cl` is the `idx`-th cluster of the file.
+#[derive(Clone, Copy)]
+struct Walk {
+    idx: u32,
+    cl: u32,
+}
+
+fn cbytes() -> usize {
+    fat().sectors_per_cluster * 512
+}
+
+/// The live node of the (not unlinked) entry at (`lba`, `off`).
+fn find_node(lba: u64, off: usize) -> Option<usize> {
+    nodes()
+        .iter()
+        .position(|n| matches!(n, Some(n) if !n.unlinked && n.lba == lba && n.off == off))
+}
+
+/// Open the file `path` (`create`: make it when missing, as an empty file with
+/// an 8.3 or long-name entry; `trunc`: empty it, see the notes above). A
+/// directory (or the root) is an error (`ERR_IS_DIR` for a named directory).
+/// Every successful call must be balanced by one `close`.
+pub fn open_file(path: &str, create: bool, trunc: bool) -> Result<FileId, &'static str> {
+    if !ahci::present() || !mounted() {
+        return Err("fat: not mounted");
+    }
+    let t = resolve(path)?;
+    let (lba, off, first, size) = match t.idx {
+        Some(i) => {
+            let slot = &t.slots[i];
+            if slot.e[11] & ATTR_DIRECTORY != 0 {
+                return Err(ERR_IS_DIR);
+            }
+            let e = &slot.e;
+            (
+                slot.lba,
+                slot.off,
+                entry_cluster(e),
+                u32::from_le_bytes([e[28], e[29], e[30], e[31]]),
+            )
         }
-        let (short, mut ents) = plan_name(&t.name, &t.slots)?;
-        let pl = plan_slots(t.parent, &t.slots, ents.len() + 1)?;
-        flush_fat()?;
-        ents.push(new_entry(short, ATTR_ARCHIVE, 0));
-        place_entries(&pl, &ents)?;
-        device_flush()
+        None => {
+            if !create {
+                return Err("fat: no such file");
+            }
+            let (lba, off) = transaction(|| {
+                let (short, mut ents) = plan_name(&t.name, &t.slots)?;
+                let pl = plan_slots(t.parent, &t.slots, ents.len() + 1)?;
+                flush_fat()?;
+                ents.push(new_entry(short, ATTR_ARCHIVE, 0));
+                place_entries(&pl, &ents)?;
+                device_flush()?;
+                Ok(*pl.pos.last().expect("fat: no slot for a new entry"))
+            })?;
+            (lba, off, 0, 0)
+        }
+    };
+    let idx = match find_node(lba, off) {
+        Some(i) => i,
+        None => {
+            let n = Some(Node {
+                lba,
+                off,
+                first,
+                size,
+                opens: 0,
+                unlinked: false,
+                dirty: false,
+                epoch: 1,
+                pending_free: Vec::new(),
+            });
+            match nodes().iter().position(|s| s.is_none()) {
+                Some(i) => {
+                    nodes()[i] = n;
+                    i
+                }
+                None => {
+                    nodes().push(n);
+                    nodes().len() - 1
+                }
+            }
+        }
+    };
+    let id = FileId(idx);
+    let n = node(id);
+    n.opens += 1;
+    if trunc && (n.first != 0 || n.size != 0) {
+        if valid_cluster(n.first) {
+            n.pending_free.push(n.first);
+        }
+        n.first = 0;
+        n.size = 0;
+        n.epoch += 1;
+        n.dirty = true;
+    }
+    Ok(id)
+}
+
+/// The cluster that holds chain index `idx`, walking from `cur` (when it is
+/// valid for `epoch` and not past `idx`) or from `*first`. With `alloc`,
+/// missing clusters are allocated and linked (an empty file gets its first
+/// cluster, stored in `*first`); without it a short chain is an error.
+fn locate(
+    first: &mut u32,
+    epoch: u32,
+    cur: &Cursor,
+    idx: u32,
+    alloc: bool,
+) -> Result<Walk, &'static str> {
+    let mut w = if cur.cl != 0 && cur.epoch == epoch && cur.idx <= idx {
+        Walk {
+            idx: cur.idx,
+            cl: cur.cl,
+        }
+    } else if valid_cluster(*first) {
+        Walk { idx: 0, cl: *first }
+    } else if alloc {
+        let c = alloc_cluster().ok_or("fat: disk full")?;
+        *first = c;
+        Walk { idx: 0, cl: c }
+    } else {
+        return Err("fat: empty chain");
+    };
+    while w.idx < idx {
+        w = chain_next(w, alloc)?;
+    }
+    Ok(w)
+}
+
+/// The cluster after `w`: the existing successor, or (with `alloc`) a new
+/// cluster linked behind it.
+fn chain_next(w: Walk, alloc: bool) -> Result<Walk, &'static str> {
+    let nx = fat_entry(w.cl);
+    if valid_cluster(nx) {
+        return Ok(Walk {
+            idx: w.idx + 1,
+            cl: nx,
+        });
+    }
+    if !alloc {
+        return Err("fat: chain ends before the file does");
+    }
+    let c = alloc_cluster().ok_or("fat: disk full")?;
+    set_fat_entry(w.cl, c);
+    Ok(Walk {
+        idx: w.idx + 1,
+        cl: c,
     })
 }
 
-/// Replace the contents of the existing file `path` with `data`. Order, so
-/// that a failure leaks clusters but never leaves the directory entry
-/// pointing at freed or reused ones: allocate the new chain (the old one
-/// stays allocated) and write the data; flush the FAT copies; write the
-/// directory entry (first cluster, size, modify stamp); only then free the old
-/// chain and flush the FAT again; FLUSH CACHE after each stage. Needs room for
-/// the old and the new chain at once. A path that no longer names a file
-/// (unlinked or replaced while it was open) drops the data and succeeds.
-pub fn write_file(path: &str, data: &[u8]) -> Result<(), &'static str> {
-    if data.len() > MAX_FILE {
+/// Extend the run that starts at `w` (byte `in_cl` of its cluster) over
+/// physically consecutive clusters while `goal` bytes are not covered:
+/// (clusters in the run, last cluster of the run, a non-consecutive successor
+/// already fetched, bytes the run holds from `in_cl`, at most `goal`).
+fn build_run(
+    w: Walk,
+    in_cl: usize,
+    goal: usize,
+    alloc: bool,
+) -> Result<(u32, Walk, Option<Walk>, usize), &'static str> {
+    let cb = cbytes();
+    let mut span = cb - in_cl;
+    let mut rc = 1u32;
+    let mut tail = w;
+    let mut pending = None;
+    while span < goal {
+        let nw = chain_next(tail, alloc)?;
+        if nw.cl == tail.cl + 1 {
+            tail = nw;
+            rc += 1;
+            span += cb;
+        } else {
+            pending = Some(nw);
+            break;
+        }
+    }
+    Ok((rc, tail, pending, goal.min(span)))
+}
+
+/// Read up to `dst.len()` bytes at file offset `off` (a short count only at
+/// the live end of the file, 0 at or past it). Reads sectors straight through
+/// the bounce buffer, merging consecutive clusters into one command.
+pub fn read_at(
+    id: FileId,
+    cur: &mut Cursor,
+    off: u64,
+    dst: &mut [u8],
+) -> Result<usize, &'static str> {
+    let (mut first, epoch, size) = {
+        let n = node(id);
+        (n.first, n.epoch, n.size as u64)
+    };
+    if off >= size || dst.is_empty() {
+        return Ok(0);
+    }
+    let want = (dst.len() as u64).min(size - off) as usize;
+    let cb = cbytes();
+    let cap_bytes = bounce_sectors() * 512;
+    let b = bounce();
+    let mut w = locate(&mut first, epoch, cur, (off / cb as u64) as u32, false)?;
+    let mut last = w;
+    let mut done = 0usize;
+    while done < want {
+        let p = off + done as u64;
+        let in_cl = (p % cb as u64) as usize;
+        let sec_off = in_cl % 512;
+        let goal = (want - done).min(cap_bytes - sec_off);
+        let (rc, tail, pending, n) = build_run(w, in_cl, goal, false)?;
+        let ns = (sec_off + n + 511) / 512;
+        if !read_into(cluster_lba(w.cl) + (in_cl / 512) as u64, ns, b) {
+            return Err("fat: data read failed");
+        }
+        unsafe {
+            dst[done..done + n]
+                .copy_from_slice(core::slice::from_raw_parts(alias(b).add(sec_off), n));
+        }
+        done += n;
+        let np = in_cl + n;
+        let kl = ((np - 1) / cb) as u32;
+        last = Walk {
+            idx: w.idx + kl,
+            cl: w.cl + kl,
+        };
+        if done < want {
+            let k = (np / cb) as u32;
+            w = if k < rc {
+                Walk {
+                    idx: w.idx + k,
+                    cl: w.cl + k,
+                }
+            } else {
+                match pending {
+                    Some(p) => p,
+                    None => chain_next(tail, false)?,
+                }
+            };
+        }
+    }
+    *cur = Cursor {
+        epoch,
+        idx: last.idx,
+        cl: last.cl,
+    };
+    Ok(done)
+}
+
+/// Write all of `src` at file offset `off` (at most the live size: no holes),
+/// allocating clusters at the end of the file as needed. DATA is written
+/// through to disk; the FAT change stays in the cache and the new size and
+/// first cluster in the node until `commit`. Partial first/last sectors are
+/// read-modify-write (sectors with no valid old content are zero-padded
+/// instead of read). On an error nothing but already overwritten in-place
+/// data has changed (the FAT is rolled back, the node untouched).
+pub fn write_at(
+    id: FileId,
+    cur: &mut Cursor,
+    off: u64,
+    src: &[u8],
+) -> Result<(), &'static str> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    let (first0, epoch, old_size) = {
+        let n = node(id);
+        (n.first, n.epoch, n.size as u64)
+    };
+    if off > old_size {
+        return Err("fat: write past the end of the file");
+    }
+    let end = off + src.len() as u64;
+    if end > u32::MAX as u64 {
         return Err("fat: file too large");
     }
-    transaction(|| {
-        let Ok(t) = resolve(path) else { return Ok(()) };
-        let Some(i) = t.idx else { return Ok(()) };
-        let slot = &t.slots[i];
-        if slot.e[11] & ATTR_DIRECTORY != 0 {
-            return Ok(());
-        }
-        let old_first = entry_cluster(&slot.e);
-        let cbytes = fat().sectors_per_cluster * 512;
-        let need = (data.len() + cbytes - 1) / cbytes;
-        let mut chain: Vec<u32> = Vec::with_capacity(need);
-        for _ in 0..need {
-            let c = alloc_cluster().ok_or("fat: disk full")?;
-            if let Some(&p) = chain.last() {
-                set_fat_entry(p, c);
+    let cur0 = *cur;
+    let (first, last) = transaction(|| {
+        let mut first = first0;
+        let cb = cbytes();
+        let cap_bytes = bounce_sectors() * 512;
+        let b = bounce();
+        let mut w = locate(&mut first, epoch, &cur0, (off / cb as u64) as u32, true)?;
+        let mut last = w;
+        let mut done = 0usize;
+        while done < src.len() {
+            let p = off + done as u64;
+            let in_cl = (p % cb as u64) as usize;
+            let sec_off = in_cl % 512;
+            let goal = (src.len() - done).min(cap_bytes - sec_off);
+            let (rc, tail, pending, n) = build_run(w, in_cl, goal, true)?;
+            let lba = cluster_lba(w.cl) + (in_cl / 512) as u64;
+            let ns = (sec_off + n + 511) / 512;
+            // Boundary sectors that are only partly covered keep their old
+            // bytes when those are part of the file (offset < old size),
+            // else they are zero-padded.
+            let start_file = p - sec_off as u64;
+            let first_partial = sec_off != 0;
+            let last_partial = (sec_off + n) % 512 != 0;
+            let fill = |k: usize, file_off: u64| -> Result<(), &'static str> {
+                unsafe {
+                    if file_off < old_size {
+                        if !read_into(lba + k as u64, 1, b + (k * 512) as u64) {
+                            return Err("fat: data read failed");
+                        }
+                    } else {
+                        alias(b).add(k * 512).write_bytes(0, 512);
+                    }
+                }
+                Ok(())
+            };
+            if first_partial || (ns == 1 && last_partial) {
+                fill(0, start_file)?;
             }
-            chain.push(c);
+            if ns > 1 && last_partial {
+                fill(ns - 1, start_file + ((ns - 1) * 512) as u64)?;
+            }
+            unsafe {
+                alias(b)
+                    .add(sec_off)
+                    .copy_from_nonoverlapping(src[done..].as_ptr(), n);
+            }
+            if !ahci::write_lba(lba, ns, b) {
+                return Err("fat: data write failed");
+            }
+            done += n;
+            let np = in_cl + n;
+            let kl = ((np - 1) / cb) as u32;
+            last = Walk {
+                idx: w.idx + kl,
+                cl: w.cl + kl,
+            };
+            if done < src.len() {
+                let k = (np / cb) as u32;
+                w = if k < rc {
+                    Walk {
+                        idx: w.idx + k,
+                        cl: w.cl + k,
+                    }
+                } else {
+                    match pending {
+                        Some(p) => p,
+                        None => chain_next(tail, true)?,
+                    }
+                };
+            }
         }
-        if !write_data(&chain, data) {
-            return Err("fat: data write failed");
-        }
+        Ok((first, last))
+    })?;
+    let n = node(id);
+    n.first = first;
+    if end > n.size as u64 {
+        n.size = end as u32;
+    }
+    n.dirty = true;
+    *cur = Cursor {
+        epoch,
+        idx: last.idx,
+        cl: last.cl,
+    };
+    Ok(())
+}
+
+/// Read-modify-write source: the 32-byte directory entry at (`lba`, `off`).
+fn read_entry(lba: u64, off: usize) -> Result<RawEntry, &'static str> {
+    let b = bounce();
+    if !ahci::read_lba(lba, 1, b) {
+        return Err("fat: directory read failed");
+    }
+    let mut e = [0u8; 32];
+    unsafe { e.as_mut_ptr().copy_from_nonoverlapping(alias(b).add(off), 32) };
+    Ok(e)
+}
+
+/// Make the file's state durable. Order, so that a failure leaks clusters but
+/// never leaves the directory entry pointing at freed or reused ones: flush
+/// the FAT copies (data was written before); write the directory entry (first
+/// cluster, size, modify stamp); FLUSH CACHE; only then free the chains
+/// truncation left behind and flush the FAT again; FLUSH CACHE. Does nothing
+/// when nothing changed. The file counts as clean afterwards even on an error
+/// (reported once, not retried). An unlinked file has no entry to update.
+pub fn commit(id: FileId) -> Result<(), &'static str> {
+    let n = node(id);
+    if !n.dirty {
+        return Ok(());
+    }
+    n.dirty = false;
+    let (lba, off, first, size, unlinked) = (n.lba, n.off, n.first, n.size, n.unlinked);
+    let old = core::mem::take(&mut n.pending_free);
+    transaction(|| {
         flush_fat()?;
-        let mut e = slot.e;
-        set_entry_cluster(&mut e, chain.first().copied().unwrap_or(0));
-        touch_entry(&mut e, data.len() as u32);
-        e[11] |= ATTR_ARCHIVE;
-        write_entry(slot.lba, slot.off, &e)?;
-        // The entry now references the new chain: it is the baseline.
-        checkpoint();
-        device_flush()?;
-        if valid_cluster(old_first) {
-            free_chain(old_first);
+        if !unlinked {
+            let mut e = read_entry(lba, off)?;
+            set_entry_cluster(&mut e, first);
+            touch_entry(&mut e, size);
+            e[11] |= ATTR_ARCHIVE;
+            write_entry(lba, off, &e)?;
+            // The entry now references the new chain: it is the baseline.
+            checkpoint();
+            device_flush()?;
+        }
+        let mut freed = false;
+        for &c in &old {
+            if valid_cluster(c) {
+                free_chain(c);
+                freed = true;
+            }
+        }
+        if freed {
             flush_fat()?; // a failure here rolls back to "old chain allocated": a leak
             device_flush()?;
         }
@@ -1431,10 +1831,39 @@ pub fn write_file(path: &str, data: &[u8]) -> Result<(), &'static str> {
     })
 }
 
+/// Drop one use of the file: `commit` it, and when it was the last use free
+/// the chain of a file that was unlinked while open. Returns the first error.
+pub fn close(id: FileId) -> Result<(), &'static str> {
+    let r = commit(id);
+    let n = node(id);
+    n.opens -= 1;
+    if n.opens > 0 {
+        return r;
+    }
+    let n = nodes()[id.0].take().expect("fat: stale file id");
+    if !n.unlinked {
+        return r;
+    }
+    let r2 = transaction(|| {
+        if valid_cluster(n.first) {
+            free_chain(n.first);
+        }
+        for &c in &n.pending_free {
+            if valid_cluster(c) {
+                free_chain(c);
+            }
+        }
+        flush_fat()?;
+        device_flush()
+    });
+    r.and(r2)
+}
+
 /// Remove a file: mark the directory entry (and its LFN slots) deleted FIRST,
 /// then free the chain and flush the FAT, so a failure leaks clusters instead
 /// of leaving an entry that points at freed ones. Directories are refused
-/// (use `rmdir`).
+/// (use `rmdir`). A file that is open keeps its chain: the node is marked
+/// `unlinked` and the last `close` frees it.
 pub fn unlink(path: &str) -> Result<(), &'static str> {
     transaction(|| {
         let t = resolve(path)?;
@@ -1444,9 +1873,13 @@ pub fn unlink(path: &str) -> Result<(), &'static str> {
             return Err("fat: is a directory");
         }
         let first = entry_cluster(e);
+        let open = find_node(t.slots[i].lba, t.slots[i].off);
         mark_deleted(&t.slots, i)?;
+        if let Some(k) = open {
+            nodes()[k].as_mut().expect("fat: stale node").unlinked = true;
+        }
         device_flush()?;
-        if valid_cluster(first) {
+        if open.is_none() && valid_cluster(first) {
             free_chain(first);
             flush_fat()?;
             device_flush()?;

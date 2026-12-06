@@ -388,7 +388,7 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysIo {
 }
 
 /// `open(path, flags)`: copy a NUL-terminated path (max 256 bytes) and open a
-/// read-only FAT file snapshot or a directory snapshot for `getdents`
+/// read-only streaming FAT file or a directory snapshot for `getdents`
 /// (`O_RDONLY` alone), or a writable file (`O_WRONLY` plus any of `O_CREAT`,
 /// `O_TRUNC`, `O_APPEND`). Exactly one of `O_RDONLY`/`O_WRONLY` is required;
 /// every other bit pattern is rejected.
