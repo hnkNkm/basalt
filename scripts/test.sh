@@ -583,6 +583,8 @@ drive_shell() {
     done
     sh_exit || return 1
     run_cmd "meminfo" || return 1
+    # Interrupt counters after the whole sh session incl. the FAT write path.
+    run_cmd "irqs" || return 1
 
     # Kernel shell: Ctrl-C cancels a typed line (`^C`), and interrupts the
     # foreground `run` process (status 130). Every frame must come back.
@@ -1042,8 +1044,30 @@ fi
 
 # `irqs` (kernel shell): timer and keyboard interrupts were really delivered
 # through the APIC path, and nothing landed on an unhandled vector.
-if ! awk '/^> irqs$/{c=NR} c && NR > c && /^irqs: timer [0-9]+, keyboard [0-9]+, spurious [0-9]+, unknown [0-9]+$/{if ($3+0 > 0 && $5+0 > 0 && $9+0 == 0) ok=1} END{exit ok?0:1}' "$LOG"; then
+if ! awk '/^> irqs$/{c=NR} c && NR > c && /^irqs: timer [0-9]+, keyboard [0-9]+, ahci [0-9]+, spurious [0-9]+, unknown [0-9]+$/{if ($3+0 > 0 && $5+0 > 0 && $11+0 == 0) ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - 'irqs' did not show timer > 0, keyboard > 0 and unknown 0"
+    status=1
+fi
+
+# AHCI over MSI: the boot line, and completion interrupts really arrive. In
+# QEMU a command completes asynchronously, so (nearly) every command gets an
+# MSI. The sh session before the second `irqs` runs thousands of commands (a
+# measured run shows ~30000): `cat kernel.elf | wc` and `cp kernel.elf k2.elf`
+# alone are 2+2 DMA commands of up to 128 KiB plus the FAT/directory traffic,
+# and every create/write/mkdir/rm adds FAT, directory and FLUSH commands. A
+# bound of 1000 leaves a 30x margin but fails if most commands were polled.
+if ! grep -q '^\[os\] ahci: msi vector 0x40$' "$LOG"; then
+    echo "test: FAIL - boot log lacks '[os] ahci: msi vector 0x40'"
+    status=1
+fi
+
+if grep -q 'ahci: msi not arriving' "$LOG"; then
+    echo "test: FAIL - the AHCI MSI stopped arriving (fell back to polling)"
+    status=1
+fi
+
+if ! awk '/^> irqs$/{n++; next} n==2 && /^irqs: timer [0-9]+, keyboard [0-9]+, ahci [0-9]+, spurious/{if ($7+0 > 1000) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - 'irqs' after the FAT write session did not show ahci > 1000"
     status=1
 fi
 
