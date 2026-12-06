@@ -12,6 +12,21 @@ cd "$(dirname "$0")/.."
 # CPUs of the guest: `SMP=1 scripts/test.sh` proves the one-CPU path.
 SMP=${SMP:-4}
 
+# NIC of the guest: NET=1 (default) attaches a virtio-net device behind QEMU's
+# user-mode network, forwarding host UDP port NET_P1 to the guest's port 7 and
+# letting the guest reach a host listener on NET_P2 via 10.0.2.2.
+# `NET=0 scripts/test.sh` runs with no NIC at all (`-nic none`): the kernel
+# must boot as before and only the local socket checks apply.
+NET=${NET:-1}
+if [ "$NET" = 1 ]; then
+    set -- $(python3 scripts/udp_host.py ports 2)
+    NET_P1=$1
+    NET_P2=$2
+    NETARGS="-netdev user,id=n0,hostfwd=udp:127.0.0.1:$NET_P1-:7 -device virtio-net-pci,netdev=n0,disable-legacy=on"
+else
+    NETARGS="-nic none"
+fi
+
 OVMF_CODE=${OVMF_CODE:?OVMF_CODE not set - run inside 'nix develop'}
 OVMF_VARS=${OVMF_VARS:?OVMF_VARS not set - run inside 'nix develop'}
 scripts/build.sh
@@ -27,7 +42,7 @@ BOOT_TIMEOUT=180   # seconds to reach the kernel banner + shell prompt
 PROMPT_TIMEOUT=30  # seconds for one command to return to the prompt
 SPIN_TIMEOUT=120  # seconds for the two-process round-robin run under TCG
 KEY_DELAY=0.1      # seconds between emulated key presses
-TOTAL_TIMEOUT=480  # hard cap for the whole QEMU run
+TOTAL_TIMEOUT=600  # hard cap for the whole QEMU run
 
 rm -f "$LOG" "$QEMU_LOG" "$MONITOR"
 mkfifo "$MONITOR"
@@ -38,7 +53,7 @@ trap 'rm -f "$MONITOR"' EXIT INT TERM
 exec 3<>"$MONITOR"
 
 timeout "$TOTAL_TIMEOUT" qemu-system-x86_64 \
-    -machine q35 -cpu max -smp "$SMP" -m 512M -nic none \
+    -machine q35 -cpu max -smp "$SMP" -m 512M $NETARGS \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file=build/VARS.fd \
     -drive format=raw,file=build/os.img \
@@ -454,6 +469,46 @@ sh_smp_session() {
     sh_cmd "smpt" "$SPIN_TIMEOUT" || return 1
 }
 
+# sh_net_session: `nett` (UDP sockets, loopback delivery; needs no NIC). With
+# a NIC: `udpecho 7 3 &` serves three datagrams the host sends to the forwarded
+# port (NET_ECHO_OK once the host got all three back byte for byte), then a
+# host listener receives what the guest's `udpsend` sends to 10.0.2.2
+# (NET_RECV_OK). The host side is scripts/udp_host.py.
+sh_net_session() {
+    sh_cmd "nett" "$SPIN_TIMEOUT" || return 1
+    if [ "$NET" != 1 ]; then
+        return 0
+    fi
+    listen_before=$(log_count 'udpecho: listening on 7$')
+    served_before=$(log_count 'udpecho: 1400 bytes from')
+    sh_cmd "udpecho 7 3 &" || return 1
+    wait_log_count 'udpecho: listening on 7$' $((listen_before + 1)) "udpecho to listen" "$PROMPT_TIMEOUT" || return 1
+    if ! python3 scripts/udp_host.py echo "$NET_P1" 3 >build/udp_echo.out 2>&1; then
+        echo "test: FAIL - host udp echo: $(cat build/udp_echo.out)" >&2
+        return 1
+    fi
+    NET_ECHO_OK=1
+    wait_log_count 'udpecho: 1400 bytes from' $((served_before + 1)) "the third echoed datagram" "$PROMPT_TIMEOUT" || return 1
+    sh_cmd "echo echoed" || return 1
+    python3 scripts/udp_host.py listen "$NET_P2" hello-basalt 60 >build/udp_recv.out 2>&1 &
+    listener=$!
+    tries=0
+    while ! grep -q '^host: listening$' build/udp_recv.out 2>/dev/null; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 100 ]; then
+            echo "test: FAIL - host udp listener did not start" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+    sh_cmd "udpsend 10.0.2.2 $NET_P2 hello-basalt" || return 1
+    if ! wait "$listener"; then
+        echo "test: FAIL - host udp recv: $(cat build/udp_recv.out)" >&2
+        return 1
+    fi
+    NET_RECV_OK=1
+}
+
 # sh_jobs_session: background jobs. `sleep 4000 &` must not block the shell
 # (jobs and echo run at once; the job's own output and its `[N] done` line
 # come later), `busy &` is ended with `kill -15 <pid>` (status 143), `fg`
@@ -608,6 +663,7 @@ drive_shell() {
     sh_cwd_session cleanup || return 1
     sh_sig_session || return 1
     sh_smp_session || return 1
+    sh_net_session || return 1
     sh_jobs_session || return 1
     sh_big_warmup || return 1
     sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
@@ -722,6 +778,7 @@ drive_shell() {
     sh_cwd_session || return 1
     sh_sig_session || return 1
     sh_smp_session || return 1
+    sh_net_session || return 1
     sh_jobs_session || return 1
     sh_big_session || return 1
     # Dead-slot reaping proof. 8 slots - 1 (sh) = 7 usable. spawnt itself
@@ -1512,6 +1569,44 @@ if grep -q "smp: FAIL" "$LOG"; then
     status=1
 fi
 
+# Networking. The boot marker exists only when QEMU gave the guest a NIC
+# (NET=1); with `-nic none` there is no `net:` line at all and the kernel boots
+# as before. `nett` (local sockets) runs in both modes; with a NIC the guest's
+# udpecho served the three host datagrams (sender = the slirp gateway
+# 10.0.2.2) and the host listener got udpsend's datagram.
+if [ "$NET" = 1 ]; then
+    if ! grep -q '^\[os\] net: virtio-net [0-9a-f:]* ip 10\.0\.2\.15$' "$LOG"; then
+        echo "test: FAIL - boot log lacks '[os] net: virtio-net <mac> ip 10.0.2.15'"
+        status=1
+    fi
+else
+    if grep -q '^\[os\] net:' "$LOG"; then
+        echo "test: FAIL - NET=0 must not print a net: boot line"
+        status=1
+    fi
+fi
+if grep -q "net: FAIL\|udpecho: .*failed\|udpsend: .*failed" "$LOG"; then
+    echo "test: FAIL - a network program reported a failure"
+    status=1
+fi
+sh_expect 1 "nett" '^net: ok$'
+if [ "$NET" = 1 ]; then
+    if ! awk "$SHS"' ins && /^\$ udpecho 7 3 &$/{st=1; next} ins && st>=1 && /udpecho: listening on 7$/{l=1} ins && st>=1 && /udpecho: 14 bytes from 10\.0\.2\.2:[0-9]+$/{a=1} ins && st>=1 && /udpecho: 200 bytes from 10\.0\.2\.2:[0-9]+$/{b=1} ins && st>=1 && /udpecho: 1400 bytes from 10\.0\.2\.2:[0-9]+$/{c=1} ins && l && a && b && c && /^\[[0-9]+\] done \(status 0\)$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+        echo "test: FAIL - sh: 'udpecho 7 3 &' did not serve the 14/200/1400-byte datagrams from 10.0.2.2 and finish with '[N] done (status 0)'"
+        status=1
+    fi
+    sh_expect 1 "udpsend 10.0.2.2 $NET_P2 hello-basalt" "^udpsend: 12 bytes to 10\\.0\\.2\\.2:$NET_P2\$"
+    if [ "${NET_ECHO_OK:-0}" != 1 ] || ! grep -q '^host: udp echo ok$' build/udp_echo.out; then
+        echo "test: FAIL - host: the guest did not echo the datagrams byte for byte"
+        status=1
+    fi
+    if [ "${NET_RECV_OK:-0}" != 1 ] || ! grep -q '^host: udp recv ok$' build/udp_recv.out; then
+        echo "test: FAIL - host: the listener did not receive the guest's datagram"
+        status=1
+    fi
+    cat build/udp_echo.out build/udp_recv.out
+fi
+
 # Signals and background jobs (measured session).
 if grep -q "sig: FAIL\|sigt: FAIL" "$LOG"; then
     echo "test: FAIL - sigt reported a failing check"
@@ -1730,4 +1825,4 @@ if [ "$status" -ne 0 ]; then
     exit 1
 fi
 
-echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + heap/fdtest + scheduler + leak + crash recovery + panic exit status + blocking stdin/sleep/idle + spawn/wait/argv verified + user-space shell and dead-slot reaping + Ctrl-C and kill + FAT write/unlink/mkdir/rmdir with host-side mtools verification + long file names + fd inheritance, dup/dup2, pipes, redirection and pipelines + exec, current directory and PATH-style lookup + signals and background jobs + SMP bring-up and smpt)"
+echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + heap/fdtest + scheduler + leak + crash recovery + panic exit status + blocking stdin/sleep/idle + spawn/wait/argv verified + user-space shell and dead-slot reaping + Ctrl-C and kill + FAT write/unlink/mkdir/rmdir with host-side mtools verification + long file names + fd inheritance, dup/dup2, pipes, redirection and pipelines + exec, current directory and PATH-style lookup + signals and background jobs + SMP bring-up and smpt + networking: virtio-net, ARP/IPv4/UDP, sockets, host echo and receive)"
