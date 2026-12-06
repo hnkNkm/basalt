@@ -168,6 +168,7 @@ extern "sysv64" {
     fn irq14();
     fn irq15();
     fn isr64();
+    fn isr65();
     fn isr128();
     fn isr255();
 }
@@ -178,6 +179,7 @@ extern "sysv64" {
 fn has_stub(v: usize) -> bool {
     v <= 47
         || v == crate::irq::VEC_AHCI as usize
+        || v == crate::irq::VEC_TIMER_WAIT as usize
         || v == 0x80
         || v == crate::irq::VEC_SPURIOUS as usize
 }
@@ -233,11 +235,49 @@ unsafe fn stub_addr(v: usize) -> u64 {
         46 => irq14,
         47 => irq15,
         64 => isr64,
+        65 => isr65,
         128 => isr128,
         255 => isr255,
         _ => panic!("idt: no stub for vector {}", v),
     };
     f as u64
+}
+
+/// Vectors that may be taken while kernel code holds a live `&mut` into the
+/// scheduler/fd state (the AHCI wait enables IF with TPR raised, see
+/// `ahci.rs`): they touch only MMIO and atomics, and return the incoming frame
+/// WITHOUT the `enforce_pending_kill` tail (which reads `Sched`).
+fn pure_vector(vector: u32, frame: *mut InterruptFrame) -> u64 {
+    match vector {
+        // AHCI MSI (APIC mode): collect and clear the port status, then EOI.
+        crate::irq::VEC_AHCI => {
+            crate::irq::AHCI_COUNT.fetch_add(1, Ordering::Relaxed);
+            crate::ahci::on_irq();
+            crate::apic::eoi();
+        }
+        // Watchdog tick during an AHCI wait: the LAPIC timer is temporarily
+        // pointed here; it counts the tick but wakes nobody (the sleepers are
+        // woken by the next normal tick).
+        crate::irq::VEC_TIMER_WAIT => {
+            crate::irq::TIMER_COUNT.fetch_add(1, Ordering::Relaxed);
+            crate::apic::eoi();
+            crate::timer::on_tick();
+        }
+        // Spurious: the LAPIC's own vector, and the 8259's IRQ7/IRQ15 (a line
+        // that dropped before the CPU's INTA). None of them has an in-service
+        // bit, so none is acknowledged.
+        crate::irq::VEC_SPURIOUS | 39 | 47 => {
+            crate::irq::SPURIOUS_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        // No handler: no EOI (we cannot know which controller owns it),
+        // counted and logged once per vector. Serial only: this can be IRQ
+        // context where the console lock is held.
+        _ => {
+            crate::irq::UNKNOWN_COUNT.fetch_add(1, Ordering::Relaxed);
+            log_unknown_once(vector);
+        }
+    }
+    frame as u64
 }
 
 /// Bitmap of vectors already reported by `log_unknown_once`.
@@ -294,28 +334,9 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
                 crate::irq::eoi(vector);
                 frame
             }
-            // Reserved for the AHCI MSI (APIC mode only): acknowledge on the
-            // LAPIC. The device handler arrives with the interrupt-driven
-            // AHCI driver.
-            crate::irq::VEC_AHCI => {
-                crate::apic::eoi();
-                frame
-            }
-            // Spurious: the LAPIC's own vector, and the 8259's IRQ7/IRQ15
-            // (a line that dropped before the CPU's INTA). None of them has
-            // an in-service bit, so none is acknowledged.
-            crate::irq::VEC_SPURIOUS | 39 | 47 => {
-                crate::irq::SPURIOUS_COUNT.fetch_add(1, Ordering::Relaxed);
-                frame
-            }
-            // Anything else has no handler: no EOI (we cannot know which
-            // controller owns it), counted and logged once per vector. Serial
-            // only: this is IRQ context, where the console lock may be held.
-            _ => {
-                crate::irq::UNKNOWN_COUNT.fetch_add(1, Ordering::Relaxed);
-                log_unknown_once(vector);
-                frame
-            }
+            // Everything else is a "pure" vector: handled without touching
+            // `Sched`, and returned from at once (see `pure_vector`).
+            _ => return pure_vector(vector, frame),
         }
     };
     crate::process::enforce_pending_kill(resumed) as u64
@@ -433,6 +454,7 @@ core::arch::global_asm!(
     "def_isr 46",
     "def_isr 47",
     "def_isr 64",
+    "def_isr 65",
     "def_isr 128",
     "def_isr 255",
     ".set irq0, isr32",

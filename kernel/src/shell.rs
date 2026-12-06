@@ -153,9 +153,10 @@ fn exec(line: &str) {
         "irqs" => {
             use core::sync::atomic::Ordering::Relaxed;
             print!(
-                "irqs: timer {}, keyboard {}, spurious {}, unknown {}\n",
+                "irqs: timer {}, keyboard {}, ahci {}, spurious {}, unknown {}\n",
                 crate::irq::TIMER_COUNT.load(Relaxed),
                 crate::irq::KEYBOARD_COUNT.load(Relaxed),
+                crate::irq::AHCI_COUNT.load(Relaxed),
                 crate::irq::SPURIOUS_COUNT.load(Relaxed),
                 crate::irq::UNKNOWN_COUNT.load(Relaxed)
             );

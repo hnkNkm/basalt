@@ -102,6 +102,21 @@ pub fn id() -> u8 {
     (reg_read(REG_ID) >> 24) as u8
 }
 
+/// Task priority register: external interrupts whose vector class
+/// (`vector >> 4`) is not above `tpr >> 4` are held pending in the IRR.
+pub fn tpr() -> u8 {
+    reg_read(REG_TPR) as u8
+}
+
+pub fn set_tpr(v: u8) {
+    reg_write(REG_TPR, v as u32);
+}
+
+/// Point the running periodic timer at `vector` (same rate, same phase).
+pub fn set_timer_vector(vector: u32) {
+    reg_write(REG_LVT_TIMER, LVT_PERIODIC | vector);
+}
+
 /// Acknowledge the interrupt in service.
 pub fn eoi() {
     reg_write(REG_EOI, 0);

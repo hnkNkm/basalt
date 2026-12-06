@@ -18,6 +18,11 @@ pub const VEC_TIMER: u32 = 32;
 pub const VEC_KEYBOARD: u32 = 33;
 /// Reserved for the AHCI MSI (APIC mode only; the dispatch arm EOIs the LAPIC).
 pub const VEC_AHCI: u32 = 0x40;
+/// Watchdog tick used only while an AHCI command is awaited (see `ahci.rs`):
+/// the LAPIC timer is pointed at this vector so that, with TPR raised, the
+/// wait still gets a clock (and the tick counter loses no ticks). Its handler
+/// touches atomics only.
+pub const VEC_TIMER_WAIT: u32 = 0x41;
 /// LAPIC spurious-interrupt vector: delivered without an in-service bit, so
 /// it must NOT be acknowledged.
 pub const VEC_SPURIOUS: u32 = 0xff;
@@ -29,8 +34,32 @@ static APIC_MODE: AtomicBool = AtomicBool::new(false);
 /// IRQ context, read from the shell.
 pub static TIMER_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static KEYBOARD_COUNT: AtomicU64 = AtomicU64::new(0);
+pub static AHCI_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static SPURIOUS_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static UNKNOWN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// True once the APIC path is committed (the PIC fallback returns false).
+pub fn apic_mode() -> bool {
+    APIC_MODE.load(Ordering::Relaxed)
+}
+
+/// Disable interrupts and report whether they were enabled (RFLAGS.IF).
+pub fn save_and_disable() -> bool {
+    let flags: u64;
+    unsafe {
+        asm!("pushfq", "pop {}", "cli", out(reg) flags, options(preserves_flags));
+    }
+    flags & (1 << 9) != 0
+}
+
+/// Undo `save_and_disable`: re-enable interrupts only if they were enabled.
+pub fn restore(was_enabled: bool) {
+    if was_enabled {
+        unsafe {
+            asm!("sti", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
 
 /// Acknowledge the interrupt on `vector` (32..47 for the PIC path). Never
 /// called for spurious vectors.
