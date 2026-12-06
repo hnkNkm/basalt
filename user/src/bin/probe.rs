@@ -5,7 +5,10 @@
 #![no_std]
 #![no_main]
 
-use ulib::{exit, puts, raw_syscall, STDOUT_FILENO, SYS_WRITE};
+use ulib::{
+    exit, puts, raw_syscall, MMAP_BASE, MMAP_END, PROT_READ, PROT_WRITE, STDOUT_FILENO, SYS_MMAP,
+    SYS_MPROTECT, SYS_MUNMAP, SYS_WRITE,
+};
 
 static PROBE_OK: &str = "probe: no leak\n";
 static PROBE_LEAK: &str = "probe: LEAK\n";
@@ -26,6 +29,26 @@ pub extern "C" fn _start() -> ! {
         if ret != 0 && ret != u64::MAX {
             leak = true;
         }
+    }
+    // ABI check (invariant 9): the memory syscalls reject kernel addresses
+    // and anything outside the mmap window with -1 (they never touch a
+    // pointer, but an accepted out-of-window address would map over the
+    // image, heap, stack or kernel).
+    let rw = PROT_READ | PROT_WRITE;
+    let mut mm_bad = false;
+    for &ptr in &bad {
+        mm_bad |= unsafe { raw_syscall(SYS_MMAP, ptr, 4096, rw) } != u64::MAX;
+        mm_bad |= unsafe { raw_syscall(SYS_MUNMAP, ptr, 4096, 0) } != u64::MAX;
+        mm_bad |= unsafe { raw_syscall(SYS_MPROTECT, ptr, 4096, PROT_READ) } != u64::MAX;
+    }
+    for &ptr in &[0x40_0000u64, 0x2000_0000, 0x7fff_e000, MMAP_BASE - 4096, MMAP_END] {
+        mm_bad |= unsafe { raw_syscall(SYS_MMAP, ptr, 4096, rw) } != u64::MAX;
+        mm_bad |= unsafe { raw_syscall(SYS_MUNMAP, ptr, 4096, 0) } != u64::MAX;
+        mm_bad |= unsafe { raw_syscall(SYS_MPROTECT, ptr, 4096, PROT_READ) } != u64::MAX;
+    }
+    if mm_bad {
+        puts("probe: mmap FAIL\n");
+        exit(1);
     }
     if leak {
         puts(PROBE_LEAK);

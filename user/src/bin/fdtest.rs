@@ -18,7 +18,7 @@ use ulib::{
     close, dup, dup2, exit, getdents, lseek, mkdir, open_cstr, pipe, raw_syscall, read, rmdir, stat,
     unlink, write, DirEnt, Stat, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC,
     O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET, STDIN_FILENO, STDOUT_FILENO, SYS_GETDENTS, SYS_MKDIR,
-    SYS_OPEN, SYS_PIPE, SYS_RMDIR, SYS_STAT, SYS_UNLINK, SYS_WRITE,
+    SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_STAT, SYS_UNLINK, SYS_WRITE,
 };
 
 
@@ -475,6 +475,20 @@ pub extern "C" fn _start() -> ! {
     check(stat(c"fdt.tmp", &mut st) == 0 && st.size == 2, 191);
     check(close(fw as u64) == 0, 192);
     check(unlink(c"fdt.tmp") == 0, 193);
+
+    // The kernel must not write through read-only user pages: this program's
+    // own text (PRESENT|USER, not writable) as the destination of `read`,
+    // `stat` and `pipe` is refused, and the text is intact afterwards.
+    let text = _start as usize as u64;
+    let before = unsafe { core::ptr::read_volatile(text as *const u32) };
+    let fr = open_cstr(c"demo.txt", O_RDONLY);
+    check(fr >= 3, 194);
+    check(unsafe { raw_syscall(SYS_READ, fr as u64, text, 4) } == ERR, 195);
+    check(unsafe { raw_syscall(SYS_STAT, c"demo.txt".as_ptr() as u64, text, 0) } == ERR, 196);
+    check(unsafe { raw_syscall(SYS_PIPE, text, 0, 0) } == ERR, 197);
+    check(read(fr as u64, &mut buf) == 4, 198); // the fd was not consumed by the refusal
+    check(unsafe { core::ptr::read_volatile(text as *const u32) } == before, 199);
+    check(close(fr as u64) == 0, 200);
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)
