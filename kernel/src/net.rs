@@ -29,7 +29,6 @@
 //! All state is protected by the BKL.
 
 use crate::print;
-use core::sync::atomic::{AtomicU16, Ordering};
 
 pub const OUR_IP: u32 = ip4(10, 0, 2, 15);
 pub const GATEWAY: u32 = ip4(10, 0, 2, 2);
@@ -51,7 +50,9 @@ const ARP_ENTRIES: usize = 4;
 const ARP_RETRY_TICKS: u64 = 10;
 const ARP_TRIES: u8 = 5;
 
+/// Ephemeral ports: 49152..=65535 (16384 of them).
 const EPHEMERAL_BASE: u16 = 49152;
+const EPHEMERAL_COUNT: u16 = 16384;
 
 pub const fn ip4(a: u8, b: u8, c: u8, d: u8) -> u32 {
     (a as u32) << 24 | (b as u32) << 16 | (c as u32) << 8 | d as u32
@@ -102,6 +103,9 @@ pub struct Stats {
     pub rx_not_for_us: u64,
     pub rx_no_socket: u64,
     pub rx_queue_full: u64,
+    pub rx_oversize: u64,
+    pub rx_bad_src: u64,
+    pub rx_port0: u64,
     pub rx_bad_udp_csum: u64,
     pub tx_frames: u64,
     pub tx_dropped: u64,
@@ -115,6 +119,8 @@ struct Net {
     arp_next: usize,
     pending: Pending,
     ip_id: u16,
+    /// Next ephemeral port, as an offset into the range.
+    eph: u16,
     sockets: [Socket; MAX_SOCKETS],
     stats: Stats,
 }
@@ -134,7 +140,9 @@ static mut NET: Net = Net {
     arp: [ArpEntry { ip: 0, mac: [0; 6], valid: false }; ARP_ENTRIES],
     arp_next: 0,
     pending: Pending { active: false, hop: 0, len: 0, tries: 0, last: 0, frame: [0; MAX_FRAME] },
-    ip_id: 1,
+    // Every initializer is zero so the whole table stays in .bss.
+    ip_id: 0,
+    eph: 0,
     sockets: [EMPTY_SOCKET; MAX_SOCKETS],
     stats: Stats {
         rx_frames: 0,
@@ -144,14 +152,15 @@ static mut NET: Net = Net {
         rx_not_for_us: 0,
         rx_no_socket: 0,
         rx_queue_full: 0,
+        rx_oversize: 0,
+        rx_bad_src: 0,
+        rx_port0: 0,
         rx_bad_udp_csum: 0,
         tx_frames: 0,
         tx_dropped: 0,
         tx_arp_dropped: 0,
     },
 };
-
-static NEXT_EPHEMERAL: AtomicU16 = AtomicU16::new(EPHEMERAL_BASE);
 
 fn net() -> &'static mut Net {
     crate::bkl::assert_held();
@@ -363,6 +372,13 @@ fn ip_in(n: &mut Net, f: &[u8]) {
         n.stats.rx_not_for_us += 1;
         return;
     }
+    // A source that can never be a real peer: unspecified, ourselves (a
+    // spoofed one would make `udpecho` answer itself through loopback
+    // forever), loopback, multicast/broadcast/reserved (>= 224.0.0.0).
+    if src == 0 || src == OUR_IP || src >> 24 == 127 || src >= 0xe000_0000 {
+        n.stats.rx_bad_src += 1;
+        return;
+    }
     if on_subnet(src) {
         let mut mac = [0u8; 6];
         mac.copy_from_slice(&f[6..12]);
@@ -385,17 +401,27 @@ fn udp_in(n: &mut Net, src: u32, dst: u32, udp: &[u8]) {
         n.stats.rx_bad_udp_csum += 1;
         return;
     }
-    deliver(n, src, be16(udp, 0), be16(udp, 2), &udp[8..]);
+    let dport = be16(udp, 2);
+    if dport == 0 {
+        n.stats.rx_port0 += 1;
+        return;
+    }
+    deliver(n, src, be16(udp, 0), dport, &udp[8..]);
 }
 
 /// Queue a datagram for the socket bound to `dport` and wake its receiver.
 fn deliver(n: &mut Net, src_ip: u32, src_port: u16, dport: u16, data: &[u8]) {
-    let Some(i) = n.sockets.iter().position(|s| s.used && s.port == dport) else {
+    // Port 0 is "unbound", never a destination.
+    let Some(i) = n.sockets.iter().position(|s| s.used && dport != 0 && s.port == dport) else {
         n.stats.rx_no_socket += 1;
         return;
     };
+    if data.len() > MAX_DGRAM {
+        n.stats.rx_oversize += 1;
+        return;
+    }
     let s = &mut n.sockets[i];
-    if s.count as usize == RXQ || data.len() > MAX_DGRAM {
+    if s.count as usize == RXQ {
         n.stats.rx_queue_full += 1;
         return;
     }
@@ -451,18 +477,8 @@ fn build_udp(n: &mut Net, f: &mut [u8; MAX_FRAME], dst: u32, sport: u16, dport: 
 fn tx_udp(n: &mut Net, dst: u32, sport: u16, dport: u16, data: &[u8]) -> bool {
     let mut f = [0u8; MAX_FRAME];
     let len = build_udp(n, &mut f, dst, sport, dport, data);
-    let hop = if dst == 0xffff_ffff {
-        None
-    } else if on_subnet(dst) {
-        Some(dst)
-    } else {
-        Some(GATEWAY)
-    };
-    let mac = match hop {
-        None => Some(BROADCAST_MAC),
-        Some(h) => arp_lookup(n, h),
-    };
-    match mac {
+    let hop = if on_subnet(dst) { dst } else { GATEWAY };
+    match arp_lookup(n, hop) {
         Some(m) => {
             f[0..6].copy_from_slice(&m);
             if crate::virtio_net::transmit(&f[..len]) {
@@ -474,7 +490,6 @@ fn tx_udp(n: &mut Net, dst: u32, sport: u16, dport: u16, data: &[u8]) -> bool {
             }
         }
         None => {
-            let hop = hop.unwrap();
             if n.pending.active {
                 n.stats.tx_arp_dropped += 1;
                 return false;
@@ -570,11 +585,22 @@ pub fn bind(sock: usize, port: u16) -> bool {
     true
 }
 
+/// Destinations `sendto` refuses up front: the limited broadcast and the
+/// subnet's network/broadcast addresses (no broadcast support: nobody would
+/// answer an ARP request for them and the single ARP wait slot would be
+/// tied up for ~0.5 s).
+fn bad_destination(ip: u32) -> bool {
+    ip == 0xffff_ffff || (on_subnet(ip) && matches!(ip & 0xff, 0 | 0xff))
+}
+
 /// Send one datagram (<= `MAX_DGRAM`). An unbound socket first gets an
-/// ephemeral port. False when the datagram cannot be accepted (no route:
-/// off-host with no NIC; a full TX ring; the ARP wait slot taken).
+/// ephemeral port. False when the datagram cannot be accepted: a refused
+/// destination (`bad_destination`), no route (off-host with no NIC), a full
+/// TX ring, or the ARP wait slot taken. A datagram accepted behind an
+/// unresolved ARP lookup is still dropped later if nobody answers (UDP gives
+/// no delivery report); that is counted in `tx_arp_dropped`.
 pub fn sendto(sock: usize, ip: u32, port: u16, data: &[u8]) -> bool {
-    if data.len() > MAX_DGRAM || sock >= MAX_SOCKETS || port == 0 {
+    if data.len() > MAX_DGRAM || sock >= MAX_SOCKETS || port == 0 || bad_destination(ip) {
         return false;
     }
     let n = net();
@@ -582,26 +608,26 @@ pub fn sendto(sock: usize, ip: u32, port: u16, data: &[u8]) -> bool {
         return false;
     }
     if n.sockets[sock].port == 0 {
-        let mut tries = 0;
-        loop {
-            let p = NEXT_EPHEMERAL.fetch_add(1, Ordering::Relaxed);
-            let p = if p < EPHEMERAL_BASE { EPHEMERAL_BASE } else { p };
+        // Walk the ephemeral range from where the last send stopped.
+        let mut found = false;
+        for _ in 0..EPHEMERAL_COUNT {
+            let p = EPHEMERAL_BASE + n.eph;
+            n.eph = (n.eph + 1) % EPHEMERAL_COUNT;
             if !port_taken(n, p) {
                 n.sockets[sock].port = p;
+                found = true;
                 break;
             }
-            tries += 1;
-            if tries > 20000 {
-                return false;
-            }
+        }
+        if !found {
+            return false;
         }
     }
     let sport = n.sockets[sock].port;
     if ip == OUR_IP || ip >> 24 == 127 {
         // Local delivery: the receiver sees the address it was sent to as
         // the source (127.0.0.1 stays 127.0.0.1).
-        let src = if ip == OUR_IP { OUR_IP } else { ip };
-        deliver(n, src, sport, port, data);
+        deliver(n, ip, sport, port, data);
         return true;
     }
     if !n.up {

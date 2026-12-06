@@ -16,7 +16,14 @@
 //! frames of 32 RX buffers (2 KiB each, one descriptor each, device-writable)
 //! and 8 frames of 16 TX buffers. A descriptor belongs to the device from the
 //! moment its index is published in the available ring until it shows up in
-//! the used ring; the driver touches the buffer only outside that window.
+//! the used ring; the driver touches the buffer only outside that window. Two
+//! bitmasks (`rx_posted`, `tx_inflight`) enforce it: a used entry for an id
+//! that is not outstanding (or of an impossible length) is ignored and
+//! counted, so a misbehaving device cannot make a buffer be posted twice or
+//! reused while in flight. Queue size is exactly `QSIZE`; a device offering
+//! fewer entries, a notify offset outside the notify capability or a
+//! capability that is too short fails init (no NIC; boot continues).
+//! `poll` hands up at most `RX_BUDGET` frames per call.
 //! Both queues suppress device interrupts (`VRING_AVAIL_F_NO_INTERRUPT`).
 //!
 //! Memory ordering: descriptor and ring writes are volatile and followed by a
@@ -30,6 +37,7 @@
 use crate::frames::alloc_frame;
 use crate::pci;
 use common::PHYSMAP_BASE;
+use core::mem::MaybeUninit;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 
@@ -42,6 +50,9 @@ const RX_BUFS: usize = 32;
 const TX_BUFS: usize = 16;
 const BUF_SIZE: usize = 2048;
 const NET_HDR: usize = 12;
+/// Frames `poll` hands up per call: a flood cannot hold the boot CPU (IF=0,
+/// BKL held) for longer than this; the rest waits for the next tick.
+const RX_BUDGET: usize = 32;
 
 const CAP_VENDOR: u8 = 0x09;
 const CFG_COMMON: u8 = 1;
@@ -92,8 +103,31 @@ struct Nic {
     tx: Queue,
     rx_buf: [u64; RX_BUFS],
     tx_buf: [u64; TX_BUFS],
-    /// Bit i set = TX buffer i is free (owned by the driver).
-    tx_free: u32,
+    /// Bit i set = RX buffer i is posted (owned by the device). A used entry
+    /// for any other id is bogus and ignored, so a buffer is never posted
+    /// twice.
+    rx_posted: u32,
+    /// Bit i set = TX buffer i is in flight (owned by the device); clear =
+    /// free. A completion for a clear bit is bogus and ignored.
+    tx_inflight: u32,
+    stats: NicStats,
+}
+
+/// Driver-level drop counters.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Default)]
+pub struct NicStats {
+    /// Used entries for a buffer not outstanding, or of an impossible length.
+    pub rx_bad_completion: u64,
+    pub tx_bad_completion: u64,
+    /// Frames dropped because every TX buffer was in flight.
+    pub tx_ring_full: u64,
+}
+
+/// Counters of the NIC (None without one). For a debugger; no consumer yet.
+#[allow(dead_code)]
+pub fn stats() -> Option<NicStats> {
+    nic().map(|n| n.stats)
 }
 
 static mut NIC: Option<Nic> = None;
@@ -136,17 +170,29 @@ fn dma_frame() -> Result<u64, &'static str> {
 }
 
 /// Program queue `index` and return it enabled, with the device told where
-/// everything is. `notify_base`/`mult` locate its notify register.
-fn setup_queue(common: u64, index: u16, notify_base: u64, mult: u32) -> Result<Queue, &'static str> {
+/// everything is. `notify_base`/`mult`/`notify_len` locate its notify register
+/// and bound the offset the device reports. The queue size is exactly
+/// `QSIZE`: the rings are laid out for it, so a device offering fewer entries
+/// is refused instead of being driven past its limit.
+fn setup_queue(
+    common: u64,
+    index: u16,
+    notify_base: u64,
+    mult: u32,
+    notify_len: u64,
+) -> Result<Queue, &'static str> {
     // SAFETY: `common` maps the device's common configuration structure.
     unsafe {
         w16(common + C_Q_SELECT as u64, index);
         let max = r16(common + C_Q_SIZE as u64);
-        if max == 0 {
-            return Err("queue not available");
+        if max < QSIZE {
+            return Err("queue smaller than 32 entries");
         }
-        let size = QSIZE.min(max);
-        w16(common + C_Q_SIZE as u64, size);
+        let noff = r16(common + C_Q_NOTIFY_OFF as u64) as u64;
+        if noff * mult as u64 + 2 > notify_len {
+            return Err("queue notify offset outside the notify capability");
+        }
+        w16(common + C_Q_SIZE as u64, QSIZE);
         let desc = dma_frame()?;
         let avail = dma_frame()?;
         let used = dma_frame()?;
@@ -159,10 +205,9 @@ fn setup_queue(common: u64, index: u16, notify_base: u64, mult: u32) -> Result<Q
         w32(common + C_Q_USED as u64, used as u32);
         w32(common + C_Q_USED as u64 + 4, (used >> 32) as u32);
         w16(common + C_Q_MSIX as u64, 0xffff); // NO_VECTOR
-        let noff = r16(common + C_Q_NOTIFY_OFF as u64) as u64;
         w16(common + C_Q_ENABLE as u64, 1);
         Ok(Queue {
-            size,
+            size: QSIZE,
             desc,
             avail,
             used,
@@ -215,8 +260,18 @@ fn init_device(d: &pci::Device) -> Result<[u8; 6], &'static str> {
     let (mut common, mut notify_c, mut devcfg) = (None, None, None);
     let mut mult = 0u32;
     for off in d.cap_offsets(CAP_VENDOR) {
+        // The fields are read at off+4..off+16 (dwords): off+16 must stay a
+        // valid config offset (<= 0xfc), and the capability must be long
+        // enough to hold what is read from it.
+        if off > 0xec {
+            continue;
+        }
         let h = pci::read(d.bus, d.dev, d.fun, off);
+        let cap_len = (h >> 16) & 0xff;
         let cfg_type = (h >> 24) as u8;
+        if cap_len < 16 || (cfg_type == CFG_NOTIFY && cap_len < 20) {
+            continue;
+        }
         let bar = (pci::read(d.bus, d.dev, d.fun, off + 4) & 0xff) as usize;
         let offset = pci::read(d.bus, d.dev, d.fun, off + 8) as u64;
         let length = pci::read(d.bus, d.dev, d.fun, off + 12) as u64;
@@ -234,6 +289,9 @@ fn init_device(d: &pci::Device) -> Result<[u8; 6], &'static str> {
     let (Some(common), Some(notify_c), Some(devcfg)) = (common, notify_c, devcfg) else {
         return Err("missing virtio capabilities");
     };
+    if common.2 < 0x38 || devcfg.2 < 6 || notify_c.2 < 2 {
+        return Err("virtio capability too short");
+    }
     // The three structures live in one BAR (QEMU: BAR 4): map their union.
     let bar = common.0;
     if notify_c.0 != bar || devcfg.0 != bar || bar >= 6 || d.bars[bar].kind < 2 {
@@ -282,11 +340,11 @@ fn init_device(d: &pci::Device) -> Result<[u8; 6], &'static str> {
             return fail(common_va, "device rejected the features");
         }
 
-        let rx = match setup_queue(common_va, 0, notify_va, mult) {
+        let rx = match setup_queue(common_va, 0, notify_va, mult, notify_c.2) {
             Ok(q) => q,
             Err(e) => return fail(common_va, e),
         };
-        let tx = match setup_queue(common_va, 1, notify_va, mult) {
+        let tx = match setup_queue(common_va, 1, notify_va, mult, notify_c.2) {
             Ok(q) => q,
             Err(e) => return fail(common_va, e),
         };
@@ -296,7 +354,9 @@ fn init_device(d: &pci::Device) -> Result<[u8; 6], &'static str> {
             tx,
             rx_buf: [0; RX_BUFS],
             tx_buf: [0; TX_BUFS],
-            tx_free: (1u32 << TX_BUFS) - 1,
+            rx_posted: u32::MAX, // all RX_BUFS (32) get posted below
+            tx_inflight: 0,
+            stats: NicStats::default(),
         };
         // Buffers: two 2 KiB buffers per frame.
         let mut i = 0;
@@ -337,20 +397,23 @@ fn init_device(d: &pci::Device) -> Result<[u8; 6], &'static str> {
     }
 }
 
-/// Move every received frame (header stripped) to `on_frame`, reposting its
-/// buffer first. The frame is copied to a stack buffer so no driver borrow
-/// is live while `on_frame` (which may transmit) runs. Never waits.
+/// Move received frames (header stripped) to `on_frame`, at most `RX_BUDGET`
+/// per call, reposting each buffer first. The frame is copied to a stack
+/// buffer so no driver borrow is live while `on_frame` (which may transmit)
+/// runs. A used entry is trusted only for a buffer the driver has posted
+/// (`rx_posted`); anything else is counted and ignored. Never waits.
 pub fn poll(mut on_frame: impl FnMut(&[u8])) {
-    let mut frame = [0u8; BUF_SIZE];
-    loop {
-        let (len, got) = {
+    // Uninitialized on purpose: an empty ring must not cost a 2 KiB memset.
+    let mut frame = MaybeUninit::<[u8; BUF_SIZE]>::uninit();
+    let mut handled = 0;
+    while handled < RX_BUDGET {
+        let got = {
             let Some(n) = nic() else { return };
             // SAFETY: ring memory is ours; the device wrote the used entry
             // before the index we read.
             unsafe {
                 let used = va(n.rx.used);
-                let idx = r16(used + 2);
-                if idx == n.rx.last_used {
+                if r16(used + 2) == n.rx.last_used {
                     return;
                 }
                 fence(Ordering::Acquire);
@@ -358,25 +421,34 @@ pub fn poll(mut on_frame: impl FnMut(&[u8])) {
                 let id = r32(used + 4 + 8 * slot) as usize;
                 let len = r32(used + 8 + 8 * slot) as usize;
                 n.rx.last_used = n.rx.last_used.wrapping_add(1);
-                let mut got = false;
-                if id < RX_BUFS && len > NET_HDR && len <= BUF_SIZE {
+                handled += 1;
+                if id >= RX_BUFS || n.rx_posted & (1 << id) == 0 {
+                    n.stats.rx_bad_completion += 1;
+                    continue;
+                }
+                n.rx_posted &= !(1 << id);
+                let mut got = None;
+                if len > NET_HDR && len <= BUF_SIZE {
                     core::ptr::copy_nonoverlapping(
                         (va(n.rx_buf[id]) + NET_HDR as u64) as *const u8,
-                        frame.as_mut_ptr(),
+                        frame.as_mut_ptr() as *mut u8,
                         len - NET_HDR,
                     );
-                    got = true;
+                    got = Some(len - NET_HDR);
+                } else {
+                    n.stats.rx_bad_completion += 1;
                 }
-                if id < RX_BUFS {
-                    // The buffer goes back to the device.
-                    publish(&mut n.rx, id as u16);
-                    notify(&n.rx, 0);
-                }
-                (len, got)
+                // The buffer goes back to the device.
+                publish(&mut n.rx, id as u16);
+                n.rx_posted |= 1 << id;
+                notify(&n.rx, 0);
+                got
             }
         };
-        if got {
-            on_frame(&frame[..len - NET_HDR]);
+        if let Some(len) = got {
+            // SAFETY: the first `len` bytes were just written above.
+            let f = unsafe { core::slice::from_raw_parts(frame.as_ptr() as *const u8, len) };
+            on_frame(f);
         }
     }
 }
@@ -390,24 +462,31 @@ pub fn transmit(frame: &[u8]) -> bool {
         return false;
     }
     // SAFETY: as in `poll`; a TX buffer is written only while the driver
-    // owns it (free bit set).
+    // owns it (in-flight bit clear).
     unsafe {
-        // Reclaim buffers the device finished.
+        // Reclaim buffers the device finished (at most one ring's worth per
+        // call): only ids that are really in flight count.
         let used = va(n.tx.used);
-        while r16(used + 2) != n.tx.last_used {
+        let mut reclaimed = 0;
+        while r16(used + 2) != n.tx.last_used && reclaimed < QSIZE {
             fence(Ordering::Acquire);
             let slot = (n.tx.last_used % n.tx.size) as u64;
             let id = r32(used + 4 + 8 * slot) as usize;
             n.tx.last_used = n.tx.last_used.wrapping_add(1);
-            if id < TX_BUFS {
-                n.tx_free |= 1 << id;
+            reclaimed += 1;
+            if id < TX_BUFS && n.tx_inflight & (1 << id) != 0 {
+                n.tx_inflight &= !(1 << id);
+            } else {
+                n.stats.tx_bad_completion += 1;
             }
         }
-        if n.tx_free == 0 {
+        let free = !n.tx_inflight & ((1u32 << TX_BUFS) - 1);
+        if free == 0 {
+            n.stats.tx_ring_full += 1;
             return false;
         }
-        let id = n.tx_free.trailing_zeros() as usize;
-        n.tx_free &= !(1 << id);
+        let id = free.trailing_zeros() as usize;
+        n.tx_inflight |= 1 << id;
         let buf = va(n.tx_buf[id]) as *mut u8;
         buf.write_bytes(0, NET_HDR);
         core::ptr::copy_nonoverlapping(frame.as_ptr(), buf.add(NET_HDR), frame.len());

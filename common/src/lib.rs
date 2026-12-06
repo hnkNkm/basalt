@@ -205,10 +205,15 @@ pub const SYS_BIND: u64 = 35;
 /// length (at most `UDP_MAX_PAYLOAD`), `r10` = pointer to a `SockAddr` with the
 /// destination `ip`/`port` (`flags` ignored). An unbound socket is bound to an
 /// ephemeral port (49152 and up) first. Returns `len`, or -1 (bad fd or
-/// pointer, too long, port 0, no route, or the datagram could not be queued).
-/// UDP gives no delivery report: a datagram to a port nobody listens on is
-/// sent (or, locally, dropped) and still returns `len`. Destinations 10.0.2.15
-/// and 127.x.x.x are delivered locally without the NIC.
+/// pointer, too long, port 0, no route, a refused destination (255.255.255.255
+/// and the subnet's network/broadcast addresses 10.0.2.0/10.0.2.255: no
+/// broadcast support), or the datagram could not be queued: a full TX ring, or
+/// a second datagram while another waits for an ARP answer). UDP gives no
+/// delivery report: a datagram to a port nobody listens on is sent (or,
+/// locally, dropped) and still returns `len`; likewise a datagram accepted
+/// while its next hop's MAC is being resolved is dropped later, silently but
+/// counted, when nobody answers the ARP requests. Destinations 10.0.2.15 and
+/// 127.x.x.x are delivered locally without the NIC.
 pub const SYS_SENDTO: u64 = 36;
 /// `recvfrom(fd, buf, len, addr)`: `rdi` = socket, `rsi`/`rdx` = destination
 /// buffer and its size, `r10` = pointer to a `SockAddr` or 0. With `addr`, the
@@ -217,7 +222,9 @@ pub const SYS_SENDTO: u64 = 36;
 /// longer than `len` is truncated, the rest discarded). With nothing queued it
 /// blocks (restart-style, so a signal handler runs and the call resumes; a
 /// default-fatal signal kills the process), or returns -1 with
-/// `MSG_DONTWAIT`. -1 also for a bad fd or pointer.
+/// `MSG_DONTWAIT`. -1 also for a bad fd or pointer. Limitation: the flags
+/// travel in the `SockAddr`, so a call with `addr` = 0 can only block; pass an
+/// address block (its `ip`/`port` may be ignored on return) to poll.
 pub const SYS_RECVFROM: u64 = 37;
 
 /// `socket` type: datagram (UDP).

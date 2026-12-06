@@ -112,7 +112,7 @@ impl Device {
 pub fn scan() {
     crate::bkl::assert_held();
     let mut count = 0usize;
-    for dev in 0..32u8 {
+    'scan: for dev in 0..32u8 {
         let hdr0 = read(0, dev, 0, 0x0c) >> 16 & 0xff;
         let nfun = if hdr0 & 0x80 != 0 { 8 } else { 1 };
         for fun in 0..nfun {
@@ -121,7 +121,7 @@ pub fn scan() {
                 continue;
             }
             if count == MAX_DEVICES {
-                break;
+                break 'scan; // table full: stop the whole scan
             }
             let class = read(0, dev, fun, 0x08);
             let header_type = (read(0, dev, fun, 0x0c) >> 16 & 0x7f) as u8;

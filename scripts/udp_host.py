@@ -33,28 +33,28 @@ def ports(n):
 
 
 def echo(port, count):
+    # Every datagram is sent exactly ONCE: the guest's `udpecho 7 <count>` stops
+    # after `count` datagrams, so a resend (even after a slow reply) could use
+    # up one of its counted receives and end it before the last datagram. The
+    # caller starts this only after the guest printed "listening on 7".
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.settimeout(2.0)
     for i in range(count):
         # Different lengths, the first tiny, the last close to the MTU.
         size = [14, 200, 1400][i % 3]
         payload = (b"basalt-echo-%d-" % i).ljust(size, b"#")
-        got = None
-        for _attempt in range(5):  # the first datagram may race the guest's bind
-            s.sendto(payload, ("127.0.0.1", port))
-            deadline = time.time() + 2.0
-            while time.time() < deadline:
-                try:
-                    data, _ = s.recvfrom(4096)
-                except socket.timeout:
-                    break
-                if data == payload:
-                    got = data
-                    break
-            if got is not None:
-                break
-        if got is None:
-            fail("no echo for datagram %d" % i)
+        s.sendto(payload, ("127.0.0.1", port))
+        deadline = time.time() + 30.0
+        got = False
+        while not got:
+            left = deadline - time.time()
+            if left <= 0:
+                fail("no echo for datagram %d" % i)
+            s.settimeout(left)
+            try:
+                data, _ = s.recvfrom(4096)
+            except socket.timeout:
+                fail("no echo for datagram %d" % i)
+            got = data == payload
     print("host: udp echo ok", flush=True)
 
 

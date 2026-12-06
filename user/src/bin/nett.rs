@@ -16,7 +16,7 @@
 //!  8. a forked child shares the socket (same port); the port is free again
 //!     once every reference is closed;
 //!  9. a receiver blocked in `recvfrom` survives a SIGUSR1 handler and then
-//!     gets its datagram; 10. a blocked receiver dies of SIGINT (130);
+//!     gets its datagram (a pipe synchronizes "handler installed"); 10. a blocked receiver dies of SIGINT (130);
 //! 11. at most 8 sockets exist, and closing them frees the slots.
 //!
 //! Prints `net: ok` (exit 0) or `net: FAIL <n>` (exit 1).
@@ -27,7 +27,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use ulib::{
     bind, close, exit, fork, ip4, kill, raw_syscall, raw_syscall4, read, recvfrom, sendto,
-    sigaction, sleep_ms, socket, wait, write, Line, SockAddr, MSG_DONTWAIT, SIGINT, SIGUSR1,
+    pipe, sigaction, sleep_ms, socket, wait, write, Line, SockAddr, MSG_DONTWAIT, SIGINT, SIGUSR1,
     SOCK_DGRAM, SYS_RECVFROM, SYS_SENDTO, SYS_SOCKET, UDP_MAX_PAYLOAD,
 };
 
@@ -184,11 +184,16 @@ pub extern "C" fn _start() -> ! {
     // 9: blocked receiver + handler + restart.
     let s = sock();
     check(bind(s, 9004) == 0, 9);
+    // A pipe tells the parent the handler is installed before it signals.
+    let Some((ready_r, ready_w)) = pipe() else { fail(9) };
     let pid = fork();
     check(pid >= 0, 9);
     if pid == 0 {
         if sigaction(SIGUSR1, on_usr1) != 0 {
             exit(2);
+        }
+        if write(ready_w, b"r") != 1 {
+            exit(3);
         }
         let mut data = [0u8; 16];
         let mut who = SockAddr::default();
@@ -199,11 +204,19 @@ pub extern "C" fn _start() -> ! {
             1
         });
     }
-    sleep_ms(300);
+    // Our copy of the write end must go, or a dead child would never give EOF.
+    check(close(ready_w) == 0, 9);
+    let mut ready = [0u8; 1];
+    check(read(ready_r, &mut ready) == 1, 9);
+    // Give the child time to reach `recvfrom` and block, so the signal
+    // interrupts a blocked call (coverage only: the result is the same if it
+    // has not blocked yet).
+    sleep_ms(100);
     check(kill(pid as u64, SIGUSR1) == 0, 9);
     sleep_ms(100);
     check(sendto(b, b"hello", &to(OUR_IP, 9004)) == 5, 9);
     check(status_of(pid) == 0, 9);
+    check(close(ready_r) == 0, 9);
 
     // 10: a blocked receiver with no handler dies of SIGINT.
     let pid = fork();
