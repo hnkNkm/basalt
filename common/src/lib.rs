@@ -181,6 +181,12 @@ pub const SYS_SIGACTION: u64 = 31;
 /// return to its caller (the interrupted context resumes).
 pub const SYS_SIGRETURN: u64 = 32;
 
+/// `getcpu(what)`: `rdi` = 0: the index (0 = the boot processor) of the CPU the
+/// caller is running on right now (it can change at any later instruction: the
+/// scheduler moves processes between CPUs; with one CPU it is always 0);
+/// `rdi` = 1: the number of CPUs online (indices `0..n`); anything else is -1.
+pub const SYS_GETCPU: u64 = 33;
+
 /// Signal numbers (Linux values). SIGKILL cannot be caught or ignored.
 pub const SIGINT: u64 = 2;
 pub const SIGKILL: u64 = 9;

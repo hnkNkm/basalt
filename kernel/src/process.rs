@@ -1,7 +1,8 @@
 //! Ring-3 process slots, the round-robin scheduler and the ring-0 -> ring-3
 //! entry path.
 //!
-//! Up to `MAX_PROCS` processes share the single CPU. Each slot owns its user
+//! Up to `MAX_PROCS` processes share the CPUs (each CPU runs one at a time; all
+//! kernel work is serialized by the BKL, see `bkl.rs`). Each slot owns its user
 //! PML4, kernel stack, fds and demand-paging state. Every IDT stub saves a
 //! full frame on the current slot's kernel stack; `handle_interrupt` returns
 //! the frame RSP to resume from, so the scheduler can switch frames by
@@ -37,6 +38,7 @@ use common::{
 };
 use core::arch::asm;
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
@@ -92,6 +94,11 @@ const KERNEL_STACK_STRIDE: u64 = 0x2_0000;
 const MAX_PROCS: usize = 8;
 /// `Sched::current` sentinel: no process owns the CPU (shell context).
 const NO_CURRENT: usize = MAX_PROCS;
+/// `Sched::current` while a CPU idles in the scheduler (`percpu::CUR_IDLE`).
+const IDLE_CURRENT: usize = crate::percpu::CUR_IDLE;
+const _: () = assert!(IDLE_CURRENT == MAX_PROCS + 1);
+/// `Process::on_cpu` of a slot that is not Running.
+const NO_CPU: u8 = 0xff;
 
 /// argv limits for a new process (enforced on the `spawn` path): at most this
 /// many arguments, each at most `MAX_ARG_LEN` bytes including the NUL, and at
@@ -199,6 +206,9 @@ struct Process {
     /// (`path::resolve_path`). Inherited by `spawn` and `fork`, kept by
     /// `exec`; a new `run` process starts at `/`.
     cwd: Cwd,
+    /// Index of the CPU the slot is Running on (`NO_CPU` otherwise): a signal
+    /// posted to it needs that CPU to enter the kernel (reschedule IPI).
+    on_cpu: u8,
 }
 
 impl Process {
@@ -219,6 +229,7 @@ impl Process {
             frame_rsp: 0,
             sig: SigState::new(),
             cwd: Cwd::root(),
+            on_cpu: NO_CPU,
         }
     }
 }
@@ -300,11 +311,17 @@ struct Sched {
     /// (a pipeline's stages). A dead pid simply matches nothing (pids are
     /// never reused).
     fg: [u64; MAX_PROCS],
+    /// A `run` batch is in flight (processes may exist on any CPU). The
+    /// wake hooks and the Ctrl-C hook act only while it is.
+    batch_active: bool,
+    /// No live slot is left: the boot CPU must return to the shell.
+    batch_done: bool,
 }
 
 struct SchedCell(UnsafeCell<Sched>);
-// SAFETY: single-core kernel. Interrupt gates keep IF off while scheduler
-// state is touched, and every access goes through this cell's raw pointer.
+// SAFETY: every access happens with the big kernel lock held (`bkl.rs`; the
+// boot CPU holds it from boot), so one CPU at a time. Every access goes
+// through this cell's raw pointer.
 unsafe impl Sync for SchedCell {}
 static SCHED: SchedCell = SchedCell(UnsafeCell::new(Sched {
     slots: [const { Process::new() }; MAX_PROCS],
@@ -315,7 +332,15 @@ static SCHED: SchedCell = SchedCell(UnsafeCell::new(Sched {
     batch_pid: [0; MAX_PROCS],
     batch_code: [0; MAX_PROCS],
     fg: [0; MAX_PROCS],
+    batch_active: false,
+    batch_done: false,
 }));
+
+/// Some slot is Runnable (recomputed at every BKL release): an idle CPU may
+/// skip the lock for its own tick while this is false.
+static ANY_RUNNABLE: AtomicBool = AtomicBool::new(false);
+/// Mirror of `Sched::batch_done` for the lock-free idle fast path.
+static BATCH_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Boot-stack rsp / kernel CR3 saved by `scheduler_start` and consumed by
 /// `finish_scheduler` (written from assembly, read via raw pointers).
@@ -323,9 +348,60 @@ static mut SHELL_RSP: u64 = 0;
 static mut SHELL_CR3: u64 = 0;
 
 fn sched() -> &'static mut Sched {
-    // SAFETY: sole accessor; the caller runs with schedulable contexts frozen
-    // (IF off or current == NO_CURRENT).
+    crate::bkl::assert_held();
+    // SAFETY: sole accessor; the caller holds the BKL.
     unsafe { &mut *SCHED.0.get() }
+}
+
+/// Idle CPUs with nothing to do may skip the BKL; false when a slot is
+/// Runnable or the batch just ended (the boot CPU must go back to the shell).
+pub fn work_pending() -> bool {
+    ANY_RUNNABLE.load(Ordering::Relaxed) || BATCH_DONE.load(Ordering::Relaxed)
+}
+
+pub fn batch_done() -> bool {
+    BATCH_DONE.load(Ordering::Relaxed)
+}
+
+/// Just took the BKL: `Sched::current` becomes this CPU's `current`.
+pub fn bkl_acquired(cpu_current: usize) {
+    sched().current = cpu_current;
+}
+
+/// Called by the IDT stub (and `scheduler_start`) once `rsp` stands on the
+/// frame this CPU resumes: save this CPU's `current`, recompute the wake-up
+/// hints, give the BKL back, then (after unlock, fire-and-forget) send the
+/// reschedule IPIs that are owed: to every CPU a signal was posted to and, when
+/// work is waiting, to ONE idle CPU.
+#[unsafe(no_mangle)]
+pub extern "sysv64" fn bkl_release() {
+    let me = crate::percpu::this_index();
+    let cpu = crate::percpu::cpu_at(me);
+    let (runnable, done) = {
+        let s = sched();
+        cpu.current.store(s.current, Ordering::Relaxed);
+        (s.slots.iter().any(|p| p.state == State::Runnable), s.batch_done)
+    };
+    ANY_RUNNABLE.store(runnable, Ordering::Relaxed);
+    BATCH_DONE.store(done, Ordering::Relaxed);
+    cpu.holds.store(false, Ordering::Relaxed);
+    crate::bkl::unlock();
+    if !crate::smp::active() {
+        return;
+    }
+    let mut woke_idle = !runnable;
+    for i in 0..crate::smp::online_count() {
+        if i == me {
+            continue;
+        }
+        let c = crate::percpu::cpu_at(i);
+        let kicked = c.kick.swap(false, Ordering::Relaxed);
+        let idle_wake = !woke_idle && c.idle.load(Ordering::Relaxed);
+        if kicked || (done && i == 0) || idle_wake {
+            woke_idle |= idle_wake;
+            crate::apic::send_ipi(c.apic_id.load(Ordering::Relaxed), crate::irq::VEC_RESCHED);
+        }
+    }
 }
 
 /// Sole access point for the running PCB.
@@ -1187,10 +1263,15 @@ pub fn run(paths: &[&str]) {
         let s = sched();
         s.current = first;
         s.fg = s.batch_pid;
+        s.batch_active = true;
+        s.batch_done = false;
         s.slots[first].state = State::Running;
+        s.slots[first].on_cpu = crate::percpu::this_index() as u8;
         crate::gdt::set_rsp0(stack_top(first));
         (s.slots[first].pml4, s.slots[first].frame_rsp)
     };
+    // `scheduler_start` gives the BKL up (this CPU becomes an ordinary
+    // worker) right before it enters ring 3.
     unsafe { scheduler_start(pml4, frame) };
     // scheduler_start returns only after finish_scheduler's cleanup restored
     // the shell context and reset every slot to Free. Every batch process
@@ -1699,6 +1780,8 @@ unsafe fn unmap_stack_pages(
         let va = top - (i as u64 + 1) * 0x1000;
         clear_pte(kcr3, va);
         asm!("invlpg [{0}]", in(reg) va, options(nostack, preserves_flags));
+        // Other CPUs flush for this at their next BKL acquire (see KGEN).
+        crate::percpu::KGEN.fetch_add(1, Ordering::Release);
         free_frame(frames[i]);
     }
 }
@@ -1889,39 +1972,80 @@ fn pick_next(s: &Sched, cur: usize) -> Option<usize> {
     None
 }
 
-/// Make `next` the running slot: publish it, point TSS.RSP0 at its kernel
-/// stack, switch CR3 and return the frame RSP the IDT stub must resume from.
-/// Runs with IF=0 on the old slot's kernel stack, which stays mapped in the
-/// new address space through the shared PML4[511].
+/// Make `next` the running slot of THIS CPU: publish it, point this CPU's
+/// TSS.RSP0 at its kernel stack, switch CR3 and return the frame RSP the IDT
+/// stub must resume from. Runs under the BKL on the old slot's kernel stack,
+/// which stays mapped in the new address space through the shared PML4[511];
+/// the stub releases the BKL only after it moved off that stack.
 fn activate(next: usize) -> *mut InterruptFrame {
+    let me = crate::percpu::this_index();
     let (pml4, frame_rsp) = {
         let s = sched();
         s.current = next;
         s.slots[next].state = State::Running;
+        s.slots[next].on_cpu = me as u8;
         crate::gdt::set_rsp0(stack_top(next));
         (s.slots[next].pml4, s.slots[next].frame_rsp)
     };
+    crate::percpu::cpu_at(me).idle.store(false, Ordering::Relaxed);
     unsafe {
         asm!("mov cr3, {0}", in(reg) pml4, options(nostack));
     }
     frame_rsp as *mut InterruptFrame
 }
 
-/// IRQ0 hook: user-mode round-robin. Called after the EOI, tick accounting
-/// and `wake_sleepers`.
+/// Nothing to run on this CPU: switch to the kernel CR3 (so no dead
+/// process's tables stay live here) and return this CPU's idle frame, on its
+/// own idle stack. The caller is still on the old slot's kernel stack; the
+/// stub's `rsp` switch moves off it before the BKL is released.
+fn go_idle() -> *mut InterruptFrame {
+    let cpu = crate::percpu::cpu();
+    sched().current = IDLE_CURRENT;
+    cpu.idle.store(true, Ordering::Relaxed);
+    unsafe {
+        asm!("mov cr3, {0}", in(reg) crate::percpu::kernel_cr3(), options(nostack));
+    }
+    cpu.idle_frame.load(Ordering::Relaxed) as *mut InterruptFrame
+}
+
+/// An interrupt in this CPU's idle context (ring 0, `current == IDLE`):
+/// start a Runnable slot if there is one, else keep idling. A no-op for any
+/// other ring-0 frame (the kernel shell, an AHCI wait).
+fn idle_pick(frame: *mut InterruptFrame) -> *mut InterruptFrame {
+    let s = sched();
+    if s.current != IDLE_CURRENT {
+        return frame;
+    }
+    match pick_next(s, MAX_PROCS - 1) {
+        Some(next) => activate(next),
+        None => frame,
+    }
+}
+
+/// Reschedule IPI / device IRQ hook: an idle CPU looks for work; a ring-3
+/// frame resumes unchanged (the IPI's purpose was to enter the kernel so that
+/// `deliver_signals` runs at the tail).
+pub fn on_resched(frame: *mut InterruptFrame) -> *mut InterruptFrame {
+    if crate::idt::saved_cs(frame) & 3 == 3 {
+        return frame;
+    }
+    idle_pick(frame)
+}
+
+/// Timer hook: user-mode round-robin. Called after the EOI, tick accounting
+/// and `wake_sleepers` (boot CPU).
 ///
 /// Only ring-3 frames are switched. A ring-0 frame may hold global locks
 /// (heap/console, FAT cache/bounce, AHCI command state) or a per-slot
 /// `&mut FdTable`/`Sched` borrow, so preempting it could deadlock or corrupt
 /// state. Blocking is therefore never done mid-kernel: a syscall that cannot
 /// complete returns `Flow::Block` and the switch happens at syscall exit
-/// (`block_current`). The idle loop in `schedule` runs in ring 0 and is not
-/// preempted either.
-/// Returns the frame unchanged for ring 0 and when no other Runnable slot
-/// exists, preserving the single-process behavior.
+/// (`block_current`). A ring-0 tick in the CPU's idle context starts work.
+/// Returns the frame unchanged for other ring-0 frames and when no other
+/// Runnable slot exists, preserving the single-process behavior.
 pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     if crate::idt::saved_cs(frame) & 3 != 3 {
-        return frame;
+        return idle_pick(frame);
     }
     let cur = sched().current;
     if cur >= MAX_PROCS {
@@ -1952,6 +2076,7 @@ fn switch_to_next(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         };
         s.slots[cur].frame_rsp = frame as u64;
         s.slots[cur].state = State::Runnable;
+        s.slots[cur].on_cpu = NO_CPU;
         next
     };
     activate(next)
@@ -1980,6 +2105,15 @@ fn post_signal(s: &mut Sched, i: usize, sig: u64) -> bool {
     }
     let bit = 1u32 << sig;
     p.sig.pending |= bit;
+    // A process running on ANOTHER CPU only sees the signal when that CPU
+    // enters the kernel: owe it a reschedule IPI (sent fire-and-forget by
+    // `bkl_release`, never waited for).
+    if p.state == State::Running && p.on_cpu != NO_CPU {
+        let me = crate::percpu::this_index();
+        if p.on_cpu as usize != me {
+            crate::percpu::cpu_at(p.on_cpu as usize).kick.store(true, Ordering::Relaxed);
+        }
+    }
     if matches!(p.state, State::Blocked(_)) && (sig == SIGKILL || p.sig.active & bit == 0) {
         p.state = State::Runnable;
     }
@@ -1994,7 +2128,7 @@ fn post_signal(s: &mut Sched, i: usize, sig: u64) -> bool {
 /// input.
 pub fn on_interrupt_key() -> bool {
     let s = sched();
-    if s.current >= MAX_PROCS || s.fg.iter().all(|&p| p == 0) {
+    if !s.batch_active || s.fg.iter().all(|&p| p == 0) {
         return false;
     }
     // Slot indices of the live foreground members, then the transitive
@@ -2425,13 +2559,12 @@ pub enum WaitResult {
 ///    `schedule(child)`. That either `activate`s another slot (the stub
 ///    switches rsp to its frame and the child's stack is never touched
 ///    again; a Zombie is never Runnable, so `pick_next` never resumes its
-///    saved frame) or idles on the child's stack with `sti; hlt; cli`.
-/// 2. We are executing the *parent's* syscall, i.e. the parent is Running.
-///    On a single CPU another slot only runs once that `schedule` call
-///    returned (it returns only by switching frames), so any idle loop that
-///    used the child's stack has already finished. IRQ handlers nested on
-///    that stack never switch away (ring-0 frames are not preempted) and
-///    have returned too.
+///    saved frame) or sends its CPU to the idle frame (`go_idle`, the CPU's
+///    own idle stack).
+/// 2. We are executing the *parent's* syscall, i.e. the parent is Running and
+///    holds the BKL. The child's CPU released the BKL only after the stub
+///    switched `rsp` off the child's stack, and no CPU ever idles on a
+///    process kernel stack (invariants 18 and 19), so nothing runs on it.
 /// 3. The child's PTEs are cleared with `invlpg` (`unmap_stack_pages`),
 ///    because the old stack was last touched after the CR3 switch in
 ///    `activate` and may sit in the TLB under the parent's CR3.
@@ -2484,12 +2617,11 @@ pub fn wait_child(want: u64, status_ptr: u64, flags: u64) -> WaitResult {
 /// 1. A slot becomes Dead only in `terminate_current` (or when its parent
 ///    exits), and `terminate_current` then calls `schedule(dead)`, which
 ///    either `activate`s another slot (the Dead slot's saved frame is never
-///    resumed: only Runnable slots are picked) or idles on the dead slot's
-///    kernel stack with `sti; hlt; cli`.
-/// 2. We are executing the *caller's* syscall, so the caller is Running. On
-///    a single CPU another slot runs only after that `schedule` call
-///    switched away, so any idle loop on a Dead slot's stack has finished,
-///    as have the ring-0 IRQ handlers nested on it (never preempted).
+///    resumed: only Runnable slots are picked) or sends its CPU to the idle
+///    frame (`go_idle`, the CPU's own idle stack).
+/// 2. We are executing the *caller's* syscall, so the caller is Running and
+///    holds the BKL, which the dead slot's CPU released only after the stub
+///    switched `rsp` off that stack (invariants 18 and 19).
 ///    The current slot is skipped: it is Running, never Dead.
 /// 3. The reap runs on the caller's own kernel stack and CR3; the Dead
 ///    slot's PML4 is not the active one, and `unmap_stack_pages` issues
@@ -2526,37 +2658,32 @@ pub fn block_current(frame: *mut InterruptFrame, wait: Wait) -> *mut InterruptFr
 /// Zombie or Dead; the round-robin scan also reconsiders `cur` itself once
 /// woken).
 ///
-/// With nothing Runnable but some slot Blocked, idle here: `sti; hlt; cli`
-/// on the current kernel stack until an IRQ handler (`wake_stdin`,
-/// `wake_sleepers`) makes a slot Runnable. This stack may belong to a Zombie
-/// or Dead slot; that is safe because such a slot is freed only by its
-/// parent's `wait` or by `reap_dead` (both run only in a Running process's
-/// syscall, which cannot happen until this call has switched away) or by
-/// `cleanup_all_dead` after `finish_scheduler`. `finish_scheduler` runs
-/// only when no slot is Runnable, Running or Blocked (Zombies and Dead
-/// slots are not live). IRQ0 arriving while idle sees a ring-0
-/// frame and does not switch. No `Sched` borrow is held across the `hlt`.
+/// With nothing Runnable this CPU goes idle (`go_idle`): its own idle frame
+/// on its own idle stack with the kernel CR3, so it never idles on the stack
+/// of a Zombie/Dead slot another CPU may reap, and no dead process's tables
+/// stay loaded here. When no slot is live at all the batch is over: the boot
+/// CPU unwinds to the shell right here (`finish_scheduler`, as with one CPU);
+/// any other CPU only records `batch_done` and goes idle, and `bkl_release`
+/// sends the boot CPU the reschedule IPI that makes it finish.
 fn schedule(cur: usize) -> *mut InterruptFrame {
-    loop {
-        if let Some(next) = pick_next(sched(), cur) {
-            return activate(next);
-        }
-        let any_blocked = sched()
-            .slots
-            .iter()
-            .any(|p| matches!(p.state, State::Blocked(_)));
-        if !any_blocked {
+    if let Some(next) = pick_next(sched(), cur) {
+        return activate(next);
+    }
+    let s = sched();
+    if !s.slots.iter().any(|p| p.state.is_live()) {
+        s.batch_done = true;
+        if crate::percpu::is_bsp() {
             finish_scheduler();
         }
-        crate::irq::idle_once();
     }
+    go_idle()
 }
 
 /// IRQ1 hook: new input may complete a blocked `read(0)`; make every
 /// stdin waiter Runnable (it re-checks readiness and re-blocks if needed).
 pub fn wake_stdin() {
     let s = sched();
-    if s.current >= MAX_PROCS {
+    if !s.batch_active {
         return; // no scheduler running: nothing can be Blocked
     }
     for p in s.slots.iter_mut() {
@@ -2574,7 +2701,7 @@ pub fn wake_stdin() {
 /// `Sched` borrow live; it only flips `State`.
 pub fn wake_pipe(id: u64, writers: bool) {
     let s = sched();
-    if s.current >= MAX_PROCS {
+    if !s.batch_active {
         return; // no scheduler running: nothing can be Blocked
     }
     let target = if writers {
@@ -2589,11 +2716,11 @@ pub fn wake_pipe(id: u64, writers: bool) {
     }
 }
 
-/// IRQ0 hook (after the tick is counted, before `on_timer`'s ring-0 early
-/// return): wake sleepers whose deadline has passed.
+/// Timer hook of the boot CPU (after the tick is counted): wake sleepers
+/// whose deadline has passed. Runs on every boot-CPU tick, idle or not.
 pub fn wake_sleepers() {
     let s = sched();
-    if s.current >= MAX_PROCS {
+    if !s.batch_active {
         return;
     }
     let now = crate::timer::ticks();
@@ -2623,7 +2750,10 @@ pub fn kill_current(frame: *const InterruptFrame, vector: u32) -> *mut Interrupt
 /// only deallocates; kernel DS/ES/FS/GS are restored (the scheduler entered
 /// user mode with selector 0x23) and then `sti` restores the shell's
 /// expectation.
-fn finish_scheduler() -> ! {
+pub fn finish_scheduler() -> ! {
+    let cpu = crate::percpu::cpu();
+    cpu.idle.store(false, Ordering::Relaxed);
+    cpu.current.store(NO_CURRENT, Ordering::Relaxed);
     let cr3 = unsafe { (&raw const SHELL_CR3).read() };
     let rsp = unsafe { (&raw const SHELL_RSP).read() };
     unsafe {
@@ -2665,6 +2795,10 @@ unsafe extern "sysv64" fn cleanup_all_dead() {
     }
     sched().current = NO_CURRENT;
     sched().fg = [0; MAX_PROCS];
+    sched().batch_active = false;
+    sched().batch_done = false;
+    BATCH_DONE.store(false, Ordering::Relaxed);
+    ANY_RUNNABLE.store(false, Ordering::Relaxed);
 }
 
 core::arch::global_asm!(
@@ -2693,6 +2827,13 @@ core::arch::global_asm!(
     "    mov gs, ax",
     "    mov cr3, rdi",
     "    mov rsp, rsi",
+    // The boot CPU becomes an ordinary worker: give the BKL up now that the
+    // first process's frame is the stack (rbx was saved above; the frame
+    // pops that follow overwrite it).
+    "    mov rbx, rsp",
+    "    and rsp, -16",
+    "    call {bkl_release}",
+    "    mov rsp, rbx",
     "    pop r15",
     "    pop r14",
     "    pop r13",
@@ -2712,4 +2853,5 @@ core::arch::global_asm!(
     "    iretq",
     shell_rsp = sym SHELL_RSP,
     shell_cr3 = sym SHELL_CR3,
+    bkl_release = sym bkl_release,
 );

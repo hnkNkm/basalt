@@ -8,7 +8,7 @@
 //! `Rc` out of the table and works on it with no table or scheduler borrow
 //! live.
 //!
-//! SAFETY of `Rc`/`RefCell` here: the kernel runs on one CPU and every
+//! SAFETY of `Rc`/`RefCell` here: all kernel work holds the BKL (one CPU at a time) and every
 //! access to a process's fd table happens with IF=0 (interrupt and syscall
 //! gates) from code that holds no other reference into it: a syscall, or
 //! process termination (`process::terminate_current`, which drops the whole

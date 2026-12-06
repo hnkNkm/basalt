@@ -23,6 +23,11 @@ pub const VEC_AHCI: u32 = 0x40;
 /// wait still gets a clock (and the tick counter loses no ticks). Its handler
 /// touches atomics only.
 pub const VEC_TIMER_WAIT: u32 = 0x41;
+/// Reschedule IPI (SMP): sent fire-and-forget to a CPU that should enter the
+/// kernel to look for work or act on a posted signal. Class 4 like the AHCI
+/// vectors, so it also passes the raised TPR of an AHCI wait; on a CPU that
+/// already holds the BKL it is handled as a pure vector.
+pub const VEC_RESCHED: u32 = 0x42;
 /// LAPIC spurious-interrupt vector: delivered without an in-service bit, so
 /// it must NOT be acknowledged.
 pub const VEC_SPURIOUS: u32 = 0xff;
@@ -96,6 +101,7 @@ fn switch_to_apic(bi: &BootInfo) -> Result<(), &'static str> {
     let madt = crate::acpi::parse(bi)?;
     crate::acpi::log(&madt);
     crate::apic::enable(madt.lapic_addr)?;
+    crate::percpu::register(0, crate::apic::id());
     let prepared = (|| {
         let per_tick = crate::apic::calibrate()?;
         let chips = crate::ioapic::init(&madt)?;
@@ -121,6 +127,7 @@ fn switch_to_apic(bi: &BootInfo) -> Result<(), &'static str> {
     // the IOAPIC would never see the edge of the next key: empty it.
     crate::keyboard::drain_controller();
     APIC_MODE.store(true, Ordering::Relaxed);
+    crate::smp::set_madt(&madt);
     crate::print!(
         "[os] apic: lapic id {}, timer {} Hz ({} counts/tick)\n",
         crate::apic::id(),
@@ -179,8 +186,10 @@ pub fn idle_once() {
     }
 }
 
-/// Disable interrupts and spin forever.
+/// Disable interrupts and spin forever. Also tells the other CPUs (spinning
+/// on the BKL) that the kernel is dead, so they stop too.
 pub fn halt_forever() -> ! {
+    crate::bkl::PANICKING.store(true, Ordering::Relaxed);
     unsafe {
         asm!(
             "cli",

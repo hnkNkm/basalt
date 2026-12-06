@@ -1696,4 +1696,4 @@ if [ "$status" -ne 0 ]; then
     exit 1
 fi
 
-echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + heap/fdtest + scheduler + leak + crash recovery + panic exit status + blocking stdin/sleep/idle + spawn/wait/argv verified + user-space shell and dead-slot reaping + Ctrl-C and kill + FAT write/unlink/mkdir/rmdir with host-side mtools verification + long file names + fd inheritance, dup/dup2, pipes, redirection and pipelines + exec, current directory and PATH-style lookup + signals and background jobs)"
+echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + heap/fdtest + scheduler + leak + crash recovery + panic exit status + blocking stdin/sleep/idle + spawn/wait/argv verified + user-space shell and dead-slot reaping + Ctrl-C and kill + FAT write/unlink/mkdir/rmdir with host-side mtools verification + long file names + fd inheritance, dup/dup2, pipes, redirection and pipelines + exec, current directory and PATH-style lookup + signals and background jobs + SMP bring-up and smpt)"

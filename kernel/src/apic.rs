@@ -11,7 +11,7 @@
 use crate::paging::{self, NX, PCD, PRESENT, WRITABLE};
 use core::arch::asm;
 use core::arch::x86_64::__cpuid;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Kernel virtual address of the local APIC register page.
 pub const LAPIC_VA: u64 = 0xffff_ffff_d000_0000;
@@ -19,6 +19,8 @@ pub const LAPIC_VA: u64 = 0xffff_ffff_d000_0000;
 const REG_ID: usize = 0x20;
 const REG_TPR: usize = 0x80;
 const REG_EOI: usize = 0xb0;
+const REG_ICR_LO: usize = 0x300;
+const REG_ICR_HI: usize = 0x310;
 const REG_SVR: usize = 0xf0;
 const REG_LVT_TIMER: usize = 0x320;
 const REG_LVT_LINT0: usize = 0x350;
@@ -44,6 +46,16 @@ const CALIBRATION_SPIN_LIMIT: u64 = 400_000_000;
 
 /// Mapped (virtual) register page, 0 until `enable` succeeded.
 static BASE: AtomicU64 = AtomicU64::new(0);
+
+/// LAPIC timer counts per `timer::HZ` tick, as calibrated on the boot CPU
+/// (every CPU's timer runs from the same bus clock). 0 until the timer
+/// started.
+static PER_TICK: AtomicU32 = AtomicU32::new(0);
+
+/// The register page is mapped (this CPU's own LAPIC is reached through it).
+pub fn mapped() -> bool {
+    BASE.load(Ordering::Relaxed) != 0
+}
 
 fn reg_read(off: usize) -> u32 {
     let base = BASE.load(Ordering::Relaxed);
@@ -95,6 +107,7 @@ pub fn enable(phys: u64) -> Result<(), &'static str> {
             .map_err(|_| "cannot map the lapic page")?;
     }
     BASE.store(LAPIC_VA, Ordering::Relaxed);
+    LAPIC_PHYS.store(phys, Ordering::Relaxed);
     reg_write(REG_TPR, 0);
     reg_write(REG_SVR, SVR_ENABLE | crate::irq::VEC_SPURIOUS);
     Ok(())
@@ -171,6 +184,7 @@ pub fn calibrate() -> Result<u32, &'static str> {
 /// Start the periodic timer on `VEC_TIMER` with `per_tick` counts per tick and
 /// mask LINT0 (the PIC's virtual-wire input: the PIC is not used any more).
 pub fn start_timer(per_tick: u32) {
+    PER_TICK.store(per_tick, Ordering::Relaxed);
     reg_write(REG_LVT_LINT0, LVT_MASKED);
     reg_write(REG_TIMER_DIV, DIV_16);
     reg_write(REG_LVT_TIMER, LVT_PERIODIC | crate::irq::VEC_TIMER);
@@ -181,4 +195,65 @@ pub fn start_timer(per_tick: u32) {
 /// disabled again and the PIC path carries on.
 pub fn disable() {
     reg_write(REG_SVR, crate::irq::VEC_SPURIOUS);
+}
+
+/// Application processor: software-enable ITS local APIC (same base the boot
+/// CPU programmed, same spurious vector, TPR 0) and start its periodic timer
+/// with the boot CPU's calibration. Runs on the AP, with the kernel CR3.
+pub fn ap_init() {
+    // SAFETY: IA32_APIC_BASE exists (the CPU has a local APIC); only the base
+    // and global-enable bits are set, to the values the boot CPU used.
+    unsafe {
+        let msr = rdmsr(IA32_APIC_BASE);
+        let want = (LAPIC_PHYS.load(Ordering::Relaxed) & !0xfff) | (msr & 0xfff) | APIC_BASE_ENABLE;
+        if want != msr {
+            wrmsr(IA32_APIC_BASE, want);
+        }
+    }
+    reg_write(REG_TPR, 0);
+    reg_write(REG_SVR, SVR_ENABLE | crate::irq::VEC_SPURIOUS);
+    start_timer(PER_TICK.load(Ordering::Relaxed));
+}
+
+/// Physical address of the LAPIC page (from the MADT), for `ap_init`.
+static LAPIC_PHYS: AtomicU64 = AtomicU64::new(0);
+
+/// Wait (bounded) for the ICR's delivery-status bit to clear.
+fn icr_idle() -> bool {
+    for _ in 0..1_000_000 {
+        if reg_read(REG_ICR_LO) & (1 << 12) == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Send one IPI to local APIC `dest` (physical destination mode). `low` is
+/// the ICR low dword (delivery mode, vector, level). Fire-and-forget: it
+/// waits only until this CPU's ICR accepted the command, never for the
+/// target to take the interrupt, so a target spinning with IF=0 cannot block
+/// the sender.
+fn send_icr(dest: u8, low: u32) -> bool {
+    if !icr_idle() {
+        return false;
+    }
+    reg_write(REG_ICR_HI, (dest as u32) << 24);
+    reg_write(REG_ICR_LO, low);
+    true
+}
+
+/// Fixed-vector IPI (edge, level-assert).
+pub fn send_ipi(dest: u8, vector: u32) {
+    send_icr(dest, 0x4000 | vector);
+}
+
+/// INIT IPI (assert) to `dest`.
+pub fn send_init(dest: u8) -> bool {
+    send_icr(dest, 0x4500)
+}
+
+/// Startup IPI to `dest`: the AP starts in real mode at `page << 12`.
+pub fn send_sipi(dest: u8, page: u8) -> bool {
+    send_icr(dest, 0x4600 | page as u32)
 }

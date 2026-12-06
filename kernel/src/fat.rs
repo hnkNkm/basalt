@@ -12,7 +12,7 @@
 //! not depend on the file size (a file is limited by FAT: a `u32` size and the
 //! free clusters).
 //!
-//! Write model (single CPU, every operation runs to completion with IF=0 in
+//! Write model (BKL held, every operation runs to completion with IF=0 in
 //! syscall or process-termination context, never inside an IRQ handler's own
 //! work and never while other FAT state is borrowed):
 //! - The FAT cache is the working copy. A mutating operation changes cache

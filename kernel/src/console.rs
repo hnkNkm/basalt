@@ -26,7 +26,7 @@ pub struct Console {
 }
 
 
-// Single-core kernel; the raw framebuffer pointer is valid for the whole run.
+// The raw framebuffer pointer is valid for the whole run (all CPUs map it).
 unsafe impl Send for Console {}
 pub fn init(bi: &BootInfo) {
     if bi.fb_addr == 0 || bi.fb_width == 0 || bi.fb_stride_px < bi.fb_width {

@@ -12,6 +12,8 @@ use common::{BootInfo, PHYSMAP_BASE};
 
 pub const MAX_IOAPICS: usize = 4;
 pub const MAX_OVERRIDES: usize = 16;
+/// Most processors kept from the MADT (`percpu::MAX_CPUS`).
+pub const MAX_CPUS: usize = crate::percpu::MAX_CPUS;
 
 #[derive(Clone, Copy)]
 pub struct IoApicInfo {
@@ -36,6 +38,10 @@ pub struct Madt {
     pub ioapic_count: usize,
     pub overrides: [Override; MAX_OVERRIDES],
     pub override_count: usize,
+    /// Local APIC ids of the usable processors (MADT type 0 with the
+    /// enabled or online-capable flag), in table order. Includes the boot CPU.
+    pub cpus: [u8; MAX_CPUS],
+    pub cpu_count: usize,
 }
 
 const SDT_HEADER: usize = 36;
@@ -167,6 +173,8 @@ fn parse_madt(t: &[u8]) -> Result<Madt, &'static str> {
         ioapic_count: 0,
         overrides: [Override { source: 0, gsi: 0, flags: 0 }; MAX_OVERRIDES],
         override_count: 0,
+        cpus: [0; MAX_CPUS],
+        cpu_count: 0,
     };
     let mut off = SDT_HEADER + 8;
     while off + 2 <= t.len() {
@@ -197,6 +205,15 @@ fn parse_madt(t: &[u8]) -> Result<Madt, &'static str> {
                         flags: le16(e, 8),
                     };
                     m.override_count += 1;
+                }
+            }
+            // Processor local APIC: ACPI id, APIC id, flags (bit 0 enabled,
+            // bit 1 online-capable). x2APIC entries (type 9) are not used:
+            // the kernel runs the LAPIC in xAPIC mode.
+            0 if len >= 8 => {
+                if le32(e, 4) & 3 != 0 && m.cpu_count < MAX_CPUS {
+                    m.cpus[m.cpu_count] = e[3];
+                    m.cpu_count += 1;
                 }
             }
             // Local APIC address override: 64-bit base.

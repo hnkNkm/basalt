@@ -28,7 +28,7 @@ pub struct Heap {
     free: u64,
 }
 
-// Single-core kernel; the heap is guarded by the spin lock in the Mutex.
+// The heap is guarded by the spin lock in the Mutex (a leaf lock under the BKL).
 unsafe impl Send for Heap {}
 
 static HEAP: Mutex<Heap> = Mutex::new(Heap {

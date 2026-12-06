@@ -22,7 +22,7 @@ use common::{
     SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FORK, SYS_GETCWD,
     SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN, SYS_MMAP, SYS_MPROTECT,
     SYS_MUNMAP, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_SETFG, SYS_SLEEP, SYS_SPAWN, SYS_STAT, SYS_TIME,
-    SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD, SYS_SIGACTION, SYS_SIGRETURN,
+    SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD, SYS_SIGACTION, SYS_SIGRETURN, SYS_GETCPU,
     SIGFRAME_STATUS,
 };
 
@@ -162,6 +162,13 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
                 0
             } else {
                 SYSCALL_ERR
+            }
+        }
+        SYS_GETCPU => {
+            regs.rax = match regs.rdi {
+                0 => crate::percpu::this_index() as u64,
+                1 => crate::smp::online_count() as u64,
+                _ => SYSCALL_ERR,
             }
         }
         SYS_UNLINK => regs.rax = sys_path_op(regs.rdi, crate::fat::unlink),

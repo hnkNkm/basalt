@@ -396,9 +396,18 @@ pub fn on_irq() {
 /// IRR keeps one bit per vector, so keystrokes arriving during a long command
 /// are coalesced into one keyboard interrupt (as with any other IF=0
 /// syscall window); timer ticks are not lost.
+///
+/// SMP: the MSI is routed to the boot CPU (`enable_irq`), and COMPLETION IS
+/// ALWAYS DECIDED BY PxCI/PxTFD, on every CPU: the MSI is only a wake hint
+/// (`on_irq` may even clear PxIS; the error decision in `issue_cmd` uses PxTFD
+/// and the D2H FIS, not a PxIS the waiter happened to see). A stale MSI from
+/// another CPU's earlier command, arriving during a later boot-CPU wait,
+/// merely wakes the `hlt` and `done()` is re-checked. An AP never gets the
+/// MSI, so an AP waiter polls with the same bounded `SPIN_LIMIT` and the same
+/// recovery path; only the boot CPU uses the TPR-gated `sti; hlt` wait.
 fn wait_done(port: u32) -> bool {
     let done = || prd(port, PX_CI) & 1 == 0 && prd(port, PX_TFD) & 0x89 == 0;
-    if !IRQ_MODE.load(Ordering::Relaxed) {
+    if !IRQ_MODE.load(Ordering::Relaxed) || !crate::percpu::is_bsp() {
         return spin(done);
     }
     if done() {

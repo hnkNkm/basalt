@@ -80,7 +80,7 @@ pub fn saved_cs(frame: *const InterruptFrame) -> u64 {
 
 struct IdtCell(UnsafeCell<[u64; IDT_ENTRIES * 2]>);
 // SAFETY: the IDT is written once in `init` before `lidt` and afterwards is
-// only read by the CPU (single core, no concurrent mutation).
+// only read by the CPUs (every CPU loads the same table; no mutation).
 unsafe impl Sync for IdtCell {}
 static IDT: IdtCell = IdtCell(UnsafeCell::new([0; IDT_ENTRIES * 2]));
 // lidt expects a 10-byte operand: [limit: u16][base: u64 contiguous at +2].
@@ -88,6 +88,15 @@ static IDT: IdtCell = IdtCell(UnsafeCell::new([0; IDT_ENTRIES * 2]));
 struct Descriptor {
     limit: u16,
     base: u64,
+}
+
+/// Load the (shared) IDT on the calling CPU.
+pub fn load() {
+    let d = Descriptor {
+        limit: (IDT_ENTRIES * 16 - 1) as u16,
+        base: IDT.0.get() as u64,
+    };
+    unsafe { asm!("lidt [{}]", in(reg) &d, options(nostack)) };
 }
 
 pub fn init() {
@@ -169,6 +178,7 @@ extern "sysv64" {
     fn irq15();
     fn isr64();
     fn isr65();
+    fn isr66();
     fn isr128();
     fn isr255();
 }
@@ -180,6 +190,7 @@ fn has_stub(v: usize) -> bool {
     v <= 47
         || v == crate::irq::VEC_AHCI as usize
         || v == crate::irq::VEC_TIMER_WAIT as usize
+        || v == crate::irq::VEC_RESCHED as usize
         || v == 0x80
         || v == crate::irq::VEC_SPURIOUS as usize
 }
@@ -236,6 +247,7 @@ unsafe fn stub_addr(v: usize) -> u64 {
         47 => irq15,
         64 => isr64,
         65 => isr65,
+        66 => isr66,
         128 => isr128,
         255 => isr255,
         _ => panic!("idt: no stub for vector {}", v),
@@ -293,12 +305,92 @@ fn log_unknown_once(vector: u32) {
     }
 }
 
+/// What `handle_interrupt` hands back to the stub (returned in `rax:rdx`).
+#[repr(C)]
+pub struct Resume {
+    /// Frame RSP to restore and `iretq` from.
+    pub frame: u64,
+    /// Non-zero: this entry took the BKL; the stub must call `bkl_release`
+    /// AFTER it switched `rsp` to `frame` (see `bkl.rs`).
+    pub release: u64,
+}
+
+/// Vectors handled WITHOUT the BKL: they touch only MMIO and atomics (the
+/// AHCI MSI, the AHCI watchdog tick, spurious and unknown vectors; see
+/// `pure_vector`). Everything else (exceptions, syscall, timer, keyboard,
+/// reschedule IPI) is a kernel entry that takes the lock.
+fn is_pure(vector: u32) -> bool {
+    !(vector < 32
+        || vector == 0x80
+        || vector == crate::irq::VEC_TIMER
+        || vector == crate::irq::VEC_KEYBOARD
+        || vector == crate::irq::VEC_RESCHED)
+}
+
 /// Rust-side common handler called by every stub. Returns the RSP of the
-/// frame the stub should restore and `iretq` from. Normally that is the
-/// incoming `frame`; the scheduler returns another slot's saved frame, and
-/// `finish_scheduler` never returns here (it unwinds into the shell).
+/// frame the stub should restore and `iretq` from (normally the incoming
+/// `frame`; the scheduler returns another slot's saved frame or the CPU's
+/// idle frame, and `finish_scheduler` never returns here: it unwinds into the
+/// shell) and whether the stub must release the BKL afterwards.
+///
+/// Entry rules (see `bkl.rs`): ring-3 and idle-context entries take the BKL
+/// (a ring-3 entry never holds it); an interrupt nested on the CPU that already
+/// holds it (the kernel shell with IF=1, an AHCI wait) does not. Before the
+/// lock this function touches only per-CPU data, the LAPIC and atomics. A
+/// CPU idling with nothing to do skips the lock for its own timer ticks and
+/// for reschedule IPIs only: the boot CPU's tick always takes the lock (it
+/// wakes sleepers) and device IRQs always do.
 #[unsafe(no_mangle)]
-extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> u64 {
+extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> Resume {
+    if is_pure(vector) {
+        return Resume {
+            frame: pure_vector(vector, frame),
+            release: 0,
+        };
+    }
+    let idx = crate::percpu::this_index();
+    let cpu = crate::percpu::cpu_at(idx);
+    let bsp = idx == 0;
+    let ring3 = saved_cs(frame) & 3 == 3;
+    let holds = cpu.holds.load(Ordering::Relaxed);
+    if vector == crate::irq::VEC_TIMER {
+        crate::irq::TIMER_COUNT.fetch_add(1, Ordering::Relaxed);
+        // EOI first so a preempted process can still receive timer
+        // interrupts after the switch. The uptime tick is an atomic: it
+        // advances before any BKL spin (boot CPU only: one 100 Hz clock).
+        crate::irq::eoi(vector);
+        if bsp {
+            crate::timer::on_tick();
+        }
+    } else if vector == crate::irq::VEC_RESCHED {
+        crate::apic::eoi();
+        if holds {
+            // Nested on the lock holder (an AHCI wait): nothing to do, the
+            // holder looks at the scheduler when it is done.
+            return Resume { frame: frame as u64, release: 0 };
+        }
+    }
+    if !ring3
+        && !holds
+        && cpu.idle.load(Ordering::Relaxed)
+        && (vector == crate::irq::VEC_RESCHED || (vector == crate::irq::VEC_TIMER && !bsp))
+        && !crate::process::work_pending()
+    {
+        return Resume { frame: frame as u64, release: 0 };
+    }
+    let took = !holds;
+    if took {
+        crate::bkl::lock();
+        cpu.holds.store(true, Ordering::Relaxed);
+        crate::percpu::sync_kgen(cpu);
+        crate::process::bkl_acquired(cpu.current.load(Ordering::Relaxed));
+        if bsp && !ring3 && cpu.idle.load(Ordering::Relaxed) && crate::process::batch_done() {
+            // The last process ended on another CPU: back to the shell.
+            crate::process::finish_scheduler();
+        }
+    } else {
+        assert!(!ring3, "bkl: ring-3 entry on a CPU that holds the lock");
+    }
     let resumed: *mut InterruptFrame = if vector == 0x80 {
         match crate::syscall::on_syscall(frame) {
             crate::syscall::Flow::Resume => frame,
@@ -309,7 +401,7 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
     } else if vector == 14 {
         crate::exceptions::on_page_fault(frame)
     } else if vector < 32 {
-        if saved_cs(frame) & 3 == 3 {
+        if ring3 {
             // Fault from ring 3: kill the slot, keep the shell alive.
             crate::process::kill_current(frame, vector)
         } else {
@@ -319,12 +411,12 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
     } else {
         match vector {
             crate::irq::VEC_TIMER => {
-                crate::irq::TIMER_COUNT.fetch_add(1, Ordering::Relaxed);
-                // EOI first so a preempted process can still receive timer
-                // interrupts after the switch.
-                crate::irq::eoi(vector);
-                crate::timer::on_tick();
-                crate::process::wake_sleepers();
+                if bsp {
+                    crate::process::wake_sleepers();
+                }
+                if ring3 {
+                    cpu.ring3_ticks.fetch_add(1, Ordering::Relaxed);
+                }
                 crate::process::on_timer(frame)
             }
             crate::irq::VEC_KEYBOARD => {
@@ -332,14 +424,17 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
                 crate::keyboard::on_irq();
                 crate::process::wake_stdin();
                 crate::irq::eoi(vector);
-                frame
+                crate::process::on_resched(frame)
             }
-            // Everything else is a "pure" vector: handled without touching
-            // `Sched`, and returned from at once (see `pure_vector`).
-            _ => return pure_vector(vector, frame),
+            // The reschedule IPI: its job was to get here (deliver signals,
+            // let an idle CPU pick work).
+            _ => crate::process::on_resched(frame),
         }
     };
-    crate::process::deliver_signals(resumed) as u64
+    Resume {
+        frame: crate::process::deliver_signals(resumed) as u64,
+        release: took as u64,
+    }
 }
 
 core::arch::global_asm!(
@@ -387,6 +482,17 @@ core::arch::global_asm!(
     "    popfq",
     "    call handle_interrupt",
     "    mov rsp, rax", // frame to resume (same slot or the scheduler's pick)
+    // rdx != 0: this entry holds the BKL. Release it only now, on the stack
+    // of the frame we resume (another CPU may resume the slot we just left
+    // the moment the lock opens). Every register is dead here (the frame
+    // pops follow), so rbx can carry rsp across the call.
+    "    test rdx, rdx",
+    "    jz 3f",
+    "    mov rbx, rsp",
+    "    and rsp, -16",
+    "    call bkl_release",
+    "    mov rsp, rbx",
+    "3:",
     "    pop r15",
     "    pop r14",
     "    pop r13",
@@ -455,6 +561,7 @@ core::arch::global_asm!(
     "def_isr 47",
     "def_isr 64",
     "def_isr 65",
+    "def_isr 66",
     "def_isr 128",
     "def_isr 255",
     ".set irq0, isr32",

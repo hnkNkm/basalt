@@ -16,8 +16,9 @@ struct Ring {
     tail: AtomicUsize, // written by the consumer
 }
 
-// Single-producer (IRQ) / single-consumer (shell) ring buffer on a
-// single-core kernel; accesses are synchronized via the atomics above.
+// Single-producer (IRQ, under the BKL) / single-consumer (the shell or a
+// `read(0)`, also under the BKL) ring buffer; accesses are synchronized via
+// the atomics above.
 unsafe impl Sync for Ring {}
 
 impl Ring {
