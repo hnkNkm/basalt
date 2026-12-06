@@ -18,6 +18,7 @@ SECTIONS
 
     .data : ALIGN(4K)
     {
+        *(.got .got.plt)
         *(.data .data.*)
     }
 
