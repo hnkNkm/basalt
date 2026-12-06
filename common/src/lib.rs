@@ -112,6 +112,36 @@ pub const SYS_DUP2: u64 = 22;
 /// nothing fits, and fails when no reader is left.
 pub const SYS_PIPE: u64 = 23;
 
+/// `mmap(hint, len, prot)`: map `len` bytes (rounded up to whole pages) of
+/// zero-filled anonymous memory inside the mmap window and return its
+/// page-aligned address, or `u64::MAX`. `prot` is `PROT_READ` or
+/// `PROT_READ | PROT_WRITE` (no `PROT_EXEC`, no `PROT_NONE`). `hint` 0 =
+/// first fit; a non-zero hint must be page-aligned, inside the window and
+/// free (there is no `MAP_FIXED` replacement). No frame is allocated here:
+/// pages are mapped on first touch.
+pub const SYS_MMAP: u64 = 24;
+/// `munmap(addr, len)`: unmap `[addr, addr + len)` (page-aligned `addr`,
+/// `len` > 0 rounded up, inside the window) and free the present pages.
+/// Unmapped holes in the range are fine; 0 or `u64::MAX`.
+pub const SYS_MUNMAP: u64 = 25;
+/// `mprotect(addr, len, prot)`: change the protection of a range that is
+/// entirely covered by mappings; same `prot` rules as `mmap`; 0 or `u64::MAX`.
+pub const SYS_MPROTECT: u64 = 26;
+
+/// `prot` bits. Only `PROT_READ` and `PROT_READ | PROT_WRITE` are accepted;
+/// `PROT_EXEC` is defined so it can be rejected (W^X).
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+pub const PROT_EXEC: u64 = 4;
+
+/// The mmap window: `[MMAP_BASE, MMAP_END)` of user space (64 GiB), far above
+/// the ELF (0x400000), the heap window (0x2000_0000..0x2400_0000) and the
+/// stack (below 0x7fff_f000); the ELF validator refuses segments that touch it.
+pub const MMAP_BASE: u64 = 0x10_0000_0000;
+pub const MMAP_END: u64 = 0x20_0000_0000;
+/// Most address space one process may have mapped through `mmap` at once.
+pub const MMAP_MAX_BYTES: u64 = 256 << 20;
+
 /// Standard descriptors installed by `process::run`.
 pub const STDIN_FILENO: u64 = 0;
 pub const STDOUT_FILENO: u64 = 1;

@@ -28,12 +28,18 @@ use crate::frames::{alloc_frame, free_frame};
 use crate::gdt::{USER_CODE_SEL, USER_DATA_SEL};
 use crate::idt::InterruptFrame;
 use crate::paging::{NX, PCD, PRESENT, WRITABLE};
-use common::{BootInfo, PAGE_SIZE, PHYSMAP_BASE};
+use crate::vma::VmaTable;
+use common::{
+    BootInfo, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, PAGE_SIZE, PHYSMAP_BASE, PROT_READ, PROT_WRITE,
+};
 use core::arch::asm;
 use core::cell::UnsafeCell;
 
 const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
+/// Physical-address bits [51:12] of a table entry (flags, NX and the software
+/// bits 9-11 / 52+ are excluded).
+const PTE_ADDR: u64 = 0x000f_ffff_ffff_f000;
 
 /// Software PTE bit (bits 52-58 are ignored by hardware) marking a 2 MiB leaf
 /// that maps *device* memory. `destroy` must never return such a leaf's frame
@@ -164,6 +170,9 @@ struct Process {
     brk: u64,
     /// Lowest currently mapped user-stack page; lowered by demand growth.
     stack_low: u64,
+    /// Anonymous `mmap` areas (see `vma.rs`); pages inside are mapped on
+    /// first touch and freed by `munmap` or with the address space.
+    vmas: VmaTable,
     /// Physical frames of the slot's kernel stack.
     kstack: [u64; KERNEL_STACK_PAGES as usize],
     kstack_mapped: bool,
@@ -188,6 +197,7 @@ impl Process {
             heap_base: 0,
             brk: 0,
             stack_low: 0,
+            vmas: VmaTable::new(),
             kstack: [0; KERNEL_STACK_PAGES as usize],
             kstack_mapped: false,
             frame_rsp: 0,
@@ -313,6 +323,150 @@ pub fn brk(addr: u64) -> Result<u64, &'static str> {
     Ok(new)
 }
 
+/// `prot` values `mmap`/`mprotect` accept: readable, optionally writable.
+/// `PROT_NONE` (0) and anything with `PROT_EXEC` (W^X) are rejected.
+fn prot_ok(prot: u64) -> bool {
+    prot == PROT_READ || prot == PROT_READ | PROT_WRITE
+}
+
+/// Validate `[addr, addr + len)` for `munmap`/`mprotect`: page-aligned `addr`,
+/// `len` > 0 rounded up to whole pages, inside the mmap window.
+fn window_range(addr: u64, len: u64) -> Result<(u64, u64), &'static str> {
+    if addr & 0xfff != 0 || len == 0 {
+        return Err("mmap: bad address or length");
+    }
+    let end = len
+        .checked_add(0xfff)
+        .and_then(|l| addr.checked_add(l & !0xfff))
+        .ok_or("mmap: range overflow")?;
+    if addr < MMAP_BASE || end > MMAP_END {
+        return Err("mmap: range outside the mmap window");
+    }
+    Ok((addr, end))
+}
+
+/// 2 MiB-rounded range of the framebuffer (mapped 1:1 into every user PML4
+/// as huge leaves); `mmap` never hands out addresses that touch it.
+fn fb_avoid() -> (u64, u64) {
+    let s = sched();
+    if s.fb_size == 0 {
+        return (0, 0);
+    }
+    (s.fb_addr & !0x1f_ffff, (s.fb_addr + s.fb_size + 0x1f_ffff) & !0x1f_ffff)
+}
+
+/// `SYS_MMAP`: reserve `len` bytes (rounded up to pages) of anonymous,
+/// zero-filled memory in the mmap window. Nothing is mapped or allocated
+/// here; the first touch of each page faults it in (`try_demand_page`).
+pub fn mmap(hint: u64, len: u64, prot: u64) -> Result<u64, &'static str> {
+    if !prot_ok(prot) {
+        return Err("mmap: unsupported protection");
+    }
+    if len == 0 || len > MMAP_MAX_BYTES {
+        return Err("mmap: bad length");
+    }
+    let len = (len + 0xfff) & !0xfff;
+    let avoid = fb_avoid();
+    let p = pcb();
+    if p.vmas.total() + len > MMAP_MAX_BYTES {
+        return Err("mmap: per-process limit reached");
+    }
+    let start = if hint == 0 {
+        p.vmas.find_free(len, avoid).ok_or("mmap: no free range")?
+    } else {
+        let end = hint.checked_add(len).ok_or("mmap: range overflow")?;
+        if hint & 0xfff != 0 || hint < MMAP_BASE || end > MMAP_END {
+            return Err("mmap: bad hint");
+        }
+        if !p.vmas.is_free(hint, end) || (hint < avoid.1 && end > avoid.0) {
+            return Err("mmap: hint range is not free");
+        }
+        hint
+    };
+    if !p.vmas.insert(start, start + len, prot) {
+        return Err("mmap: area table full");
+    }
+    Ok(start)
+}
+
+/// `SYS_MUNMAP`: remove `[addr, addr + len)` from the areas (all-or-nothing:
+/// a split needs a free table entry) and free every present page in it.
+pub fn munmap(addr: u64, len: u64) -> Result<(), &'static str> {
+    let (start, end) = window_range(addr, len)?;
+    let p = pcb();
+    let old = p.vmas;
+    if !p.vmas.remove(start, end) {
+        return Err("mmap: area table full");
+    }
+    for v in old.as_slice() {
+        let (lo, hi) = (v.start.max(start), v.end.min(end));
+        let mut page = lo;
+        while page < hi {
+            // SAFETY: the process's own PML4 is active (syscall context).
+            if let Some(pte) = unsafe { leaf_slot(p.pml4, page) } {
+                let e = unsafe { *pte };
+                if e & PRESENT != 0 {
+                    // Step 5: with shared (CoW) frames this becomes a
+                    // refcount drop instead of an unconditional free.
+                    free_frame(e & PTE_ADDR);
+                    unsafe { *pte = 0 };
+                    unsafe { asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags)) };
+                }
+            }
+            page += 0x1000;
+        }
+    }
+    Ok(())
+}
+
+/// `SYS_MPROTECT`: change the protection of `[addr, addr + len)`, which must
+/// be covered by areas. Present pages get their W bit updated at once; pages
+/// not yet touched pick the new protection up from the area when they fault.
+pub fn mprotect(addr: u64, len: u64, prot: u64) -> Result<(), &'static str> {
+    if !prot_ok(prot) {
+        return Err("mprotect: unsupported protection");
+    }
+    let (start, end) = window_range(addr, len)?;
+    let p = pcb();
+    if !p.vmas.protect(start, end, prot) {
+        return Err("mprotect: range not mapped or area table full");
+    }
+    let mut page = start;
+    while page < end {
+        if let Some(pte) = unsafe { leaf_slot(p.pml4, page) } {
+            let e = unsafe { *pte };
+            if e & PRESENT != 0 {
+                let new = if prot & PROT_WRITE != 0 { e | WRITABLE } else { e & !WRITABLE };
+                if new != e {
+                    unsafe { *pte = new };
+                    unsafe { asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags)) };
+                }
+            }
+        }
+        page += 0x1000;
+    }
+    Ok(())
+}
+
+/// Pointer to the 4 KiB leaf PTE for `virt` under `root`, or `None` when an
+/// upper level is missing or a huge leaf is in the way.
+unsafe fn leaf_slot(root: u64, virt: u64) -> Option<*mut u64> {
+    let idx = |shift: u32| ((virt >> shift) & 0x1ff) as usize;
+    let e4 = ptable(root)[idx(39)];
+    if e4 & PRESENT == 0 {
+        return None;
+    }
+    let e3 = ptable(e4 & PTE_ADDR)[idx(30)];
+    if e3 & PRESENT == 0 || e3 & HUGE != 0 {
+        return None;
+    }
+    let e2 = ptable(e3 & PTE_ADDR)[idx(21)];
+    if e2 & PRESENT == 0 || e2 & HUGE != 0 {
+        return None;
+    }
+    Some(&mut ptable(e2 & PTE_ADDR)[idx(12)] as *mut u64)
+}
+
 /// Address of the page table living at physical address `phys` (physmap).
 unsafe fn ptable(phys: u64) -> &'static mut [u64; 512] {
     &mut *((PHYSMAP_BASE + phys) as *mut [u64; 512])
@@ -407,6 +561,7 @@ unsafe fn map_user_2m(root: u64, virt: u64, phys: u64, flags: u64) -> Result<(),
 
 /// Page-fault error-code bits.
 const PF_PRESENT: u64 = 1 << 0;
+const PF_WRITE: u64 = 1 << 1;
 const PF_USER: u64 = 1 << 2;
 
 fn read_cr2() -> u64 {
@@ -430,7 +585,12 @@ pub unsafe fn try_demand_page(
 ) -> Result<bool, &'static str> {
     let f = &*frame;
     // Only ring-3 not-present faults are demand candidates. Protection
-    // faults, supervisor accesses and address 0 stay fatal.
+    // faults (a write to a present read-only page, e.g. a `PROT_READ` mmap
+    // page), supervisor accesses and address 0 stay fatal.
+    //
+    // CoW hook (fork, step 5): a present + write fault on a page whose PTE
+    // carries the copy-on-write software bit (bits 9-11 are free) is resolved
+    // HERE, before this early return, by copying/re-owning the frame.
     if f.cs & 3 != 3 || f.error & PF_USER == 0 || f.error & PF_PRESENT != 0 {
         return Ok(false);
     }
@@ -445,13 +605,24 @@ pub unsafe fn try_demand_page(
     let page = cr2 & !0xfff;
     let heap = cr2 >= p.heap_base && cr2 < p.brk;
     let stack = cr2 < p.stack_low && page >= USER_STACK_FLOOR;
+    // An mmap area: PRESENT|USER|NX, writable only for PROT_WRITE. A write to
+    // a read-only area is fatal without spending a frame on it.
+    let mut flags = PRESENT | WRITABLE | USER | NX;
     if !heap && !stack {
-        return Ok(false);
+        let Some(v) = p.vmas.find(cr2) else {
+            return Ok(false);
+        };
+        if v.prot & PROT_WRITE == 0 {
+            if f.error & PF_WRITE != 0 {
+                return Ok(false);
+            }
+            flags &= !WRITABLE;
+        }
     }
 
     let phys = alloc_frame().ok_or("out of frames for a demand page")?;
     ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
-    if let Err(e) = map_user(p.pml4, page, phys, PRESENT | WRITABLE | USER | NX) {
+    if let Err(e) = map_user(p.pml4, page, phys, flags) {
         free_frame(phys);
         return Err(e);
     }
@@ -503,12 +674,19 @@ pub unsafe fn translate(root: u64, virt: u64) -> Option<u64> {
 /// so a user-supplied pointer can never be used to read them. Huge (1 GiB and
 /// 2 MiB) leaves are handled; addresses at or above `USER_TOP` are rejected
 /// before the walk (the lower half is canonical by construction).
-pub unsafe fn translate_user(root: u64, virt: u64) -> Option<u64> {
+///
+/// With `write` the access must also be allowed to *write*: every level needs
+/// `WRITABLE` (the effective permission is the AND over the levels). The
+/// kernel reaches user memory through the physmap alias, where CR0.WP does not
+/// apply, so this check is the only thing that keeps `read()` and friends from
+/// writing into read-only user pages (ELF text/rodata, `PROT_READ` mmaps, and
+/// later copy-on-write pages).
+pub unsafe fn translate_user(root: u64, virt: u64, write: bool) -> Option<u64> {
     if virt >= common::USER_TOP {
         return None;
     }
     let idx = |shift: u32| ((virt >> shift) & 0x1ff) as usize;
-    let need = PRESENT | USER;
+    let need = PRESENT | USER | if write { WRITABLE } else { 0 };
     let l4 = ptable(root);
     let e4 = l4[idx(39)];
     if e4 & need != need {
@@ -553,8 +731,11 @@ pub unsafe fn translate_user(root: u64, virt: u64) -> Option<u64> {
 //
 
 /// Validate that `[ptr, ptr+len)` is entirely user-accessible in the active
-/// address space. Zero-length ranges are accepted (nothing is read).
-pub fn validate_user_range(ptr: u64, len: u64) -> Result<(), &'static str> {
+/// address space (and user-writable when the kernel is going to `write` it).
+/// Zero-length ranges are accepted (nothing is read). Only pages that are
+/// already present count: a never-touched heap, stack or mmap page is
+/// rejected (invariant 1), the caller gets -1 rather than a demand fault.
+pub fn validate_user_range(ptr: u64, len: u64, write: bool) -> Result<(), &'static str> {
     if len == 0 {
         return Ok(());
     }
@@ -565,7 +746,7 @@ pub fn validate_user_range(ptr: u64, len: u64) -> Result<(), &'static str> {
     let cr3 = current_cr3();
     let mut va = ptr;
     while va < end {
-        if unsafe { translate_user(cr3, va) }.is_none() {
+        if unsafe { translate_user(cr3, va, write) }.is_none() {
             return Err("user: unmapped user page");
         }
         // Jump to the next page boundary, or to `end` within this page.
@@ -576,14 +757,14 @@ pub fn validate_user_range(ptr: u64, len: u64) -> Result<(), &'static str> {
 
 /// Copy `src` to the user address `ptr`.
 pub fn copy_to_user(ptr: u64, src: &[u8]) -> Result<(), &'static str> {
-    validate_user_range(ptr, src.len() as u64)?;
+    validate_user_range(ptr, src.len() as u64, true)?;
     let cr3 = current_cr3();
     let mut off = 0usize;
     while off < src.len() {
         let va = ptr + off as u64;
         let page_left = (0x1000 - (va & 0xfff)) as usize;
         let chunk = core::cmp::min(src.len() - off, page_left);
-        let phys = unsafe { translate_user(cr3, va) }.ok_or("user: unmapped user page")?;
+        let phys = unsafe { translate_user(cr3, va, true) }.ok_or("user: unmapped user page")?;
         unsafe {
             core::ptr::copy_nonoverlapping(
                 src.as_ptr().add(off),
@@ -598,14 +779,14 @@ pub fn copy_to_user(ptr: u64, src: &[u8]) -> Result<(), &'static str> {
 
 /// Copy `dst.len()` bytes from the user address `ptr`.
 pub fn copy_from_user(dst: &mut [u8], ptr: u64) -> Result<(), &'static str> {
-    validate_user_range(ptr, dst.len() as u64)?;
+    validate_user_range(ptr, dst.len() as u64, false)?;
     let cr3 = current_cr3();
     let mut off = 0usize;
     while off < dst.len() {
         let va = ptr + off as u64;
         let page_left = (0x1000 - (va & 0xfff)) as usize;
         let chunk = core::cmp::min(dst.len() - off, page_left);
-        let phys = unsafe { translate_user(cr3, va) }.ok_or("user: unmapped user page")?;
+        let phys = unsafe { translate_user(cr3, va, false) }.ok_or("user: unmapped user page")?;
         unsafe {
             core::ptr::copy_nonoverlapping(
                 (PHYSMAP_BASE + phys) as *const u8,
@@ -625,7 +806,7 @@ pub fn copy_cstr_from_user(ptr: u64, max: usize) -> Result<Vec<u8>, &'static str
     let mut out = Vec::with_capacity(core::cmp::min(max, 64));
     for i in 0..max {
         let va = ptr.checked_add(i as u64).ok_or("user: string address overflow")?;
-        let phys = unsafe { translate_user(cr3, va) }.ok_or("user: unmapped user string")?;
+        let phys = unsafe { translate_user(cr3, va, false) }.ok_or("user: unmapped user string")?;
         let b = unsafe { *((PHYSMAP_BASE + phys) as *const u8) };
         if b == 0 {
             return Ok(out);
@@ -922,6 +1103,7 @@ fn load(
     p.heap_base = USER_HEAP_BASE;
     p.brk = USER_HEAP_BASE;
     p.stack_low = USER_STACK_INITIAL_LOW;
+    p.vmas.clear();
     // The table was emptied by `destroy_slot`; installing replaces nothing.
     p.fds = FdTable::new();
     p.fds.install_std(inherit.unwrap_or_else(crate::fd::fresh_std));
@@ -1080,6 +1262,7 @@ unsafe fn destroy_slot(slot: usize) {
     p.heap_base = 0;
     p.brk = 0;
     p.stack_low = 0;
+    p.vmas.clear();
     p.pending_kill = None;
 }
 

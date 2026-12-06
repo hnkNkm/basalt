@@ -35,6 +35,7 @@ mod serial;
 mod shell;
 mod syscall;
 mod timer;
+mod vma;
 
 use common::BootInfo;
 
