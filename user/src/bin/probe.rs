@@ -7,7 +7,7 @@
 
 use ulib::{
     exit, puts, raw_syscall, MMAP_BASE, MMAP_END, PROT_READ, PROT_WRITE, STDOUT_FILENO, SYS_MMAP,
-    SYS_MPROTECT, SYS_MUNMAP, SYS_WRITE,
+    SYS_CHDIR, SYS_EXEC, SYS_GETCWD, SYS_MPROTECT, SYS_MUNMAP, SYS_WRITE,
 };
 
 static PROBE_OK: &str = "probe: no leak\n";
@@ -48,6 +48,17 @@ pub extern "C" fn _start() -> ! {
     }
     if mm_bad {
         puts("probe: mmap FAIL\n");
+        exit(1);
+    }
+    // `exec`, `chdir` and `getcwd` take user pointers too (invariant 9).
+    let mut path_bad = false;
+    for &ptr in &bad {
+        path_bad |= unsafe { raw_syscall(SYS_EXEC, ptr, 0, 0) } != u64::MAX;
+        path_bad |= unsafe { raw_syscall(SYS_CHDIR, ptr, 0, 0) } != u64::MAX;
+        path_bad |= unsafe { raw_syscall(SYS_GETCWD, ptr, 64, 0) } != u64::MAX;
+    }
+    if path_bad {
+        puts("probe: path FAIL\n");
         exit(1);
     }
     if leak {

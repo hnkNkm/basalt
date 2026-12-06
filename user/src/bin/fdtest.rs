@@ -18,7 +18,8 @@ use ulib::{
     close, dup, dup2, exit, getdents, lseek, mkdir, open_cstr, pipe, raw_syscall, read, rmdir, stat,
     unlink, write, DirEnt, Stat, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC,
     O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET, STDIN_FILENO, STDOUT_FILENO, SYS_GETDENTS, SYS_MKDIR,
-    SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_STAT, SYS_UNLINK, SYS_WRITE,
+    SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_STAT, SYS_UNLINK, SYS_WRITE, SYS_CHDIR, SYS_EXEC,
+    SYS_GETCWD, chdir,
 };
 
 
@@ -489,6 +490,27 @@ pub extern "C" fn _start() -> ! {
     check(read(fr as u64, &mut buf) == 4, 198); // the fd was not consumed by the refusal
     check(unsafe { core::ptr::read_volatile(text as *const u32) } == before, 199);
     check(close(fr as u64) == 0, 200);
+
+    // exec / chdir / getcwd: kernel and unmapped pointers are rejected, the
+    // kernel never writes `getcwd` output into read-only text, and a bad
+    // argv pointer fails with a valid path (nothing is exec'd: we are still
+    // here). Relative paths resolve against `/`; `..` stops there.
+    check(unsafe { raw_syscall(SYS_EXEC, KERNEL_PTR, 0, 0) } == ERR, 201);
+    check(unsafe { raw_syscall(SYS_EXEC, UNMAPPED_PTR, 0, 0) } == ERR, 202);
+    check(unsafe { raw_syscall(SYS_CHDIR, KERNEL_PTR, 0, 0) } == ERR, 203);
+    check(unsafe { raw_syscall(SYS_CHDIR, UNMAPPED_PTR, 0, 0) } == ERR, 204);
+    check(unsafe { raw_syscall(SYS_GETCWD, KERNEL_PTR, 64, 0) } == ERR, 205);
+    check(unsafe { raw_syscall(SYS_GETCWD, UNMAPPED_PTR, 64, 0) } == ERR, 206);
+    check(unsafe { raw_syscall(SYS_GETCWD, text, 64, 0) } == ERR, 207);
+    check(unsafe { core::ptr::read_volatile(text as *const u32) } == before, 208);
+    check(
+        unsafe { raw_syscall(SYS_EXEC, c"hello.elf".as_ptr() as u64, KERNEL_PTR, 1) } == ERR,
+        209,
+    );
+    check(stat(c"../demo.txt", &mut st) == 0 && st.kind == KIND_FILE as u64, 210);
+    check(stat(c"efi/../demo.txt", &mut st) == 0 && st.size == 73, 211);
+    check(chdir(c"demo.txt") == -1 && chdir(c"nosuch") == -1, 212);
+    check(chdir(c"efi/boot/../..") == 0 && stat(c"demo.txt", &mut st) == 0, 213);
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)

@@ -145,3 +145,7 @@ path = "src/bin/mmapt.rs"
 [[bin]]
 name = "forkt"
 path = "src/bin/forkt.rs"
+
+[[bin]]
+name = "exect"
+path = "src/bin/exect.rs"

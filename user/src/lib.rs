@@ -24,7 +24,7 @@ pub use common::{
     SYS_DUP, SYS_DUP2, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ,
     SYS_RMDIR, SYS_SETFG, SYS_SLEEP, SYS_SPAWN, SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
     SYS_YIELD, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, PROT_EXEC, PROT_READ, PROT_WRITE, SYS_MMAP,
-    SYS_MPROTECT, SYS_MUNMAP, SYS_FORK,
+    SYS_MPROTECT, SYS_MUNMAP, SYS_FORK, SYS_EXEC, SYS_CHDIR, SYS_GETCWD, CWD_MAX,
 };
 
 use core::ffi::{c_char, CStr};
@@ -140,6 +140,44 @@ pub fn spawn(path: &CStr, argv: &[&CStr]) -> i64 {
             argv.len() as u64,
         ) as i64
     }
+}
+
+/// `exec(path, argv)`: replace this process's image with `path` (see
+/// `SYS_EXEC`). Returns only on failure, as -1 (also for more than
+/// `MAX_ARGC` arguments); the caller is then unchanged. All descriptors stay
+/// open in the new image (there is no close-on-exec), and so does the
+/// current directory.
+pub fn exec(path: &CStr, argv: &[&CStr]) -> i64 {
+    if argv.len() > MAX_ARGC {
+        return -1;
+    }
+    let mut ptrs = [0u64; MAX_ARGC];
+    for (slot, a) in ptrs.iter_mut().zip(argv) {
+        *slot = a.as_ptr() as u64;
+    }
+    unsafe {
+        raw_syscall(
+            SYS_EXEC,
+            path.as_ptr() as u64,
+            ptrs.as_ptr() as u64,
+            argv.len() as u64,
+        ) as i64
+    }
+}
+
+/// `chdir(path)`: change the current directory (relative paths are resolved
+/// against it; `..` stops at `/`). 0, or -1 when `path` is missing or not a
+/// directory.
+pub fn chdir(path: &CStr) -> i64 {
+    unsafe { raw_syscall(SYS_CHDIR, path.as_ptr() as u64, 0, 0) as i64 }
+}
+
+/// `getcwd(buf)`: write the absolute current directory plus a NUL into `buf`
+/// and return its length without the NUL, or -1 when `buf` is too small
+/// (`CWD_MAX + 1` bytes always suffice). The buffer must already be mapped
+/// (touched) memory.
+pub fn getcwd(buf: &mut [u8]) -> i64 {
+    unsafe { raw_syscall(SYS_GETCWD, buf.as_mut_ptr() as u64, buf.len() as u64, 0) as i64 }
 }
 
 /// `wait(pid, status)`: block until the child `pid` (0 = any child) has

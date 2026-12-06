@@ -2,10 +2,17 @@
 //! `run sh.elf`). Prints a one-line greeting, then reads a line from stdin one byte at a
 //! time (echoing it itself, like the kernel shell) and runs it:
 //!
-//! - builtins (`exit`, `echo`, `help`, `pid`), or
-//! - `<word>.elf` (the word itself when it already ends in `.elf`) with
-//!   `argv = [word, args...]`, `wait`ed for. While a child runs the shell is
-//!   blocked in `wait`, so the child owns stdin.
+//! - builtins (`exit`, `echo`, `help`, `pid`, `cd`, `pwd`, `exec`), or
+//! - a command: a word without `/` is searched as `<word>.elf` (the word
+//!   itself when it already ends in `.elf`) in `/`, then `/bin`; a word with
+//!   `/` is a path used as given (relative to the current directory), with
+//!   `.elf` appended unless it ends in `.elf` or names an existing file.
+//!   The command is `spawn`ed with `argv = [word, args...]` and `wait`ed
+//!   for. While a child runs the shell is blocked in `wait`, so the child
+//!   owns stdin. The current directory is per process (`cd`/`pwd`) and
+//!   inherited by children, so commands found in `/` still run after `cd`.
+//!   `exec <cmd> [args]` replaces the shell itself with the command (same
+//!   lookup, `SYS_EXEC`; the shell's fds stay open in the new image).
 //!
 //! A line is a pipeline of up to 4 stages separated by `|`, with `<` (stdin of
 //! the first stage), `>` and `>>` (stdout of the last stage: create/truncate
@@ -29,9 +36,9 @@
 
 use core::ffi::{c_char, CStr};
 use ulib::{
-    close, dup, dup2, exit, getpid, kill, open_cstr, pipe, puts, read, set_foreground, spawn,
-    wait, write, write_all, Line, MAX_ARGC, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
-    STDIN_FILENO, STDOUT_FILENO,
+    chdir, close, dup, dup2, exec, exit, getcwd, getpid, kill, open_cstr, pipe, puts, read,
+    set_foreground, spawn, stat, wait, write, write_all, Line, Stat, CWD_MAX, KIND_FILE, MAX_ARGC,
+    O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, STDIN_FILENO, STDOUT_FILENO,
 };
 
 /// Longest input line, matching the kernel shell.
@@ -45,12 +52,15 @@ const EXP_BUF: usize = LINE_BUF * 3 + 1;
 const MAX_TOK: usize = 40;
 /// Most pipeline stages.
 const MAX_STAGES: usize = 4;
-/// Path buffer: a `MAX_LINE`-byte word + `.elf` + NUL.
-const PATH_BUF: usize = MAX_LINE + 5;
+/// Path buffer for command lookup: `/bin/` + a `MAX_LINE`-byte word + `.elf`
+/// + NUL.
+const PATH_BUF: usize = MAX_LINE + 16;
+/// Directories searched for a command word without `/`, in order.
+const SEARCH_DIRS: [&[u8]; 2] = [b"/", b"/bin/"];
 
-const HELP: &str = "builtins: exit [code], echo <args...>, help, pid\n\
-any other word runs <word>.elf (or <word> if it ends in .elf) with the arguments\n\
-cmd1 | cmd2 ..., < file, > file, >> file work for programs; echo honours > and >>\n";
+const HELP: &str = "builtins: exit [code], echo <args...>, help, pid, cd [dir], pwd, exec <cmd> [args...]\n\
+a command word runs <word>.elf from / or /bin (a word with / is a path; .elf is added when missing)\n\
+cmd1 | cmd2 ..., < file, > file, >> file work for programs; builtins honour > and >>\n";
 
 /// Result of `read_line`.
 enum Input {
@@ -178,6 +188,16 @@ fn report(word: &[u8], msg: &str) {
     puts(msg);
 }
 
+/// `sh: <cmd>: <arg>: <msg>` in pieces (see `report`).
+fn report_arg(cmd: &[u8], arg: &[u8], msg: &str) {
+    write(STDOUT_FILENO, b"sh: ");
+    write(STDOUT_FILENO, cmd);
+    write(STDOUT_FILENO, b": ");
+    write(STDOUT_FILENO, arg);
+    write(STDOUT_FILENO, b": ");
+    puts(msg);
+}
+
 /// Parse a decimal exit code.
 fn parse_u64(s: &[u8]) -> Option<u64> {
     if s.is_empty() {
@@ -281,33 +301,68 @@ fn parse(
     Ok(p)
 }
 
-/// Spawn `<word>.elf` (or `<word>` when it already ends in `.elf`) with
-/// `argv`; the child inherits the current fds 0-2. Returns the pid or -1.
-fn spawn_word(word: &CStr, argv: &[&CStr]) -> i64 {
-    let w = word.to_bytes();
-    let mut path = [0u8; PATH_BUF];
+/// Append `src` to `out[*n..]`.
+fn put(out: &mut [u8; PATH_BUF], n: &mut usize, src: &[u8]) {
+    let mut k = 0;
+    while k < src.len() {
+        out[*n] = src[k];
+        *n += 1;
+        k += 1;
+    }
+}
+
+/// Whether `out[..=n]` (NUL-terminated at `n`) names an existing regular file.
+fn is_file(out: &[u8; PATH_BUF], n: usize) -> bool {
+    // SAFETY: `out[n]` is the NUL and words contain no other NUL.
+    let path = unsafe { CStr::from_bytes_with_nul_unchecked(&out[..=n]) };
+    let mut st = Stat { size: 0, kind: 0 };
+    stat(path, &mut st) == 0 && st.kind == KIND_FILE as u64
+}
+
+/// Command lookup: build the program path for `word` in `out` (NUL at the
+/// returned length). A word with `/` is used as given, with `.elf` appended
+/// unless it already ends in `.elf` or exists as a file without it. Any other
+/// word is `<dir><word>[.elf]` for the first of `/`, `/bin/` where that file
+/// exists (`.elf` is appended unless the word already ends in it). `None`
+/// when nothing matches.
+fn find_cmd(word: &[u8], out: &mut [u8; PATH_BUF]) -> Option<usize> {
+    let ext = word.len() >= 4 && word[word.len() - 4..] == *b".elf";
     let mut n = 0;
-    while n < w.len() {
-        path[n] = w[n];
-        n += 1;
-    }
-    let has_ext = n >= 4
-        && path[n - 4] == b'.'
-        && path[n - 3] == b'e'
-        && path[n - 2] == b'l'
-        && path[n - 1] == b'f';
-    if !has_ext {
-        let ext = b".elf";
-        let mut k = 0;
-        while k < ext.len() {
-            path[n] = ext[k];
-            n += 1;
-            k += 1;
+    if word.contains(&b'/') {
+        put(out, &mut n, word);
+        out[n] = 0;
+        if !ext && !is_file(out, n) {
+            put(out, &mut n, b".elf");
+            out[n] = 0;
         }
+        return Some(n);
     }
-    path[n] = 0;
-    // SAFETY: `path[..=n]` holds no interior NUL (words contain no NUL) and
-    // ends with the NUL written above.
+    let mut d = 0;
+    while d < SEARCH_DIRS.len() {
+        n = 0;
+        put(out, &mut n, SEARCH_DIRS[d]);
+        put(out, &mut n, word);
+        if !ext {
+            put(out, &mut n, b".elf");
+        }
+        out[n] = 0;
+        if is_file(out, n) {
+            return Some(n);
+        }
+        d += 1;
+    }
+    None
+}
+
+/// Spawn the program `word` resolves to (`find_cmd`) with `argv`; the child
+/// inherits the current fds 0-2 and the current directory. Returns the pid or
+/// -1 (also when no program was found).
+fn spawn_word(word: &CStr, argv: &[&CStr]) -> i64 {
+    let mut path = [0u8; PATH_BUF];
+    let Some(n) = find_cmd(word.to_bytes(), &mut path) else {
+        return -1;
+    };
+    // SAFETY: `find_cmd` wrote a NUL at `path[n]` and words hold no other NUL.
     let path = unsafe { CStr::from_bytes_with_nul_unchecked(&path[..=n]) };
     spawn(path, argv)
 }
@@ -377,11 +432,50 @@ fn run_builtin(argv: &[&CStr]) {
         puts(HELP);
     } else if cmd == b"pid" {
         Line::new().num(getpid() as u64).str("\n").flush();
+    } else if cmd == b"pwd" {
+        let mut buf = [0u8; CWD_MAX + 1];
+        let n = getcwd(&mut buf);
+        if n >= 0 {
+            write_all(STDOUT_FILENO, &buf[..n as usize]);
+            write_all(STDOUT_FILENO, b"\n");
+        }
+    } else if cmd == b"cd" {
+        if argc > 2 {
+            report(b"cd", "too many arguments\n");
+            return;
+        }
+        let dir = if argc == 2 { argv[1] } else { c"/" };
+        if chdir(dir) < 0 {
+            report_arg(b"cd", dir.to_bytes(), "not found\n");
+        }
+    } else if cmd == b"exec" {
+        if argc < 2 {
+            puts("usage: exec <cmd> [args...]\n");
+            return;
+        }
+        let mut path = [0u8; PATH_BUF];
+        if let Some(n) = find_cmd(argv[1].to_bytes(), &mut path) {
+            // SAFETY: `find_cmd` wrote a NUL at `path[n]`.
+            let p = unsafe { CStr::from_bytes_with_nul_unchecked(&path[..=n]) };
+            // The new image takes over the terminal: make it the foreground
+            // process (the shell's pid is kept) so Ctrl-C reaches it.
+            set_foreground(getpid() as u64);
+            exec(p, &argv[1..]);
+            set_foreground(0);
+        }
+        // `exec` returns only on failure.
+        report_arg(b"exec", argv[1].to_bytes(), "not found\n");
     }
 }
 
 fn is_builtin(cmd: &[u8]) -> bool {
-    cmd == b"exit" || cmd == b"echo" || cmd == b"help" || cmd == b"pid"
+    cmd == b"exit"
+        || cmd == b"echo"
+        || cmd == b"help"
+        || cmd == b"pid"
+        || cmd == b"cd"
+        || cmd == b"pwd"
+        || cmd == b"exec"
 }
 
 /// Wait for `n` children (any order, so a writer blocked on a pipe whose

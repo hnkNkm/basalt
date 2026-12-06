@@ -1,4 +1,4 @@
-//! `ls [path]` (default `/`): list a directory, one entry per line as the
+//! `ls [path]` (default `.`, the current directory): list a directory, one entry per line as the
 //! name (the long file name where the entry has one, else the upper-case 8.3
 //! name) padded to 12 columns, a space, then the size (files) or `<DIR>` (the
 //! kernel shell's `ls` format; a longer name just pushes the size right). A
@@ -55,7 +55,7 @@ fn file_entry(path: &[u8], size: u64) {
 
     let mut parent = [0u8; 258];
     if start == 0 {
-        parent[0] = b'/';
+        parent[0] = b'.'; // a bare name lives in the current directory
     } else {
         parent[..start].copy_from_slice(&path[..start]);
     }
@@ -100,7 +100,7 @@ fn not_found(path: &CStr) -> ! {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
-    let path = if argc >= 2 { unsafe { arg(argv, 1) } } else { c"/" };
+    let path = if argc >= 2 { unsafe { arg(argv, 1) } } else { c"." };
 
     let mut st = Stat { size: 0, kind: 0 };
     if stat(path, &mut st) < 0 {
