@@ -8,7 +8,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use common::{PAGE_SIZE, USER_TOP};
+use common::{MMAP_BASE, MMAP_END, PAGE_SIZE, USER_TOP};
 
 pub const PT_LOAD: u32 = 1;
 pub const ET_EXEC: u16 = 2;
@@ -134,6 +134,12 @@ pub fn parse(img: &[u8]) -> Result<Image<'_>, &'static str> {
             .ok_or("segment address overflow")?;
         if vaddr_end > USER_TOP {
             return Err("segment exceeds user space");
+        }
+
+        // The mmap window belongs to `mmap`: an image page there would be
+        // handed out (and could be re-protected or unmapped) as anonymous memory.
+        if ph.vaddr < MMAP_END && vaddr_end > MMAP_BASE {
+            return Err("segment overlaps the mmap window");
         }
 
         let pages = (ph.memsz + PAGE_SIZE - 1) / PAGE_SIZE;

@@ -133,3 +133,15 @@ path = "src/bin/wc.rs"
 [[bin]]
 name = "grep"
 path = "src/bin/grep.rs"
+
+[[bin]]
+name = "cpuhard"
+path = "src/bin/cpuhard.rs"
+
+[[bin]]
+name = "mmapt"
+path = "src/bin/mmapt.rs"
+
+[[bin]]
+name = "forkt"
+path = "src/bin/forkt.rs"

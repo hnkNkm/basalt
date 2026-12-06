@@ -8,6 +8,7 @@
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU64, Ordering};
 /// Register block as pushed by the stubs (ascending addresses from `rsp`).
 #[repr(C)]
 pub struct CpuRegs {
@@ -57,7 +58,7 @@ const _: () = {
     assert!(core::mem::offset_of!(InterruptFrame, ss) == 20 * 8);
 };
 
-const IDT_ENTRIES: usize = 129;
+const IDT_ENTRIES: usize = 256;
 
 #[inline(always)]
 fn entry(offset: u64, dpl: u64, ist: u64) -> u64 {
@@ -93,8 +94,8 @@ pub fn init() {
     let idt = IDT.0.get();
     unsafe {
         for v in 0..IDT_ENTRIES {
-            // Vectors 48..=0x7f have no stubs: leave their gates non-present.
-            if v > 47 && v != 0x80 {
+            // Only vectors with a stub get a gate; the rest stay non-present.
+            if !has_stub(v) {
                 continue;
             }
             let offset = stub_addr(v);
@@ -166,7 +167,21 @@ extern "sysv64" {
     fn irq13();
     fn irq14();
     fn irq15();
+    fn isr64();
+    fn isr65();
     fn isr128();
+    fn isr255();
+}
+
+/// Vectors with an entry stub: CPU exceptions 0..=31, the 8259's 32..=47
+/// (timer, keyboard, spurious IRQ7/15, ...), the AHCI MSI vector, the syscall
+/// gate and the LAPIC spurious vector.
+fn has_stub(v: usize) -> bool {
+    v <= 47
+        || v == crate::irq::VEC_AHCI as usize
+        || v == crate::irq::VEC_TIMER_WAIT as usize
+        || v == 0x80
+        || v == crate::irq::VEC_SPURIOUS as usize
 }
 
 unsafe fn stub_addr(v: usize) -> u64 {
@@ -219,10 +234,63 @@ unsafe fn stub_addr(v: usize) -> u64 {
         45 => irq13,
         46 => irq14,
         47 => irq15,
+        64 => isr64,
+        65 => isr65,
         128 => isr128,
+        255 => isr255,
         _ => panic!("idt: no stub for vector {}", v),
     };
     f as u64
+}
+
+/// Vectors that may be taken while kernel code holds a live `&mut` into the
+/// scheduler/fd state (the AHCI wait enables IF with TPR raised, see
+/// `ahci.rs`): they touch only MMIO and atomics, and return the incoming frame
+/// WITHOUT the `enforce_pending_kill` tail (which reads `Sched`).
+fn pure_vector(vector: u32, frame: *mut InterruptFrame) -> u64 {
+    match vector {
+        // AHCI MSI (APIC mode): collect and clear the port status, then EOI.
+        crate::irq::VEC_AHCI => {
+            crate::irq::AHCI_COUNT.fetch_add(1, Ordering::Relaxed);
+            crate::ahci::on_irq();
+            crate::apic::eoi();
+        }
+        // Watchdog tick during an AHCI wait: the LAPIC timer is temporarily
+        // pointed here; it counts the tick but wakes nobody (the sleepers are
+        // woken by the next normal tick).
+        crate::irq::VEC_TIMER_WAIT => {
+            crate::irq::TIMER_COUNT.fetch_add(1, Ordering::Relaxed);
+            crate::apic::eoi();
+            crate::timer::on_tick();
+        }
+        // Spurious: the LAPIC's own vector, and the 8259's IRQ7/IRQ15 (a line
+        // that dropped before the CPU's INTA). None of them has an in-service
+        // bit, so none is acknowledged.
+        crate::irq::VEC_SPURIOUS | 39 | 47 => {
+            crate::irq::SPURIOUS_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        // No handler: no EOI (we cannot know which controller owns it),
+        // counted and logged once per vector. Serial only: this can be IRQ
+        // context where the console lock is held.
+        _ => {
+            crate::irq::UNKNOWN_COUNT.fetch_add(1, Ordering::Relaxed);
+            log_unknown_once(vector);
+        }
+    }
+    frame as u64
+}
+
+/// Bitmap of vectors already reported by `log_unknown_once`.
+static UNKNOWN_SEEN: [AtomicU64; 4] =
+    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+fn log_unknown_once(vector: u32) {
+    let bit = 1u64 << (vector & 63);
+    if UNKNOWN_SEEN[(vector >> 6) as usize & 3].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        crate::serial::write_str("[os] irq: unexpected vector 0x");
+        crate::serial::write_hex(vector as u64);
+        crate::serial::write_str(" (ignored, no EOI)\n");
+    }
 }
 
 /// Rust-side common handler called by every stub. Returns the RSP of the
@@ -249,26 +317,26 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
             crate::exceptions::on_exception(frame, vector)
         }
     } else {
-        let irq = vector - 32;
-        match irq {
-            0 => {
+        match vector {
+            crate::irq::VEC_TIMER => {
+                crate::irq::TIMER_COUNT.fetch_add(1, Ordering::Relaxed);
                 // EOI first so a preempted process can still receive timer
                 // interrupts after the switch.
-                crate::pic::send_eoi(0);
-                crate::pit::on_tick();
+                crate::irq::eoi(vector);
+                crate::timer::on_tick();
                 crate::process::wake_sleepers();
                 crate::process::on_timer(frame)
             }
-            1 => {
+            crate::irq::VEC_KEYBOARD => {
+                crate::irq::KEYBOARD_COUNT.fetch_add(1, Ordering::Relaxed);
                 crate::keyboard::on_irq();
                 crate::process::wake_stdin();
-                crate::pic::send_eoi(1);
+                crate::irq::eoi(vector);
                 frame
             }
-            _ => {
-                crate::pic::send_eoi(irq);
-                frame
-            }
+            // Everything else is a "pure" vector: handled without touching
+            // `Sched`, and returned from at once (see `pure_vector`).
+            _ => return pure_vector(vector, frame),
         }
     };
     crate::process::enforce_pending_kill(resumed) as u64
@@ -308,6 +376,15 @@ core::arch::global_asm!(
     // `cld` touches no frame state: the interrupted context's DF is saved in
     // the pushed RFLAGS and restored by `iretq`.
     "    cld",
+    // RFLAGS.AC: ring 3 can set it, and an interrupt/trap gate does not
+    // clear it. With SMAP on, AC=1 lets ring 0 touch user pages, so clear it
+    // here, before any Rust code. `pushfq; btr; popfq` works on every CPU
+    // (`clac` is #UD without SMAP) and needs no init-time flag; it only
+    // changes the live RFLAGS: the user's AC stays in the saved frame and
+    // `iretq` restores it. IF is already 0 and `popfq` restores it as-is.
+    "    pushfq",
+    "    btr qword ptr [rsp], 18",
+    "    popfq",
     "    call handle_interrupt",
     "    mov rsp, rax", // frame to resume (same slot or the scheduler's pick)
     "    pop r15",
@@ -376,7 +453,10 @@ core::arch::global_asm!(
     "def_isr 45",
     "def_isr 46",
     "def_isr 47",
+    "def_isr 64",
+    "def_isr 65",
     "def_isr 128",
+    "def_isr 255",
     ".set irq0, isr32",
     ".set irq1, isr33",
     ".set irq2, isr34",

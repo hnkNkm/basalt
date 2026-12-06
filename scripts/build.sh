@@ -44,6 +44,9 @@ cp target/x86_64-user/release/cp build/esp/cp.elf
 cp target/x86_64-user/release/wrnc build/esp/wrnc.elf
 cp target/x86_64-user/release/wc build/esp/wc.elf
 cp target/x86_64-user/release/grep build/esp/grep.elf
+cp target/x86_64-user/release/cpuhard build/esp/cpuhard.elf
+cp target/x86_64-user/release/mmapt build/esp/mmapt.elf
+cp target/x86_64-user/release/forkt build/esp/forkt.elf
 
 # FAT image: 64 MiB, geometry C=130 H=16 S=63 (only mtools cares; OVMF boots
 # it via block I/O).
@@ -88,5 +91,8 @@ mcopy -i build/os.img build/esp/cp.elf ::CP.ELF
 mcopy -i build/os.img build/esp/wrnc.elf ::WRNC.ELF
 mcopy -i build/os.img build/esp/wc.elf ::WC.ELF
 mcopy -i build/os.img build/esp/grep.elf ::GREP.ELF
+mcopy -i build/os.img build/esp/cpuhard.elf ::CPUHARD.ELF
+mcopy -i build/os.img build/esp/mmapt.elf ::MMAPT.ELF
+mcopy -i build/os.img build/esp/forkt.elf ::FORKT.ELF
 
 echo "build: OK (build/os.img)"

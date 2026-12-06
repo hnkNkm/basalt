@@ -7,7 +7,7 @@
 //!
 //! User pointers are never dereferenced directly: the process helpers validate
 //! the whole range through the active user page tables (`PRESENT|USER` at every
-//! level) before the first byte is copied. A rejected pointer therefore cannot
+//! level, plus `WRITABLE` when the kernel is going to write it) before the first byte is copied. A rejected pointer therefore cannot
 //! emit a single kernel/physmap byte.
 
 use crate::fd::{self, Io};
@@ -17,8 +17,8 @@ use crate::process::{self, Wait, WaitResult};
 use alloc::vec::Vec;
 use common::{
     DirEnt, Stat, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SYS_BRK,
-    SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXIT, SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN,
-    SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_SETFG, SYS_SLEEP, SYS_SPAWN, SYS_STAT, SYS_TIME, SYS_UNLINK,
+    SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXIT, SYS_FORK, SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN,
+    SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_SETFG, SYS_SLEEP, SYS_SPAWN, SYS_STAT, SYS_TIME, SYS_UNLINK,
     SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
 };
 
@@ -58,6 +58,13 @@ pub enum Flow {
 /// Called from the IDT common handler for vector 0x80. `frame` points at the
 /// stub's saved register block on the process kernel stack.
 pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
+    // `fork` copies the whole saved frame, so it is handled before a `&mut`
+    // into the frame's register block is taken.
+    if unsafe { (*frame).regs.rax } == SYS_FORK {
+        let r = process::fork(frame);
+        unsafe { (*frame).regs.rax = r };
+        return Flow::Resume;
+    }
     let regs = unsafe { &mut (*frame).regs };
     match regs.rax {
         SYS_EXIT => return Flow::Exit(regs.rdi),
@@ -110,7 +117,7 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
             regs.rax = 0;
             return Flow::Yield;
         }
-        SYS_UPTIME => regs.rax = crate::pit::ticks() * 1000 / crate::pit::HZ,
+        SYS_UPTIME => regs.rax = crate::timer::ticks() * 1000 / crate::timer::HZ,
         SYS_TIME => regs.rax = crate::rtc::unix_time(),
         SYS_SETFG => {
             regs.rax = if process::set_foreground(regs.rdi) {
@@ -132,6 +139,19 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         SYS_DUP => regs.rax = sys_dup(regs.rdi),
         SYS_DUP2 => regs.rax = sys_dup2(regs.rdi, regs.rsi),
         SYS_PIPE => regs.rax = sys_pipe(regs.rdi),
+        SYS_MMAP => regs.rax = process::mmap(regs.rdi, regs.rsi, regs.rdx).unwrap_or(SYSCALL_ERR),
+        SYS_MUNMAP => {
+            regs.rax = match process::munmap(regs.rdi, regs.rsi) {
+                Ok(()) => 0,
+                Err(_) => SYSCALL_ERR,
+            }
+        }
+        SYS_MPROTECT => {
+            regs.rax = match process::mprotect(regs.rdi, regs.rsi, regs.rdx) {
+                Ok(()) => 0,
+                Err(_) => SYSCALL_ERR,
+            }
+        }
         n => {
             print!("syscall: unknown syscall {}\n", n);
             regs.rax = SYSCALL_ERR;
@@ -182,11 +202,11 @@ fn sys_spawn(path_ptr: u64, argv_ptr: u64, argc: u64) -> u64 {
     process::spawn(path, &refs).unwrap_or(SYSCALL_ERR)
 }
 
-/// PIT tick at which a `sleep(ms)` ends: the duration rounded up to whole
+/// Timer tick at which a `sleep(ms)` ends: the duration rounded up to whole
 /// ticks (so at least one tick for any `ms > 0`), saturating.
 fn sleep_deadline(ms: u64) -> u64 {
-    let ticks = ms.saturating_mul(crate::pit::HZ).div_ceil(1000);
-    crate::pit::ticks().saturating_add(ticks)
+    let ticks = ms.saturating_mul(crate::timer::HZ).div_ceil(1000);
+    crate::timer::ticks().saturating_add(ticks)
 }
 
 /// Outcome of a `read`/`write`: a result for `rax`, or block the caller (the
@@ -217,7 +237,7 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysIo {
     if len > MAX_WRITE_LEN {
         return SysIo::Done(SYSCALL_ERR);
     }
-    if process::validate_user_range(ptr, len).is_err() {
+    if process::validate_user_range(ptr, len, false).is_err() {
         return SysIo::Done(SYSCALL_ERR);
     }
 
@@ -258,7 +278,7 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysIo {
     if len == 0 {
         return SysIo::Done(0);
     }
-    if process::validate_user_range(ptr, len).is_err() {
+    if process::validate_user_range(ptr, len, true).is_err() {
         return SysIo::Done(SYSCALL_ERR);
     }
     let Ok(file) = process::fds().get(fd) else {
@@ -370,7 +390,7 @@ fn sys_dup2(old: u64, new: u64) -> u64 {
 /// u64) at the user pointer. The pointer is validated before anything is
 /// created; two free descriptors are needed.
 fn sys_pipe(ptr: u64) -> u64 {
-    if process::validate_user_range(ptr, 16).is_err() {
+    if process::validate_user_range(ptr, 16, true).is_err() {
         return SYSCALL_ERR;
     }
     let Ok((r, w)) = fd::new_pipe() else {
@@ -436,7 +456,7 @@ fn sys_getdents(fd: u64, ptr: u64, len: u64) -> u64 {
 /// `stat(path, out)`: the output pointer is validated before any FAT work.
 /// Returns 0 and writes a `Stat`, or -1 for a missing path or bad pointer.
 fn sys_stat(path_ptr: u64, out_ptr: u64) -> u64 {
-    if process::validate_user_range(out_ptr, core::mem::size_of::<Stat>() as u64).is_err() {
+    if process::validate_user_range(out_ptr, core::mem::size_of::<Stat>() as u64, true).is_err() {
         return SYSCALL_ERR;
     }
     let Ok(bytes) = process::copy_cstr_from_user(path_ptr, MAX_PATH_LEN) else {

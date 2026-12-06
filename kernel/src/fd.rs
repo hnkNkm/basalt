@@ -215,6 +215,12 @@ impl FdTable {
         ]
     }
 
+    /// References to EVERY open descriptor, same numbers (`fork`: the child
+    /// shares all open files with the parent, unlike `spawn`'s fds 0/1/2).
+    pub fn clone_all(&self) -> FdTable {
+        FdTable { slots: self.slots.clone() }
+    }
+
     /// A counted reference to the open file behind `fd`.
     pub fn get(&self, fd: u64) -> Result<FileRef, &'static str> {
         match self.slots.get(fd as usize) {

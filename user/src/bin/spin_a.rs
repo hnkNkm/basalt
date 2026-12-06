@@ -1,5 +1,5 @@
 //! Scheduler demo A: print 64 markers with a busy delay between them so a
-//! second process gets PIT-preempted in, then announce completion.
+//! second process gets timer-preempted in, then announce completion.
 
 #![no_std]
 #![no_main]

@@ -1,5 +1,12 @@
 //! ICH9 AHCI (QEMU q35 SATA, PCI 00:1f.2 vendor 8086 device 2922): MMIO init
-//! via legacy PCI CF8/CFC config space + polled READ DMA / WRITE DMA / FLUSH CACHE (LBA28).
+//! via legacy PCI CF8/CFC config space + READ DMA / WRITE DMA / FLUSH CACHE (LBA28).
+//!
+//! Completion has two modes. In APIC mode, when the device has an MSI
+//! capability, completions raise an MSI on `irq::VEC_AHCI` and the command
+//! wait is `wait_done`: `sti; hlt` with the LAPIC TPR raised so that only the
+//! AHCI vector and a watchdog tick can interrupt it (see `wait_done` for why
+//! that is sound inside syscalls). Otherwise (PIC fallback, no MSI, or an MSI
+//! that stops arriving) completion is polled, as before.
 //!
 //! The ABAR is NOT in the physmap: it is mapped into a fixed kernel virtual
 //! range with PRESENT|WRITABLE|PCD|NX. DMA buffers are physical frames from
@@ -10,7 +17,7 @@ use crate::paging::{self, NX, PCD, PRESENT, WRITABLE};
 use crate::port::{io_wait, Port};
 use crate::print;
 use common::PHYSMAP_BASE;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// PCI config access (legacy CF8/CFC).
 const PCI_ADDR: Port = Port(0xcf8);
@@ -27,10 +34,32 @@ const MAX_SECTORS: usize = 256;
 const SPIN_LIMIT: u64 = 50_000_000;
 
 static READY: AtomicBool = AtomicBool::new(false);
+/// Completion by MSI + hlt (true) or by polling (false).
+static IRQ_MODE: AtomicBool = AtomicBool::new(false);
+/// PxIS bits collected by `on_irq` since the last `issue` started.
+static IS_ACCUM: AtomicU32 = AtomicU32::new(0);
+/// Commands in a row that finished (after at least one idle wake) without an
+/// MSI having arrived; `MSI_MISS_LIMIT` of them switch to polling for good.
+static MSI_MISSES: AtomicU32 = AtomicU32::new(0);
+const MSI_MISS_LIMIT: u32 = 8;
+
+/// Hard limit for one command in interrupt mode, in 100 Hz ticks (10 s). The
+/// watchdog tick keeps counting while TPR is raised, so this is wall time.
+const WAIT_TIMEOUT_TICKS: u64 = 1000;
+/// TPR value during the wait: priority classes 0..=3 (vectors 0..=63, i.e.
+/// the timer 32 and the keyboard 33) are held pending; class 4 (0x40 AHCI,
+/// 0x41 watchdog) gets through.
+const WAIT_TPR: u8 = 0x30;
+
+// Fatal PxIS error bits: IFS (27), HBDS (28), HBFS (29), TFES (30).
+const IS_ERR: u32 = 0x7800_0000;
+// PxIE: D2H register FIS (0), PIO setup (1), set device bits (3) + errors.
+const PX_IE_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 3) | IS_ERR;
 static mut ABAR: u64 = 0; // virtual base of the mapped ABAR
 
 // AHCI HBA register offsets.
 const GHC: u32 = 0x04;
+const HBA_IS: u32 = 0x08;
 const PI: u32 = 0x0c;
 // Port 0 register block starts at 0x100, 0x80 bytes per port.
 const PORT0: u32 = 0x100;
@@ -73,15 +102,22 @@ fn pwr(port: u32, reg: u32, val: u32) {
     wr(poff(port, reg), val)
 }
 
+fn pci_addr(bus: u8, dev: u8, fun: u8, off: u8) -> u32 {
+    (bus as u32) << 16 | (dev as u32) << 11 | (fun as u32) << 8 | (off as u32 & 0xfc) | 0x8000_0000
+}
+
 fn pci_read(bus: u8, dev: u8, fun: u8, off: u8) -> u32 {
-    let addr = (bus as u32) << 16
-        | (dev as u32) << 11
-        | (fun as u32) << 8
-        | (off as u32 & 0xfc)
-        | 0x8000_0000;
-    PCI_ADDR.outl(addr);
+    PCI_ADDR.outl(pci_addr(bus, dev, fun, off));
     io_wait();
     PCI_DATA.inl()
+}
+
+/// Write one config dword. Careful with offset 0x04: the upper half is the
+/// RW1C status register, so callers write the command with 0 above it.
+fn pci_write(bus: u8, dev: u8, fun: u8, off: u8, val: u32) {
+    PCI_ADDR.outl(pci_addr(bus, dev, fun, off));
+    io_wait();
+    PCI_DATA.outl(val);
 }
 
 /// Physmap alias of a physical address.
@@ -119,8 +155,9 @@ pub fn init() {
         ABAR = ABAR_VIRT;
     }
 
-    // Global: enable AHCI.
-    wr(GHC, rd(GHC) | (1 << 31)); // GHC.AE
+    // Global: enable AHCI, interrupts off until the MSI is set up (firmware
+    // may have left GHC.IE on).
+    wr(GHC, (rd(GHC) | (1 << 31)) & !(1 << 1)); // AE on, IE off
 
     let pi = rd(PI);
     if pi & 1 == 0 {
@@ -173,9 +210,9 @@ pub fn init() {
     pwr(port, PX_CLBU, 0); // DMA-safe: all frames < 4 GiB
     pwr(port, PX_FB, fb as u32);
     pwr(port, PX_FBU, 0);
-    // Pure polling: no port interrupts.
+    // No port interrupts until `enable_irq` (after the engine is running).
     pwr(port, PX_IE, 0);
-    pwr(port, PX_IS, u32::MAX);
+    clear_is(port);
     // Re-enable FIS receive (0->1 edge latches PX_FB), then start the
     // command engine (0->1 edge latches PX_CLB).
     pwr(port, PX_CMD, prd(port, PX_CMD) | (1 << 4)); // FRE
@@ -187,6 +224,11 @@ pub fn init() {
         CT = ct;
     }
 
+    // Interrupt-driven completion if possible, before the first command.
+    match enable_irq(port) {
+        Ok(()) => print!("[os] ahci: msi vector {:#x}\n", crate::irq::VEC_AHCI),
+        Err(reason) => print!("[os] ahci: polling ({})\n", reason),
+    }
 
     // IDENTIFY DEVICE once: log model + sector count.
     let id = alloc_frame().expect("ahci: out of frames for IDENTIFY");
@@ -216,8 +258,187 @@ pub fn init() {
 
 static mut CT: u64 = 0; // command table physical address
 
+/// Clear PxIS and the port's bit in the HBA IS register (both are RW1C; a
+/// stale IS bit would suppress the next MSI on real hardware).
+fn clear_is(port: u32) {
+    pwr(port, PX_IS, u32::MAX);
+    wr(HBA_IS, 1 << port);
+}
+
+/// Try to switch completion to MSI: find the MSI capability, program it for
+/// `VEC_AHCI` aimed at this CPU's LAPIC, disable INTx, then enable the port
+/// and HBA interrupts. `Err` leaves the polling path untouched.
+fn enable_irq(port: u32) -> Result<(), &'static str> {
+    if !crate::irq::apic_mode() {
+        return Err("pic fallback");
+    }
+    const B: u8 = 0;
+    const D: u8 = 0x1f;
+    const F: u8 = 2;
+    // Status bit 4: capability list present; pointer at 0x34.
+    if pci_read(B, D, F, 0x04) >> 16 & (1 << 4) == 0 {
+        return Err("no pci capability list");
+    }
+    let mut ptr = (pci_read(B, D, F, 0x34) & 0xfc) as u8;
+    let mut cap = 0u8;
+    // Bounded walk: a legal list has at most (256 - 0x40) / 4 entries.
+    for _ in 0..48 {
+        if ptr < 0x40 {
+            break;
+        }
+        let hdr = pci_read(B, D, F, ptr);
+        if hdr & 0xff == 0x05 {
+            cap = ptr;
+            break;
+        }
+        ptr = ((hdr >> 8) & 0xfc) as u8;
+    }
+    if cap == 0 {
+        return Err("no msi capability");
+    }
+    let hdr = pci_read(B, D, F, cap);
+    let ctrl = (hdr >> 16) as u16;
+    let is64 = ctrl & (1 << 7) != 0;
+    let maskable = ctrl & (1 << 8) != 0;
+    // Highest config-space byte the layout touches (dword accesses): header,
+    // address (+ upper half), data, optional mask. A capability near the end
+    // of the 256-byte space (0xF0..=0xFC) could run past it, and the `u8`
+    // offsets below would wrap into the header: skip MSI instead.
+    let end = cap as usize
+        + match (is64, maskable) {
+            (false, false) => 12,
+            (false, true) | (true, false) => 16,
+            (true, true) => 20,
+        };
+    if end > 256 {
+        return Err("msi capability runs past config space");
+    }
+    print!(
+        "[os] ahci: msi capability at {:#x} ({}-bit address, per-vector masking {})\n",
+        cap,
+        if is64 { 64 } else { 32 },
+        if maskable { "yes" } else { "no" }
+    );
+    // Message address: fixed destination = this CPU's LAPIC, physical mode.
+    let addr = 0xfee0_0000u32 | (crate::apic::id() as u32) << 12;
+    pci_write(B, D, F, cap + 4, addr);
+    let data_off = if is64 {
+        pci_write(B, D, F, cap + 8, 0); // address bits 63:32
+        cap + 12
+    } else {
+        cap + 8
+    };
+    // Message data: vector, fixed delivery, edge (bits 15:8 and 16+ zero).
+    pci_write(B, D, F, data_off, crate::irq::VEC_AHCI);
+    if maskable {
+        pci_write(B, D, F, data_off + 4, 0); // mask bits: vector 0 unmasked
+    }
+    // One message (MME = 0) and MSI enable; id/next in the low half are RO.
+    let new_ctrl = (ctrl | 1) & !(0x7 << 4);
+    pci_write(B, D, F, cap, (new_ctrl as u32) << 16 | (hdr & 0xffff));
+    // Bus master and memory space stay on; INTx off (command bit 10). The
+    // status half of this dword is RW1C: write zeros there.
+    let cmd = pci_read(B, D, F, 0x04) & 0xffff;
+    pci_write(B, D, F, 0x04, cmd | (1 << 1) | (1 << 2) | (1 << 10));
+
+    clear_is(port);
+    pwr(port, PX_IE, PX_IE_MASK);
+    wr(GHC, rd(GHC) | (1 << 1)); // GHC.IE
+    IRQ_MODE.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Stop using interrupts (the MSI stopped arriving): back to polling.
+fn disable_irq(port: u32) {
+    IRQ_MODE.store(false, Ordering::Relaxed);
+    pwr(port, PX_IE, 0);
+    wr(GHC, rd(GHC) & !(1 << 1));
+    clear_is(port);
+    print!("[os] ahci: msi not arriving, polling from now on\n");
+}
+
+/// MSI handler body (vector `VEC_AHCI`), IRQ context at any point where IF=1
+/// (the command wait, or after a wait that already saw completion by
+/// polling). Touches only AHCI MMIO and atomics: collect port 0's PxIS into
+/// `IS_ACCUM`, then clear it and the HBA IS bit (write-1-to-clear). The EOI
+/// is the caller's.
+pub fn on_irq() {
+    let is = prd(0, PX_IS);
+    if is != 0 {
+        IS_ACCUM.fetch_or(is, Ordering::Relaxed);
+        pwr(0, PX_IS, is);
+    }
+    wr(HBA_IS, 1);
+}
+
+/// Wait until slot 0 has drained and the device is neither BSY nor DRQ.
+/// True = completed; false = timed out.
+///
+/// Polling mode spins on the registers. Interrupt mode is `sti; hlt; cli`
+/// (`irq::idle_once`) with the checks re-done after every wake, and is the
+/// delicate part: `issue` runs inside syscalls with IF=0, usually under a live
+/// `&mut` into `Sched`/the fd table, and the timer/keyboard handlers mutate
+/// that state, so IF=1 is only acceptable if those two cannot run. So:
+///
+/// - TPR is raised to `WAIT_TPR` (0x30): classes 0..=3, hence timer 32 and
+///   keyboard 33, stay pending in the IRR; only class 4 gets through.
+/// - Class 4 holds exactly two vectors, both "pure" (`idt::pure_vector`: MMIO
+///   and atomics only, no `Sched`, no `enforce_pending_kill` tail): 0x40, the
+///   AHCI MSI, and 0x41, a watchdog tick. The LAPIC timer is pointed at 0x41
+///   for the duration of the wait, which gives the wait a clock that does not
+///   depend on the masked vector 32: a timer tick is counted (none is lost)
+///   but `wake_sleepers` runs only on the next normal tick. Without this, a
+///   lost MSI would leave `hlt` with no wake-up source at all, and the
+///   timeout could not be checked.
+/// - TPR, the LVT vector and IF are restored before returning.
+///
+/// Held-back interrupts are delivered once the caller has IF=1 again. The
+/// IRR keeps one bit per vector, so keystrokes arriving during a long command
+/// are coalesced into one keyboard interrupt (as with any other IF=0
+/// syscall window); timer ticks are not lost.
+fn wait_done(port: u32) -> bool {
+    let done = || prd(port, PX_CI) & 1 == 0 && prd(port, PX_TFD) & 0x89 == 0;
+    if !IRQ_MODE.load(Ordering::Relaxed) {
+        return spin(done);
+    }
+    if done() {
+        return true;
+    }
+    let msi_before = crate::irq::AHCI_COUNT.load(Ordering::Relaxed);
+    let old_tpr = crate::apic::tpr();
+    crate::apic::set_tpr(WAIT_TPR);
+    crate::apic::set_timer_vector(crate::irq::VEC_TIMER_WAIT);
+    let deadline = crate::timer::ticks() + WAIT_TIMEOUT_TICKS;
+    let mut idled = false;
+    let ok = loop {
+        if done() {
+            break true;
+        }
+        if crate::timer::ticks() >= deadline {
+            break false;
+        }
+        crate::irq::idle_once();
+        idled = true;
+    };
+    crate::apic::set_timer_vector(crate::irq::VEC_TIMER);
+    crate::apic::set_tpr(old_tpr);
+    // A command that completed without any MSI after we had to idle means the
+    // interrupt is not reaching us (the watchdog tick found it done). A few
+    // in a row: give up on interrupts and poll.
+    if ok && idled {
+        if crate::irq::AHCI_COUNT.load(Ordering::Relaxed) == msi_before {
+            if MSI_MISSES.fetch_add(1, Ordering::Relaxed) + 1 >= MSI_MISS_LIMIT {
+                disable_irq(port);
+            }
+        } else {
+            MSI_MISSES.store(0, Ordering::Relaxed);
+        }
+    }
+    ok
+}
+
 /// Hold PxSCTL.DET = 1 (COMRESET) for at least 1 ms, then release it. The
-/// delay is a count of MMIO reads, not `pit::sleep_ms`: recovery runs inside
+/// delay is a count of MMIO reads, not `timer::sleep_ms`: recovery runs inside
 /// syscalls with interrupts masked, where the tick counter does not advance
 /// and a halt would never wake. (An MMIO read takes well over 100 ns, so
 /// 20 000 of them are well over the 1 ms the spec asks for.)
@@ -240,7 +461,7 @@ fn recover(port: u32) -> bool {
     pwr(port, PX_CMD, prd(port, PX_CMD) & !1); // ST off
     let stopped = spin(|| prd(port, PX_CMD) & (1 << 15) == 0); // CR off
     pwr(port, PX_SERR, u32::MAX);
-    pwr(port, PX_IS, u32::MAX);
+    clear_is(port);
     let stuck = prd(port, PX_CI) & 1 != 0 || prd(port, PX_TFD) & 0x88 != 0;
     if !stopped || stuck {
         print!("[os] ahci: port 0 still busy after stop (CI={:#x} TFD={:#x}), COMRESET\n",
@@ -250,7 +471,7 @@ fn recover(port: u32) -> bool {
             prd(port, PX_SSTS) & 0xf == 3 && prd(port, PX_TFD) & 0x88 == 0
         });
         pwr(port, PX_SERR, u32::MAX);
-        pwr(port, PX_IS, u32::MAX);
+        clear_is(port);
         if !back || prd(port, PX_CMD) & (1 << 15) != 0 {
             print!("[os] ahci: port 0 did not come back (SSTS={:#x} TFD={:#x})\n",
                    prd(port, PX_SSTS), prd(port, PX_TFD));
@@ -290,6 +511,17 @@ enum Dir {
 /// 256-sector transfer DMAs exactly 128 KiB. `buf_phys` must be physically
 /// contiguous for the whole transfer.
 fn issue(port: u32, cmd: u8, lba: u64, count: u16, buf_phys: u64, dir: Dir) -> bool {
+    // The whole command runs with IF=0: only `wait_done` opens a controlled
+    // interrupt window, so no AHCI MSI can land between building the command
+    // and issuing it. The caller's IF (1 in the kernel shell, 0 in syscalls)
+    // is restored afterwards.
+    let was_enabled = crate::irq::save_and_disable();
+    let ok = issue_cmd(port, cmd, lba, count, buf_phys, dir);
+    crate::irq::restore(was_enabled);
+    ok
+}
+
+fn issue_cmd(port: u32, cmd: u8, lba: u64, count: u16, buf_phys: u64, dir: Dir) -> bool {
     let ct = unsafe { CT };
     if ct == 0 {
         return false;
@@ -337,12 +569,14 @@ fn issue(port: u32, cmd: u8, lba: u64, count: u16, buf_phys: u64, dir: Dir) -> b
             core::ptr::write_volatile(prdt.add(3), (bytes - 1) | (1 << 31));
         }
     }
-    pwr(port, PX_IS, u32::MAX); // clear stale port status
+    clear_is(port); // clear stale port status
+    IS_ACCUM.store(0, Ordering::Relaxed);
     pwr(port, PX_CI, 1); // issue slot 0
 
-    // Poll for completion: slot drained AND not BSY/DRQ.
-    let ok = spin(|| prd(port, PX_CI) & 1 == 0 && prd(port, PX_TFD) & 0x89 == 0);
-    if !ok || prd(port, PX_TFD) & 1 != 0 {
+    // Wait for completion: slot drained AND not BSY/DRQ.
+    let ok = wait_done(port);
+    let is_err = (prd(port, PX_IS) | IS_ACCUM.load(Ordering::Relaxed)) & IS_ERR != 0;
+    if !ok || prd(port, PX_TFD) & 1 != 0 || is_err {
         print!(
             "[os] ahci: cmd {:#04x} lba {} timeout/error (TFD={:#x})\n",
             cmd, lba, prd(port, PX_TFD)

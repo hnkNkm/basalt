@@ -24,7 +24,7 @@ BOOT_TIMEOUT=180   # seconds to reach the kernel banner + shell prompt
 PROMPT_TIMEOUT=30  # seconds for one command to return to the prompt
 SPIN_TIMEOUT=120  # seconds for the two-process round-robin run under TCG
 KEY_DELAY=0.1      # seconds between emulated key presses
-TOTAL_TIMEOUT=360  # hard cap for the whole QEMU run
+TOTAL_TIMEOUT=480  # hard cap for the whole QEMU run
 
 rm -f "$LOG" "$QEMU_LOG" "$MONITOR"
 mkfifo "$MONITOR"
@@ -46,6 +46,16 @@ qemu_pid=$!
 
 qemu_alive() {
     kill -0 "$qemu_pid" 2>/dev/null
+}
+
+# now_ms: host wall clock in milliseconds (GNU date %N; whole seconds where
+# %N is unsupported and date prints a literal N).
+now_ms() {
+    n=$(date +%s%N 2>/dev/null) || n=
+    case $n in
+        ''|*N*) echo $(( $(date +%s) * 1000 )) ;;
+        *) echo $(( n / 1000000 )) ;;
+    esac
 }
 
 # log_count PATTERN: number of lines in $LOG matching PATTERN.
@@ -275,6 +285,31 @@ sh_ctrl_c_session() {
     sh_cmd "kill 9999" || return 1
 }
 
+# sh_cpuhard_session: SMAP/UMIP user checks (run in the warm-up and the
+# measured session). `cpuhard` sets RFLAGS.AC and makes a syscall; `cpuhard
+# umip` runs sgdt in ring 3, which UMIP turns into #GP (process killed).
+sh_cpuhard_session() {
+    sh_cmd "cpuhard" || return 1
+    sh_cmd "cpuhard umip" || return 1
+}
+
+# sh_mmap_session: anonymous mmap/munmap/mprotect from the user shell (the
+# warm-up and the measured session): the full check program, then the two
+# programs the kernel must kill (touch an unmapped hole, write a read-only
+# page).
+sh_mmap_session() {
+    sh_cmd "mmapt" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "mmapt hole" || return 1
+    sh_cmd "mmapt ro" || return 1
+}
+
+# sh_fork_session: fork + copy-on-write from the user shell (warm-up and
+# measured session): forkt forks, shares/breaks CoW pages, exhausts the slot
+# table with forks and reaps every child.
+sh_fork_session() {
+    sh_cmd "forkt" "$SPIN_TIMEOUT" || return 1
+}
+
 # sh_write_warmup: the write-path programs once, in the warm-up session, so
 # their ELF snapshots, the write buffers and the large `cp` have grown the
 # kernel heap before the measured session's baseline.
@@ -407,6 +442,16 @@ drive_shell() {
     run_cmd "cat /demo.txt" || return 1
     run_cmd "cat long-file-name.txt" || return 1
 
+    # Timer calibration against real time: guest uptime across a 3 s kernel
+    # `sleep` must advance like the host clock (see the assertions at the end).
+    # Typing time is inside both windows, so it cancels out.
+    run_cmd "uptime" || return 1
+    TIME_H1=$(now_ms)
+    run_cmd "sleep 3000" || return 1
+    run_cmd "uptime" || return 1
+    TIME_H2=$(now_ms)
+    run_cmd "irqs" || return 1
+
     run_cmd "run hello.elf" || return 1
     run_cmd "uptime" || return 1
 
@@ -422,6 +467,9 @@ drive_shell() {
     run_cmd "run fdtest.elf" || return 1
     # panic.elf is warmed up here for the same reason (new ELF snapshot).
     run_cmd "run panic.elf" || return 1
+    # mmapt.elf: new ELF snapshot (same reason).
+    run_cmd "run mmapt.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "run forkt.elf" "$SPIN_TIMEOUT" || return 1
     # The first two-process run grows the heap for both ELF snapshots; do it
     # before the baseline meminfo.
     run_cmd "run spin_a.elf spin_b.elf" "$SPIN_TIMEOUT" || return 1
@@ -445,6 +493,9 @@ drive_shell() {
     sh_cmd "date" || return 1
     sh_cmd "uptime" || return 1
     sh_cmd "yieldt" "$SPIN_TIMEOUT" || return 1
+    sh_cpuhard_session || return 1
+    sh_mmap_session || return 1
+    sh_fork_session || return 1
     sh_ctrl_c_session || return 1
     sh_write_warmup || return 1
     sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
@@ -484,6 +535,18 @@ drive_shell() {
     # Panic -> exit(101): the program must not hang `run`, and every frame
     # must come back (meminfo before/after a warmed-up run).
     run_cmd "run panic.elf" || return 1
+    run_cmd "meminfo" || return 1
+
+    # Anonymous mmap through the kernel shell: every mmap page (touched, and
+    # whatever the process left mapped at exit) must be freed with the address
+    # space, so the free-frame count around the warmed-up run is unchanged.
+    run_cmd "run mmapt.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "meminfo" || return 1
+
+    # fork + copy-on-write: shared frames are refcounted, so after parent and
+    # all its children (up to the slot limit) are gone, every frame must be
+    # back (a leaked or double-freed refcount shows up as a different count).
+    run_cmd "run forkt.elf" "$SPIN_TIMEOUT" || return 1
     run_cmd "meminfo" || return 1
 
     # Blocking stdin must not starve other processes: echo blocks on read(0)
@@ -535,6 +598,12 @@ drive_shell() {
     sh_cmd "sleep 50" || return 1
     sh_cmd "uptime" || return 1
     sh_cmd "yieldt" "$SPIN_TIMEOUT" || return 1
+    # CPU hardening: RFLAGS.AC cleared on kernel entry, UMIP #GP.
+    sh_cpuhard_session || return 1
+    # Anonymous mmap: see sh_mmap_session.
+    sh_mmap_session || return 1
+    # fork + copy-on-write: see sh_fork_session.
+    sh_fork_session || return 1
     # Ctrl-C and kill: see sh_ctrl_c_session.
     sh_ctrl_c_session || return 1
     sh_write_session || return 1
@@ -552,6 +621,8 @@ drive_shell() {
     done
     sh_exit || return 1
     run_cmd "meminfo" || return 1
+    # Interrupt counters after the whole sh session incl. the FAT write path.
+    run_cmd "irqs" || return 1
 
     # Kernel shell: Ctrl-C cancels a typed line (`^C`), and interrupts the
     # foreground `run` process (status 130). Every frame must come back.
@@ -966,6 +1037,155 @@ fi
 
 if grep -q "yield: FAIL" "$LOG"; then
     echo "test: FAIL - yieldt reported a failing check"
+    status=1
+fi
+
+# Interrupt controllers: ACPI MADT -> local APIC timer (calibrated) + IOAPIC
+# keyboard route, PIC masked; never the PIC/PIT fallback under QEMU q35.
+if ! grep -Eq '^\[os\] acpi: madt lapic 0x[0-9a-f]+, [1-9][0-9]* ioapic' "$LOG"; then
+    echo "test: FAIL - boot log lacks the '[os] acpi: madt lapic ... ioapic' line"
+    status=1
+fi
+
+if ! grep -Eq '^\[os\] ioapic: id [0-9]+ at 0x[0-9a-f]+, gsi [0-9]+\.\.[0-9]+, all entries masked$' "$LOG"; then
+    echo "test: FAIL - boot log lacks the '[os] ioapic: ... all entries masked' line"
+    status=1
+fi
+
+if ! grep -Eq '^\[os\] apic: lapic id [0-9]+, timer 100 Hz \([0-9]+ counts/tick\)$' "$LOG"; then
+    echo "test: FAIL - boot log lacks '[os] apic: lapic id N, timer 100 Hz (C counts/tick)'"
+    status=1
+fi
+
+# QEMU's APIC timer runs at 1 GHz / 16 = 62.5 MHz, i.e. ~625000 counts per
+# 10 ms tick; the PIT-based calibration may be off by a few percent under TCG,
+# so only a wide sanity band is asserted.
+if ! sed -n 's/^\[os\] apic: lapic id [0-9]*, timer 100 Hz (\([0-9]*\) counts\/tick)$/\1/p' "$LOG" | awk '{c=$1+0} END{exit (c >= 400000 && c <= 900000)?0:1}'; then
+    echo "test: FAIL - LAPIC timer calibration is outside the sane band (400000..900000 counts/tick)"
+    status=1
+fi
+
+if ! grep -Eq '^\[os\] ioapic: irq1 -> gsi [0-9]+ \(pin [0-9]+ of ioapic id [0-9]+\) vector 33, fixed, physical dest [0-9]+,' "$LOG"; then
+    echo "test: FAIL - boot log lacks the IOAPIC keyboard route (irq1 -> vector 33)"
+    status=1
+fi
+
+if ! grep -q '^\[os\] irq: apic mode, pic masked' "$LOG" || grep -q 'pic/pit fallback' "$LOG"; then
+    echo "test: FAIL - the kernel did not switch to the APIC interrupt path (or fell back to the PIC/PIT)"
+    status=1
+fi
+
+if grep -q 'unexpected vector' "$LOG"; then
+    echo "test: FAIL - an interrupt arrived on a vector with no handler"
+    status=1
+fi
+
+# `irqs` (kernel shell): timer and keyboard interrupts were really delivered
+# through the APIC path, and nothing landed on an unhandled vector.
+if ! awk '/^> irqs$/{c=NR} c && NR > c && /^irqs: timer [0-9]+, keyboard [0-9]+, ahci [0-9]+, spurious [0-9]+, unknown [0-9]+$/{if ($3+0 > 0 && $5+0 > 0 && $11+0 == 0) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - 'irqs' did not show timer > 0, keyboard > 0 and unknown 0"
+    status=1
+fi
+
+# AHCI over MSI: the boot line, and completion interrupts really arrive. In
+# QEMU a command completes asynchronously, so (nearly) every command gets an
+# MSI. The sh session before the second `irqs` runs thousands of commands (a
+# measured run shows ~30000): `cat kernel.elf | wc` and `cp kernel.elf k2.elf`
+# alone are 2+2 DMA commands of up to 128 KiB plus the FAT/directory traffic,
+# and every create/write/mkdir/rm adds FAT, directory and FLUSH commands. A
+# bound of 1000 leaves a 30x margin but fails if most commands were polled.
+if ! grep -q '^\[os\] ahci: msi vector 0x40$' "$LOG"; then
+    echo "test: FAIL - boot log lacks '[os] ahci: msi vector 0x40'"
+    status=1
+fi
+
+if grep -q 'ahci: msi not arriving' "$LOG"; then
+    echo "test: FAIL - the AHCI MSI stopped arriving (fell back to polling)"
+    status=1
+fi
+
+if ! awk '/^> irqs$/{n++; next} n==2 && /^irqs: timer [0-9]+, keyboard [0-9]+, ahci [0-9]+, spurious/{if ($7+0 > 1000) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - 'irqs' after the FAT write session did not show ahci > 1000"
+    status=1
+fi
+
+# Timer rate against the host clock: guest uptime across `uptime; sleep 3000;
+# uptime` (typed keys included) must track the host's wall-clock delta between
+# the same two prompts within 15% + 0.5 s. A mis-calibrated LAPIC timer
+# (e.g. 2x fast) fails; the slack covers 0.1 s prompt polling at both ends and
+# TCG scheduling jitter.
+if ! awk -v h1="$TIME_H1" -v h2="$TIME_H2" '/^> sleep 3000$/{armed=1; next} /^up [0-9]+\.[0-9][0-9] s$/{if (!armed) prev=$2+0; else if (!t2) t2=$2+0} END{dt=t2-prev; dh=(h2-h1)/1000; exit (armed && t2 && dt >= 3.0 && dt >= dh*0.85-0.5 && dt <= dh*1.15+0.5)?0:1}' "$LOG"; then
+    echo "test: FAIL - guest uptime across 'sleep 3000' ($TIME_H1 -> $TIME_H2 host ms) does not track the host clock (timer rate)"
+    status=1
+fi
+
+# Anonymous mmap (measured sh session): the full check, a touch inside an
+# unmapped hole (not-present fault outside every area: err=0x6) and a write to
+# a read-only page (protection fault: err=0x7), both killed with status 142.
+if ! awk "$SHS"' ins && /^\$ mmapt$/{st=1; next} ins && st==1 && /^mmapt: write from an mmap page$/{st=2; next} ins && st==2 && /^mmap: ok$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'mmapt' did not print the mmap-page write and 'mmap: ok' and return to the prompt"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ mmapt hole$/{st=1; next} ins && st==1 && /^mmapt: touching the hole$/{st=2; next} ins && st==2 && /^process: fault 14 \(page-fault\) err=0x6 cr2=0x[0-9a-f]+/{st=3; next} ins && st==3 && /^sh: mmapt: exited with status 142$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'mmapt hole' did not fault (err=0x6) and exit with status 142"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ mmapt ro$/{st=1; next} ins && st==1 && /^mmapt: writing a read-only page$/{st=2; next} ins && st==2 && /^process: fault 14 \(page-fault\) err=0x7 cr2=0x[0-9a-f]+/{st=3; next} ins && st==3 && /^sh: mmapt: exited with status 142$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'mmapt ro' did not fault (err=0x7) and exit with status 142"
+    status=1
+fi
+
+if grep -q "mmap: FAIL\|probe: mmap FAIL" "$LOG"; then
+    echo "test: FAIL - mmapt or probe reported a failing mmap check"
+    status=1
+fi
+
+# The measured kernel-shell `run mmapt.elf` (second one): it prints `mmap: ok`
+# and the free-frame count after it equals the one before it.
+if ! awk '/^> run mmapt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^mmap: ok$/{if (runs==2) done=1} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - free frame count changed around the measured run mmapt.elf (mmap pages leaked?)"
+    status=1
+fi
+
+# fork + copy-on-write (measured sh session): the whole forkt check, and the
+# kernel-shell run of forkt.elf between two meminfos frees every frame.
+if ! awk "$SHS"' ins && /^\$ forkt$/{st=1; next} ins && st==1 && /^fork: ok$/{st=2; next} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'forkt' did not print 'fork: ok' and return to the prompt"
+    status=1
+fi
+
+if grep -q "fork: FAIL" "$LOG"; then
+    echo "test: FAIL - forkt reported a failing check"
+    status=1
+fi
+
+if ! awk '/^> run forkt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^fork: ok$/{if (runs==2) done=1} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - free frame count changed around the measured run forkt.elf (shared frame leaked or double-freed?)"
+    status=1
+fi
+
+# CPU hardening: the boot line (QEMU `-cpu max` provides all three), then the
+# measured session's `cpuhard` (AC set across a syscall) and `cpuhard umip`
+# (sgdt in ring 3: #GP, vector 13, killed with status 128 + 13).
+if ! grep -q '^\[os\] cpu: smep on, smap on, umip on$' "$LOG"; then
+    echo "test: FAIL - boot log lacks '[os] cpu: smep on, smap on, umip on'"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ cpuhard$/{st=1; next} ins && st==1 && /^cpuhard: ac ok$/{st=2; next} ins && st==2{ok=/^\$ /; st=3} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'cpuhard' did not print 'cpuhard: ac ok' and return to the prompt without an exit-status line"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ cpuhard umip$/{st=1; next} ins && st==1 && /^process: fault 13 \(general-protection\)/{st=2; next} ins && st==2 && /^sh: cpuhard: exited with status 141$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'cpuhard umip' did not fault with vector 13 and 'exited with status 141'"
+    status=1
+fi
+
+if grep -q "cpuhard: .*FAIL" "$LOG"; then
+    echo "test: FAIL - cpuhard reported a failing check"
     status=1
 fi
 

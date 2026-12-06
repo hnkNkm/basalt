@@ -72,7 +72,7 @@ fn exec(line: &str) {
     let args: alloc::vec::Vec<&str> = parts.collect();
     match cmd {
         "help" => print!(
-            "commands: help, echo <text...>, clear, uptime, date, sleep <ms>, ls [path], cat <file>, run <file> [<file>...], meminfo, version, reboot\n"
+            "commands: help, echo <text...>, clear, uptime, date, sleep <ms>, ls [path], cat <file>, run <file> [<file>...], meminfo, irqs, version, reboot\n"
         ),
         "echo" => {
             for (i, a) in args.iter().enumerate() {
@@ -85,7 +85,7 @@ fn exec(line: &str) {
         }
         "clear" => crate::console::clear(),
         "uptime" => {
-            let (s, cs) = crate::pit::uptime_secs();
+            let (s, cs) = crate::timer::uptime_secs();
             print!("up {}.{:02} s\n", s, cs);
         }
         "date" => {
@@ -94,7 +94,7 @@ fn exec(line: &str) {
         }
         "sleep" => match args.first().and_then(|s| s.parse::<u64>().ok()) {
             Some(ms) if ms <= 10_000 => {
-                crate::pit::sleep_ms(ms);
+                crate::timer::sleep_ms(ms);
             }
             Some(_) => print!("sleep: max 10000 ms\n"),
             None => print!("usage: sleep <ms>\n"),
@@ -150,6 +150,17 @@ fn exec(line: &str) {
             }
         }
         "meminfo" => meminfo(),
+        "irqs" => {
+            use core::sync::atomic::Ordering::Relaxed;
+            print!(
+                "irqs: timer {}, keyboard {}, ahci {}, spurious {}, unknown {}\n",
+                crate::irq::TIMER_COUNT.load(Relaxed),
+                crate::irq::KEYBOARD_COUNT.load(Relaxed),
+                crate::irq::AHCI_COUNT.load(Relaxed),
+                crate::irq::SPURIOUS_COUNT.load(Relaxed),
+                crate::irq::UNKNOWN_COUNT.load(Relaxed)
+            );
+        }
         "version" => print!("{}\n", VERSION),
         "reboot" => {
             print!("rebooting...\n");

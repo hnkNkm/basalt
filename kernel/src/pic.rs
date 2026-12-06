@@ -1,4 +1,7 @@
-//! 8259 PIC remapping and EOI.
+//! 8259 PIC remapping, masking and EOI. The PIC is the interrupt controller
+//! only on the fallback path; with the APIC up it stays remapped (so its
+//! spurious vectors land in 32..47, never on CPU exception vectors) but fully
+//! masked.
 
 use crate::port::{io_wait, Port};
 
@@ -28,6 +31,12 @@ pub fn init() {
     io_wait();
     // Unmask 0 (timer), 1 (keyboard), 2 (cascade).
     MASTER_DATA.outb(!0b0000_0111);
+    SLAVE_DATA.outb(0xff);
+}
+
+/// Mask every line of both PICs.
+pub fn mask_all() {
+    MASTER_DATA.outb(0xff);
     SLAVE_DATA.outb(0xff);
 }
 

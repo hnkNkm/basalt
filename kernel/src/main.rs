@@ -7,9 +7,12 @@
 
 extern crate alloc;
 
+mod acpi;
 mod ahci;
+mod apic;
 mod elf;
 mod console;
+mod cpu;
 mod exceptions;
 mod fd;
 mod frames;
@@ -17,6 +20,7 @@ mod fat;
 mod gdt;
 mod heap;
 mod idt;
+mod ioapic;
 mod irq;
 mod keyboard;
 mod paging;
@@ -30,6 +34,8 @@ mod rtc;
 mod serial;
 mod shell;
 mod syscall;
+mod timer;
+mod vma;
 
 use common::BootInfo;
 
@@ -62,8 +68,9 @@ fn kernel_main(bi: &BootInfo) -> ! {
     serial::write_str("[os] kernel: frames up\n");
     heap::init();
     process::init(bi);
+    cpu::init(); // SMEP/SMAP/UMIP before any user process exists
 
-    irq::init(); // PIC remap + PIT @100 Hz + sti
+    irq::init(bi); // PIC remap + PIT, sti, then LAPIC timer + IOAPIC (PIC/PIT fallback)
 
     print!(
         "[os] kernel 0.1.0 up ({}x{} fb, rsdp {:#x}, {} KiB frame map)\n",

@@ -23,7 +23,8 @@ pub use common::{
     STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, SYS_BRK, SYS_CLOSE, SYS_EXIT, SYS_GETDENTS,
     SYS_DUP, SYS_DUP2, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ,
     SYS_RMDIR, SYS_SETFG, SYS_SLEEP, SYS_SPAWN, SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
-    SYS_YIELD,
+    SYS_YIELD, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, PROT_EXEC, PROT_READ, PROT_WRITE, SYS_MMAP,
+    SYS_MPROTECT, SYS_MUNMAP, SYS_FORK,
 };
 
 use core::ffi::{c_char, CStr};
@@ -201,6 +202,36 @@ pub fn write_all(fd: u64, mut buf: &[u8]) -> bool {
         buf = &buf[n as usize..];
     }
     true
+}
+
+/// `mmap(hint, len, prot)`: anonymous zero-filled memory in the mmap window.
+/// `hint` 0 = first fit; otherwise the exact page-aligned, free address.
+/// Returns the address or -1. Pages are mapped on first touch (a buffer handed
+/// to a syscall must have been touched first).
+pub fn mmap_at(hint: u64, len: u64, prot: u64) -> i64 {
+    unsafe { raw_syscall(SYS_MMAP, hint, len, prot) as i64 }
+}
+
+/// `mmap` anywhere: `mmap_at(0, len, prot)`.
+pub fn mmap(len: u64, prot: u64) -> i64 {
+    mmap_at(0, len, prot)
+}
+
+/// `munmap(addr, len)`; 0 or -1.
+pub fn munmap(addr: u64, len: u64) -> i64 {
+    unsafe { raw_syscall(SYS_MUNMAP, addr, len, 0) as i64 }
+}
+
+/// `fork()`: copy-on-write duplicate of the calling process. Returns the
+/// child's pid in the parent, 0 in the child, -1 on failure. The child shares
+/// every open descriptor with the parent.
+pub fn fork() -> i64 {
+    unsafe { raw_syscall(SYS_FORK, 0, 0, 0) as i64 }
+}
+
+/// `mprotect(addr, len, prot)`; 0 or -1.
+pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
+    unsafe { raw_syscall(SYS_MPROTECT, addr, len, prot) as i64 }
 }
 
 /// `getdents(fd, entries)`: fill `entries` with the next directory records of
