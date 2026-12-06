@@ -153,3 +153,7 @@ path = "src/bin/exect.rs"
 [[bin]]
 name = "sigt"
 path = "src/bin/sigt.rs"
+
+[[bin]]
+name = "smpt"
+path = "src/bin/smpt.rs"

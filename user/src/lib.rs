@@ -25,7 +25,7 @@ pub use common::{
     SYS_RMDIR, SYS_SETFG, SYS_SLEEP, SYS_SPAWN, SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
     SYS_YIELD, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, PROT_EXEC, PROT_READ, PROT_WRITE, SYS_MMAP,
     SYS_MPROTECT, SYS_MUNMAP, SYS_FORK, SYS_EXEC, SYS_CHDIR, SYS_GETCWD, CWD_MAX, SYS_SIGACTION,
-    SYS_SIGRETURN, SIGCHLD, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGTERM, SIGUSR1,
+    SYS_SIGRETURN, SYS_GETCPU, SIGCHLD, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGTERM, SIGUSR1,
     SIG_DFL, SIG_IGN, SigFrame, WNOHANG, NSIG,
 };
 
@@ -242,6 +242,16 @@ pub fn sigaction(sig: u64, handler: extern "C" fn(u64)) -> i64 {
 /// `sigaction` with explicit `SIG_DFL` / `SIG_IGN` / address values.
 pub fn sigaction_raw(sig: u64, handler: u64, restorer: u64) -> i64 {
     unsafe { raw_syscall(SYS_SIGACTION, sig, handler, restorer) as i64 }
+}
+
+/// Index of the CPU the caller runs on right now (0 = boot processor).
+pub fn getcpu() -> u64 {
+    unsafe { raw_syscall(SYS_GETCPU, 0, 0, 0) }
+}
+
+/// Number of CPUs online.
+pub fn cpu_count() -> u64 {
+    unsafe { raw_syscall(SYS_GETCPU, 1, 0, 0) }
 }
 
 /// Ignore `sig` (`SIG_IGN`).
