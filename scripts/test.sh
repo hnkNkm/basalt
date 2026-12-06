@@ -48,6 +48,16 @@ qemu_alive() {
     kill -0 "$qemu_pid" 2>/dev/null
 }
 
+# now_ms: host wall clock in milliseconds (GNU date %N; whole seconds where
+# %N is unsupported and date prints a literal N).
+now_ms() {
+    n=$(date +%s%N 2>/dev/null) || n=
+    case $n in
+        ''|*N*) echo $(( $(date +%s) * 1000 )) ;;
+        *) echo $(( n / 1000000 )) ;;
+    esac
+}
+
 # log_count PATTERN: number of lines in $LOG matching PATTERN.
 log_count() {
     n=$(grep -c "$1" "$LOG" 2>/dev/null) || n=0
@@ -414,6 +424,16 @@ drive_shell() {
     run_cmd "bogus" || return 1
     run_cmd "cat /demo.txt" || return 1
     run_cmd "cat long-file-name.txt" || return 1
+
+    # Timer calibration against real time: guest uptime across a 3 s kernel
+    # `sleep` must advance like the host clock (see the assertions at the end).
+    # Typing time is inside both windows, so it cancels out.
+    run_cmd "uptime" || return 1
+    TIME_H1=$(now_ms)
+    run_cmd "sleep 3000" || return 1
+    run_cmd "uptime" || return 1
+    TIME_H2=$(now_ms)
+    run_cmd "irqs" || return 1
 
     run_cmd "run hello.elf" || return 1
     run_cmd "uptime" || return 1
@@ -977,6 +997,63 @@ fi
 
 if grep -q "yield: FAIL" "$LOG"; then
     echo "test: FAIL - yieldt reported a failing check"
+    status=1
+fi
+
+# Interrupt controllers: ACPI MADT -> local APIC timer (calibrated) + IOAPIC
+# keyboard route, PIC masked; never the PIC/PIT fallback under QEMU q35.
+if ! grep -Eq '^\[os\] acpi: madt lapic 0x[0-9a-f]+, [1-9][0-9]* ioapic' "$LOG"; then
+    echo "test: FAIL - boot log lacks the '[os] acpi: madt lapic ... ioapic' line"
+    status=1
+fi
+
+if ! grep -Eq '^\[os\] ioapic: id [0-9]+ at 0x[0-9a-f]+, gsi [0-9]+\.\.[0-9]+, all entries masked$' "$LOG"; then
+    echo "test: FAIL - boot log lacks the '[os] ioapic: ... all entries masked' line"
+    status=1
+fi
+
+if ! grep -Eq '^\[os\] apic: lapic id [0-9]+, timer 100 Hz \([0-9]+ counts/tick\)$' "$LOG"; then
+    echo "test: FAIL - boot log lacks '[os] apic: lapic id N, timer 100 Hz (C counts/tick)'"
+    status=1
+fi
+
+# QEMU's APIC timer runs at 1 GHz / 16 = 62.5 MHz, i.e. ~625000 counts per
+# 10 ms tick; the PIT-based calibration may be off by a few percent under TCG,
+# so only a wide sanity band is asserted.
+if ! sed -n 's/^\[os\] apic: lapic id [0-9]*, timer 100 Hz (\([0-9]*\) counts\/tick)$/\1/p' "$LOG" | awk '{c=$1+0} END{exit (c >= 400000 && c <= 900000)?0:1}'; then
+    echo "test: FAIL - LAPIC timer calibration is outside the sane band (400000..900000 counts/tick)"
+    status=1
+fi
+
+if ! grep -Eq '^\[os\] ioapic: irq1 -> gsi [0-9]+ \(pin [0-9]+ of ioapic id [0-9]+\) vector 33, fixed, physical dest [0-9]+,' "$LOG"; then
+    echo "test: FAIL - boot log lacks the IOAPIC keyboard route (irq1 -> vector 33)"
+    status=1
+fi
+
+if ! grep -q '^\[os\] irq: apic mode, pic masked' "$LOG" || grep -q 'pic/pit fallback' "$LOG"; then
+    echo "test: FAIL - the kernel did not switch to the APIC interrupt path (or fell back to the PIC/PIT)"
+    status=1
+fi
+
+if grep -q 'unexpected vector' "$LOG"; then
+    echo "test: FAIL - an interrupt arrived on a vector with no handler"
+    status=1
+fi
+
+# `irqs` (kernel shell): timer and keyboard interrupts were really delivered
+# through the APIC path, and nothing landed on an unhandled vector.
+if ! awk '/^> irqs$/{c=NR} c && NR > c && /^irqs: timer [0-9]+, keyboard [0-9]+, spurious [0-9]+, unknown [0-9]+$/{if ($3+0 > 0 && $5+0 > 0 && $9+0 == 0) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - 'irqs' did not show timer > 0, keyboard > 0 and unknown 0"
+    status=1
+fi
+
+# Timer rate against the host clock: guest uptime across `uptime; sleep 3000;
+# uptime` (typed keys included) must track the host's wall-clock delta between
+# the same two prompts within 15% + 0.5 s. A mis-calibrated LAPIC timer
+# (e.g. 2x fast) fails; the slack covers 0.1 s prompt polling at both ends and
+# TCG scheduling jitter.
+if ! awk -v h1="$TIME_H1" -v h2="$TIME_H2" '/^> sleep 3000$/{armed=1; next} /^up [0-9]+\.[0-9][0-9] s$/{if (!armed) prev=$2+0; else if (!t2) t2=$2+0} END{dt=t2-prev; dh=(h2-h1)/1000; exit (armed && t2 && dt >= 3.0 && dt >= dh*0.85-0.5 && dt <= dh*1.15+0.5)?0:1}' "$LOG"; then
+    echo "test: FAIL - guest uptime across 'sleep 3000' ($TIME_H1 -> $TIME_H2 host ms) does not track the host clock (timer rate)"
     status=1
 fi
 
