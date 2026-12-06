@@ -300,6 +300,19 @@ fn enable_irq(port: u32) -> Result<(), &'static str> {
     let ctrl = (hdr >> 16) as u16;
     let is64 = ctrl & (1 << 7) != 0;
     let maskable = ctrl & (1 << 8) != 0;
+    // Highest config-space byte the layout touches (dword accesses): header,
+    // address (+ upper half), data, optional mask. A capability near the end
+    // of the 256-byte space (0xF0..=0xFC) could run past it, and the `u8`
+    // offsets below would wrap into the header: skip MSI instead.
+    let end = cap as usize
+        + match (is64, maskable) {
+            (false, false) => 12,
+            (false, true) | (true, false) => 16,
+            (true, true) => 20,
+        };
+    if end > 256 {
+        return Err("msi capability runs past config space");
+    }
     print!(
         "[os] ahci: msi capability at {:#x} ({}-bit address, per-vector masking {})\n",
         cap,

@@ -102,7 +102,11 @@ pub fn parse(bi: &BootInfo) -> Result<Madt, &'static str> {
     let (root_phys, wide) = if revision >= 2 {
         let ext = phys_bytes(limit, bi.rsdp_addr, 36).ok_or("rsdp outside the physmap")?;
         let len = le32(ext, 20) as usize;
-        let full = phys_bytes(limit, bi.rsdp_addr, len.max(36)).ok_or("rsdp outside the physmap")?;
+        // The extended RSDP is at least its 36-byte header.
+        if len < 36 {
+            return Err("bad rsdp");
+        }
+        let full = phys_bytes(limit, bi.rsdp_addr, len).ok_or("rsdp outside the physmap")?;
         if !checksum_ok(full) {
             return Err("bad rsdp");
         }

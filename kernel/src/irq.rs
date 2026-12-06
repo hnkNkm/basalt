@@ -151,10 +151,16 @@ pub fn disable_interrupts() {
 }
 
 /// Sleep until the next interrupt.
+///
+/// Deliberately *not* `nomem`, like `idle_once`: callers loop on state that
+/// the interrupt handlers write (`timer::ticks()`, the keyboard ring), and
+/// with `nomem` LLVM would be free to hoist those loads out of the loop and
+/// spin forever on a stale value. Without it the asm is a compiler memory
+/// barrier, so every iteration reloads.
 #[inline]
 pub fn hlt() {
     unsafe {
-        asm!("hlt", options(nomem, nostack, preserves_flags));
+        asm!("hlt", options(nostack, preserves_flags));
     }
 }
 

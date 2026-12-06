@@ -39,6 +39,9 @@ const APIC_BASE_X2APIC: u64 = 1 << 10;
 /// Ticks the calibration waits (at `timer::HZ`): 10 ticks = 100 ms.
 const CALIBRATION_TICKS: u64 = 10;
 
+/// Iteration cap for one calibration wait (see `spin_until`).
+const CALIBRATION_SPIN_LIMIT: u64 = 400_000_000;
+
 /// Mapped (virtual) register page, 0 until `enable` succeeded.
 static BASE: AtomicU64 = AtomicU64::new(0);
 
@@ -122,22 +125,40 @@ pub fn eoi() {
     reg_write(REG_EOI, 0);
 }
 
+/// Spin until `done()` holds, at most `CALIBRATION_SPIN_LIMIT` iterations. The
+/// calibration must not `hlt`: if the PIT never ticks, nothing would ever wake
+/// it and boot would hang instead of falling back to the PIC path. (IF=1, so
+/// the tick interrupt is taken between iterations.) A tick is 10 ms; the cap
+/// is hundreds of times more than that even under TCG.
+fn spin_until(done: impl Fn() -> bool) -> bool {
+    for _ in 0..CALIBRATION_SPIN_LIMIT {
+        if done() {
+            return true;
+        }
+        // The tick counter is written by the interrupt handler: reload it.
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        core::hint::spin_loop();
+    }
+    false
+}
+
 /// Measure LAPIC timer counts per `timer::HZ` tick against the PIT-driven tick
-/// counter. Needs IF=1 and the PIT/PIC path running. `Err` if the counter did
-/// not move or ran out within the window.
+/// counter. Needs IF=1 and the PIT/PIC path running. `Err` if the PIT does not
+/// tick, or the counter did not move or ran out within the window.
 pub fn calibrate() -> Result<u32, &'static str> {
     reg_write(REG_TIMER_DIV, DIV_16);
     // One-shot, masked: it only counts, never interrupts.
     reg_write(REG_LVT_TIMER, LVT_MASKED | crate::irq::VEC_TIMER);
     // Start on a tick edge so the window is a whole number of ticks.
     let t0 = crate::timer::ticks();
-    while crate::timer::ticks() == t0 {
-        crate::irq::hlt();
+    if !spin_until(|| crate::timer::ticks() != t0) {
+        return Err("pit is not ticking");
     }
     let start = crate::timer::ticks();
     reg_write(REG_TIMER_INIT, u32::MAX);
-    while crate::timer::ticks() < start + CALIBRATION_TICKS {
-        crate::irq::hlt();
+    if !spin_until(|| crate::timer::ticks() >= start + CALIBRATION_TICKS) {
+        reg_write(REG_TIMER_INIT, 0);
+        return Err("pit stopped ticking during calibration");
     }
     let cur = reg_read(REG_TIMER_CUR);
     reg_write(REG_TIMER_INIT, 0); // stop
