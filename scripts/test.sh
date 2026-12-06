@@ -411,6 +411,41 @@ sh_write_session() {
     sh_cmd "echo after pipes" || return 1
 }
 
+# sh_cwd_session [cleanup]: current directory, relative paths and `exec` from
+# the user shell. `d1` and `d1/f.txt` are created; with `cleanup` (the
+# warm-up) they are removed again, without it (the measured session) they stay
+# for the host-side checks. `exect` runs the exec/chdir/getcwd checks.
+sh_cwd_session() {
+    sh_cmd "pwd" || return 1
+    sh_cmd "mkdir d1" || return 1
+    sh_cmd "cd d1" || return 1
+    sh_cmd "pwd" || return 1
+    sh_cmd "wr f.txt hi" || return 1
+    sh_cmd "cat f.txt" || return 1
+    sh_cmd "ls" || return 1
+    # PATH-style lookup: hello.elf lives in /, the cwd is /d1.
+    sh_cmd "hello" || return 1
+    sh_cmd "cd .." || return 1
+    sh_cmd "pwd" || return 1
+    sh_cmd "cat d1/f.txt" || return 1
+    sh_cmd "cd nosuch" || return 1
+    sh_cmd "exect" "$SPIN_TIMEOUT" || return 1
+    if [ "${1:-}" = cleanup ]; then
+        sh_cmd "rm d1/f.txt" || return 1
+        sh_cmd "rmdir d1" || return 1
+    fi
+}
+
+# sh_exec_hello: `exec hello` replaces sh with hello.elf (same pid, same
+# stdin/stdout). hello prints its line and exits; sh is gone, so no `$ `
+# returns and the batch ends: the kernel prompt is the next thing. Ends the
+# measured session (instead of `exit`).
+sh_exec_hello() {
+    before=$(prompt_count)
+    send_keys "exec hello"
+    wait_prompt $((before + 1)) "exec hello (sh)"
+}
+
 drive_shell() {
     # Boot order: kernel banner -> init line -> sh greeting -> sh's first `$ `
     # (the auto-started user shell) -> a short session -> `exit` -> the
@@ -498,6 +533,7 @@ drive_shell() {
     sh_fork_session || return 1
     sh_ctrl_c_session || return 1
     sh_write_warmup || return 1
+    sh_cwd_session cleanup || return 1
     sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
     before=$(prompt_count)
     send_keys "exit 3"
@@ -607,6 +643,7 @@ drive_shell() {
     # Ctrl-C and kill: see sh_ctrl_c_session.
     sh_ctrl_c_session || return 1
     sh_write_session || return 1
+    sh_cwd_session || return 1
     # Dead-slot reaping proof. 8 slots - 1 (sh) = 7 usable. spawnt itself
     # needs 1 and, at its peak, one live child (args, panic, then the sleep
     # orphan) = 2 free slots. Every run leaves one orphaned sleep.elf that
@@ -619,7 +656,7 @@ drive_shell() {
         sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
         i=$((i + 1))
     done
-    sh_exit || return 1
+    sh_exec_hello || return 1
     run_cmd "meminfo" || return 1
     # Interrupt counters after the whole sh session incl. the FAT write path.
     run_cmd "irqs" || return 1
@@ -1137,7 +1174,7 @@ if ! awk "$SHS"' ins && /^\$ mmapt ro$/{st=1; next} ins && st==1 && /^mmapt: wri
     status=1
 fi
 
-if grep -q "mmap: FAIL\|probe: mmap FAIL" "$LOG"; then
+if grep -q "mmap: FAIL\|probe: mmap FAIL\|probe: path FAIL" "$LOG"; then
     echo "test: FAIL - mmapt or probe reported a failing mmap check"
     status=1
 fi
@@ -1342,6 +1379,35 @@ fi
 sh_expect 1 "busy | wc" '^sh: wc: exited with status 130$'
 sh_expect 1 "nosuch | wc" '^sh: nosuch: not found$'
 sh_expect 1 "echo after pipes" '^after pipes$'
+
+# Current directory, relative paths, PATH-style lookup and `exec` (measured
+# session). `pwd` shows the path as typed to `cd` (`/d1`, not re-cased from
+# the on-disk `D1`). The second `ls` and `hello` are the ones run from /d1.
+sh_expect 1 "pwd" '^/$'
+sh_expect 1 "mkdir d1"
+sh_expect 1 "cd d1"
+sh_expect 2 "pwd" '^/d1$'
+sh_expect 1 "wr f.txt hi"
+sh_expect 1 "cat f.txt" '^hi$'
+sh_expect 2 "ls" '^F\.TXT +3$'
+sh_expect 2 "hello" '^hello from user mode$'
+sh_expect 1 "cd .."
+sh_expect 3 "pwd" '^/$'
+sh_expect 1 "cat d1/f.txt" '^hi$'
+sh_expect 1 "cd nosuch" '^sh: cd: nosuch: not found$'
+sh_expect 1 "exect" '^args: pid=[0-9]+ argc=3$' '^args\.elf$' '^p$' '^q$' '^exec: ok$'
+if grep -q "exec: FAIL" "$LOG"; then
+    echo "test: FAIL - exect reported a failing check"
+    status=1
+fi
+# `exec hello` is the last command of the measured session: it replaces sh
+# (hello prints its line, exits, and the kernel prompt returns with no sh
+# prompt in between). The command line may lack its `$ ` prefix: the last
+# spawnt orphan prints `sleep: ok` right after the prompt.
+if ! awk '/^> run sh\.elf$/{runs++; ins=(runs==2); next} ins && /^(\$ )?exec hello$/{st=1; next} ins && st==1 && /^hello from user mode$/{st=2; next} ins && st==2 && /^\$ /{bad=1} /^> /{if (ins && st==2) ok=1; ins=0} END{exit (ok && !bad)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'exec hello' did not replace the shell (hello output, then the kernel prompt with no sh prompt)"
+    status=1
+fi
 # `cat kernel.elf | wc` counts exactly the bytes `ls kernel.elf` reports.
 if ! awk "$SHS"' ins && /^\$ ls kernel\.elf$/{k=1; next} ins && k && /^KERNEL\.ELF +[0-9]+$/{match($0, /[0-9]+$/); a=substr($0, RSTART)+0; k=0} ins && /^\$ cat kernel\.elf \| wc$/{w=1; next} ins && w && /^[0-9]+ [0-9]+ [0-9]+$/{b=$3+0; w=0} END{exit (a>131072 && a==b)?0:1}' "$LOG"; then
     echo "test: FAIL - sh: 'cat kernel.elf | wc' did not count the byte size 'ls kernel.elf' shows (pipe full/EOF handling)"
@@ -1396,15 +1462,21 @@ if ! mtype -i "$IMG" ::P.TXT > "$HOSTDIR/p.got" 2>> "$HOSTDIR/mtools.err" || ! c
     status=1
 fi
 
+printf 'hi\n' > "$HOSTDIR/f.exp"
+if ! mtype -i "$IMG" ::D1/F.TXT > "$HOSTDIR/f.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/f.exp" "$HOSTDIR/f.got"; then
+    echo "test: FAIL - host: mtype ::D1/F.TXT is not 'hi' (relative create after cd)"
+    status=1
+fi
+
 mdir -b -i "$IMG" :: > "$HOSTDIR/root.txt" 2>> "$HOSTDIR/mtools.err" || true
-for f in NOTE.TXT K2.ELF WRNC.TXT; do
-    if ! grep -qi "^::/$f\$" "$HOSTDIR/root.txt"; then
+for f in NOTE.TXT K2.ELF WRNC.TXT D1; do
+    if ! grep -qiE "^::/$f/?\$" "$HOSTDIR/root.txt"; then
         echo "test: FAIL - host: mdir :: does not list $f"
         status=1
     fi
 done
-for f in COPY.TXT SUB LEAK.TXT FDT.TMP FDTD; do
-    if grep -qi "^::/$f\$" "$HOSTDIR/root.txt"; then
+for f in COPY.TXT SUB LEAK.TXT FDT.TMP FDTD EXD; do
+    if grep -qiE "^::/$f/?\$" "$HOSTDIR/root.txt"; then
         echo "test: FAIL - host: mdir :: still lists $f"
         status=1
     fi
@@ -1484,4 +1556,4 @@ if [ "$status" -ne 0 ]; then
     exit 1
 fi
 
-echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + heap/fdtest + scheduler + leak + crash recovery + panic exit status + blocking stdin/sleep/idle + spawn/wait/argv verified + user-space shell and dead-slot reaping + Ctrl-C and kill + FAT write/unlink/mkdir/rmdir with host-side mtools verification + long file names + fd inheritance, dup/dup2, pipes, redirection and pipelines)"
+echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + heap/fdtest + scheduler + leak + crash recovery + panic exit status + blocking stdin/sleep/idle + spawn/wait/argv verified + user-space shell and dead-slot reaping + Ctrl-C and kill + FAT write/unlink/mkdir/rmdir with host-side mtools verification + long file names + fd inheritance, dup/dup2, pipes, redirection and pipelines + exec, current directory and PATH-style lookup)"
