@@ -1,5 +1,5 @@
 //! ICH9 AHCI (QEMU q35 SATA, PCI 00:1f.2 vendor 8086 device 2922): MMIO init
-//! via legacy PCI CF8/CFC config space + polled READ DMA sector reads.
+//! via legacy PCI CF8/CFC config space + polled READ DMA / WRITE DMA / FLUSH CACHE (LBA28).
 //!
 //! The ABAR is NOT in the physmap: it is mapped into a fixed kernel virtual
 //! range with PRESENT|WRITABLE|PCD|NX. DMA buffers are physical frames from
@@ -19,7 +19,7 @@ const PCI_DATA: Port = Port(0xcfc);
 /// Fixed kernel virtual window for the 4 KiB AHCI ABAR (above the heap).
 const ABAR_VIRT: u64 = 0xffff_ffff_c000_0000;
 
-/// Sector size and per-command limit (READ DMA: 8-bit count, max 256).
+/// Sector size and per-command limit (READ/WRITE DMA: 8-bit count field, 256 = 0).
 const SECTOR: usize = 512;
 const MAX_SECTORS: usize = 256;
 
@@ -146,9 +146,7 @@ pub fn init() {
 
     // COMRESET: reset the device + IDE core — the firmware may have left
     // it mid-state, which makes later commands abort (ERR_STAT).
-    pwr(port, PX_SCTL, 1); // DET = 1 (reset)
-    crate::pit::sleep_ms(2);
-    pwr(port, PX_SCTL, 0); // DET = 0
+    comreset(port);
 
     // Wait for device detect (SSTS.DET = 3). FRE comes later, right
     // before ST, so the FIS receive base latches our buffer.
@@ -192,7 +190,7 @@ pub fn init() {
 
     // IDENTIFY DEVICE once: log model + sector count.
     let id = alloc_frame().expect("ahci: out of frames for IDENTIFY");
-    if !issue(port, 0xec, 0, 0, id) {
+    if !issue(port, 0xec, 0, 1, id, Dir::Read) {
         print!("[os] ahci: IDENTIFY failed\n");
     } else {
         READY.store(true, Ordering::Relaxed);
@@ -218,6 +216,51 @@ pub fn init() {
 
 static mut CT: u64 = 0; // command table physical address
 
+/// Hold PxSCTL.DET = 1 (COMRESET) for at least 1 ms, then release it. The
+/// delay is a count of MMIO reads, not `pit::sleep_ms`: recovery runs inside
+/// syscalls with interrupts masked, where the tick counter does not advance
+/// and a halt would never wake. (An MMIO read takes well over 100 ns, so
+/// 20 000 of them are well over the 1 ms the spec asks for.)
+fn comreset(port: u32) {
+    pwr(port, PX_SCTL, 1);
+    for _ in 0..20_000 {
+        prd(port, PX_SSTS);
+    }
+    pwr(port, PX_SCTL, 0);
+}
+
+/// Bring port `port` back to a state where a command can be issued, after a
+/// failed command or a stale `PxCI` bit (AHCI 1.3.1, 10.1.2 "Error
+/// recovery"): stop the command engine (clear ST, wait for CR to clear), clear
+/// PxSERR and PxIS, and — when the stop did not drain the slot (CI still set,
+/// the spec says the HBA clears it when ST goes 1 -> 0) or the device is still
+/// BSY/DRQ — COMRESET the device and wait for it to come back; then set ST
+/// again. All waits are bounded; false = the port is still unusable.
+fn recover(port: u32) -> bool {
+    pwr(port, PX_CMD, prd(port, PX_CMD) & !1); // ST off
+    let stopped = spin(|| prd(port, PX_CMD) & (1 << 15) == 0); // CR off
+    pwr(port, PX_SERR, u32::MAX);
+    pwr(port, PX_IS, u32::MAX);
+    let stuck = prd(port, PX_CI) & 1 != 0 || prd(port, PX_TFD) & 0x88 != 0;
+    if !stopped || stuck {
+        print!("[os] ahci: port 0 still busy after stop (CI={:#x} TFD={:#x}), COMRESET\n",
+               prd(port, PX_CI), prd(port, PX_TFD));
+        comreset(port);
+        let back = spin(|| {
+            prd(port, PX_SSTS) & 0xf == 3 && prd(port, PX_TFD) & 0x88 == 0
+        });
+        pwr(port, PX_SERR, u32::MAX);
+        pwr(port, PX_IS, u32::MAX);
+        if !back || prd(port, PX_CMD) & (1 << 15) != 0 {
+            print!("[os] ahci: port 0 did not come back (SSTS={:#x} TFD={:#x})\n",
+                   prd(port, PX_SSTS), prd(port, PX_TFD));
+            return false;
+        }
+    }
+    pwr(port, PX_CMD, prd(port, PX_CMD) | 1); // ST on
+    true
+}
+
 /// Poll until `done` or timeout. True = condition observed.
 fn spin(done: impl Fn() -> bool) -> bool {
     for _ in 0..SPIN_LIMIT {
@@ -228,19 +271,41 @@ fn spin(done: impl Fn() -> bool) -> bool {
     false
 }
 
+/// Data direction of one command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dir {
+    /// Device to host (READ DMA, IDENTIFY): PRDT describes the destination.
+    Read,
+    /// Host to device (WRITE DMA): command-header W bit set, PRDT describes
+    /// the source.
+    Write,
+    /// No data phase (FLUSH CACHE): PRDTL = 0, no PRDT entry.
+    None,
+}
+
 /// Build command slot 0 and run one host-to-device FIS command.
-/// `buf_phys` receives `count * 512` bytes (count = 0 for IDENTIFY).
-fn issue(port: u32, cmd: u8, lba: u64, count: u8, buf_phys: u64) -> bool {
+/// `count` is the number of 512-byte sectors in the data phase, `1..=256`
+/// (ignored for `Dir::None`). The PRDT byte count is always `count * 512`;
+/// only the ATA sector-count field wraps (256 is encoded as 0), so a
+/// 256-sector transfer DMAs exactly 128 KiB. `buf_phys` must be physically
+/// contiguous for the whole transfer.
+fn issue(port: u32, cmd: u8, lba: u64, count: u16, buf_phys: u64, dir: Dir) -> bool {
     let ct = unsafe { CT };
-    if ct == 0 || prd(port, PX_CI) & 1 != 0 {
+    if ct == 0 {
         return false;
     }
-    // Command header 0: DW0 = CFL(5) | W(1 for writes) | PRDTL<<16, DW1 = 0,
-    // DW2/3 = command table phys.
+    // A previous command left the engine stopped or a slot busy (a recovery
+    // that failed): try again instead of failing forever.
+    if (prd(port, PX_CI) & 1 != 0 || prd(port, PX_CMD) & 1 == 0) && !recover(port) {
+        return false;
+    }
+    // Command header 0: DW0 = CFL(5) | W(bit 6, host-to-device data) |
+    // PRDTL<<16, DW1 = 0, DW2/3 = command table phys.
     unsafe {
         let hdr = alias(clb_phys(port)) as *mut u32;
-        let prdtl: u32 = 1;
-        core::ptr::write_volatile(hdr, 5 | prdtl << 16);
+        let prdtl: u32 = if dir == Dir::None { 0 } else { 1 };
+        let w: u32 = if dir == Dir::Write { 1 << 6 } else { 0 };
+        core::ptr::write_volatile(hdr, 5 | w | prdtl << 16);
         core::ptr::write_volatile(hdr.add(1), 0);
         core::ptr::write_volatile(hdr.add(2), ct as u32);
         core::ptr::write_volatile(hdr.add(3), 0);
@@ -256,16 +321,21 @@ fn issue(port: u32, cmd: u8, lba: u64, count: u8, buf_phys: u64) -> bool {
         table.add(5).write_volatile((lba >> 8) as u8);
         table.add(6).write_volatile((lba >> 16) as u8);
         table.add(7).write_volatile(0xe0 | ((lba >> 24) as u8 & 0x0f)); // LBA28 device reg
-        table.add(12).write_volatile(count);
+        // ATA sector count: meaningful for the DMA read/write commands only
+        // (8 bits; 256 sectors encode as 0).
+        let fis_count = if matches!(cmd, 0xc8 | 0xca) { count as u8 } else { 0 };
+        table.add(12).write_volatile(fis_count);
 
-        // PRDT entry 0: DW0/1 = buffer phys, DW2 reserved,
-        // DW3 = zero-based byte count | interrupt bit.
-        let prdt = table.add(128) as *mut u32;
-        core::ptr::write_volatile(prdt, buf_phys as u32);
-        core::ptr::write_volatile(prdt.add(1), 0);
-        core::ptr::write_volatile(prdt.add(2), 0);
-        let bytes = if count == 0 { 512 } else { count as u32 * 512 };
-        core::ptr::write_volatile(prdt.add(3), (bytes - 1) | (1 << 31));
+        if dir != Dir::None {
+            // PRDT entry 0: DW0/1 = buffer phys, DW2 reserved,
+            // DW3 = zero-based byte count | interrupt bit.
+            let prdt = table.add(128) as *mut u32;
+            core::ptr::write_volatile(prdt, buf_phys as u32);
+            core::ptr::write_volatile(prdt.add(1), 0);
+            core::ptr::write_volatile(prdt.add(2), 0);
+            let bytes = count as u32 * SECTOR as u32;
+            core::ptr::write_volatile(prdt.add(3), (bytes - 1) | (1 << 31));
+        }
     }
     pwr(port, PX_IS, u32::MAX); // clear stale port status
     pwr(port, PX_CI, 1); // issue slot 0
@@ -277,10 +347,7 @@ fn issue(port: u32, cmd: u8, lba: u64, count: u8, buf_phys: u64) -> bool {
             "[os] ahci: cmd {:#04x} lba {} timeout/error (TFD={:#x})\n",
             cmd, lba, prd(port, PX_TFD)
         );
-        // Recover: stop/restart the engine clears a stuck CI slot.
-        pwr(port, PX_CMD, prd(port, PX_CMD) & !1);
-        spin(|| prd(port, PX_CMD) & (1 << 15) == 0);
-        pwr(port, PX_CMD, prd(port, PX_CMD) | 1);
+        recover(port);
         return false;
     }
     // D2H Register FIS completion check (type 0x34 at RFIS + 0x40).
@@ -296,6 +363,7 @@ fn issue(port: u32, cmd: u8, lba: u64, count: u8, buf_phys: u64) -> bool {
             st,
             unsafe { fis.add(3).read_volatile() }
         );
+        recover(port); // TFES stops the engine until ST is cycled
         return false;
     }
     true
@@ -304,17 +372,50 @@ fn issue(port: u32, cmd: u8, lba: u64, count: u8, buf_phys: u64) -> bool {
 fn clb_phys(port: u32) -> u64 {
     (prd(port, PX_CLB) as u64) | ((prd(port, PX_CLBU) as u64) << 32)
 }
-pub fn read_lba(lba: u64, count: usize, buf_phys: u64) -> bool {
-    if !READY.load(Ordering::Relaxed) {
+
+/// Shared READ/WRITE DMA loop: `count` sectors at `lba` <-> `buf_phys`, in
+/// commands of at most `MAX_SECTORS`. LBA28 only.
+fn transfer(lba: u64, count: usize, buf_phys: u64, write: bool) -> bool {
+    if !READY.load(Ordering::Relaxed) || lba + count as u64 > 1 << 28 {
         return false;
     }
+    let (cmd, dir) = if write {
+        (0xca, Dir::Write) // WRITE DMA
+    } else {
+        (0xc8, Dir::Read) // READ DMA
+    };
     let mut done = 0usize;
     while done < count {
         let chunk = (count - done).min(MAX_SECTORS);
-        if !issue(0, 0xc8, lba + done as u64, chunk as u8, buf_phys + (done * SECTOR) as u64) {
+        if !issue(
+            0,
+            cmd,
+            lba + done as u64,
+            chunk as u16,
+            buf_phys + (done * SECTOR) as u64,
+            dir,
+        ) {
             return false;
         }
         done += chunk;
     }
     true
+}
+
+/// READ DMA `count` sectors at `lba` into the physically contiguous buffer.
+pub fn read_lba(lba: u64, count: usize, buf_phys: u64) -> bool {
+    transfer(lba, count, buf_phys, false)
+}
+
+/// WRITE DMA `count` sectors at `lba` from the physically contiguous buffer.
+/// The data may still sit in the device's write cache: `flush` makes it
+/// durable.
+pub fn write_lba(lba: u64, count: usize, buf_phys: u64) -> bool {
+    transfer(lba, count, buf_phys, true)
+}
+
+/// FLUSH CACHE (0xE7): returns once everything written so far is on the
+/// medium. No data phase (PRDTL = 0).
+pub fn flush() -> bool {
+    READY.load(Ordering::Relaxed) && issue(0, 0xe7, 0, 0, 0, Dir::None)
 }
