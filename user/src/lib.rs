@@ -26,7 +26,8 @@ pub use common::{
     SYS_YIELD, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, PROT_EXEC, PROT_READ, PROT_WRITE, SYS_MMAP,
     SYS_MPROTECT, SYS_MUNMAP, SYS_FORK, SYS_EXEC, SYS_CHDIR, SYS_GETCWD, CWD_MAX, SYS_SIGACTION,
     SYS_SIGRETURN, SYS_GETCPU, SIGCHLD, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGTERM, SIGUSR1,
-    SIG_DFL, SIG_IGN, SigFrame, WNOHANG, NSIG,
+    SIG_DFL, SIG_IGN, SigFrame, WNOHANG, NSIG, SockAddr, SOCK_DGRAM, MSG_DONTWAIT,
+    UDP_MAX_PAYLOAD, SYS_SOCKET, SYS_BIND, SYS_SENDTO, SYS_RECVFROM,
 };
 
 use core::ffi::{c_char, CStr};
@@ -45,6 +46,22 @@ pub unsafe fn raw_syscall(num: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
         in("rdi") arg1,
         in("rsi") arg2,
         in("rdx") arg3,
+        options(nostack)
+    );
+    ret
+}
+
+/// `raw_syscall` with a fourth argument in `r10` (`sendto`/`recvfrom`).
+#[inline(always)]
+pub unsafe fn raw_syscall4(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u64 {
+    let ret: u64;
+    asm!(
+        "int 0x80",
+        inlateout("rax") num => ret,
+        in("rdi") arg1,
+        in("rsi") arg2,
+        in("rdx") arg3,
+        in("r10") arg4,
         options(nostack)
     );
     ret
@@ -255,6 +272,73 @@ pub fn cpu_count() -> u64 {
     unsafe { raw_syscall(SYS_GETCPU, 1, 0, 0) }
 }
 
+/// `socket(SOCK_DGRAM)`: a new UDP socket descriptor, or -1.
+pub fn socket() -> i64 {
+    unsafe { raw_syscall(SYS_SOCKET, SOCK_DGRAM, 0, 0) as i64 }
+}
+
+/// `bind(fd, port)`: 0, or -1 (bad fd, port 0, already bound, port in use).
+pub fn bind(fd: u64, port: u16) -> i64 {
+    unsafe { raw_syscall(SYS_BIND, fd, port as u64, 0) as i64 }
+}
+
+/// `sendto(fd, buf, to)`: bytes sent or -1. An unbound socket gets an
+/// ephemeral port.
+pub fn sendto(fd: u64, buf: &[u8], to: &SockAddr) -> i64 {
+    unsafe {
+        raw_syscall4(SYS_SENDTO, fd, buf.as_ptr() as u64, buf.len() as u64, to as *const SockAddr as u64)
+            as i64
+    }
+}
+
+/// `recvfrom(fd, buf, addr)`: blocks for a datagram unless `addr.flags` has
+/// `MSG_DONTWAIT` (then -1 when none is queued); fills `addr` with the sender
+/// and returns the bytes copied (truncating), or -1.
+pub fn recvfrom(fd: u64, buf: &mut [u8], addr: &mut SockAddr) -> i64 {
+    unsafe {
+        raw_syscall4(SYS_RECVFROM, fd, buf.as_mut_ptr() as u64, buf.len() as u64, addr as *mut SockAddr as u64)
+            as i64
+    }
+}
+
+/// An IPv4 address in the host order the socket calls use.
+pub const fn ip4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a as u32) << 24 | (b as u32) << 16 | (c as u32) << 8 | d as u32
+}
+
+/// Parse a decimal number (digits only, no sign), at most `max`.
+pub fn parse_num(s: &[u8], max: u64) -> Option<u64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v = 0u64;
+    for &c in s {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (c - b'0') as u64;
+        if v > max {
+            return None;
+        }
+    }
+    Some(v)
+}
+
+/// Parse dotted-quad IPv4 text (`10.0.2.2`).
+pub fn parse_ip4(s: &[u8]) -> Option<u32> {
+    let mut ip = 0u32;
+    let mut parts = 0;
+    for part in s.split(|&c| c == b'.') {
+        ip = ip << 8 | parse_num(part, 255)? as u32;
+        parts += 1;
+    }
+    if parts == 4 {
+        Some(ip)
+    } else {
+        None
+    }
+}
+
 /// Ignore `sig` (`SIG_IGN`).
 pub fn sig_ignore(sig: u64) -> i64 {
     sigaction_raw(sig, SIG_IGN, 0)
@@ -457,6 +541,14 @@ impl Line {
             self.len += 1;
         }
         self
+    }
+
+    /// Append an IPv4 address (host order) as `a.b.c.d`.
+    pub fn ip(&mut self, ip: u32) -> &mut Line {
+        self.num((ip >> 24) as u64).str(".");
+        self.num((ip >> 16 & 0xff) as u64).str(".");
+        self.num((ip >> 8 & 0xff) as u64).str(".");
+        self.num((ip & 0xff) as u64)
     }
 
     /// Append `v` in decimal, left-padded with zeros to `width` digits.

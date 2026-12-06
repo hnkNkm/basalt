@@ -157,3 +157,15 @@ path = "src/bin/sigt.rs"
 [[bin]]
 name = "smpt"
 path = "src/bin/smpt.rs"
+
+[[bin]]
+name = "udpecho"
+path = "src/bin/udpecho.rs"
+
+[[bin]]
+name = "udpsend"
+path = "src/bin/udpsend.rs"
+
+[[bin]]
+name = "nett"
+path = "src/bin/nett.rs"
