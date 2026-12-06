@@ -59,6 +59,10 @@ name = "spawnt"
 path = "src/bin/spawnt.rs"
 
 [[bin]]
+name = "pipet"
+path = "src/bin/pipet.rs"
+
+[[bin]]
 name = "sh"
 path = "src/bin/sh.rs"
 
@@ -85,3 +89,47 @@ path = "src/bin/uptime.rs"
 [[bin]]
 name = "yieldt"
 path = "src/bin/yieldt.rs"
+
+[[bin]]
+name = "busy"
+path = "src/bin/busy.rs"
+
+[[bin]]
+name = "kill"
+path = "src/bin/kill.rs"
+
+[[bin]]
+name = "killt"
+path = "src/bin/killt.rs"
+
+[[bin]]
+name = "wr"
+path = "src/bin/wr.rs"
+
+[[bin]]
+name = "rm"
+path = "src/bin/rm.rs"
+
+[[bin]]
+name = "mkdir"
+path = "src/bin/mkdir.rs"
+
+[[bin]]
+name = "rmdir"
+path = "src/bin/rmdir.rs"
+
+[[bin]]
+name = "cp"
+path = "src/bin/cp.rs"
+
+[[bin]]
+name = "wrnc"
+path = "src/bin/wrnc.rs"
+
+[[bin]]
+name = "wc"
+path = "src/bin/wc.rs"
+
+[[bin]]
+name = "grep"
+path = "src/bin/grep.rs"
