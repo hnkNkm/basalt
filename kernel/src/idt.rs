@@ -298,6 +298,13 @@ core::arch::global_asm!(
     "    push r15",
     "    mov rdi, rsp",
     "    mov esi, \\num",
+    // An interrupt gate clears IF but not DF, and `memmove` (kernel and
+    // ulib) runs `std; rep movsb; cld`, so an IRQ landing inside that window
+    // arrives with DF=1. The SysV ABI requires DF=0 at every call, and the
+    // handler's `rep movsb`/`stosb` (memcpy/memset) would run backwards.
+    // `cld` touches no frame state: the interrupted context's DF is saved in
+    // the pushed RFLAGS and restored by `iretq`.
+    "    cld",
     "    call handle_interrupt",
     "    mov rsp, rax", // frame to resume (same slot or the scheduler's pick)
     "    pop r15",
