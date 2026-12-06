@@ -107,6 +107,7 @@ key_for() {
         '|') printf 'shift-backslash\n' ;;
         '>') printf 'shift-dot\n' ;;
         '<') printf 'shift-comma\n' ;;
+        '&') printf 'shift-7\n' ;;
         *) printf '%s\n' "$1" ;;
     esac
 }
@@ -436,6 +437,37 @@ sh_cwd_session() {
     fi
 }
 
+# sh_sig_session: `sigt` (handlers, masks, kill, sigreturn validation, ...)
+# and `sigt int` (a handler for SIGINT survives Ctrl-C: it prints
+# `sigt: caught SIGINT` and exits normally).
+sh_sig_session() {
+    sh_cmd "sigt" "$SPIN_TIMEOUT" || return 1
+    sh_interrupt "sigt int" '^sigt: waiting$' || return 1
+}
+
+# sh_jobs_session: background jobs. `sleep 4000 &` must not block the shell
+# (jobs and echo run at once; the job's own output and its `[N] done` line
+# come later), `busy &` is ended with `kill -15 <pid>` (status 143), `fg`
+# waits for a sleeping job (its duration lands in FG_MS).
+sh_jobs_session() {
+    ok_before=$(log_count 'sleep: ok$')
+    sh_cmd "sleep 4000 &" || return 1
+    sh_cmd "jobs" || return 1
+    sh_cmd "echo still" || return 1
+    wait_log_count 'sleep: ok$' $((ok_before + 1)) "the background sleep to finish" "$PROMPT_TIMEOUT" || return 1
+    sh_cmd "echo later" || return 1
+    busy_before=$(log_count 'busy: start$')
+    sh_cmd "busy &" || return 1
+    wait_log_count 'busy: start$' $((busy_before + 1)) "the background busy to start" "$PROMPT_TIMEOUT" || return 1
+    bg_pid=$(grep '^\[[0-9]*\] [0-9]*$' "$LOG" | tail -1 | awk '{print $2}')
+    sh_cmd "kill -15 $bg_pid" || return 1
+    sh_cmd "sleep 50" || return 1
+    sh_cmd "sleep 3000 &" || return 1
+    fg_start=$(now_ms)
+    sh_cmd "fg" "$SPIN_TIMEOUT" || return 1
+    FG_MS=$(( $(now_ms) - fg_start ))
+}
+
 # sh_big_warmup: the >1 MiB paths once in the warm-up session (copy, append,
 # read through a pipe, delete), on a scratch copy so BIG.BIN stays pristine.
 sh_big_warmup() {
@@ -565,6 +597,8 @@ drive_shell() {
     sh_ctrl_c_session || return 1
     sh_write_warmup || return 1
     sh_cwd_session cleanup || return 1
+    sh_sig_session || return 1
+    sh_jobs_session || return 1
     sh_big_warmup || return 1
     sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
     before=$(prompt_count)
@@ -676,6 +710,8 @@ drive_shell() {
     sh_ctrl_c_session || return 1
     sh_write_session || return 1
     sh_cwd_session || return 1
+    sh_sig_session || return 1
+    sh_jobs_session || return 1
     sh_big_session || return 1
     # Dead-slot reaping proof. 8 slots - 1 (sh) = 7 usable. spawnt itself
     # needs 1 and, at its peak, one live child (args, panic, then the sleep
@@ -1442,6 +1478,38 @@ if ! awk '/^> run sh\.elf$/{runs++; ins=(runs==2); next} ins && /^(\$ )?exec hel
     status=1
 fi
 
+# Signals and background jobs (measured session).
+if grep -q "sig: FAIL\|sigt: FAIL" "$LOG"; then
+    echo "test: FAIL - sigt reported a failing check"
+    status=1
+fi
+sh_expect 1 "sigt" '^sigt: in handler$' '^sig: ok$'
+# `sigt int`: Ctrl-C runs the SIGINT handler and the program exits normally,
+# so the shell reports no `exited with status` line before the next prompt.
+if ! awk "$SHS"' ins && /^\$ sigt int$/{st=1; next} ins && st==1 && /^sigt: waiting$/{st=2; next} ins && st==2 && /^sigt: caught SIGINT$/{st=3; next} ins && st>=1 && /exited with status/{bad=1} ins && st==3 && /^\$ /{ok=1; st=0} END{exit (ok && !bad)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'sigt int' + Ctrl-C did not print 'sigt: caught SIGINT' and return to a prompt without an exit-status line"
+    status=1
+fi
+# Background: `[N] <pid>`, jobs lists it, echo runs at once, the finished
+# job is reported at a later prompt.
+sh_expect 1 "sleep 4000 &" '^\[[0-9]+\] [0-9]+$'
+sh_expect 1 "jobs" '^\[[0-9]+\] [0-9]+ running sleep$'
+sh_expect 1 "echo still" '^still$'
+if ! awk "$SHS"' ins && /^(\$ )?echo later$/{st=1; next} ins && st==1 && /^later$/{st=2; next} ins && st==2 && /^\[[0-9]+\] done \(status 0\)$/{st=3; next} ins && st==3 && /^\$ /{ok=1; st=0} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: a finished background job was not reported as '[N] done (status 0)' before the next prompt"
+    status=1
+fi
+# `busy &` ended with `kill -15`: reported with status 143.
+if ! awk "$SHS"' ins && /^\$ busy &$/{b=1} ins && b && /^(\$ )?kill -15 [0-9]+$/{k=1} ins && k && /^\[[0-9]+\] done \(status 143\)$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'kill -15 <pid>' did not end the background job with '[N] done (status 143)'"
+    status=1
+fi
+# `fg` waits for the sleeping job instead of returning at once.
+if [ "${FG_MS:-0}" -lt 1000 ]; then
+    echo "test: FAIL - sh: 'fg' returned after ${FG_MS:-0} ms (it must wait for the job)"
+    status=1
+fi
+
 # Files over 1 MiB (measured session): BIG.BIN is exactly 3145728 bytes, a pipe
 # carries all of it, the copy has the same size, and `wr -a` appends to a file
 # over 1 MiB (5 more bytes). The kernel shell's `cat` no longer cuts at 1 MiB.
@@ -1628,4 +1696,4 @@ if [ "$status" -ne 0 ]; then
     exit 1
 fi
 
-echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + heap/fdtest + scheduler + leak + crash recovery + panic exit status + blocking stdin/sleep/idle + spawn/wait/argv verified + user-space shell and dead-slot reaping + Ctrl-C and kill + FAT write/unlink/mkdir/rmdir with host-side mtools verification + long file names + fd inheritance, dup/dup2, pipes, redirection and pipelines + exec, current directory and PATH-style lookup)"
+echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + heap/fdtest + scheduler + leak + crash recovery + panic exit status + blocking stdin/sleep/idle + spawn/wait/argv verified + user-space shell and dead-slot reaping + Ctrl-C and kill + FAT write/unlink/mkdir/rmdir with host-side mtools verification + long file names + fd inheritance, dup/dup2, pipes, redirection and pipelines + exec, current directory and PATH-style lookup + signals and background jobs)"
