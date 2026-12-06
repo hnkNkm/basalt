@@ -144,6 +144,9 @@ pub enum Wait {
     /// `write` to a full pipe that still has readers; woken when it is
     /// drained or the last reader closes. The syscall is re-executed.
     PipeWrite(u64),
+    /// `recvfrom` on a socket with nothing queued; woken (by `wake_udp`) when
+    /// a datagram is delivered to socket `n`. The syscall is re-executed.
+    Udp(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2732,6 +2735,21 @@ pub fn wake_pipe(id: u64, writers: bool) {
     };
     for p in s.slots.iter_mut() {
         if p.state == State::Blocked(target) {
+            p.state = State::Runnable;
+        }
+    }
+}
+
+/// A datagram was queued on socket `sock`: make its blocked receivers
+/// Runnable (they re-check). Called by the network stack under the BKL from
+/// syscall or tick context; it only flips `State`.
+pub fn wake_udp(sock: usize) {
+    let s = sched();
+    if !s.batch_active {
+        return;
+    }
+    for p in s.slots.iter_mut() {
+        if p.state == State::Blocked(Wait::Udp(sock as u64)) {
             p.state = State::Runnable;
         }
     }

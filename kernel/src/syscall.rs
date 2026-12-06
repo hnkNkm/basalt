@@ -23,7 +23,8 @@ use common::{
     SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN, SYS_MMAP, SYS_MPROTECT,
     SYS_MUNMAP, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_SETFG, SYS_SLEEP, SYS_SPAWN, SYS_STAT, SYS_TIME,
     SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD, SYS_SIGACTION, SYS_SIGRETURN, SYS_GETCPU,
-    SIGFRAME_STATUS,
+    SockAddr, MSG_DONTWAIT, SOCK_DGRAM, SYS_BIND, SYS_RECVFROM, SYS_SENDTO, SYS_SOCKET,
+    UDP_MAX_PAYLOAD, SIGFRAME_STATUS,
 };
 
 const SYSCALL_ERR: u64 = u64::MAX;
@@ -171,6 +172,18 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
                 _ => SYSCALL_ERR,
             }
         }
+        SYS_SOCKET => regs.rax = sys_socket(regs.rdi),
+        SYS_BIND => regs.rax = sys_bind(regs.rdi, regs.rsi),
+        SYS_SENDTO => regs.rax = sys_sendto(regs.rdi, regs.rsi, regs.rdx, regs.r10),
+        SYS_RECVFROM => match sys_recvfrom(regs.rdi, regs.rsi, regs.rdx, regs.r10) {
+            SysIo::Done(v) => regs.rax = v,
+            SysIo::Block(wait) => {
+                // Nothing queued: nothing was consumed, so re-execute the
+                // `int` once a datagram arrived (or a signal handler ran).
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Block(wait);
+            }
+        },
         SYS_UNLINK => regs.rax = sys_path_op(regs.rdi, crate::fat::unlink),
         SYS_MKDIR => regs.rax = sys_path_op(regs.rdi, crate::fat::mkdir),
         SYS_RMDIR => regs.rax = sys_path_op(regs.rdi, crate::fat::rmdir),
@@ -538,6 +551,120 @@ fn sys_pipe(ptr: u64) -> u64 {
         return SYSCALL_ERR;
     }
     0
+}
+
+/// `socket(type)`: a new UDP socket descriptor.
+fn sys_socket(kind: u64) -> u64 {
+    if kind != SOCK_DGRAM {
+        return SYSCALL_ERR;
+    }
+    let Some(sock) = crate::net::socket() else {
+        return SYSCALL_ERR;
+    };
+    let file = fd::new_udp(sock);
+    let installed = process::fds().install_new(file);
+    match installed {
+        Ok(n) => n,
+        Err(file) => {
+            drop(file); // closes the socket, outside the table borrow
+            SYSCALL_ERR
+        }
+    }
+}
+
+/// The socket slot behind `fd`, if it is a socket.
+fn socket_of(fd: u64) -> Option<usize> {
+    let file = process::fds().get(fd).ok()?;
+    file.udp_sock()
+}
+
+/// `bind(fd, port)`.
+fn sys_bind(fd: u64, port: u64) -> u64 {
+    let Some(sock) = socket_of(fd) else {
+        return SYSCALL_ERR;
+    };
+    if port == 0 || port > 0xffff || !crate::net::bind(sock, port as u16) {
+        return SYSCALL_ERR;
+    }
+    0
+}
+
+fn read_sockaddr(ptr: u64) -> Option<SockAddr> {
+    let mut raw = [0u8; 8];
+    process::copy_from_user(&mut raw, ptr).ok()?;
+    Some(SockAddr {
+        ip: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+        port: u16::from_le_bytes([raw[4], raw[5]]),
+        flags: u16::from_le_bytes([raw[6], raw[7]]),
+    })
+}
+
+/// `sendto(fd, buf, len, addr)`.
+fn sys_sendto(fd: u64, buf: u64, len: u64, addr: u64) -> u64 {
+    let Some(sock) = socket_of(fd) else {
+        return SYSCALL_ERR;
+    };
+    if len > UDP_MAX_PAYLOAD as u64 {
+        return SYSCALL_ERR;
+    }
+    let Some(to) = read_sockaddr(addr) else {
+        return SYSCALL_ERR;
+    };
+    let mut data = [0u8; UDP_MAX_PAYLOAD];
+    let data = &mut data[..len as usize];
+    if process::copy_from_user(data, buf).is_err() {
+        return SYSCALL_ERR;
+    }
+    if crate::net::sendto(sock, to.ip, to.port, data) {
+        len
+    } else {
+        SYSCALL_ERR
+    }
+}
+
+/// `recvfrom(fd, buf, len, addr)`.
+fn sys_recvfrom(fd: u64, buf: u64, len: u64, addr: u64) -> SysIo {
+    let Some(sock) = socket_of(fd) else {
+        return SysIo::Done(SYSCALL_ERR);
+    };
+    let want = len.min(UDP_MAX_PAYLOAD as u64);
+    let mut flags = 0u16;
+    if addr != 0 {
+        // The address block is read (flags) and written back: both checked
+        // before a datagram is consumed.
+        if process::validate_user_range(addr, 8, true).is_err() {
+            return SysIo::Done(SYSCALL_ERR);
+        }
+        match read_sockaddr(addr) {
+            Some(a) => flags = a.flags,
+            None => return SysIo::Done(SYSCALL_ERR),
+        }
+    }
+    if process::validate_user_range(buf, want, true).is_err() {
+        return SysIo::Done(SYSCALL_ERR);
+    }
+    crate::net::rx_poll(); // pick up what the NIC already has
+    let mut data = [0u8; UDP_MAX_PAYLOAD];
+    let Some((n, ip, port)) = crate::net::recv(sock, &mut data) else {
+        if flags & MSG_DONTWAIT != 0 {
+            return SysIo::Done(SYSCALL_ERR);
+        }
+        return SysIo::Block(Wait::Udp(sock as u64));
+    };
+    let n = n.min(want as usize);
+    if process::copy_to_user(buf, &data[..n]).is_err() {
+        return SysIo::Done(SYSCALL_ERR);
+    }
+    if addr != 0 {
+        let mut raw = [0u8; 8];
+        raw[0..4].copy_from_slice(&ip.to_le_bytes());
+        raw[4..6].copy_from_slice(&port.to_le_bytes());
+        raw[6..8].copy_from_slice(&flags.to_le_bytes());
+        if process::copy_to_user(addr, &raw).is_err() {
+            return SysIo::Done(SYSCALL_ERR);
+        }
+    }
+    SysIo::Done(n as u64)
 }
 
 /// `lseek(fd, offset, whence)` for FAT descriptors (pipes are not seekable).

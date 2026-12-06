@@ -430,6 +430,7 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
             crate::irq::VEC_TIMER => {
                 if bsp {
                     crate::process::wake_sleepers();
+                    crate::net::tick(); // poll the NIC (no allocation)
                 }
                 if ring3 {
                     cpu.ring3_ticks.fetch_add(1, Ordering::Relaxed);

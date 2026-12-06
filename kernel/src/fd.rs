@@ -131,6 +131,9 @@ pub enum FileKind {
     Dir { entries: Vec<DirEnt>, pos: usize },
     PipeRead(Rc<RefCell<Pipe>>),
     PipeWrite(Rc<RefCell<Pipe>>),
+    /// UDP socket: index into the kernel socket table (`net`). The socket
+    /// closes with the last reference.
+    Udp { sock: usize },
 }
 
 /// One open-file description (shared by every fd referring to it).
@@ -174,6 +177,11 @@ pub fn new_pipe() -> Result<(FileRef, FileRef), &'static str> {
         new_ref(FileKind::PipeRead(pipe.clone())),
         new_ref(FileKind::PipeWrite(pipe)),
     ))
+}
+
+/// A new open file for UDP socket slot `sock`.
+pub fn new_udp(sock: usize) -> FileRef {
+    new_ref(FileKind::Udp { sock })
 }
 
 /// Give up one reference to an open file; if it was the last, run the
@@ -281,6 +289,19 @@ impl FdTable {
             }
         }
         Err("fd: no free descriptor")
+    }
+
+    /// Put a new open file into the first free descriptor (3 and up); on
+    /// failure it is handed back so the caller drops it outside the borrow.
+    pub fn install_new(&mut self, f: FileRef) -> Result<u64, FileRef> {
+        let slot = (FIRST_FILE_FD..MAX_FDS).find(|&i| self.slots[i].is_none());
+        match slot {
+            Some(i) => {
+                self.slots[i] = Some(f);
+                Ok(i as u64)
+            }
+            None => Err(f),
+        }
     }
 
     /// Install both ends of a pipe in the two lowest free descriptors (any
@@ -395,6 +416,14 @@ impl OpenFile {
         }
     }
 
+    /// The socket slot when this is a UDP socket.
+    pub fn udp_sock(&self) -> Option<usize> {
+        match &*self.kind.borrow() {
+            FileKind::Udp { sock } => Some(*sock),
+            _ => None,
+        }
+    }
+
     /// True for a pipe end.
     pub fn is_pipe(&self) -> bool {
         matches!(
@@ -471,6 +500,7 @@ impl OpenFile {
             FileKind::Stdout | FileKind::Stderr => Err("fd: not readable"),
             FileKind::Dir { .. } => Err("fd: is a directory"),
             FileKind::PipeWrite(_) => Err("fd: write end of a pipe"),
+            FileKind::Udp { .. } => Err("fd: socket (use recvfrom)"),
         }
     }
 
@@ -529,6 +559,7 @@ impl OpenFile {
             FileKind::Dir { .. } => Err("fd: file is read-only"),
             FileKind::Stdin => Err("fd: not writable"),
             FileKind::PipeRead(_) => Err("fd: read end of a pipe"),
+            FileKind::Udp { .. } => Err("fd: socket (use sendto)"),
         }
     }
 
@@ -601,6 +632,7 @@ impl Drop for OpenFile {
                     crate::print!("[os] fd: close failed: {}\n", e);
                 }
             }
+            FileKind::Udp { sock } => crate::net::close(*sock),
             _ => {}
         }
     }

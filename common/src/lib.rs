@@ -191,6 +191,53 @@ pub const SYS_SIGRETURN: u64 = 32;
 /// `rdi` = 1: the number of CPUs online (indices `0..n`); anything else is -1.
 pub const SYS_GETCPU: u64 = 33;
 
+/// `socket(type)`: `rdi` = `SOCK_DGRAM` (the only type: UDP over IPv4). Returns
+/// a new descriptor (3 and up) that only the socket calls accept (`read`/
+/// `write`/`lseek` fail on it; `close`, `dup`, `dup2` and `fork` work like
+/// for any descriptor and share the one socket). -1 for another type, no free
+/// descriptor or no free socket (8 exist).
+pub const SYS_SOCKET: u64 = 34;
+/// `bind(fd, port)`: `rdi` = socket descriptor, `rsi` = port 1..=65535 (host
+/// order). 0, or -1 for a bad/non-socket fd, port 0, a socket that is already
+/// bound (also by an implicit `sendto` bind), or a port another socket owns.
+pub const SYS_BIND: u64 = 35;
+/// `sendto(fd, buf, len, addr)`: `rdi` = socket, `rsi`/`rdx` = payload and its
+/// length (at most `UDP_MAX_PAYLOAD`), `r10` = pointer to a `SockAddr` with the
+/// destination `ip`/`port` (`flags` ignored). An unbound socket is bound to an
+/// ephemeral port (49152 and up) first. Returns `len`, or -1 (bad fd or
+/// pointer, too long, port 0, no route, or the datagram could not be queued).
+/// UDP gives no delivery report: a datagram to a port nobody listens on is
+/// sent (or, locally, dropped) and still returns `len`. Destinations 10.0.2.15
+/// and 127.x.x.x are delivered locally without the NIC.
+pub const SYS_SENDTO: u64 = 36;
+/// `recvfrom(fd, buf, len, addr)`: `rdi` = socket, `rsi`/`rdx` = destination
+/// buffer and its size, `r10` = pointer to a `SockAddr` or 0. With `addr`, the
+/// caller sets `flags` (`MSG_DONTWAIT`); on return `ip`/`port` hold the sender.
+/// Takes the oldest queued datagram and returns the bytes copied (a datagram
+/// longer than `len` is truncated, the rest discarded). With nothing queued it
+/// blocks (restart-style, so a signal handler runs and the call resumes; a
+/// default-fatal signal kills the process), or returns -1 with
+/// `MSG_DONTWAIT`. -1 also for a bad fd or pointer.
+pub const SYS_RECVFROM: u64 = 37;
+
+/// `socket` type: datagram (UDP).
+pub const SOCK_DGRAM: u64 = 2;
+/// `SockAddr::flags` bit for `recvfrom`: return -1 instead of blocking.
+pub const MSG_DONTWAIT: u16 = 1;
+/// Largest UDP payload (1500 MTU - 20 IPv4 - 8 UDP).
+pub const UDP_MAX_PAYLOAD: usize = 1472;
+
+/// IPv4 endpoint passed to `sendto`/`recvfrom`: 8 bytes, `repr(C)`. `ip` is in
+/// host order with the first octet in the top byte (10.0.2.15 =
+/// `0x0a00020f`); `port` in host order.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SockAddr {
+    pub ip: u32,
+    pub port: u16,
+    pub flags: u16,
+}
+
 /// Signal numbers (Linux values). SIGKILL cannot be caught or ignored.
 pub const SIGINT: u64 = 2;
 pub const SIGKILL: u64 = 9;
