@@ -303,6 +303,13 @@ sh_mmap_session() {
     sh_cmd "mmapt ro" || return 1
 }
 
+# sh_fork_session: fork + copy-on-write from the user shell (warm-up and
+# measured session): forkt forks, shares/breaks CoW pages, exhausts the slot
+# table with forks and reaps every child.
+sh_fork_session() {
+    sh_cmd "forkt" "$SPIN_TIMEOUT" || return 1
+}
+
 # sh_write_warmup: the write-path programs once, in the warm-up session, so
 # their ELF snapshots, the write buffers and the large `cp` have grown the
 # kernel heap before the measured session's baseline.
@@ -462,6 +469,7 @@ drive_shell() {
     run_cmd "run panic.elf" || return 1
     # mmapt.elf: new ELF snapshot (same reason).
     run_cmd "run mmapt.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "run forkt.elf" "$SPIN_TIMEOUT" || return 1
     # The first two-process run grows the heap for both ELF snapshots; do it
     # before the baseline meminfo.
     run_cmd "run spin_a.elf spin_b.elf" "$SPIN_TIMEOUT" || return 1
@@ -487,6 +495,7 @@ drive_shell() {
     sh_cmd "yieldt" "$SPIN_TIMEOUT" || return 1
     sh_cpuhard_session || return 1
     sh_mmap_session || return 1
+    sh_fork_session || return 1
     sh_ctrl_c_session || return 1
     sh_write_warmup || return 1
     sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
@@ -532,6 +541,12 @@ drive_shell() {
     # whatever the process left mapped at exit) must be freed with the address
     # space, so the free-frame count around the warmed-up run is unchanged.
     run_cmd "run mmapt.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "meminfo" || return 1
+
+    # fork + copy-on-write: shared frames are refcounted, so after parent and
+    # all its children (up to the slot limit) are gone, every frame must be
+    # back (a leaked or double-freed refcount shows up as a different count).
+    run_cmd "run forkt.elf" "$SPIN_TIMEOUT" || return 1
     run_cmd "meminfo" || return 1
 
     # Blocking stdin must not starve other processes: echo blocks on read(0)
@@ -587,6 +602,8 @@ drive_shell() {
     sh_cpuhard_session || return 1
     # Anonymous mmap: see sh_mmap_session.
     sh_mmap_session || return 1
+    # fork + copy-on-write: see sh_fork_session.
+    sh_fork_session || return 1
     # Ctrl-C and kill: see sh_ctrl_c_session.
     sh_ctrl_c_session || return 1
     sh_write_session || return 1
@@ -1129,6 +1146,23 @@ fi
 # and the free-frame count after it equals the one before it.
 if ! awk '/^> run mmapt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^mmap: ok$/{if (runs==2) done=1} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
     echo "test: FAIL - free frame count changed around the measured run mmapt.elf (mmap pages leaked?)"
+    status=1
+fi
+
+# fork + copy-on-write (measured sh session): the whole forkt check, and the
+# kernel-shell run of forkt.elf between two meminfos frees every frame.
+if ! awk "$SHS"' ins && /^\$ forkt$/{st=1; next} ins && st==1 && /^fork: ok$/{st=2; next} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'forkt' did not print 'fork: ok' and return to the prompt"
+    status=1
+fi
+
+if grep -q "fork: FAIL" "$LOG"; then
+    echo "test: FAIL - forkt reported a failing check"
+    status=1
+fi
+
+if ! awk '/^> run forkt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^fork: ok$/{if (runs==2) done=1} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - free frame count changed around the measured run forkt.elf (shared frame leaked or double-freed?)"
     status=1
 fi
 
