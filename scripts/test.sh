@@ -9,6 +9,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+# CPUs of the guest: `SMP=1 scripts/test.sh` proves the one-CPU path.
+SMP=${SMP:-4}
+
 OVMF_CODE=${OVMF_CODE:?OVMF_CODE not set - run inside 'nix develop'}
 OVMF_VARS=${OVMF_VARS:?OVMF_VARS not set - run inside 'nix develop'}
 scripts/build.sh
@@ -35,7 +38,7 @@ trap 'rm -f "$MONITOR"' EXIT INT TERM
 exec 3<>"$MONITOR"
 
 timeout "$TOTAL_TIMEOUT" qemu-system-x86_64 \
-    -machine q35 -cpu max -m 512M -nic none \
+    -machine q35 -cpu max -smp "$SMP" -m 512M -nic none \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file=build/VARS.fd \
     -drive format=raw,file=build/os.img \
@@ -445,6 +448,12 @@ sh_sig_session() {
     sh_interrupt "sigt int" '^sigt: waiting$' || return 1
 }
 
+# sh_smp_session: `smpt` spawns 4 spinning children that report which CPUs
+# they ran on (`smp: cpus seen N of M`, `smp: ok`).
+sh_smp_session() {
+    sh_cmd "smpt" "$SPIN_TIMEOUT" || return 1
+}
+
 # sh_jobs_session: background jobs. `sleep 4000 &` must not block the shell
 # (jobs and echo run at once; the job's own output and its `[N] done` line
 # come later), `busy &` is ended with `kill -15 <pid>` (status 143), `fg`
@@ -598,6 +607,7 @@ drive_shell() {
     sh_write_warmup || return 1
     sh_cwd_session cleanup || return 1
     sh_sig_session || return 1
+    sh_smp_session || return 1
     sh_jobs_session || return 1
     sh_big_warmup || return 1
     sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
@@ -711,6 +721,7 @@ drive_shell() {
     sh_write_session || return 1
     sh_cwd_session || return 1
     sh_sig_session || return 1
+    sh_smp_session || return 1
     sh_jobs_session || return 1
     sh_big_session || return 1
     # Dead-slot reaping proof. 8 slots - 1 (sh) = 7 usable. spawnt itself
@@ -1475,6 +1486,29 @@ fi
 # spawnt orphan prints `sleep: ok` right after the prompt.
 if ! awk '/^> run sh\.elf$/{runs++; ins=(runs==2); next} ins && /^(\$ )?exec hello$/{st=1; next} ins && st==1 && /^hello from user mode$/{st=2; next} ins && st==2 && /^\$ /{bad=1} /^> /{if (ins && st==2) ok=1; ins=0} END{exit (ok && !bad)?0:1}' "$LOG"; then
     echo "test: FAIL - sh: 'exec hello' did not replace the shell (hello output, then the kernel prompt with no sh prompt)"
+    status=1
+fi
+
+# SMP: the boot marker follows SMP (none with one CPU), no AP is skipped, and
+# `smpt` saw at least min(2, SMP) distinct CPUs in the measured session.
+if [ "$SMP" -gt 1 ]; then
+    if ! grep -q "^\[os\] smp: $SMP cpus online$" "$LOG"; then
+        echo "test: FAIL - boot log lacks '[os] smp: $SMP cpus online'"
+        status=1
+    fi
+    if grep -q "^\[os\] smp: .*did not start\|^\[os\] smp: .*skipped" "$LOG"; then
+        echo "test: FAIL - an application processor did not start"
+        status=1
+    fi
+else
+    if grep -q "^\[os\] smp:" "$LOG"; then
+        echo "test: FAIL - SMP=1 must not print an smp: boot line"
+        status=1
+    fi
+fi
+sh_expect 1 "smpt" "^smp: cpus seen [0-9]+ of $SMP\$" '^smp: ok$'
+if grep -q "smp: FAIL" "$LOG"; then
+    echo "test: FAIL - smpt reported a failing check"
     status=1
 fi
 
