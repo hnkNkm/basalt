@@ -1,24 +1,30 @@
-//! Ring-3 fd table regression: FAT snapshot read/seek/close semantics and the
+//! Ring-3 fd table regression: FAT file read/seek/close semantics and the
 //! error paths (bad flags, missing files, std fds that are not readable,
 //! writable or seekable), plus directory fds (`getdents`) and `stat`,
 //! including their user-pointer hardening (kernel and unmapped buffers), and
 //! the write path: writable descriptors (create/truncate/append/overwrite,
-//! write-only, seek within the buffer, unlink while open), `unlink`, `mkdir`
+//! write-only, seek within the file, unlink while open), `unlink`, `mkdir`
 //! and `rmdir` with their error cases and bad pointers, long file names
 //! (create/lookup/list/remove, aliases, invalid names), and `dup`, `dup2` and
 //! `pipe` (bad fds and pointers, round trip, partial writes, EOF after the
-//! last writer closed, a write with no reader, `dup2` closing its target).
+//! last writer closed, a write with no reader, `dup2` closing its target), and
+//! streaming I/O (no 1 MiB cap: 1 MiB + 1 byte; reads at sector/cluster
+//! boundaries, in the middle and after seeking back; in-place overwrites and
+//! appends across clusters; two descriptors on one file; unlink while open).
 //! Leaves no file behind.
 //! Prints `fdtest: ok`, or `fdtest: FAIL <n>` naming the first failed check,
 //! then exits.
 #![no_std]
 #![no_main]
 
+use core::arch::asm;
 use ulib::{
-    close, dup, dup2, exit, getdents, lseek, mkdir, open_cstr, pipe, raw_syscall, read, rmdir, stat,
-    unlink, write, DirEnt, Stat, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC,
-    O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET, STDIN_FILENO, STDOUT_FILENO, SYS_GETDENTS, SYS_MKDIR,
-    SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_STAT, SYS_UNLINK, SYS_WRITE,
+    close, dup, dup2, exit, fork, getdents, getpid, kill, lseek, mkdir, mmap, munmap, open_cstr,
+    pipe, raw_syscall, read, rmdir, sigaction_raw, stat, unlink, wait, wait_nohang, write, DirEnt,
+    Stat, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_READ,
+    PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGUSR1, STDIN_FILENO, STDOUT_FILENO,
+    SYS_CHDIR, SYS_EXEC, SYS_GETCWD, SYS_GETDENTS, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ,
+    SYS_RMDIR, SYS_SIGRETURN, SYS_STAT, SYS_UNLINK, SYS_WAIT, SYS_WRITE, chdir,
 };
 
 
@@ -93,6 +99,36 @@ fn check(cond: bool, n: u32) {
     if !cond {
         fail(n);
     }
+}
+
+/// Byte `i` of the streaming test files: deterministic and not periodic over
+/// sector, cluster or page sizes, so a misplaced block shows up.
+fn pat(i: u64) -> u8 {
+    (i.wrapping_mul(31) ^ (i >> 7) ^ (i >> 15)) as u8
+}
+
+/// Fill `buf` with the pattern bytes starting at file offset `start`.
+fn fill(buf: &mut [u8], start: u64) {
+    let mut k = 0;
+    while k < buf.len() {
+        buf[k] = pat(start + k as u64);
+        k += 1;
+    }
+}
+
+/// Whether `buf` holds the pattern bytes of file offset `start`, except where
+/// `patched(offset)` says the byte was overwritten with `0xee`.
+fn matches(buf: &[u8], start: u64, patched: impl Fn(u64) -> bool) -> bool {
+    let mut k = 0;
+    while k < buf.len() {
+        let o = start + k as u64;
+        let want = if patched(o) { 0xee } else { pat(o) };
+        if buf[k] != want {
+            return false;
+        }
+        k += 1;
+    }
+    true
 }
 
 /// Write `n` as six decimal digits into `name[2..8]` (`RFnnnnnn`).
@@ -298,9 +334,9 @@ pub extern "C" fn _start() -> ! {
     check(stat(c"fdtd", &mut st) == -1, 101);
     check(rmdir(c"fdtd") == -1, 102);
 
-    // The 1 MiB write buffer: filled in 4 KiB writes (the kernel heap must
-    // grow far beyond a few pages), one more byte is refused, the file reads
-    // back at its full size.
+    // Files are not capped any more (no whole-file buffer): 1 MiB written in
+    // 4 KiB chunks, then one more byte, and the file reads back at its full
+    // size.
     let big = open_cstr(c"fdt.tmp", O_WRONLY | O_CREAT | O_TRUNC);
     check(big >= 3, 103);
     let chunk = [0x5au8; 4096];
@@ -309,15 +345,15 @@ pub extern "C" fn _start() -> ! {
         check(write(big as u64, &chunk) == 4096, 104);
         i += 1;
     }
-    check(write(big as u64, b"x") == -1, 105);
-    check(lseek(big as u64, 0, SEEK_END) == 1 << 20, 106);
+    check(write(big as u64, b"x") == 1, 105);
+    check(lseek(big as u64, 0, SEEK_END) == (1 << 20) + 1, 106);
     check(close(big as u64) == 0, 107);
-    check(stat(c"fdt.tmp", &mut st) == 0 && st.size == 1 << 20, 108);
+    check(stat(c"fdt.tmp", &mut st) == 0 && st.size == (1 << 20) + 1, 108);
     let r = open_cstr(c"fdt.tmp", O_RDONLY);
     check(r >= 3, 109);
     check(lseek(r as u64, (1 << 20) - 1, SEEK_SET) == (1 << 20) - 1, 110);
-    let mut last = [0u8; 2];
-    check(read(r as u64, &mut last) == 1 && last[0] == 0x5a, 111);
+    let mut last = [0u8; 4];
+    check(read(r as u64, &mut last) == 2 && last[0] == 0x5a && last[1] == b'x', 111);
     check(close(r as u64) == 0, 112);
     check(unlink(c"fdt.tmp") == 0, 113);
 
@@ -489,6 +525,234 @@ pub extern "C" fn _start() -> ! {
     check(read(fr as u64, &mut buf) == 4, 198); // the fd was not consumed by the refusal
     check(unsafe { core::ptr::read_volatile(text as *const u32) } == before, 199);
     check(close(fr as u64) == 0, 200);
+
+    // exec / chdir / getcwd: kernel and unmapped pointers are rejected, the
+    // kernel never writes `getcwd` output into read-only text, and a bad
+    // argv pointer fails with a valid path (nothing is exec'd: we are still
+    // here). Relative paths resolve against `/`; `..` stops there.
+    check(unsafe { raw_syscall(SYS_EXEC, KERNEL_PTR, 0, 0) } == ERR, 201);
+    check(unsafe { raw_syscall(SYS_EXEC, UNMAPPED_PTR, 0, 0) } == ERR, 202);
+    check(unsafe { raw_syscall(SYS_CHDIR, KERNEL_PTR, 0, 0) } == ERR, 203);
+    check(unsafe { raw_syscall(SYS_CHDIR, UNMAPPED_PTR, 0, 0) } == ERR, 204);
+    check(unsafe { raw_syscall(SYS_GETCWD, KERNEL_PTR, 64, 0) } == ERR, 205);
+    check(unsafe { raw_syscall(SYS_GETCWD, UNMAPPED_PTR, 64, 0) } == ERR, 206);
+    check(unsafe { raw_syscall(SYS_GETCWD, text, 64, 0) } == ERR, 207);
+    check(unsafe { core::ptr::read_volatile(text as *const u32) } == before, 208);
+    check(
+        unsafe { raw_syscall(SYS_EXEC, c"hello.elf".as_ptr() as u64, KERNEL_PTR, 1) } == ERR,
+        209,
+    );
+    check(stat(c"../demo.txt", &mut st) == 0 && st.kind == KIND_FILE as u64, 210);
+    check(stat(c"efi/../demo.txt", &mut st) == 0 && st.size == 73, 211);
+    check(chdir(c"demo.txt") == -1 && chdir(c"nosuch") == -1, 212);
+    check(chdir(c"efi/boot/../..") == 0 && stat(c"demo.txt", &mut st) == 0, 213);
+
+    // Streaming I/O. A 100 000-byte file is written in 777-byte chunks (the
+    // chunk edges fall inside sectors and clusters) and read back in
+    // 1000-byte chunks; reads at sector/cluster boundaries, in the middle and
+    // after seeking backwards; an in-place overwrite across boundaries; an
+    // append that crosses clusters; the view of a second descriptor.
+    const N: u64 = 100_000;
+    let sf = open_cstr(c"fdt.str", O_WRONLY | O_CREAT | O_TRUNC);
+    check(sf >= 3, 214);
+    let mut wb = [0u8; 777];
+    let mut o = 0u64;
+    while o < N {
+        let n = core::cmp::min(777, N - o) as usize;
+        fill(&mut wb[..n], o);
+        check(write(sf as u64, &wb[..n]) == n as i64, 215);
+        o += n as u64;
+    }
+    check(lseek(sf as u64, 0, SEEK_END) == N as i64, 216);
+    check(close(sf as u64) == 0, 217);
+    check(stat(c"fdt.str", &mut st) == 0 && st.size == N, 218);
+    let sr = open_cstr(c"fdt.str", O_RDONLY);
+    check(sr >= 3, 219);
+    let sr = sr as u64;
+    let mut rb = [0u8; 1000];
+    o = 0;
+    while o < N {
+        let n = read(sr, &mut rb);
+        check(n > 0 && matches(&rb[..n as usize], o, |_| false), 220);
+        o += n as u64;
+    }
+    check(o == N && read(sr, &mut rb) == 0, 221);
+    let spots = [
+        0u64, 1, 507, 508, 511, 512, 513, 1020, 1023, 1024, 1025, 2047, 2048, 4091, 4095, 4096,
+        50_001, N - 10,
+    ];
+    let mut s = 0;
+    while s < spots.len() {
+        let at = spots[s];
+        check(lseek(sr, at, SEEK_SET) == at as i64, 222);
+        let want = core::cmp::min(20, N - at) as usize;
+        let n = read(sr, &mut rb[..20]);
+        check(n == want as i64 && matches(&rb[..want], at, |_| false), 223);
+        s += 1;
+    }
+    let mut page = [0u8; 4096];
+    check(lseek(sr, 1000, SEEK_SET) == 1000, 224);
+    check(read(sr, &mut page) == 4096 && matches(&page, 1000, |_| false), 225);
+    check(close(sr) == 0, 226);
+
+    // Overwrite in place: three runs across sector/cluster boundaries and the
+    // very end; the size does not change.
+    let ow = open_cstr(c"fdt.str", O_WRONLY);
+    check(ow >= 3, 227);
+    let ow = ow as u64;
+    check(lseek(ow, 1020, SEEK_SET) == 1020 && write(ow, &[0xee; 20]) == 20, 228);
+    check(lseek(ow, 4090, SEEK_SET) == 4090 && write(ow, &[0xee; 12]) == 12, 229);
+    check(lseek(ow, N - 3, SEEK_SET) == (N - 3) as i64 && write(ow, &[0xee; 3]) == 3, 230);
+    check(close(ow) == 0, 231);
+    let patched = |o: u64| (1020..1040).contains(&o) || (4090..4102).contains(&o) || o >= N - 3;
+    check(stat(c"fdt.str", &mut st) == 0 && st.size == N, 232);
+    let sr = open_cstr(c"fdt.str", O_RDONLY) as u64;
+    o = 0;
+    while o < N {
+        let n = read(sr, &mut rb);
+        check(n > 0 && matches(&rb[..n as usize], o, patched), 233);
+        o += n as u64;
+    }
+    check(o == N, 234);
+    check(close(sr) == 0, 235);
+
+    // Append 5000 bytes in two writes: the file grows across clusters, the old
+    // tail stays.
+    let ap = open_cstr(c"fdt.str", O_WRONLY | O_APPEND);
+    check(ap >= 3, 236);
+    let mut ab = [0u8; 2500];
+    fill(&mut ab, N);
+    check(write(ap as u64, &ab) == 2500, 237);
+    fill(&mut ab, N + 2500);
+    check(write(ap as u64, &ab) == 2500, 238);
+    check(close(ap as u64) == 0, 239);
+    check(stat(c"fdt.str", &mut st) == 0 && st.size == N + 5000, 240);
+    let sr = open_cstr(c"fdt.str", O_RDONLY) as u64;
+    check(lseek(sr, N - 8, SEEK_SET) == (N - 8) as i64, 241);
+    let n = read(sr, &mut page[..20]);
+    check(n == 20, 242);
+    let patched = |o: u64| o >= N - 3 && o < N;
+    check(matches(&page[..20], N - 8, patched), 243);
+    check(lseek(sr, N + 4990, SEEK_SET) == (N + 4990) as i64, 244);
+    check(read(sr, &mut page) == 10 && matches(&page[..10], N + 4990, |_| false), 245);
+    check(read(sr, &mut page) == 0, 246);
+    check(close(sr) == 0, 247);
+
+    // Two descriptors on one file. A truncating writer empties the file for
+    // everybody at once and what it wrote is visible to a reader before it
+    // closes; `stat` (the directory entry) keeps the old size until the
+    // writer's commit.
+    let tw = open_cstr(c"fdt.str", O_WRONLY | O_TRUNC);
+    check(tw >= 3, 248);
+    let tr = open_cstr(c"fdt.str", O_RDONLY);
+    check(tr >= 3, 249);
+    check(read(tr as u64, &mut rb) == 0, 250);
+    check(write(tw as u64, b"0123456789") == 10, 251);
+    check(read(tr as u64, &mut rb) == 10 && rb[..10] == *b"0123456789", 252);
+    check(stat(c"fdt.str", &mut st) == 0 && st.size == N + 5000, 253);
+    check(close(tw as u64) == 0, 254);
+    check(stat(c"fdt.str", &mut st) == 0 && st.size == 10, 255);
+    // Unlinked while a reader has it open: the reader keeps working, the
+    // name is gone at once, and the space returns at the last close.
+    check(lseek(tr as u64, 0, SEEK_SET) == 0, 256);
+    check(unlink(c"fdt.str") == 0, 257);
+    check(stat(c"fdt.str", &mut st) == -1, 258);
+    check(read(tr as u64, &mut rb) == 10 && rb[..10] == *b"0123456789", 259);
+    check(close(tr as u64) == 0, 260);
+    check(open_cstr(c"fdt.str", O_RDONLY) == -1, 261);
+
+    // Signal ABI: kernel-address handlers/restorers, SIGKILL, unsupported
+    // numbers are rejected; `wait` takes only WNOHANG; a forked child whose
+    // `sigreturn` frame pointer is a kernel or unmapped address is killed
+    // (status 139), the kernel keeps running.
+    check(sigaction_raw(SIGUSR1, KERNEL_PTR, KERNEL_PTR) == -1, 262);
+    check(sigaction_raw(SIGUSR1, 0x40_0000, KERNEL_PTR) == -1, 263);
+    check(sigaction_raw(SIGKILL, 0x40_0000, 0x40_0000) == -1, 264);
+    check(sigaction_raw(0, 0x40_0000, 0x40_0000) == -1, 265);
+    check(sigaction_raw(64, 0x40_0000, 0x40_0000) == -1, 266);
+    check(kill(getpid() as u64, 3) == -1, 267); // not a supported signal
+    check(unsafe { raw_syscall(SYS_WAIT, 0, 0, 2) } == ERR, 268); // unknown flag
+    check(wait_nohang(0, None) == -1, 269); // no child at all
+    let mut sst = 0u64;
+    let bad_rsp = [KERNEL_PTR, UNMAPPED_PTR];
+    let mut s = 0;
+    while s < bad_rsp.len() {
+        let child = fork();
+        check(child >= 0, 270);
+        if child == 0 {
+            unsafe {
+                asm!(
+                    "mov rsp, {sp}",
+                    "mov eax, {nr}",
+                    "int 0x80",
+                    sp = in(reg) bad_rsp[s],
+                    nr = const SYS_SIGRETURN,
+                    options(noreturn)
+                )
+            }
+        }
+        check(wait(child as u64, Some(&mut sst)) == child && sst == 139, 271);
+        s += 1;
+    }
+
+    // One `write` call of 2 MiB to a file and to a pipe is not capped: the
+    // file takes all of it (a position-independent pattern, spot-checked after
+    // reopening); a pipe end takes one 4096-byte chunk per call; stdout is
+    // still capped at 1 MiB per call (rejected, nothing printed). A FAT error
+    // half-way (partial count) needs fault injection and is not tested.
+    const TWO_MIB: usize = 2 << 20;
+    let mbuf = mmap(TWO_MIB as u64, PROT_READ | PROT_WRITE);
+    check(mbuf > 0, 272);
+    let mb = unsafe { core::slice::from_raw_parts_mut(mbuf as *mut u8, TWO_MIB) };
+    let mut k = 0;
+    while k < TWO_MIB {
+        mb[k] = (k ^ (k >> 12)) as u8;
+        k += 1;
+    }
+    let wf = open_cstr(c"fdt.two", O_WRONLY | O_CREAT | O_TRUNC);
+    check(wf >= 3, 273);
+    check(write(wf as u64, mb) == TWO_MIB as i64, 274);
+    check(lseek(wf as u64, 0, SEEK_END) == TWO_MIB as i64, 275);
+    check(close(wf as u64) == 0, 276);
+    check(stat(c"fdt.two", &mut st) == 0 && st.size == TWO_MIB as u64, 277);
+    let rf = open_cstr(c"fdt.two", O_RDONLY);
+    check(rf >= 3, 278);
+    let offs = [0usize, (1 << 20) + 13, TWO_MIB - 4096];
+    let mut oi = 0;
+    while oi < offs.len() {
+        let mut spot = [0u8; 4096];
+        check(lseek(rf as u64, offs[oi] as u64, SEEK_SET) == offs[oi] as i64, 279);
+        check(read(rf as u64, &mut spot) == 4096, 280);
+        check(spot[..] == mb[offs[oi]..offs[oi] + 4096], 281);
+        oi += 1;
+    }
+    check(close(rf as u64) == 0, 282);
+    check(unlink(c"fdt.two") == 0, 283);
+    let (pr, pw) = pipe().unwrap_or((0, 0));
+    check(pr >= 3 && pw >= 3, 284);
+    check(write(pw as u64, mb) == 4096, 285);
+    check(close(pr as u64) == 0 && close(pw as u64) == 0, 286);
+    check(unsafe { raw_syscall(SYS_WRITE, STDOUT_FILENO, mbuf as u64, TWO_MIB as u64) } == ERR, 287);
+    check(munmap(mbuf as u64, TWO_MIB as u64) == 0, 288);
+
+    // `kill(pid, 0)` is the existence probe: it posts nothing. A sleeping
+    // child is live (0) and keeps running (no status yet); once killed with
+    // SIGKILL (137) and reaped, the probe says -1.
+    let kid = fork();
+    check(kid >= 0, 289);
+    if kid == 0 {
+        ulib::sleep_ms(100_000);
+        exit(0);
+    }
+    check(kill(kid as u64, 0) == 0, 290);
+    ulib::yield_now();
+    check(wait_nohang(kid as u64, None) == 0, 291); // still running
+    check(kill(kid as u64, 0) == 0, 292); // the probe did not kill it
+    check(kill(kid as u64, SIGKILL) == 0, 293);
+    let mut kst = 0u64;
+    check(wait(kid as u64, Some(&mut kst)) == kid && kst == 137, 294);
+    check(kill(kid as u64, 0) == -1, 295);
+    check(kill(0, 0) == -1, 296);
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)

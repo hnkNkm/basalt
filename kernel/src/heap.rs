@@ -28,7 +28,7 @@ pub struct Heap {
     free: u64,
 }
 
-// Single-core kernel; the heap is guarded by the spin lock in the Mutex.
+// The heap is guarded by the spin lock in the Mutex (a leaf lock under the BKL).
 unsafe impl Send for Heap {}
 
 static HEAP: Mutex<Heap> = Mutex::new(Heap {
@@ -190,8 +190,8 @@ unsafe impl GlobalAlloc for KernelAlloc {
                 return p;
             }
             // One page per grow(): allow as many as the request needs (plus
-            // slack for fragmentation) so a 1 MiB file buffer or a large FAT
-            // cache can be allocated, but still bound the loop.
+            // slack for fragmentation) so a large FAT cache
+            // can be allocated, but still bound the loop.
             if HEAP_TOP.load(Ordering::Relaxed) >= HEAP_LIMIT || grew > size / 4096 + 64 {
                 return core::ptr::null_mut();
             }

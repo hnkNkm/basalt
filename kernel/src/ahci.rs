@@ -1,5 +1,5 @@
 //! ICH9 AHCI (QEMU q35 SATA, PCI 00:1f.2 vendor 8086 device 2922): MMIO init
-//! via legacy PCI CF8/CFC config space + READ DMA / WRITE DMA / FLUSH CACHE (LBA28).
+//! via the `pci` module's config space access + READ DMA / WRITE DMA / FLUSH CACHE (LBA28).
 //!
 //! Completion has two modes. In APIC mode, when the device has an MSI
 //! capability, completions raise an MSI on `irq::VEC_AHCI` and the command
@@ -14,14 +14,10 @@
 
 use crate::frames::alloc_frame;
 use crate::paging::{self, NX, PCD, PRESENT, WRITABLE};
-use crate::port::{io_wait, Port};
+use crate::pci::{read as pci_read, write as pci_write};
 use crate::print;
 use common::PHYSMAP_BASE;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-
-/// PCI config access (legacy CF8/CFC).
-const PCI_ADDR: Port = Port(0xcf8);
-const PCI_DATA: Port = Port(0xcfc);
 
 /// Fixed kernel virtual window for the 4 KiB AHCI ABAR (above the heap).
 const ABAR_VIRT: u64 = 0xffff_ffff_c000_0000;
@@ -100,24 +96,6 @@ fn prd(port: u32, reg: u32) -> u32 {
 #[inline]
 fn pwr(port: u32, reg: u32, val: u32) {
     wr(poff(port, reg), val)
-}
-
-fn pci_addr(bus: u8, dev: u8, fun: u8, off: u8) -> u32 {
-    (bus as u32) << 16 | (dev as u32) << 11 | (fun as u32) << 8 | (off as u32 & 0xfc) | 0x8000_0000
-}
-
-fn pci_read(bus: u8, dev: u8, fun: u8, off: u8) -> u32 {
-    PCI_ADDR.outl(pci_addr(bus, dev, fun, off));
-    io_wait();
-    PCI_DATA.inl()
-}
-
-/// Write one config dword. Careful with offset 0x04: the upper half is the
-/// RW1C status register, so callers write the command with 0 above it.
-fn pci_write(bus: u8, dev: u8, fun: u8, off: u8, val: u32) {
-    PCI_ADDR.outl(pci_addr(bus, dev, fun, off));
-    io_wait();
-    PCI_DATA.outl(val);
 }
 
 /// Physmap alias of a physical address.
@@ -383,7 +361,7 @@ pub fn on_irq() {
 /// - TPR is raised to `WAIT_TPR` (0x30): classes 0..=3, hence timer 32 and
 ///   keyboard 33, stay pending in the IRR; only class 4 gets through.
 /// - Class 4 holds exactly two vectors, both "pure" (`idt::pure_vector`: MMIO
-///   and atomics only, no `Sched`, no `enforce_pending_kill` tail): 0x40, the
+///   and atomics only, no `Sched`, no `deliver_signals` tail): 0x40, the
 ///   AHCI MSI, and 0x41, a watchdog tick. The LAPIC timer is pointed at 0x41
 ///   for the duration of the wait, which gives the wait a clock that does not
 ///   depend on the masked vector 32: a timer tick is counted (none is lost)
@@ -396,8 +374,20 @@ pub fn on_irq() {
 /// IRR keeps one bit per vector, so keystrokes arriving during a long command
 /// are coalesced into one keyboard interrupt (as with any other IF=0
 /// syscall window); timer ticks are not lost.
+///
+/// SMP: the MSI is routed to the boot CPU (`enable_irq`), and COMPLETION IS
+/// ALWAYS DECIDED BY PxCI/PxTFD, on every CPU: the MSI is only a wake hint
+/// (`on_irq` may even clear PxIS; the error decision in `issue_cmd` uses PxTFD
+/// and the D2H FIS, not a PxIS the waiter happened to see). A stale MSI from
+/// another CPU's earlier command, arriving during a later boot-CPU wait,
+/// merely wakes the `hlt` and `done()` is re-checked. An AP never gets the
+/// MSI, so an AP waiter polls with the same bounded `SPIN_LIMIT` and the same
+/// recovery path; only the boot CPU uses the TPR-gated `sti; hlt` wait.
 fn wait_done(port: u32) -> bool {
     let done = || prd(port, PX_CI) & 1 == 0 && prd(port, PX_TFD) & 0x89 == 0;
+    if !crate::percpu::is_bsp() {
+        return spin_timed(done);
+    }
     if !IRQ_MODE.load(Ordering::Relaxed) {
         return spin(done);
     }
@@ -488,6 +478,31 @@ fn spin(done: impl Fn() -> bool) -> bool {
         if done() {
             return true;
         }
+    }
+    false
+}
+
+/// An AP's wait: poll with the same recovery path, bounded by the same ~10 s as
+/// the boot CPU's (`WAIT_TIMEOUT_TICKS` ticks) on a clock that works with IF=0:
+/// this CPU's own periodic LAPIC timer. Its current count falls from the
+/// per-tick reload value, so a rise between two reads is one wrap = one tick;
+/// a loop iteration is far shorter than a tick. `SPIN_LIMIT` stays as a second
+/// bound in case the timer does not run.
+fn spin_timed(done: impl Fn() -> bool) -> bool {
+    let mut last = crate::apic::timer_current();
+    let mut wraps = 0u64;
+    for _ in 0..SPIN_LIMIT {
+        if done() {
+            return true;
+        }
+        let c = crate::apic::timer_current();
+        if c > last {
+            wraps += 1;
+            if wraps >= WAIT_TIMEOUT_TICKS {
+                return false;
+            }
+        }
+        last = c;
     }
     false
 }

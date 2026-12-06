@@ -10,6 +10,7 @@ extern crate alloc;
 mod acpi;
 mod ahci;
 mod apic;
+mod bkl;
 mod elf;
 mod console;
 mod cpu;
@@ -23,7 +24,11 @@ mod idt;
 mod ioapic;
 mod irq;
 mod keyboard;
+mod net;
 mod paging;
+mod percpu;
+mod path;
+mod pci;
 mod pic;
 mod pit;
 mod port;
@@ -33,9 +38,11 @@ mod print;
 mod rtc;
 mod serial;
 mod shell;
+mod smp;
 mod syscall;
 mod timer;
 mod vma;
+mod virtio_net;
 
 use common::BootInfo;
 
@@ -68,6 +75,7 @@ fn kernel_main(bi: &BootInfo) -> ! {
     serial::write_str("[os] kernel: frames up\n");
     heap::init();
     process::init(bi);
+    percpu::init_bsp(); // idle stack + frame of the boot CPU (it holds the BKL since boot)
     cpu::init(); // SMEP/SMAP/UMIP before any user process exists
 
     irq::init(bi); // PIC remap + PIT, sti, then LAPIC timer + IOAPIC (PIC/PIT fallback)
@@ -81,6 +89,8 @@ fn kernel_main(bi: &BootInfo) -> ! {
     );
     ahci::init();
     fat::init();
+    net::init(); // PCI scan + virtio-net (silent without a NIC)
+    smp::start(bi); // application processors (silent with one CPU)
     shell::run()
 }
 

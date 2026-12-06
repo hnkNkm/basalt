@@ -1,7 +1,8 @@
 //! Ring-3 process slots, the round-robin scheduler and the ring-0 -> ring-3
 //! entry path.
 //!
-//! Up to `MAX_PROCS` processes share the single CPU. Each slot owns its user
+//! Up to `MAX_PROCS` processes share the CPUs (each CPU runs one at a time; all
+//! kernel work is serialized by the BKL, see `bkl.rs`). Each slot owns its user
 //! PML4, kernel stack, fds and demand-paging state. Every IDT stub saves a
 //! full frame on the current slot's kernel stack; `handle_interrupt` returns
 //! the frame RSP to resume from, so the scheduler can switch frames by
@@ -26,14 +27,18 @@ use crate::elf::Image;
 use crate::fd::FdTable;
 use crate::frames::{self, alloc_frame, free_frame};
 use crate::gdt::{USER_CODE_SEL, USER_DATA_SEL};
-use crate::idt::InterruptFrame;
+use crate::idt::{CpuRegs, InterruptFrame};
+use crate::path::Cwd;
 use crate::paging::{NX, PCD, PRESENT, WRITABLE};
 use crate::vma::VmaTable;
 use common::{
-    BootInfo, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, PAGE_SIZE, PHYSMAP_BASE, PROT_READ, PROT_WRITE,
+    BootInfo, SigFrame, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE, PHYSMAP_BASE,
+    PROT_READ, PROT_WRITE, SIGCHLD, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGTERM,
+    SIGUSR1, SIG_DFL, SIG_IGN, USER_TOP, WNOHANG,
 };
 use core::arch::asm;
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
@@ -89,6 +94,11 @@ const KERNEL_STACK_STRIDE: u64 = 0x2_0000;
 const MAX_PROCS: usize = 8;
 /// `Sched::current` sentinel: no process owns the CPU (shell context).
 const NO_CURRENT: usize = MAX_PROCS;
+/// `Sched::current` while a CPU idles in the scheduler (`percpu::CUR_IDLE`).
+const IDLE_CURRENT: usize = crate::percpu::CUR_IDLE;
+const _: () = assert!(IDLE_CURRENT == MAX_PROCS + 1);
+/// `Process::on_cpu` of a slot that is not Running.
+const NO_CPU: u8 = 0xff;
 
 /// argv limits for a new process (enforced on the `spawn` path): at most this
 /// many arguments, each at most `MAX_ARG_LEN` bytes including the NUL, and at
@@ -103,10 +113,9 @@ pub const MAX_ARGV_BYTES: usize = 4096;
 /// is a single u64, not a tagged union.
 const FAULT_STATUS_BASE: u64 = 128;
 
-/// Exit status of a process interrupted by Ctrl-C (128 + SIGINT 2).
-const SIGINT_STATUS: u64 = 130;
-/// Exit status of a process ended by `SYS_KILL` (128 + SIGKILL 9).
-const SIGKILL_STATUS: u64 = 137;
+// A default signal action that terminates ends the process with status
+// `FAULT_STATUS_BASE + signo` (SIGINT 130, SIGKILL 137, SIGUSR1 138, SIGTERM
+// 143).
 
 /// Double-fault handler stack (IST1): 4 pages just above the kernel stack
 /// window. Mapped once into the kernel tables and shared with every user
@@ -135,6 +144,9 @@ pub enum Wait {
     /// `write` to a full pipe that still has readers; woken when it is
     /// drained or the last reader closes. The syscall is re-executed.
     PipeWrite(u64),
+    /// `recvfrom` on a socket with nothing queued; woken (by `wake_udp`) when
+    /// a datagram is delivered to socket `n`. The syscall is re-executed.
+    Udp(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -188,10 +200,18 @@ struct Process {
     /// Saved IDT-frame RSP to resume from: a synthetic iretq frame before the
     /// first run, then the frame captured on every preemptive switch.
     frame_rsp: u64,
-    /// Deferred kill: the exit status to terminate this process with. Set
-    /// from IRQ1 (Ctrl-C) or `SYS_KILL`; enforced only by
-    /// `enforce_pending_kill` just before the slot would resume in ring 3.
-    pending_kill: Option<u64>,
+    /// Signals: pending set, handlers, signals being handled (see
+    /// `SigState`). Posted from IRQ1 (Ctrl-C), `SYS_KILL` and the exit of a
+    /// child (SIGCHLD); acted on only by `deliver_signals` just before the
+    /// slot would resume in ring 3.
+    sig: SigState,
+    /// Current directory: an absolute, lexically normalized path
+    /// (`path::resolve_path`). Inherited by `spawn` and `fork`, kept by
+    /// `exec`; a new `run` process starts at `/`.
+    cwd: Cwd,
+    /// Index of the CPU the slot is Running on (`NO_CPU` otherwise): a signal
+    /// posted to it needs that CPU to enter the kernel (reschedule IPI).
+    on_cpu: u8,
 }
 
 impl Process {
@@ -210,10 +230,69 @@ impl Process {
             kstack: [0; KERNEL_STACK_PAGES as usize],
             kstack_mapped: false,
             frame_rsp: 0,
-            pending_kill: None,
+            sig: SigState::new(),
+            cwd: Cwd::root(),
+            on_cpu: NO_CPU,
         }
     }
 }
+
+/// Per-process signal state. Signals are `common::SIG*` numbers (1..NSIG), the
+/// masks hold bit `1 << signo`. Plain `Copy` data (no allocation: it is used
+/// from the IRQ tail).
+#[derive(Clone, Copy)]
+struct SigState {
+    /// Posted, not yet delivered. Never contains a signal whose disposition
+    /// is "ignore" (`post_signal` drops those) except after a later
+    /// `sigaction` changed it (cleared there).
+    pending: u32,
+    /// Signals whose handler is running (blocked until `sigreturn`); the only
+    /// blocking there is, and never contains SIGKILL.
+    active: u32,
+    /// `SIG_DFL` (0), `SIG_IGN` (1) or a user handler address, per signal.
+    handler: [u64; NSIG],
+    /// User address of the handler's return trampoline, per signal.
+    restorer: [u64; NSIG],
+}
+
+impl SigState {
+    const fn new() -> Self {
+        SigState {
+            pending: 0,
+            active: 0,
+            handler: [SIG_DFL; NSIG],
+            restorer: [0; NSIG],
+        }
+    }
+
+    /// `exec`: handlers point into the old image, so they revert to the
+    /// default; "ignore" and pending signals are kept (as in POSIX).
+    fn on_exec(&mut self) {
+        for i in 0..NSIG {
+            if self.handler[i] > SIG_IGN {
+                self.handler[i] = SIG_DFL;
+            }
+            self.restorer[i] = 0;
+        }
+        self.active = 0;
+    }
+
+    /// Posting `sig` does nothing: it is ignored explicitly, or by default
+    /// (SIGCHLD). SIGKILL is never ignored.
+    fn ignores(&self, sig: u64) -> bool {
+        let h = self.handler[sig as usize];
+        sig != SIGKILL && (h == SIG_IGN || (h == SIG_DFL && sig == SIGCHLD))
+    }
+}
+
+/// A signal number the kernel supports.
+fn sig_valid(sig: u64) -> bool {
+    matches!(sig, SIGINT | SIGKILL | SIGUSR1 | SIGTERM | SIGCHLD)
+}
+
+/// Bit mask of every supported signal.
+const SIG_MASK: u32 =
+    (1 << SIGINT) | (1 << SIGKILL) | (1 << SIGUSR1) | (1 << SIGTERM) | (1 << SIGCHLD);
 
 struct Sched {
     slots: [Process; MAX_PROCS],
@@ -235,11 +314,17 @@ struct Sched {
     /// (a pipeline's stages). A dead pid simply matches nothing (pids are
     /// never reused).
     fg: [u64; MAX_PROCS],
+    /// A `run` batch is in flight (processes may exist on any CPU). The
+    /// wake hooks and the Ctrl-C hook act only while it is.
+    batch_active: bool,
+    /// No live slot is left: the boot CPU must return to the shell.
+    batch_done: bool,
 }
 
 struct SchedCell(UnsafeCell<Sched>);
-// SAFETY: single-core kernel. Interrupt gates keep IF off while scheduler
-// state is touched, and every access goes through this cell's raw pointer.
+// SAFETY: every access happens with the big kernel lock held (`bkl.rs`; the
+// boot CPU holds it from boot), so one CPU at a time. Every access goes
+// through this cell's raw pointer.
 unsafe impl Sync for SchedCell {}
 static SCHED: SchedCell = SchedCell(UnsafeCell::new(Sched {
     slots: [const { Process::new() }; MAX_PROCS],
@@ -250,7 +335,15 @@ static SCHED: SchedCell = SchedCell(UnsafeCell::new(Sched {
     batch_pid: [0; MAX_PROCS],
     batch_code: [0; MAX_PROCS],
     fg: [0; MAX_PROCS],
+    batch_active: false,
+    batch_done: false,
 }));
+
+/// Some slot is Runnable (recomputed at every BKL release): an idle CPU may
+/// skip the lock for its own tick while this is false.
+static ANY_RUNNABLE: AtomicBool = AtomicBool::new(false);
+/// Mirror of `Sched::batch_done` for the lock-free idle fast path.
+static BATCH_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Boot-stack rsp / kernel CR3 saved by `scheduler_start` and consumed by
 /// `finish_scheduler` (written from assembly, read via raw pointers).
@@ -258,9 +351,70 @@ static mut SHELL_RSP: u64 = 0;
 static mut SHELL_CR3: u64 = 0;
 
 fn sched() -> &'static mut Sched {
-    // SAFETY: sole accessor; the caller runs with schedulable contexts frozen
-    // (IF off or current == NO_CURRENT).
+    crate::bkl::assert_held();
+    // SAFETY: sole accessor; the caller holds the BKL.
     unsafe { &mut *SCHED.0.get() }
+}
+
+/// Idle CPUs with nothing to do may skip the BKL; false when a slot is
+/// Runnable or the batch just ended (the boot CPU must go back to the shell).
+pub fn work_pending() -> bool {
+    ANY_RUNNABLE.load(Ordering::Relaxed) || BATCH_DONE.load(Ordering::Relaxed)
+}
+
+pub fn batch_done() -> bool {
+    BATCH_DONE.load(Ordering::Relaxed)
+}
+
+/// Just took the BKL: `Sched::current` becomes this CPU's `current`.
+pub fn bkl_acquired(cpu_current: usize) {
+    sched().current = cpu_current;
+}
+
+/// Called by the IDT stub (and `scheduler_start`) once `rsp` stands on the
+/// frame this CPU resumes: save this CPU's `current`, recompute the wake-up
+/// hints, give the BKL back, then (after unlock, fire-and-forget) send the
+/// reschedule IPIs that are owed: to every CPU a signal was posted to and, when
+/// work is waiting, to ONE idle CPU.
+#[unsafe(no_mangle)]
+pub extern "sysv64" fn bkl_release() {
+    let me = crate::percpu::this_index();
+    let cpu = crate::percpu::cpu_at(me);
+    let (runnable, done) = {
+        let s = sched();
+        cpu.current.store(s.current, Ordering::Relaxed);
+        (s.slots.iter().any(|p| p.state == State::Runnable), s.batch_done)
+    };
+    ANY_RUNNABLE.store(runnable, Ordering::Relaxed);
+    BATCH_DONE.store(done, Ordering::Relaxed);
+    cpu.holds.store(false, Ordering::Relaxed);
+    crate::bkl::unlock();
+    if !crate::smp::active() {
+        return;
+    }
+    let mut woke_idle = !runnable;
+    for i in 0..crate::smp::online_count() {
+        if i == me {
+            continue;
+        }
+        let c = crate::percpu::cpu_at(i);
+        let kicked = c.kick.load(Ordering::Relaxed);
+        let idle_wake = !woke_idle && c.idle.load(Ordering::Relaxed) && !c.woken.load(Ordering::Relaxed);
+        if kicked || (done && i == 0) || idle_wake {
+            // The IPI may fail (ICR busy): then the obligations stay (the
+            // kick flag is only cleared once it was sent) and the next
+            // release or the CPU's tick retries.
+            if crate::apic::send_ipi(c.apic_id.load(Ordering::Relaxed), crate::irq::VEC_RESCHED) {
+                c.kick.store(false, Ordering::Relaxed);
+                if idle_wake {
+                    // This idle CPU now has its wake-up: a second Runnable
+                    // slot goes to another idle CPU.
+                    c.woken.store(true, Ordering::Relaxed);
+                    woke_idle = true;
+                }
+            }
+        }
+    }
 }
 
 /// Sole access point for the running PCB.
@@ -1097,7 +1251,7 @@ pub fn run(paths: &[&str]) {
         s.batch_code = [0; MAX_PROCS];
     }
     for (n, &path) in paths.iter().enumerate() {
-        match load(path, &[path.as_bytes()], 0, None) {
+        match load(path, &[path.as_bytes()], 0, None, Cwd::root()) {
             Ok(l) => {
                 print!("run: loaded '{}' pid={} entry={:#x}\n", path, l.pid, l.entry);
                 sched().batch_pid[n] = l.pid;
@@ -1122,10 +1276,15 @@ pub fn run(paths: &[&str]) {
         let s = sched();
         s.current = first;
         s.fg = s.batch_pid;
+        s.batch_active = true;
+        s.batch_done = false;
         s.slots[first].state = State::Running;
+        s.slots[first].on_cpu = crate::percpu::this_index() as u8;
         crate::gdt::set_rsp0(stack_top(first));
         (s.slots[first].pml4, s.slots[first].frame_rsp)
     };
+    // `scheduler_start` gives the BKL up (this CPU becomes an ordinary
+    // worker) right before it enters ring 3.
     unsafe { scheduler_start(pml4, frame) };
     // scheduler_start returns only after finish_scheduler's cleanup restored
     // the shell context and reset every slot to Free. Every batch process
@@ -1168,9 +1327,10 @@ struct Loaded {
 }
 
 /// Load `path` into the first free slot as a Runnable process with the given
-/// `argv` on its stack (`rdi = argc`, `rsi = argv`) and parent pid `ppid`
-/// (0 = none). `inherit` is the parent's std fds 0/1/2 (cloned by reference
-/// by `spawn`); `None` (kernel `run`) installs fresh stdin/stdout/stderr.
+/// `argv` on its stack (`rdi = argc`, `rsi = argv`), parent pid `ppid`
+/// (0 = none) and current directory `cwd`. `inherit` is the parent's std fds
+/// 0/1/2 (cloned by reference by `spawn`); `None` (kernel `run`) installs
+/// fresh stdin/stdout/stderr.
 /// Callable from the shell (before the scheduler starts) and from
 /// the `spawn` syscall (ring 0, IF=0, the parent's CR3 active): everything is
 /// built through the physmap and the new PML4, never by switching CR3, and
@@ -1183,9 +1343,10 @@ fn load(
     argv: &[&[u8]],
     ppid: u64,
     inherit: Option<[Option<crate::fd::FileRef>; 3]>,
+    cwd: Cwd,
 ) -> Result<Loaded, LoadErr> {
-    let data = crate::fat::read_file(path).ok_or(LoadErr::NoFile)?;
-    let img: Image = crate::elf::parse(&data).map_err(LoadErr::BadElf)?;
+    let mut file = ElfFile::open(path).ok_or(LoadErr::NoFile)?;
+    let img: Image = file.parse().map_err(LoadErr::BadElf)?;
     reap_dead();
     let slot = sched()
         .slots
@@ -1197,7 +1358,7 @@ fn load(
         let s = sched();
         (s.fb_addr, s.fb_size)
     };
-    if let Err(e) = unsafe { build_user_as(pml4, &img, &data, fb_addr, fb_size) } {
+    if let Err(e) = unsafe { build_user_as(pml4, &img, &mut file, fb_addr, fb_size) } {
         unsafe { destroy(pml4) };
         return Err(LoadErr::Other(e));
     }
@@ -1219,24 +1380,10 @@ fn load(
         }
     };
 
-    // Synthetic user iretq frame at the top of the slot's kernel stack:
-    // zeroed registers (except argc/argv), user CS/SS with RPL 3, IF on.
+    // Synthetic user iretq frame at the top of the slot's kernel stack.
     let frame = (stack_top(slot) - core::mem::size_of::<InterruptFrame>() as u64)
         as *mut InterruptFrame;
-    unsafe {
-        core::ptr::write_bytes(
-            frame as *mut u8,
-            0,
-            core::mem::size_of::<InterruptFrame>(),
-        );
-        (*frame).regs.rdi = argv.len() as u64;
-        (*frame).regs.rsi = user_rsp; // argv array sits at the initial rsp
-        (*frame).rip = img.entry;
-        (*frame).cs = USER_CODE_SEL as u64 | 3;
-        (*frame).rflags = 0x202;
-        (*frame).rsp = user_rsp;
-        (*frame).ss = USER_DATA_SEL as u64 | 3;
-    }
+    unsafe { init_user_frame(frame, img.entry, user_rsp, argv.len()) };
 
     let pid = {
         let s = sched();
@@ -1248,7 +1395,7 @@ fn load(
     p.pid = pid;
     p.ppid = ppid;
     p.exit_code = 0;
-    p.pending_kill = None;
+    p.sig = SigState::new();
     p.pml4 = pml4;
     p.kstack = kstack;
     p.kstack_mapped = true;
@@ -1257,6 +1404,7 @@ fn load(
     p.brk = USER_HEAP_BASE;
     p.stack_low = USER_STACK_INITIAL_LOW;
     p.vmas.clear();
+    p.cwd = cwd;
     // The table was emptied by `destroy_slot`; installing replaces nothing.
     p.fds = FdTable::new();
     p.fds.install_std(inherit.unwrap_or_else(crate::fd::fresh_std));
@@ -1323,11 +1471,119 @@ unsafe fn write_user_args(pml4: u64, argv: &[&[u8]]) -> Result<u64, &'static str
 /// left allocated; the parent's other processes are untouched). The child is
 /// Runnable; the caller keeps running.
 pub fn spawn(path: &str, argv: &[&[u8]]) -> Option<u64> {
-    let (ppid, std) = {
+    let (ppid, std, cwd) = {
         let p = pcb();
-        (p.pid, p.fds.clone_std())
+        (p.pid, p.fds.clone_std(), p.cwd)
     };
-    load(path, argv, ppid, Some(std)).ok().map(|l| l.pid)
+    load(path, argv, ppid, Some(std), cwd).ok().map(|l| l.pid)
+}
+
+/// The running process's current directory (a copy; `Cwd` is plain data).
+pub fn cwd() -> Cwd {
+    pcb().cwd
+}
+
+/// `SYS_CHDIR` back end: `cwd` is an already resolved, existing directory.
+pub fn set_cwd(cwd: Cwd) {
+    pcb().cwd = cwd;
+}
+
+/// Write a fresh user-mode `iretq` frame at `frame`: every register zero
+/// except `rdi = argc` and `rsi = argv` (the array sits at the initial rsp),
+/// user CS/SS with RPL 3, RFLAGS 0x202 (IF on, DF/AC/everything else clear).
+/// Used for a new slot (`load`) and, in place, for the syscall frame of an
+/// exec'ing process.
+unsafe fn init_user_frame(frame: *mut InterruptFrame, entry: u64, user_rsp: u64, argc: usize) {
+    core::ptr::write_bytes(frame as *mut u8, 0, core::mem::size_of::<InterruptFrame>());
+    (*frame).regs.rdi = argc as u64;
+    (*frame).regs.rsi = user_rsp;
+    (*frame).rip = entry;
+    (*frame).cs = USER_CODE_SEL as u64 | 3;
+    (*frame).rflags = 0x202;
+    (*frame).rsp = user_rsp;
+    (*frame).ss = USER_DATA_SEL as u64 | 3;
+}
+
+/// `SYS_EXEC` back end: replace the calling process's image with `path`
+/// (already resolved; `argv` copied and limit-checked by the syscall layer).
+/// Returns false, with the caller completely untouched, when anything fails;
+/// on true the syscall frame at `frame` has been rewritten to start the new
+/// image (`init_user_frame`) and the caller just resumes it.
+///
+/// Phase 1 builds a complete new user address space (new PML4, ELF segments,
+/// stack with argv, framebuffer leaf) without touching the process: the
+/// file is read and validated, every frame comes from the allocator, and a
+/// failure only `destroy`s the half-built new tables. Phase 2 cannot fail: the
+/// PCB switches to the new PML4 and per-image state (heap window, break,
+/// stack_low, VMAs) is reset, CR3 is loaded, the OLD tables are destroyed
+/// (refcount-aware: frames shared with a forked relative are only released)
+/// and the frame is rewritten. pid, ppid, fds, cwd, foreground membership,
+/// pending signals and "ignore" dispositions live in the slot and are
+/// deliberately kept (handlers revert to the default; no
+/// close-on-exec yet).
+///
+/// Why freeing the old address space here is safe (AGENTS.md invariants 3, 6,
+/// 11-15): invariant 3 asks that neither the freed CR3 is active nor the freed
+/// kernel stack is in use. CR3 is switched to the new PML4 BEFORE `destroy`,
+/// so the old root is inactive. The kernel stack we are running on is not
+/// freed at all, and it stays mapped across the switch: it lives in
+/// PML4[511], copied into the new PML4 by `new_user_pml4`, and `destroy` skips
+/// slots 256 and 511 (so neither the physmap nor any stack is touched). This
+/// runs in the caller's syscall with IF=0 (no timer can observe the slot
+/// between the PCB update and the CR3 load, so `activate`/`fork` always see
+/// a PML4 that matches CR3); `destroy` only uses `frames::{release,
+/// free_frame}`, which are lock-free and allocation-free (invariant 6), and
+/// the shared-frame owner counts stay exact (invariant 14). Huge leaves are
+/// framebuffer-only and skipped (15). The only FAT access is the read-only
+/// `ElfFile` before phase 2 (header, then each segment streamed into the new
+/// frames), the same context as `spawn` (11a, 13). Nothing
+/// after the switch dereferences a user pointer: path and argv were copied
+/// into kernel memory by the syscall layer, and `frame` is on the kernel
+/// stack. Open files (12) are not touched.
+pub fn exec(frame: *mut InterruptFrame, path: &str, argv: &[&[u8]]) -> bool {
+    let Some(mut file) = ElfFile::open(path) else {
+        return false;
+    };
+    let Ok(img) = file.parse() else {
+        return false;
+    };
+    let Some(new_pml4) = new_user_pml4() else {
+        return false;
+    };
+    let (fb_addr, fb_size) = {
+        let s = sched();
+        (s.fb_addr, s.fb_size)
+    };
+    if unsafe { build_user_as(new_pml4, &img, &mut file, fb_addr, fb_size) }.is_err() {
+        unsafe { destroy(new_pml4) };
+        return false;
+    }
+    let user_rsp = match unsafe { write_user_args(new_pml4, argv) } {
+        Ok(v) => v,
+        Err(_) => {
+            unsafe { destroy(new_pml4) };
+            return false;
+        }
+    };
+
+    // Phase 2: no failure past this point.
+    let old_pml4 = {
+        let p = pcb();
+        let old = p.pml4;
+        p.pml4 = new_pml4;
+        p.heap_base = USER_HEAP_BASE;
+        p.brk = USER_HEAP_BASE;
+        p.stack_low = USER_STACK_INITIAL_LOW;
+        p.vmas.clear();
+        p.sig.on_exec();
+        old
+    };
+    unsafe {
+        asm!("mov cr3, {0}", in(reg) new_pml4, options(nostack));
+        destroy(old_pml4);
+        init_user_frame(frame, img.entry, user_rsp, argv.len());
+    }
+    true
 }
 
 /// Allocate a zeroed page-table frame for the child.
@@ -1431,9 +1687,9 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     let Some(slot) = sched().slots.iter().position(|p| p.state == State::Free) else {
         return FAIL;
     };
-    let (ppid, parent_pml4, heap_base, brk, stack_low, vmas) = {
+    let (ppid, parent_pml4, heap_base, brk, stack_low, vmas, cwd) = {
         let p = pcb();
-        (p.pid, p.pml4, p.heap_base, p.brk, p.stack_low, p.vmas)
+        (p.pid, p.pml4, p.heap_base, p.brk, p.stack_low, p.vmas, p.cwd)
     };
     let child_pml4 = match unsafe { fork_tables(parent_pml4) } {
         Ok(v) => v,
@@ -1454,6 +1710,9 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
         (*cframe).regs.rax = 0;
     }
     let fds = pcb().fds.clone_all();
+    // Handlers and the blocked set are inherited, pending signals are not.
+    let mut sig = pcb().sig;
+    sig.pending = 0;
     let pid = {
         let s = sched();
         let pid = s.next_pid;
@@ -1464,7 +1723,7 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     c.pid = pid;
     c.ppid = ppid;
     c.exit_code = 0;
-    c.pending_kill = None;
+    c.sig = sig;
     c.pml4 = child_pml4;
     c.kstack = kstack;
     c.kstack_mapped = true;
@@ -1473,6 +1732,7 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     c.brk = brk;
     c.stack_low = stack_low;
     c.vmas = vmas;
+    c.cwd = cwd;
     c.fds = fds;
     c.state = State::Runnable;
     // Commit: the parent's writable pages become copy-on-write as well, and
@@ -1533,6 +1793,8 @@ unsafe fn unmap_stack_pages(
         let va = top - (i as u64 + 1) * 0x1000;
         clear_pte(kcr3, va);
         asm!("invlpg [{0}]", in(reg) va, options(nostack, preserves_flags));
+        // Other CPUs flush for this at their next BKL acquire (see KGEN).
+        crate::percpu::KGEN.fetch_add(1, Ordering::Release);
         free_frame(frames[i]);
     }
 }
@@ -1570,7 +1832,8 @@ unsafe fn destroy_slot(slot: usize) {
     p.brk = 0;
     p.stack_low = 0;
     p.vmas.clear();
-    p.pending_kill = None;
+    p.cwd = Cwd::root();
+    p.sig = SigState::new();
 }
 
 /// Roll back a partially loaded batch (no slot ever ran).
@@ -1583,14 +1846,51 @@ fn destroy_all_slots() {
     sched().current = NO_CURRENT;
 }
 
+/// The executable being loaded: an open FAT file read through `read_at`
+/// (nothing of it is held in the heap; each segment page is read straight into
+/// its frame). The file is closed when this guard drops, on every path.
+struct ElfFile {
+    id: crate::fat::FileId,
+    cur: crate::fat::Cursor,
+}
+
+impl ElfFile {
+    fn open(path: &str) -> Option<ElfFile> {
+        let id = crate::fat::open_file(path, false, false).ok()?;
+        Some(ElfFile {
+            id,
+            cur: crate::fat::Cursor::new(),
+        })
+    }
+
+    /// Read exactly `buf.len()` bytes at `off`.
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> bool {
+        matches!(crate::fat::read_at(self.id, &mut self.cur, off, buf), Ok(n) if n == buf.len())
+    }
+
+    fn parse(&mut self) -> Result<Image, &'static str> {
+        let len = crate::fat::size(self.id);
+        crate::elf::parse(len, &mut |off, buf| self.read(off, buf))
+    }
+}
+
+impl Drop for ElfFile {
+    fn drop(&mut self) {
+        // A read-only open has nothing to commit; the result is irrelevant.
+        let _ = crate::fat::close(self.id);
+    }
+}
+
 /// Build the user address space (ELF segments, user stack, framebuffer).
 /// Returns a `run:` error string instead of printing/panicking; the caller
 /// always destroys the partially built space. A frame allocated here but not
-/// yet linked into the tables is freed before returning an error.
+/// yet linked into the tables is freed before returning an error. Segment
+/// bytes are read from `file` one page at a time straight into the frames
+/// (`elf::parse` already checked every file range against the file size).
 unsafe fn build_user_as(
     pml4: u64,
     img: &Image,
-    data: &[u8],
+    file: &mut ElfFile,
     fb_addr: u64,
     fb_size: u64,
 ) -> Result<(), &'static str> {
@@ -1617,18 +1917,21 @@ unsafe fn build_user_as(
                 return Err(e);
             }
         }
-        let file_end = seg.file_offset + seg.filesz;
-        if file_end as usize > data.len() {
-            return Err("segment out of file bounds");
-        }
-        let src = &data[seg.file_offset as usize..file_end as usize];
-        for (i, chunk) in src.chunks(PAGE_SIZE as usize).enumerate() {
-            let vpage = seg.vaddr + (i as u64) * 0x1000;
+        let mut done = 0u64;
+        while done < seg.filesz {
+            let chunk = core::cmp::min(PAGE_SIZE, seg.filesz - done);
+            let vpage = seg.vaddr + done;
             let Some(phys) = translate(pml4, vpage) else {
                 return Err("internal error: unmapped segment page");
             };
-            ((PHYSMAP_BASE + (phys & !0xfff)) as *mut u8)
-                .copy_from_nonoverlapping(chunk.as_ptr(), chunk.len());
+            let dst = core::slice::from_raw_parts_mut(
+                (PHYSMAP_BASE + (phys & !0xfff)) as *mut u8,
+                chunk as usize,
+            );
+            if !file.read(seg.file_offset + done, dst) {
+                return Err("image read failed");
+            }
+            done += chunk;
         }
     }
 
@@ -1682,39 +1985,80 @@ fn pick_next(s: &Sched, cur: usize) -> Option<usize> {
     None
 }
 
-/// Make `next` the running slot: publish it, point TSS.RSP0 at its kernel
-/// stack, switch CR3 and return the frame RSP the IDT stub must resume from.
-/// Runs with IF=0 on the old slot's kernel stack, which stays mapped in the
-/// new address space through the shared PML4[511].
+/// Make `next` the running slot of THIS CPU: publish it, point this CPU's
+/// TSS.RSP0 at its kernel stack, switch CR3 and return the frame RSP the IDT
+/// stub must resume from. Runs under the BKL on the old slot's kernel stack,
+/// which stays mapped in the new address space through the shared PML4[511];
+/// the stub releases the BKL only after it moved off that stack.
 fn activate(next: usize) -> *mut InterruptFrame {
+    let me = crate::percpu::this_index();
     let (pml4, frame_rsp) = {
         let s = sched();
         s.current = next;
         s.slots[next].state = State::Running;
+        s.slots[next].on_cpu = me as u8;
         crate::gdt::set_rsp0(stack_top(next));
         (s.slots[next].pml4, s.slots[next].frame_rsp)
     };
+    crate::percpu::cpu_at(me).idle.store(false, Ordering::Relaxed);
     unsafe {
         asm!("mov cr3, {0}", in(reg) pml4, options(nostack));
     }
     frame_rsp as *mut InterruptFrame
 }
 
-/// IRQ0 hook: user-mode round-robin. Called after the EOI, tick accounting
-/// and `wake_sleepers`.
+/// Nothing to run on this CPU: switch to the kernel CR3 (so no dead
+/// process's tables stay live here) and return this CPU's idle frame, on its
+/// own idle stack. The caller is still on the old slot's kernel stack; the
+/// stub's `rsp` switch moves off it before the BKL is released.
+fn go_idle() -> *mut InterruptFrame {
+    let cpu = crate::percpu::cpu();
+    sched().current = IDLE_CURRENT;
+    cpu.idle.store(true, Ordering::Relaxed);
+    unsafe {
+        asm!("mov cr3, {0}", in(reg) crate::percpu::kernel_cr3(), options(nostack));
+    }
+    cpu.idle_frame.load(Ordering::Relaxed) as *mut InterruptFrame
+}
+
+/// An interrupt in this CPU's idle context (ring 0, `current == IDLE`):
+/// start a Runnable slot if there is one, else keep idling. A no-op for any
+/// other ring-0 frame (the kernel shell, an AHCI wait).
+fn idle_pick(frame: *mut InterruptFrame) -> *mut InterruptFrame {
+    let s = sched();
+    if s.current != IDLE_CURRENT {
+        return frame;
+    }
+    match pick_next(s, MAX_PROCS - 1) {
+        Some(next) => activate(next),
+        None => frame,
+    }
+}
+
+/// Reschedule IPI / device IRQ hook: an idle CPU looks for work; a ring-3
+/// frame resumes unchanged (the IPI's purpose was to enter the kernel so that
+/// `deliver_signals` runs at the tail).
+pub fn on_resched(frame: *mut InterruptFrame) -> *mut InterruptFrame {
+    if crate::idt::saved_cs(frame) & 3 == 3 {
+        return frame;
+    }
+    idle_pick(frame)
+}
+
+/// Timer hook: user-mode round-robin. Called after the EOI, tick accounting
+/// and `wake_sleepers` (boot CPU).
 ///
 /// Only ring-3 frames are switched. A ring-0 frame may hold global locks
 /// (heap/console, FAT cache/bounce, AHCI command state) or a per-slot
 /// `&mut FdTable`/`Sched` borrow, so preempting it could deadlock or corrupt
 /// state. Blocking is therefore never done mid-kernel: a syscall that cannot
 /// complete returns `Flow::Block` and the switch happens at syscall exit
-/// (`block_current`). The idle loop in `schedule` runs in ring 0 and is not
-/// preempted either.
-/// Returns the frame unchanged for ring 0 and when no other Runnable slot
-/// exists, preserving the single-process behavior.
+/// (`block_current`). A ring-0 tick in the CPU's idle context starts work.
+/// Returns the frame unchanged for other ring-0 frames and when no other
+/// Runnable slot exists, preserving the single-process behavior.
 pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     if crate::idt::saved_cs(frame) & 3 != 3 {
-        return frame;
+        return idle_pick(frame);
     }
     let cur = sched().current;
     if cur >= MAX_PROCS {
@@ -1745,6 +2089,7 @@ fn switch_to_next(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         };
         s.slots[cur].frame_rsp = frame as u64;
         s.slots[cur].state = State::Runnable;
+        s.slots[cur].on_cpu = NO_CPU;
         next
     };
     activate(next)
@@ -1755,31 +2100,48 @@ pub fn fault_status(vector: u32) -> u64 {
     FAULT_STATUS_BASE + vector as u64
 }
 
-/// Mark slot `i` (live) for a deferred kill with `code`; a Blocked slot is
-/// made Runnable so the scheduler reaches it (the kill itself is carried out
-/// by `enforce_pending_kill` when it is about to resume). The first mark wins.
-/// Only flips fields: safe from IRQ context (no allocation, no locks).
-fn mark_kill(s: &mut Sched, i: usize, code: u64) {
+/// Post signal `sig` to slot `i` (live): it is dropped when its disposition
+/// ignores it, otherwise marked pending and, when the slot is Blocked and the
+/// signal is not blocked by a running handler (SIGKILL always), made Runnable
+/// so the scheduler reaches it: the signal itself is acted on by
+/// `deliver_signals` when the slot is about to resume (a restartable wait
+/// then re-executes after the handler, `sleep` returns early). Only flips
+/// fields: safe from IRQ context (no allocation, no locks). Returns false
+/// for a slot that is not live.
+fn post_signal(s: &mut Sched, i: usize, sig: u64) -> bool {
     let p = &mut s.slots[i];
     if !p.state.is_live() {
-        return;
+        return false;
     }
-    if p.pending_kill.is_none() {
-        p.pending_kill = Some(code);
+    if p.sig.ignores(sig) {
+        return true;
     }
-    if matches!(p.state, State::Blocked(_)) {
+    let bit = 1u32 << sig;
+    p.sig.pending |= bit;
+    // A process running on ANOTHER CPU only sees the signal when that CPU
+    // enters the kernel: owe it a reschedule IPI (sent fire-and-forget by
+    // `bkl_release`, never waited for).
+    if p.state == State::Running && p.on_cpu != NO_CPU {
+        let me = crate::percpu::this_index();
+        if p.on_cpu as usize != me {
+            crate::percpu::cpu_at(p.on_cpu as usize).kick.store(true, Ordering::Relaxed);
+        }
+    }
+    if matches!(p.state, State::Blocked(_)) && (sig == SIGKILL || p.sig.active & bit == 0) {
         p.state = State::Runnable;
     }
+    true
 }
 
 /// IRQ1 hook for Ctrl-C. When the foreground set is non-empty and the
-/// scheduler is running, mark every live member and all their live
-/// descendants (ppid links) for a deferred kill with status 130 and return
-/// true; the key is consumed. Otherwise return false and the keyboard queues
-/// 0x03 as ordinary input.
+/// scheduler is running, post SIGINT to every live member and all their live
+/// descendants (ppid links) and return true; the key is consumed (a program
+/// with a SIGINT handler survives, the default action ends it with status
+/// 130). Otherwise return false and the keyboard queues 0x03 as ordinary
+/// input.
 pub fn on_interrupt_key() -> bool {
     let s = sched();
-    if s.current >= MAX_PROCS || s.fg.iter().all(|&p| p == 0) {
+    if !s.batch_active || s.fg.iter().all(|&p| p == 0) {
         return false;
     }
     // Slot indices of the live foreground members, then the transitive
@@ -1811,7 +2173,7 @@ pub fn on_interrupt_key() -> bool {
     }
     for i in 0..MAX_PROCS {
         if set & (1 << i) != 0 {
-            mark_kill(s, i, SIGINT_STATUS);
+            post_signal(s, i, SIGINT);
         }
     }
     true
@@ -1849,10 +2211,14 @@ pub fn set_foreground(pid: u64) -> bool {
     }
 }
 
-/// `SYS_KILL`: mark `pid` for a deferred kill with status 137. False for pid
-/// 0, an unknown pid, or a process that already exited (Zombie/Dead/Free).
-pub fn kill_pid(pid: u64) -> bool {
-    if pid == 0 {
+/// `SYS_KILL`: post `sig` to `pid`. Signal 0 is the POSIX existence probe: it
+/// posts nothing and just reports whether `pid` is live (not Zombie/Dead/
+/// Free). False for pid 0, an unsupported signal, an unknown pid, or a
+/// process that already exited. There is no permission model: any process
+/// may signal any live pid (a single-user hobby OS; `kill.elf` must reach the
+/// shell's background jobs).
+pub fn kill_pid(pid: u64, sig: u64) -> bool {
+    if pid == 0 || (sig != 0 && !sig_valid(sig)) {
         return false;
     }
     let s = sched();
@@ -1861,46 +2227,227 @@ pub fn kill_pid(pid: u64) -> bool {
         .iter()
         .position(|p| p.pid == pid && p.state.is_live())
     {
-        Some(i) => {
-            mark_kill(s, i, SIGKILL_STATUS);
-            true
-        }
+        Some(i) => sig == 0 || post_signal(s, i, sig),
         None => false,
     }
 }
 
-/// The single enforcement point for deferred kills, called at the very end of
+/// `SYS_SIGACTION`: set the caller's disposition of `sig`. False (nothing
+/// changed) for SIGKILL, an unsupported signal, or a handler/restorer that is
+/// not a user address (`>= USER_TOP`; a real handler also needs a restorer
+/// other than 0/1). Changing a disposition to "ignore" drops a pending
+/// instance of that signal.
+pub fn sigaction(sig: u64, handler: u64, restorer: u64) -> bool {
+    if !sig_valid(sig) || sig == SIGKILL {
+        return false;
+    }
+    if handler > SIG_IGN && (handler >= USER_TOP || restorer <= SIG_IGN || restorer >= USER_TOP) {
+        return false;
+    }
+    let st = &mut pcb().sig;
+    st.handler[sig as usize] = handler;
+    st.restorer[sig as usize] = if handler > SIG_IGN { restorer } else { 0 };
+    if st.ignores(sig) {
+        st.pending &= !(1u32 << sig);
+    }
+    true
+}
+
+/// Bytes below the user `rsp` that are left alone when a handler frame is
+/// built (the SysV red zone).
+const RED_ZONE: u64 = 128;
+
+/// Map the stack pages a signal frame at `[a, a + len)` touches that are not
+/// present yet, but only inside the stack growth window (below `stack_low`,
+/// down to `USER_STACK_FLOOR`): same allocation as the demand fault
+/// (`try_demand_page`: zeroed `PRESENT|WRITABLE|USER|NX` frame, no heap, no
+/// lock), done explicitly because kernel copies never fault (invariant 1).
+/// Any other missing page is left alone, so the following `copy_to_user`
+/// fails.
+unsafe fn ensure_stack_pages(a: u64, len: u64) -> Result<(), &'static str> {
+    let p = pcb();
+    let cr3 = current_cr3();
+    let mut page = (a + len - 1) & !0xfff;
+    let lo = a & !0xfff;
+    loop {
+        if translate_user(cr3, page, false).is_none()
+            && page < p.stack_low
+            && page >= USER_STACK_FLOOR
+        {
+            let phys = alloc_frame().ok_or("out of frames for a signal frame page")?;
+            ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
+            if let Err(e) = map_user(p.pml4, page, phys, PRESENT | WRITABLE | USER | NX) {
+                free_frame(phys);
+                return Err(e);
+            }
+            p.stack_low = page;
+            asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags));
+        }
+        if page == lo {
+            return Ok(());
+        }
+        page -= 0x1000;
+    }
+}
+
+/// Run `sig`'s user handler on the interrupted context in `frame` (the ring-3
+/// resume frame of the current slot): write a `SigFrame` (return address =
+/// the registered restorer, the saved registers and iretq fields, the signal
+/// and the previously blocked set) 128 bytes below the user `rsp`, with its
+/// `ret` slot at 8 mod 16, then point the frame at the handler (`rdi` =
+/// signo, `rsi = rdx = 0`, RFLAGS 0x202 so DF is clear) and block `sig` until
+/// `sigreturn`. The copy is `copy_to_user`: write-validated, breaking
+/// copy-on-write. Nothing is changed when it fails.
+unsafe fn setup_handler(frame: *mut InterruptFrame, sig: u64) -> Result<(), &'static str> {
+    let (handler, restorer, old_active) = {
+        let st = &pcb().sig;
+        (st.handler[sig as usize], st.restorer[sig as usize], st.active)
+    };
+    let f = &mut *frame;
+    // `rsp` is a user register: never do arithmetic on it unless it is a user
+    // address with room for the red zone, the frame and the alignment below
+    // it (safety must not depend on what happens to be mapped near
+    // `USER_TOP`). Anything else ends the process with 139.
+    if f.rsp >= USER_TOP || f.rsp < RED_ZONE + SIGFRAME_SIZE as u64 + 16 {
+        return Err("signal: bad user stack pointer");
+    }
+    let top = f.rsp.checked_sub(RED_ZONE).ok_or("signal: no stack")?;
+    let low = top.checked_sub(SIGFRAME_SIZE as u64).ok_or("signal: no stack")?;
+    let a = (low & !0xf).checked_sub(8).ok_or("signal: no stack")?;
+    ensure_stack_pages(a, SIGFRAME_SIZE as u64)?;
+    let sf = SigFrame {
+        ret: restorer,
+        regs: core::ptr::read(&f.regs as *const CpuRegs as *const [u64; 15]),
+        rip: f.rip,
+        cs: f.cs,
+        rflags: f.rflags,
+        rsp: f.rsp,
+        ss: f.ss,
+        signo: sig,
+        old_mask: old_active as u64,
+        reserved: 0,
+    };
+    let bytes = core::slice::from_raw_parts(&sf as *const SigFrame as *const u8, SIGFRAME_SIZE);
+    copy_to_user(a, bytes)?;
+    f.rip = handler;
+    f.rsp = a;
+    f.rflags = 0x202;
+    f.regs.rdi = sig;
+    f.regs.rsi = 0;
+    f.regs.rdx = 0;
+    pcb().sig.active |= 1u32 << sig;
+    Ok(())
+}
+
+/// RFLAGS bits a restored context may carry: CF PF AF ZF SF DF OF and AC
+/// (ring 3 can set all of them itself with `popfq`; AC only matters to
+/// supervisor accesses under SMAP and the IDT stub clears it on every kernel
+/// entry). IF is forced on, bit 1 is the reserved always-1 bit; TF, NT, RF,
+/// VM, IOPL, VIF/VIP and ID are always cleared. Dropping TF and RF is
+/// deliberate: there is no debugger support, so a single-step trap flag is
+/// never carried across a signal.
+const SIGRET_RFLAGS_KEEP: u64 =
+    (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 11) | (1 << 18);
+
+/// `SYS_SIGRETURN`: restore the context a `SigFrame` describes. The body
+/// (everything after the popped return address) is read at the user `rsp`
+/// with `copy_from_user`, so a stack pointer that is unmapped, a kernel
+/// address or not readable just makes this return false. A body is accepted
+/// only with user CS/SS selectors exactly (`USER_CODE_SEL|3`,
+/// `USER_DATA_SEL|3`), `rip` and `rsp` below `USER_TOP` and a supported signal
+/// number; RFLAGS is masked (`SIGRET_RFLAGS_KEEP`, IF forced). Then `frame`
+/// (the syscall frame, so every register including `rax` is replaced) gets
+/// the saved context and the blocked set becomes the saved one. False = the
+/// frame was refused and NOTHING changed: the caller kills the process with
+/// `SIGFRAME_STATUS`. Pure field and copy work on the kernel stack, same
+/// context as any syscall.
+pub fn sigreturn(frame: *mut InterruptFrame) -> bool {
+    const WORDS: usize = SIGFRAME_SIZE / 8 - 1; // everything after `ret`
+    let mut raw = [0u8; WORDS * 8];
+    let rsp = unsafe { (*frame).rsp };
+    if copy_from_user(&mut raw, rsp).is_err() {
+        return false;
+    }
+    let mut w = [0u64; WORDS];
+    for (i, c) in raw.chunks_exact(8).enumerate() {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(c);
+        w[i] = u64::from_le_bytes(b);
+    }
+    // Indices into the body: 15 registers, then rip cs rflags rsp ss signo
+    // old_mask reserved (see `common::SigFrame`).
+    let (rip, cs, rflags, user_rsp, ss, signo, old_mask) = (w[15], w[16], w[17], w[18], w[19], w[20], w[21]);
+    if cs != USER_CODE_SEL as u64 | 3
+        || ss != USER_DATA_SEL as u64 | 3
+        || rip >= USER_TOP
+        || user_rsp >= USER_TOP
+        || !sig_valid(signo)
+    {
+        return false;
+    }
+    unsafe {
+        let f = &mut *frame;
+        core::ptr::copy_nonoverlapping(
+            w.as_ptr() as *const u8,
+            &mut f.regs as *mut CpuRegs as *mut u8,
+            15 * 8,
+        );
+        f.error = 0;
+        f.rip = rip;
+        f.cs = cs;
+        f.rflags = (rflags & SIGRET_RFLAGS_KEEP) | 0x202;
+        f.rsp = user_rsp;
+        f.ss = ss;
+    }
+    pcb().sig.active = (old_mask as u32) & SIG_MASK & !(1u32 << SIGKILL);
+    true
+}
+
+/// The single delivery point for signals, called at the very end of
 /// `handle_interrupt` with the frame the stub is about to resume. If that
-/// frame belongs to the Running slot, is a ring-3 frame, and the slot has a
-/// `pending_kill`, terminate it instead (looping, since the slot we switch to
-/// may carry a pending kill too). Returns the frame to resume.
+/// frame belongs to the Running slot and is a ring-3 frame, act on its
+/// pending signals: SIGKILL first (never blocked), then the lowest pending
+/// signal that no running handler blocks. Ignored (the disposition changed
+/// after posting): dropped. Default action: terminate with `128 + signo`
+/// (SIGCHLD defaults to ignore). Handler: `setup_handler` and resume in the
+/// handler (one handler per return to ring 3; further signals wait for the
+/// `sigreturn`); if its frame cannot be written the process is terminated
+/// with `SIGFRAME_STATUS`. Loops, since the slot we switch to after a
+/// termination may have signals pending too. Returns the frame to resume.
 ///
-/// Why `terminate_current` is safe here, for every way a slot is about to
-/// resume (IRQ1/IRQ0 landing in the target, a syscall exit including
-/// `kill(self)`, a woken Blocked target after `block_current`/`schedule`):
+/// Why this is safe for every way a slot is about to resume (IRQ1/IRQ0
+/// landing in the target, a syscall exit including `kill(self)`, a woken
+/// Blocked target after `block_current`/`schedule`):
 /// - Ring 3 only. A ring-0 frame (an IRQ nested on the idle loop in
 ///   `schedule`) is never touched: the kernel holds locks/borrows there. A
-///   slot is marked while it is outside ring 0 (IF=0 for the whole syscall,
-///   so IRQ1 cannot mark a process mid-syscall), and a marked Blocked slot
-///   is made Runnable, so it always reaches a ring-3 resume.
-/// - This is the same context as the `Flow::Exit` path: IF=0, end of the
-///   handler, no `&mut` borrow or lock live (every hook above has returned),
-///   `terminate_current` -> `schedule` activates another slot or idles/
-///   unwinds exactly as for `exit`.
-/// - `activate` may already have loaded the target's CR3 while we still run on
-///   the *previous* slot's kernel stack (PML4[511] makes both stacks visible
-///   under either CR3). That is harmless: terminating only flips states, the
-///   target's frame is never popped, and nothing is freed. Freeing happens
-///   only in `wait_child`/`reap_dead` (from a Running process's syscall) and
-///   `cleanup_all_dead` (on the boot stack). None can run before the stub
-///   switches rsp off the previous stack, because the previous slot's state
-///   (Zombie/Dead/Blocked/Runnable) never makes it eligible to free itself and
-///   no other context executes on this single CPU until the iretq.
-/// - The dead target's CR3 is not active once `terminate_current` returns
-///   (`schedule` -> `activate` switched to the next slot, or
-///   `finish_scheduler` moved to the kernel CR3), satisfying `destroy`'s
-///   "own PML4 not active" requirement for whoever reaps it later.
-pub fn enforce_pending_kill(mut frame: *mut InterruptFrame) -> *mut InterruptFrame {
+///   slot is posted while it is outside ring 0 (IF=0 for the whole syscall,
+///   so IRQ1 cannot post to a process mid-syscall), and a Blocked slot with a
+///   deliverable signal is made Runnable, so it always reaches a ring-3
+///   resume.
+/// - No kernel lock or borrow is live: every hook above has returned, so this
+///   is the same context as the `Flow::Exit` path (IF=0, end of the handler),
+///   which `terminate_current` already relies on.
+/// - Building a handler frame only needs lock-free, heap-free operations:
+///   `ensure_stack_pages` uses `alloc_frame`/`map_user` (the demand-fault
+///   path), `copy_to_user` is `translate_user` + physmap copies (it may
+///   `cow_break`, also lock-free), and the `SigFrame` is a kernel-stack
+///   local. The target's CR3 is already active when this runs (`activate`
+///   loaded it; the previous slot's kernel stack stays visible through the
+///   shared PML4[511]), so `current_cr3` names the right address space. The
+///   only state touched is the target's own `InterruptFrame` (on its own
+///   kernel stack) and its `SigState`.
+/// - Terminating is as safe as before: `activate` may already have loaded the
+///   target's CR3 while we still run on the *previous* slot's kernel stack
+///   (PML4[511] makes both stacks visible under either CR3); terminating only
+///   flips states, the target's frame is never popped and nothing is freed.
+///   Freeing happens only in `wait_child`/`reap_dead` (a Running process's
+///   syscall, impossible before the stub switches rsp off the previous stack)
+///   and `cleanup_all_dead` (on the boot stack). The dead target's CR3 is not
+///   active once `terminate_current` returns (`schedule` -> `activate`
+///   switched to the next slot, or `finish_scheduler` moved to the kernel
+///   CR3), satisfying `destroy`'s "own PML4 not active" requirement for
+///   whoever reaps it later.
+pub fn deliver_signals(mut frame: *mut InterruptFrame) -> *mut InterruptFrame {
     loop {
         let s = sched();
         let cur = s.current;
@@ -1910,10 +2457,25 @@ pub fn enforce_pending_kill(mut frame: *mut InterruptFrame) -> *mut InterruptFra
         {
             return frame;
         }
-        let Some(code) = s.slots[cur].pending_kill else {
+        let st = &mut s.slots[cur].sig;
+        if st.pending & (1u32 << SIGKILL) != 0 {
+            frame = terminate_current(FAULT_STATUS_BASE + SIGKILL);
+            continue;
+        }
+        let ready = st.pending & !st.active;
+        if ready == 0 {
             return frame;
-        };
-        frame = terminate_current(code);
+        }
+        let sig = ready.trailing_zeros() as u64;
+        st.pending &= !(1u32 << sig);
+        match st.handler[sig as usize] {
+            _ if st.ignores(sig) => {}
+            SIG_DFL => frame = terminate_current(FAULT_STATUS_BASE + sig),
+            _ => match unsafe { setup_handler(frame, sig) } {
+                Ok(()) => return frame,
+                Err(_) => frame = terminate_current(SIGFRAME_STATUS),
+            },
+        }
     }
 }
 
@@ -1933,7 +2495,7 @@ pub fn enforce_pending_kill(mut frame: *mut InterruptFrame) -> *mut InterruptFra
 /// reaped the zombie yet), a dirty writable FAT file is flushed, and readers
 /// or writers blocked on a closed pipe are woken. Every caller reaches this
 /// from ring 3 with IF=0 and no kernel state live: `Flow::Exit` (syscall
-/// epilogue), a ring-3 fault, and `enforce_pending_kill` (acts only on a
+/// epilogue), a ring-3 fault, and `deliver_signals` (acts only on a
 /// ring-3 resume frame; for an IRQ the interrupted code was user code, and
 /// IRQ0/IRQ1 already sent their EOI). So no kernel lock, FAT operation or fd
 /// borrow can be live, and the drop is as safe as in syscall context. A
@@ -1985,6 +2547,9 @@ pub fn terminate_current(code: u64) -> *mut InterruptFrame {
                         s.slots[pi].state = State::Runnable;
                     }
                 }
+                // SIGCHLD (default: ignored); a handler wakes a parent that
+                // is blocked elsewhere too (its wait restarts afterwards).
+                post_signal(s, pi, SIGCHLD);
             }
             None => s.slots[cur].state = State::Dead,
         }
@@ -1999,7 +2564,10 @@ pub enum WaitResult {
     /// Matching children exist but none has exited: block as `Wait::Child`
     /// (the syscall layer rewinds `rip` so `wait` is re-executed on wakeup).
     Block(u64),
-    /// No matching child, or the status pointer is invalid (nothing reaped).
+    /// `WNOHANG`: matching children exist but none has exited (result 0).
+    NoneYet,
+    /// No matching child, the status pointer is invalid, or unknown flags
+    /// (nothing reaped).
     Error,
 }
 
@@ -2015,17 +2583,19 @@ pub enum WaitResult {
 ///    `schedule(child)`. That either `activate`s another slot (the stub
 ///    switches rsp to its frame and the child's stack is never touched
 ///    again; a Zombie is never Runnable, so `pick_next` never resumes its
-///    saved frame) or idles on the child's stack with `sti; hlt; cli`.
-/// 2. We are executing the *parent's* syscall, i.e. the parent is Running.
-///    On a single CPU another slot only runs once that `schedule` call
-///    returned (it returns only by switching frames), so any idle loop that
-///    used the child's stack has already finished. IRQ handlers nested on
-///    that stack never switch away (ring-0 frames are not preempted) and
-///    have returned too.
+///    saved frame) or sends its CPU to the idle frame (`go_idle`, the CPU's
+///    own idle stack).
+/// 2. We are executing the *parent's* syscall, i.e. the parent is Running and
+///    holds the BKL. The child's CPU released the BKL only after the stub
+///    switched `rsp` off the child's stack, and no CPU ever idles on a
+///    process kernel stack (invariants 18 and 19), so nothing runs on it.
 /// 3. The child's PTEs are cleared with `invlpg` (`unmap_stack_pages`),
 ///    because the old stack was last touched after the CR3 switch in
 ///    `activate` and may sit in the TLB under the parent's CR3.
-pub fn wait_child(want: u64, status_ptr: u64) -> WaitResult {
+pub fn wait_child(want: u64, status_ptr: u64, flags: u64) -> WaitResult {
+    if flags & !WNOHANG != 0 {
+        return WaitResult::Error;
+    }
     reap_dead();
     let me = pcb().pid;
     let mut zombie = None;
@@ -2051,7 +2621,11 @@ pub fn wait_child(want: u64, status_ptr: u64) -> WaitResult {
         return WaitResult::Reaped(cpid);
     }
     if live_child {
-        WaitResult::Block(want)
+        if flags & WNOHANG != 0 {
+            WaitResult::NoneYet
+        } else {
+            WaitResult::Block(want)
+        }
     } else {
         WaitResult::Error
     }
@@ -2067,12 +2641,11 @@ pub fn wait_child(want: u64, status_ptr: u64) -> WaitResult {
 /// 1. A slot becomes Dead only in `terminate_current` (or when its parent
 ///    exits), and `terminate_current` then calls `schedule(dead)`, which
 ///    either `activate`s another slot (the Dead slot's saved frame is never
-///    resumed: only Runnable slots are picked) or idles on the dead slot's
-///    kernel stack with `sti; hlt; cli`.
-/// 2. We are executing the *caller's* syscall, so the caller is Running. On
-///    a single CPU another slot runs only after that `schedule` call
-///    switched away, so any idle loop on a Dead slot's stack has finished,
-///    as have the ring-0 IRQ handlers nested on it (never preempted).
+///    resumed: only Runnable slots are picked) or sends its CPU to the idle
+///    frame (`go_idle`, the CPU's own idle stack).
+/// 2. We are executing the *caller's* syscall, so the caller is Running and
+///    holds the BKL, which the dead slot's CPU released only after the stub
+///    switched `rsp` off that stack (invariants 18 and 19).
 ///    The current slot is skipped: it is Running, never Dead.
 /// 3. The reap runs on the caller's own kernel stack and CR3; the Dead
 ///    slot's PML4 is not the active one, and `unmap_stack_pages` issues
@@ -2109,37 +2682,32 @@ pub fn block_current(frame: *mut InterruptFrame, wait: Wait) -> *mut InterruptFr
 /// Zombie or Dead; the round-robin scan also reconsiders `cur` itself once
 /// woken).
 ///
-/// With nothing Runnable but some slot Blocked, idle here: `sti; hlt; cli`
-/// on the current kernel stack until an IRQ handler (`wake_stdin`,
-/// `wake_sleepers`) makes a slot Runnable. This stack may belong to a Zombie
-/// or Dead slot; that is safe because such a slot is freed only by its
-/// parent's `wait` or by `reap_dead` (both run only in a Running process's
-/// syscall, which cannot happen until this call has switched away) or by
-/// `cleanup_all_dead` after `finish_scheduler`. `finish_scheduler` runs
-/// only when no slot is Runnable, Running or Blocked (Zombies and Dead
-/// slots are not live). IRQ0 arriving while idle sees a ring-0
-/// frame and does not switch. No `Sched` borrow is held across the `hlt`.
+/// With nothing Runnable this CPU goes idle (`go_idle`): its own idle frame
+/// on its own idle stack with the kernel CR3, so it never idles on the stack
+/// of a Zombie/Dead slot another CPU may reap, and no dead process's tables
+/// stay loaded here. When no slot is live at all the batch is over: the boot
+/// CPU unwinds to the shell right here (`finish_scheduler`, as with one CPU);
+/// any other CPU only records `batch_done` and goes idle, and `bkl_release`
+/// sends the boot CPU the reschedule IPI that makes it finish.
 fn schedule(cur: usize) -> *mut InterruptFrame {
-    loop {
-        if let Some(next) = pick_next(sched(), cur) {
-            return activate(next);
-        }
-        let any_blocked = sched()
-            .slots
-            .iter()
-            .any(|p| matches!(p.state, State::Blocked(_)));
-        if !any_blocked {
+    if let Some(next) = pick_next(sched(), cur) {
+        return activate(next);
+    }
+    let s = sched();
+    if !s.slots.iter().any(|p| p.state.is_live()) {
+        s.batch_done = true;
+        if crate::percpu::is_bsp() {
             finish_scheduler();
         }
-        crate::irq::idle_once();
     }
+    go_idle()
 }
 
 /// IRQ1 hook: new input may complete a blocked `read(0)`; make every
 /// stdin waiter Runnable (it re-checks readiness and re-blocks if needed).
 pub fn wake_stdin() {
     let s = sched();
-    if s.current >= MAX_PROCS {
+    if !s.batch_active {
         return; // no scheduler running: nothing can be Blocked
     }
     for p in s.slots.iter_mut() {
@@ -2157,7 +2725,7 @@ pub fn wake_stdin() {
 /// `Sched` borrow live; it only flips `State`.
 pub fn wake_pipe(id: u64, writers: bool) {
     let s = sched();
-    if s.current >= MAX_PROCS {
+    if !s.batch_active {
         return; // no scheduler running: nothing can be Blocked
     }
     let target = if writers {
@@ -2172,11 +2740,26 @@ pub fn wake_pipe(id: u64, writers: bool) {
     }
 }
 
-/// IRQ0 hook (after the tick is counted, before `on_timer`'s ring-0 early
-/// return): wake sleepers whose deadline has passed.
+/// A datagram was queued on socket `sock`: make its blocked receivers
+/// Runnable (they re-check). Called by the network stack under the BKL from
+/// syscall or tick context; it only flips `State`.
+pub fn wake_udp(sock: usize) {
+    let s = sched();
+    if !s.batch_active {
+        return;
+    }
+    for p in s.slots.iter_mut() {
+        if p.state == State::Blocked(Wait::Udp(sock as u64)) {
+            p.state = State::Runnable;
+        }
+    }
+}
+
+/// Timer hook of the boot CPU (after the tick is counted): wake sleepers
+/// whose deadline has passed. Runs on every boot-CPU tick, idle or not.
 pub fn wake_sleepers() {
     let s = sched();
-    if s.current >= MAX_PROCS {
+    if !s.batch_active {
         return;
     }
     let now = crate::timer::ticks();
@@ -2206,7 +2789,10 @@ pub fn kill_current(frame: *const InterruptFrame, vector: u32) -> *mut Interrupt
 /// only deallocates; kernel DS/ES/FS/GS are restored (the scheduler entered
 /// user mode with selector 0x23) and then `sti` restores the shell's
 /// expectation.
-fn finish_scheduler() -> ! {
+pub fn finish_scheduler() -> ! {
+    let cpu = crate::percpu::cpu();
+    cpu.idle.store(false, Ordering::Relaxed);
+    cpu.current.store(NO_CURRENT, Ordering::Relaxed);
     let cr3 = unsafe { (&raw const SHELL_CR3).read() };
     let rsp = unsafe { (&raw const SHELL_RSP).read() };
     unsafe {
@@ -2248,6 +2834,10 @@ unsafe extern "sysv64" fn cleanup_all_dead() {
     }
     sched().current = NO_CURRENT;
     sched().fg = [0; MAX_PROCS];
+    sched().batch_active = false;
+    sched().batch_done = false;
+    BATCH_DONE.store(false, Ordering::Relaxed);
+    ANY_RUNNABLE.store(false, Ordering::Relaxed);
 }
 
 core::arch::global_asm!(
@@ -2276,6 +2866,13 @@ core::arch::global_asm!(
     "    mov gs, ax",
     "    mov cr3, rdi",
     "    mov rsp, rsi",
+    // The boot CPU becomes an ordinary worker: give the BKL up now that the
+    // first process's frame is the stack (rbx was saved above; the frame
+    // pops that follow overwrite it).
+    "    mov rbx, rsp",
+    "    and rsp, -16",
+    "    call {bkl_release}",
+    "    mov rsp, rbx",
     "    pop r15",
     "    pop r14",
     "    pop r13",
@@ -2295,4 +2892,5 @@ core::arch::global_asm!(
     "    iretq",
     shell_rsp = sym SHELL_RSP,
     shell_cr3 = sym SHELL_CR3,
+    bkl_release = sym bkl_release,
 );

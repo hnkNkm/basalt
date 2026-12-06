@@ -9,6 +9,24 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+# CPUs of the guest: `SMP=1 scripts/test.sh` proves the one-CPU path.
+SMP=${SMP:-4}
+
+# NIC of the guest: NET=1 (default) attaches a virtio-net device behind QEMU's
+# user-mode network, forwarding host UDP port NET_P1 to the guest's port 7 and
+# letting the guest reach a host listener on NET_P2 via 10.0.2.2.
+# `NET=0 scripts/test.sh` runs with no NIC at all (`-nic none`): the kernel
+# must boot as before and only the local socket checks apply.
+NET=${NET:-1}
+if [ "$NET" = 1 ]; then
+    set -- $(python3 scripts/udp_host.py ports 2)
+    NET_P1=$1
+    NET_P2=$2
+    NETARGS="-netdev user,id=n0,hostfwd=udp:127.0.0.1:$NET_P1-:7 -device virtio-net-pci,netdev=n0,disable-legacy=on"
+else
+    NETARGS="-nic none"
+fi
+
 OVMF_CODE=${OVMF_CODE:?OVMF_CODE not set - run inside 'nix develop'}
 OVMF_VARS=${OVMF_VARS:?OVMF_VARS not set - run inside 'nix develop'}
 scripts/build.sh
@@ -24,7 +42,7 @@ BOOT_TIMEOUT=180   # seconds to reach the kernel banner + shell prompt
 PROMPT_TIMEOUT=30  # seconds for one command to return to the prompt
 SPIN_TIMEOUT=120  # seconds for the two-process round-robin run under TCG
 KEY_DELAY=0.1      # seconds between emulated key presses
-TOTAL_TIMEOUT=480  # hard cap for the whole QEMU run
+TOTAL_TIMEOUT=600  # hard cap for the whole QEMU run
 
 rm -f "$LOG" "$QEMU_LOG" "$MONITOR"
 mkfifo "$MONITOR"
@@ -35,7 +53,7 @@ trap 'rm -f "$MONITOR"' EXIT INT TERM
 exec 3<>"$MONITOR"
 
 timeout "$TOTAL_TIMEOUT" qemu-system-x86_64 \
-    -machine q35 -cpu max -m 512M -nic none \
+    -machine q35 -cpu max -smp "$SMP" -m 512M $NETARGS \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file=build/VARS.fd \
     -drive format=raw,file=build/os.img \
@@ -107,6 +125,7 @@ key_for() {
         '|') printf 'shift-backslash\n' ;;
         '>') printf 'shift-dot\n' ;;
         '<') printf 'shift-comma\n' ;;
+        '&') printf 'shift-7\n' ;;
         *) printf '%s\n' "$1" ;;
     esac
 }
@@ -311,7 +330,7 @@ sh_fork_session() {
 }
 
 # sh_write_warmup: the write-path programs once, in the warm-up session, so
-# their ELF snapshots, the write buffers and the large `cp` have grown the
+# the large `cp` and the directory snapshots have grown the
 # kernel heap before the measured session's baseline.
 sh_write_warmup() {
     sh_cmd "wr note.txt hello disk" || return 1
@@ -411,6 +430,139 @@ sh_write_session() {
     sh_cmd "echo after pipes" || return 1
 }
 
+# sh_cwd_session [cleanup]: current directory, relative paths and `exec` from
+# the user shell. `d1` and `d1/f.txt` are created; with `cleanup` (the
+# warm-up) they are removed again, without it (the measured session) they stay
+# for the host-side checks. `exect` runs the exec/chdir/getcwd checks.
+sh_cwd_session() {
+    sh_cmd "pwd" || return 1
+    sh_cmd "mkdir d1" || return 1
+    sh_cmd "cd d1" || return 1
+    sh_cmd "pwd" || return 1
+    sh_cmd "wr f.txt hi" || return 1
+    sh_cmd "cat f.txt" || return 1
+    sh_cmd "ls" || return 1
+    # PATH-style lookup: hello.elf lives in /, the cwd is /d1.
+    sh_cmd "hello" || return 1
+    sh_cmd "cd .." || return 1
+    sh_cmd "pwd" || return 1
+    sh_cmd "cat d1/f.txt" || return 1
+    sh_cmd "cd nosuch" || return 1
+    sh_cmd "exect" "$SPIN_TIMEOUT" || return 1
+    if [ "${1:-}" = cleanup ]; then
+        sh_cmd "rm d1/f.txt" || return 1
+        sh_cmd "rmdir d1" || return 1
+    fi
+}
+
+# sh_sig_session: `sigt` (handlers, masks, kill, sigreturn validation, ...)
+# and `sigt int` (a handler for SIGINT survives Ctrl-C: it prints
+# `sigt: caught SIGINT` and exits normally).
+sh_sig_session() {
+    sh_cmd "sigt" "$SPIN_TIMEOUT" || return 1
+    sh_interrupt "sigt int" '^sigt: waiting$' || return 1
+}
+
+# sh_smp_session: `smpt` spawns 4 spinning children that report which CPUs
+# they ran on (`smp: cpus seen N of M`, `smp: ok`).
+sh_smp_session() {
+    sh_cmd "smpt" "$SPIN_TIMEOUT" || return 1
+}
+
+# sh_net_session: `nett` (UDP sockets, loopback delivery; needs no NIC). With
+# a NIC: `udpecho 7 3 &` serves three datagrams the host sends to the forwarded
+# port (NET_ECHO_OK once the host got all three back byte for byte), then a
+# host listener receives what the guest's `udpsend` sends to 10.0.2.2
+# (NET_RECV_OK). The host side is scripts/udp_host.py.
+sh_net_session() {
+    sh_cmd "nett" "$SPIN_TIMEOUT" || return 1
+    if [ "$NET" != 1 ]; then
+        return 0
+    fi
+    listen_before=$(log_count 'udpecho: listening on 7$')
+    served_before=$(log_count 'udpecho: 1400 bytes from')
+    sh_cmd "udpecho 7 3 &" || return 1
+    wait_log_count 'udpecho: listening on 7$' $((listen_before + 1)) "udpecho to listen" "$PROMPT_TIMEOUT" || return 1
+    if ! python3 scripts/udp_host.py echo "$NET_P1" 3 >build/udp_echo.out 2>&1; then
+        echo "test: FAIL - host udp echo: $(cat build/udp_echo.out)" >&2
+        return 1
+    fi
+    NET_ECHO_OK=1
+    wait_log_count 'udpecho: 1400 bytes from' $((served_before + 1)) "the third echoed datagram" "$PROMPT_TIMEOUT" || return 1
+    sh_cmd "echo echoed" || return 1
+    python3 scripts/udp_host.py listen "$NET_P2" hello-basalt 60 >build/udp_recv.out 2>&1 &
+    listener=$!
+    tries=0
+    while ! grep -q '^host: listening$' build/udp_recv.out 2>/dev/null; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 100 ]; then
+            echo "test: FAIL - host udp listener did not start" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+    sh_cmd "udpsend 10.0.2.2 $NET_P2 hello-basalt" || return 1
+    if ! wait "$listener"; then
+        echo "test: FAIL - host udp recv: $(cat build/udp_recv.out)" >&2
+        return 1
+    fi
+    NET_RECV_OK=1
+}
+
+# sh_jobs_session: background jobs. `sleep 4000 &` must not block the shell
+# (jobs and echo run at once; the job's own output and its `[N] done` line
+# come later), `busy &` is ended with `kill -15 <pid>` (status 143), `fg`
+# waits for a sleeping job (its duration lands in FG_MS).
+sh_jobs_session() {
+    ok_before=$(log_count 'sleep: ok$')
+    sh_cmd "sleep 4000 &" || return 1
+    sh_cmd "jobs" || return 1
+    sh_cmd "echo still" || return 1
+    wait_log_count 'sleep: ok$' $((ok_before + 1)) "the background sleep to finish" "$PROMPT_TIMEOUT" || return 1
+    sh_cmd "echo later" || return 1
+    busy_before=$(log_count 'busy: start$')
+    sh_cmd "busy &" || return 1
+    wait_log_count 'busy: start$' $((busy_before + 1)) "the background busy to start" "$PROMPT_TIMEOUT" || return 1
+    bg_pid=$(grep '^\[[0-9]*\] [0-9]*$' "$LOG" | tail -1 | awk '{print $2}')
+    sh_cmd "kill -15 $bg_pid" || return 1
+    sh_cmd "sleep 50" || return 1
+    sh_cmd "sleep 3000 &" || return 1
+    fg_start=$(now_ms)
+    sh_cmd "fg" "$SPIN_TIMEOUT" || return 1
+    FG_MS=$(( $(now_ms) - fg_start ))
+}
+
+# sh_big_warmup: the >1 MiB paths once in the warm-up session (copy, append,
+# read through a pipe, delete), on a scratch copy so BIG.BIN stays pristine.
+sh_big_warmup() {
+    sh_cmd "cp big.bin w1.bin" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "wr -a w1.bin x" || return 1
+    sh_cmd "cat w1.bin | wc" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "rm w1.bin" || return 1
+}
+
+# sh_big_session: the measured >1 MiB session. BIG.BIN is 3145728 bytes (build.sh);
+# BIG2.BIN stays as an exact copy and BIG.BIN gets "tail\n" appended, both for
+# the host-side checks.
+sh_big_session() {
+    sh_cmd "ls big.bin" || return 1
+    sh_cmd "cat big.bin | wc" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "cp big.bin big2.bin" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "ls big2.bin" || return 1
+    sh_cmd "wr -a big.bin tail" || return 1
+    sh_cmd "ls big.bin" || return 1
+}
+
+# sh_exec_hello: `exec hello` replaces sh with hello.elf (same pid, same
+# stdin/stdout). hello prints its line and exits; sh is gone, so no `$ `
+# returns and the batch ends: the kernel prompt is the next thing. Ends the
+# measured session (instead of `exit`).
+sh_exec_hello() {
+    before=$(prompt_count)
+    send_keys "exec hello"
+    wait_prompt $((before + 1)) "exec hello (sh)"
+}
+
 drive_shell() {
     # Boot order: kernel banner -> init line -> sh greeting -> sh's first `$ `
     # (the auto-started user shell) -> a short session -> `exit` -> the
@@ -421,6 +573,13 @@ drive_shell() {
     wait_for_log "^sh: type 'help'" "the sh greeting" "$BOOT_TIMEOUT" || return 1
     wait_sh_prompt 1 "boot (auto-started sh)" "$BOOT_TIMEOUT" || return 1
     sh_cmd "echo booted" || return 1
+    # Heap bound for big files: the kernel heap never shrinks and logs one
+    # `[os] heap: grow` line per 4 KiB page, so the lines added while a 3 MiB
+    # file is copied (read + write path) and removed are the heap growth.
+    HEAP_G0=$(log_count 'heap: grow ')
+    sh_cmd "cp big.bin heapchk.bin" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "rm heapchk.bin" || return 1
+    HEAP_G1=$(log_count 'heap: grow ')
     send_keys "exit"
     wait_for_log "ready. Type" "the shell ready banner" "$BOOT_TIMEOUT" || return 1
     wait_for_log "^> " "the initial shell prompt" "$BOOT_TIMEOUT" || return 1
@@ -441,6 +600,9 @@ drive_shell() {
     run_cmd "bogus" || return 1
     run_cmd "cat /demo.txt" || return 1
     run_cmd "cat long-file-name.txt" || return 1
+    # Streaming read: `cat` of the 3 MiB BIG.BIN is not cut at 1 MiB (binary:
+    # the hex preview shows the true size).
+    run_cmd "cat big.bin" || return 1
 
     # Timer calibration against real time: guest uptime across a 3 s kernel
     # `sleep` must advance like the host clock (see the assertions at the end).
@@ -498,6 +660,12 @@ drive_shell() {
     sh_fork_session || return 1
     sh_ctrl_c_session || return 1
     sh_write_warmup || return 1
+    sh_cwd_session cleanup || return 1
+    sh_sig_session || return 1
+    sh_smp_session || return 1
+    sh_net_session || return 1
+    sh_jobs_session || return 1
+    sh_big_warmup || return 1
     sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
     before=$(prompt_count)
     send_keys "exit 3"
@@ -607,6 +775,12 @@ drive_shell() {
     # Ctrl-C and kill: see sh_ctrl_c_session.
     sh_ctrl_c_session || return 1
     sh_write_session || return 1
+    sh_cwd_session || return 1
+    sh_sig_session || return 1
+    sh_smp_session || return 1
+    sh_net_session || return 1
+    sh_jobs_session || return 1
+    sh_big_session || return 1
     # Dead-slot reaping proof. 8 slots - 1 (sh) = 7 usable. spawnt itself
     # needs 1 and, at its peak, one live child (args, panic, then the sleep
     # orphan) = 2 free slots. Every run leaves one orphaned sleep.elf that
@@ -619,7 +793,7 @@ drive_shell() {
         sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
         i=$((i + 1))
     done
-    sh_exit || return 1
+    sh_exec_hello || return 1
     run_cmd "meminfo" || return 1
     # Interrupt counters after the whole sh session incl. the FAT write path.
     run_cmd "irqs" || return 1
@@ -1137,7 +1311,7 @@ if ! awk "$SHS"' ins && /^\$ mmapt ro$/{st=1; next} ins && st==1 && /^mmapt: wri
     status=1
 fi
 
-if grep -q "mmap: FAIL\|probe: mmap FAIL" "$LOG"; then
+if grep -q "mmap: FAIL\|probe: mmap FAIL\|probe: path FAIL" "$LOG"; then
     echo "test: FAIL - mmapt or probe reported a failing mmap check"
     status=1
 fi
@@ -1342,6 +1516,151 @@ fi
 sh_expect 1 "busy | wc" '^sh: wc: exited with status 130$'
 sh_expect 1 "nosuch | wc" '^sh: nosuch: not found$'
 sh_expect 1 "echo after pipes" '^after pipes$'
+
+# Current directory, relative paths, PATH-style lookup and `exec` (measured
+# session). `pwd` shows the path as typed to `cd` (`/d1`, not re-cased from
+# the on-disk `D1`). The second `ls` and `hello` are the ones run from /d1.
+sh_expect 1 "pwd" '^/$'
+sh_expect 1 "mkdir d1"
+sh_expect 1 "cd d1"
+sh_expect 2 "pwd" '^/d1$'
+sh_expect 1 "wr f.txt hi"
+sh_expect 1 "cat f.txt" '^hi$'
+sh_expect 2 "ls" '^F\.TXT +3$'
+sh_expect 2 "hello" '^hello from user mode$'
+sh_expect 1 "cd .."
+sh_expect 3 "pwd" '^/$'
+sh_expect 1 "cat d1/f.txt" '^hi$'
+sh_expect 1 "cd nosuch" '^sh: cd: nosuch: not found$'
+sh_expect 1 "exect" '^args: pid=[0-9]+ argc=3$' '^args\.elf$' '^p$' '^q$' '^exec: ok$'
+if grep -q "exec: FAIL" "$LOG"; then
+    echo "test: FAIL - exect reported a failing check"
+    status=1
+fi
+# `exec hello` is the last command of the measured session: it replaces sh
+# (hello prints its line, exits, and the kernel prompt returns with no sh
+# prompt in between). The command line may lack its `$ ` prefix: the last
+# spawnt orphan prints `sleep: ok` right after the prompt.
+if ! awk '/^> run sh\.elf$/{runs++; ins=(runs==2); next} ins && /^(\$ )?exec hello$/{st=1; next} ins && st==1 && /^hello from user mode$/{st=2; next} ins && st==2 && /^\$ /{bad=1} /^> /{if (ins && st==2) ok=1; ins=0} END{exit (ok && !bad)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'exec hello' did not replace the shell (hello output, then the kernel prompt with no sh prompt)"
+    status=1
+fi
+
+# SMP: the boot marker follows SMP (none with one CPU), no AP is skipped, and
+# `smpt` saw at least min(2, SMP) distinct CPUs in the measured session.
+if [ "$SMP" -gt 1 ]; then
+    if ! grep -q "^\[os\] smp: $SMP cpus online$" "$LOG"; then
+        echo "test: FAIL - boot log lacks '[os] smp: $SMP cpus online'"
+        status=1
+    fi
+    if grep -q "^\[os\] smp: .*did not start\|^\[os\] smp: .*skipped" "$LOG"; then
+        echo "test: FAIL - an application processor did not start"
+        status=1
+    fi
+else
+    if grep -q "^\[os\] smp:" "$LOG"; then
+        echo "test: FAIL - SMP=1 must not print an smp: boot line"
+        status=1
+    fi
+fi
+sh_expect 1 "smpt" "^smp: cpus seen [0-9]+ of $SMP\$" '^smp: ok$'
+if grep -q "smp: FAIL" "$LOG"; then
+    echo "test: FAIL - smpt reported a failing check"
+    status=1
+fi
+
+# Networking. The boot marker exists only when QEMU gave the guest a NIC
+# (NET=1); with `-nic none` there is no `net:` line at all and the kernel boots
+# as before. `nett` (local sockets) runs in both modes; with a NIC the guest's
+# udpecho served the three host datagrams (sender = the slirp gateway
+# 10.0.2.2) and the host listener got udpsend's datagram.
+if [ "$NET" = 1 ]; then
+    if ! grep -q '^\[os\] net: virtio-net [0-9a-f:]* ip 10\.0\.2\.15$' "$LOG"; then
+        echo "test: FAIL - boot log lacks '[os] net: virtio-net <mac> ip 10.0.2.15'"
+        status=1
+    fi
+else
+    if grep -q '^\[os\] net:' "$LOG"; then
+        echo "test: FAIL - NET=0 must not print a net: boot line"
+        status=1
+    fi
+fi
+if grep -q "net: FAIL\|udpecho: .*failed\|udpsend: .*failed" "$LOG"; then
+    echo "test: FAIL - a network program reported a failure"
+    status=1
+fi
+sh_expect 1 "nett" '^net: ok$'
+if [ "$NET" = 1 ]; then
+    if ! awk "$SHS"' ins && /^\$ udpecho 7 3 &$/{st=1; next} ins && st>=1 && /udpecho: listening on 7$/{l=1} ins && st>=1 && /udpecho: 14 bytes from 10\.0\.2\.2:[0-9]+$/{a=1} ins && st>=1 && /udpecho: 200 bytes from 10\.0\.2\.2:[0-9]+$/{b=1} ins && st>=1 && /udpecho: 1400 bytes from 10\.0\.2\.2:[0-9]+$/{c=1} ins && l && a && b && c && /^\[[0-9]+\] done \(status 0\)$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+        echo "test: FAIL - sh: 'udpecho 7 3 &' did not serve the 14/200/1400-byte datagrams from 10.0.2.2 and finish with '[N] done (status 0)'"
+        status=1
+    fi
+    sh_expect 1 "udpsend 10.0.2.2 $NET_P2 hello-basalt" "^udpsend: 12 bytes to 10\\.0\\.2\\.2:$NET_P2\$"
+    if [ "${NET_ECHO_OK:-0}" != 1 ] || ! grep -q '^host: udp echo ok$' build/udp_echo.out; then
+        echo "test: FAIL - host: the guest did not echo the datagrams byte for byte"
+        status=1
+    fi
+    if [ "${NET_RECV_OK:-0}" != 1 ] || ! grep -q '^host: udp recv ok$' build/udp_recv.out; then
+        echo "test: FAIL - host: the listener did not receive the guest's datagram"
+        status=1
+    fi
+    cat build/udp_echo.out build/udp_recv.out
+fi
+
+# Signals and background jobs (measured session).
+if grep -q "sig: FAIL\|sigt: FAIL" "$LOG"; then
+    echo "test: FAIL - sigt reported a failing check"
+    status=1
+fi
+sh_expect 1 "sigt" '^sigt: in handler$' '^sig: ok$'
+# `sigt int`: Ctrl-C runs the SIGINT handler and the program exits normally,
+# so the shell reports no `exited with status` line before the next prompt.
+if ! awk "$SHS"' ins && /^\$ sigt int$/{st=1; next} ins && st==1 && /^sigt: waiting$/{st=2; next} ins && st==2 && /^sigt: caught SIGINT$/{st=3; next} ins && st>=1 && /exited with status/{bad=1} ins && st==3 && /^\$ /{ok=1; st=0} END{exit (ok && !bad)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'sigt int' + Ctrl-C did not print 'sigt: caught SIGINT' and return to a prompt without an exit-status line"
+    status=1
+fi
+# Background: `[N] <pid>`, jobs lists it, echo runs at once, the finished
+# job is reported at a later prompt.
+sh_expect 1 "sleep 4000 &" '^\[[0-9]+\] [0-9]+$'
+sh_expect 1 "jobs" '^\[[0-9]+\] [0-9]+ running sleep$'
+sh_expect 1 "echo still" '^still$'
+if ! awk "$SHS"' ins && /^(\$ )?echo later$/{st=1; next} ins && st==1 && /^later$/{st=2; next} ins && st==2 && /^\[[0-9]+\] done \(status 0\)$/{st=3; next} ins && st==3 && /^\$ /{ok=1; st=0} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: a finished background job was not reported as '[N] done (status 0)' before the next prompt"
+    status=1
+fi
+# `busy &` ended with `kill -15`: reported with status 143.
+if ! awk "$SHS"' ins && /^\$ busy &$/{b=1} ins && b && /^(\$ )?kill -15 [0-9]+$/{k=1} ins && k && /^\[[0-9]+\] done \(status 143\)$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'kill -15 <pid>' did not end the background job with '[N] done (status 143)'"
+    status=1
+fi
+# `fg` waits for the sleeping job instead of returning at once.
+if [ "${FG_MS:-0}" -lt 1000 ]; then
+    echo "test: FAIL - sh: 'fg' returned after ${FG_MS:-0} ms (it must wait for the job)"
+    status=1
+fi
+
+# Files over 1 MiB (measured session): BIG.BIN is exactly 3145728 bytes, a pipe
+# carries all of it, the copy has the same size, and `wr -a` appends to a file
+# over 1 MiB (5 more bytes). The kernel shell's `cat` no longer cuts at 1 MiB.
+sh_expect 1 "ls big.bin" '^BIG\.BIN +3145728$'
+sh_expect 1 "cat big.bin | wc" '^[0-9]+ [0-9]+ 3145728$'
+sh_expect 1 "cp big.bin big2.bin"
+sh_expect 1 "ls big2.bin" '^BIG2\.BIN +3145728$'
+sh_expect 1 "wr -a big.bin tail"
+sh_expect 2 "ls big.bin" '^BIG\.BIN +3145733$'
+if ! awk '/^> cat big\.bin$/{c=NR} c && NR > c && /^\(binary, 3145728 bytes\):/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - kernel shell: 'cat big.bin' did not report the full 3145728 bytes (still cut at 1 MiB?)"
+    status=1
+fi
+# Heap boundedness. The kernel heap only grows (one logged page at a time), so
+# the pages added during `cp big.bin heapchk.bin` + `rm` (a 3 MiB read and
+# write) are exactly its growth. Streaming needs a few directory snapshots and
+# FAT pre-images, well under 128 pages; any per-file buffer would add 768+
+# pages for 3 MiB (the old whole-file design grew by about 1 MiB per buffer).
+if [ -z "${HEAP_G0:-}" ] || [ -z "${HEAP_G1:-}" ] || [ $((HEAP_G1 - HEAP_G0)) -ge 128 ]; then
+    echo "test: FAIL - the kernel heap grew by $((${HEAP_G1:-0} - ${HEAP_G0:-0})) pages (>= 128 = 512 KiB) while a 3 MiB file was copied: file data is buffered in the heap"
+    status=1
+fi
 # `cat kernel.elf | wc` counts exactly the bytes `ls kernel.elf` reports.
 if ! awk "$SHS"' ins && /^\$ ls kernel\.elf$/{k=1; next} ins && k && /^KERNEL\.ELF +[0-9]+$/{match($0, /[0-9]+$/); a=substr($0, RSTART)+0; k=0} ins && /^\$ cat kernel\.elf \| wc$/{w=1; next} ins && w && /^[0-9]+ [0-9]+ [0-9]+$/{b=$3+0; w=0} END{exit (a>131072 && a==b)?0:1}' "$LOG"; then
     echo "test: FAIL - sh: 'cat kernel.elf | wc' did not count the byte size 'ls kernel.elf' shows (pipe full/EOF handling)"
@@ -1396,15 +1715,21 @@ if ! mtype -i "$IMG" ::P.TXT > "$HOSTDIR/p.got" 2>> "$HOSTDIR/mtools.err" || ! c
     status=1
 fi
 
+printf 'hi\n' > "$HOSTDIR/f.exp"
+if ! mtype -i "$IMG" ::D1/F.TXT > "$HOSTDIR/f.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/f.exp" "$HOSTDIR/f.got"; then
+    echo "test: FAIL - host: mtype ::D1/F.TXT is not 'hi' (relative create after cd)"
+    status=1
+fi
+
 mdir -b -i "$IMG" :: > "$HOSTDIR/root.txt" 2>> "$HOSTDIR/mtools.err" || true
-for f in NOTE.TXT K2.ELF WRNC.TXT; do
-    if ! grep -qi "^::/$f\$" "$HOSTDIR/root.txt"; then
+for f in NOTE.TXT K2.ELF WRNC.TXT D1 BIG.BIN BIG2.BIN; do
+    if ! grep -qiE "^::/$f/?\$" "$HOSTDIR/root.txt"; then
         echo "test: FAIL - host: mdir :: does not list $f"
         status=1
     fi
 done
-for f in COPY.TXT SUB LEAK.TXT FDT.TMP FDTD; do
-    if grep -qi "^::/$f\$" "$HOSTDIR/root.txt"; then
+for f in COPY.TXT SUB LEAK.TXT FDT.TMP FDT.STR FDTD EXD W1.BIN HEAPCHK.BIN; do
+    if grep -qiE "^::/$f/?\$" "$HOSTDIR/root.txt"; then
         echo "test: FAIL - host: mdir :: still lists $f"
         status=1
     fi
@@ -1440,6 +1765,21 @@ if ! mcopy -n -i "$IMG" ::K2.ELF "$HOSTDIR/k2.elf" 2>> "$HOSTDIR/mtools.err" || 
     status=1
 fi
 
+# BIG2.BIN is an exact copy of the generated 3 MiB file, and BIG.BIN is that
+# file plus the appended "tail\n" (streamed over cluster boundaries, 3x
+# the old 1 MiB cap).
+rm -f "$HOSTDIR/big2.bin" "$HOSTDIR/big.got" "$HOSTDIR/big.exp"
+if ! mcopy -n -i "$IMG" ::BIG2.BIN "$HOSTDIR/big2.bin" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/big2.bin" build/esp/big.bin; then
+    echo "test: FAIL - host: ::BIG2.BIN extracted with mcopy differs from the generated build/esp/big.bin"
+    status=1
+fi
+cat build/esp/big.bin > "$HOSTDIR/big.exp"
+printf 'tail\n' >> "$HOSTDIR/big.exp"
+if ! mcopy -n -i "$IMG" ::BIG.BIN "$HOSTDIR/big.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/big.got" "$HOSTDIR/big.exp"; then
+    echo "test: FAIL - host: ::BIG.BIN is not the generated file plus 'tail'"
+    status=1
+fi
+
 # FAT copies: offsets from the BPB (reserved sectors @14, FAT count @16,
 # sectors per FAT @22 for FAT16 or @36 for FAT32).
 bpb_num() { od -An -t "u$2" -j "$1" -N "$2" "$IMG" | tr -d ' '; }
@@ -1465,6 +1805,7 @@ if [ "$nfats" -lt 2 ]; then
 fi
 
 echo "host: NOTE.TXT=$(wc -c < "$HOSTDIR/note.got" | tr -d ' ') bytes, K2.ELF=$(wc -c < "$HOSTDIR/k2.elf" | tr -d ' ') bytes (cmp with kernel.elf ok), $nfats FAT copies x $fsz sectors identical"
+echo "host: BIG2.BIN=$(wc -c < "$HOSTDIR/big2.bin" | tr -d ' ') bytes (cmp with build/esp/big.bin: $(cmp -s "$HOSTDIR/big2.bin" build/esp/big.bin && echo identical || echo DIFFERENT)), BIG.BIN=$(wc -c < "$HOSTDIR/big.got" | tr -d ' ') bytes (cmp with big.bin + tail: $(cmp -s "$HOSTDIR/big.got" "$HOSTDIR/big.exp" && echo identical || echo DIFFERENT)), kernel heap growth during the 3 MiB copy: $((${HEAP_G1:-0} - ${HEAP_G0:-0})) pages"
 
 if command -v fsck.fat > /dev/null 2>&1; then
     if ! fsck.fat -n "$IMG" > "$HOSTDIR/fsck.out" 2>&1; then
@@ -1484,4 +1825,4 @@ if [ "$status" -ne 0 ]; then
     exit 1
 fi
 
-echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + heap/fdtest + scheduler + leak + crash recovery + panic exit status + blocking stdin/sleep/idle + spawn/wait/argv verified + user-space shell and dead-slot reaping + Ctrl-C and kill + FAT write/unlink/mkdir/rmdir with host-side mtools verification + long file names + fd inheritance, dup/dup2, pipes, redirection and pipelines)"
+echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + heap/fdtest + scheduler + leak + crash recovery + panic exit status + blocking stdin/sleep/idle + interrupt controllers + CPU hardening + anonymous mmap + fork and copy-on-write + files over 1 MiB + spawn/wait/argv verified + user-space shell and dead-slot reaping + Ctrl-C and kill + FAT write/unlink/mkdir/rmdir with host-side mtools verification + long file names + fd inheritance, dup/dup2, pipes, redirection and pipelines + exec, current directory and PATH-style lookup + signals and background jobs + SMP bring-up and smpt + networking: virtio-net, ARP/IPv4/UDP, sockets, host echo and receive)"

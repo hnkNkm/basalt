@@ -24,7 +24,10 @@ pub use common::{
     SYS_DUP, SYS_DUP2, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ,
     SYS_RMDIR, SYS_SETFG, SYS_SLEEP, SYS_SPAWN, SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
     SYS_YIELD, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, PROT_EXEC, PROT_READ, PROT_WRITE, SYS_MMAP,
-    SYS_MPROTECT, SYS_MUNMAP, SYS_FORK,
+    SYS_MPROTECT, SYS_MUNMAP, SYS_FORK, SYS_EXEC, SYS_CHDIR, SYS_GETCWD, CWD_MAX, SYS_SIGACTION,
+    SYS_SIGRETURN, SYS_GETCPU, SIGCHLD, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGTERM, SIGUSR1,
+    SIG_DFL, SIG_IGN, SigFrame, WNOHANG, NSIG, SockAddr, SOCK_DGRAM, MSG_DONTWAIT,
+    UDP_MAX_PAYLOAD, SYS_SOCKET, SYS_BIND, SYS_SENDTO, SYS_RECVFROM,
 };
 
 use core::ffi::{c_char, CStr};
@@ -43,6 +46,22 @@ pub unsafe fn raw_syscall(num: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
         in("rdi") arg1,
         in("rsi") arg2,
         in("rdx") arg3,
+        options(nostack)
+    );
+    ret
+}
+
+/// `raw_syscall` with a fourth argument in `r10` (`sendto`/`recvfrom`).
+#[inline(always)]
+pub unsafe fn raw_syscall4(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u64 {
+    let ret: u64;
+    asm!(
+        "int 0x80",
+        inlateout("rax") num => ret,
+        in("rdi") arg1,
+        in("rsi") arg2,
+        in("rdx") arg3,
+        in("r10") arg4,
         options(nostack)
     );
     ret
@@ -142,9 +161,48 @@ pub fn spawn(path: &CStr, argv: &[&CStr]) -> i64 {
     }
 }
 
+/// `exec(path, argv)`: replace this process's image with `path` (see
+/// `SYS_EXEC`). Returns only on failure, as -1 (also for more than
+/// `MAX_ARGC` arguments); the caller is then unchanged. All descriptors stay
+/// open in the new image (there is no close-on-exec), and so does the
+/// current directory.
+pub fn exec(path: &CStr, argv: &[&CStr]) -> i64 {
+    if argv.len() > MAX_ARGC {
+        return -1;
+    }
+    let mut ptrs = [0u64; MAX_ARGC];
+    for (slot, a) in ptrs.iter_mut().zip(argv) {
+        *slot = a.as_ptr() as u64;
+    }
+    unsafe {
+        raw_syscall(
+            SYS_EXEC,
+            path.as_ptr() as u64,
+            ptrs.as_ptr() as u64,
+            argv.len() as u64,
+        ) as i64
+    }
+}
+
+/// `chdir(path)`: change the current directory (relative paths are resolved
+/// against it; `..` stops at `/`). 0, or -1 when `path` is missing or not a
+/// directory.
+pub fn chdir(path: &CStr) -> i64 {
+    unsafe { raw_syscall(SYS_CHDIR, path.as_ptr() as u64, 0, 0) as i64 }
+}
+
+/// `getcwd(buf)`: write the absolute current directory plus a NUL into `buf`
+/// and return its length without the NUL, or -1 when `buf` is too small
+/// (`CWD_MAX + 1` bytes always suffice). The buffer must already be mapped
+/// (touched) memory.
+pub fn getcwd(buf: &mut [u8]) -> i64 {
+    unsafe { raw_syscall(SYS_GETCWD, buf.as_mut_ptr() as u64, buf.len() as u64, 0) as i64 }
+}
+
 /// `wait(pid, status)`: block until the child `pid` (0 = any child) has
 /// exited, reap it and return its pid, storing its exit status in `status`.
-/// Returns -1 when there is no such child.
+/// Returns -1 when there is no such child. A signal handler that runs while
+/// blocked here does not end the wait (it restarts afterwards).
 pub fn wait(pid: u64, status: Option<&mut u64>) -> i64 {
     let ptr = match status {
         Some(r) => r as *mut u64 as u64,
@@ -153,10 +211,142 @@ pub fn wait(pid: u64, status: Option<&mut u64>) -> i64 {
     unsafe { raw_syscall(SYS_WAIT, pid, ptr, 0) as i64 }
 }
 
-/// `kill(pid)`: terminate `pid` (exit status 137). Returns 0, or -1 for pid 0,
-/// an unknown pid or a process that already exited.
-pub fn kill(pid: u64) -> i64 {
-    unsafe { raw_syscall(SYS_KILL, pid, 0, 0) as i64 }
+/// `wait` with `WNOHANG`: like `wait`, but returns 0 at once when matching
+/// children exist and none has exited.
+pub fn wait_nohang(pid: u64, status: Option<&mut u64>) -> i64 {
+    let ptr = match status {
+        Some(r) => r as *mut u64 as u64,
+        None => 0,
+    };
+    unsafe { raw_syscall(SYS_WAIT, pid, ptr, WNOHANG) as i64 }
+}
+
+/// `kill(pid, sig)`: post signal `sig` (`SIGINT`, `SIGKILL`, `SIGUSR1`,
+/// `SIGTERM`, `SIGCHLD`) to `pid`. The default action of all but `SIGCHLD`
+/// terminates the target with status 128 + `sig`. `sig == 0` posts nothing:
+/// it only asks whether `pid` is live (0) or not (-1). Returns 0, or -1 for
+/// pid 0, an unknown pid, a process that already exited or an unsupported
+/// signal. No permission model: any process may signal any live pid.
+pub fn kill(pid: u64, sig: u64) -> i64 {
+    unsafe { raw_syscall(SYS_KILL, pid, sig, 0) as i64 }
+}
+
+// The handler's return address: `ret` from the handler lands here with `rsp`
+// pointing at the saved context, and `sigreturn` restores it.
+core::arch::global_asm!(
+    ".global __ulib_sigreturn",
+    "__ulib_sigreturn:",
+    "mov eax, {nr}",
+    "int 0x80",
+    "ud2",
+    nr = const SYS_SIGRETURN,
+);
+
+extern "C" {
+    fn __ulib_sigreturn();
+}
+
+/// `sigaction(sig, handler)`: run `handler(sig)` when `sig` (`SIGINT`,
+/// `SIGUSR1`, `SIGTERM`, `SIGCHLD`) is delivered; 0, or -1 for `SIGKILL`, an
+/// unsupported signal or a bad address. The handler runs on the process
+/// stack with `sig` blocked until it returns (`ulib` supplies the return
+/// trampoline that calls `sigreturn`); it may make syscalls or `exit`. A
+/// blocked `read`/`wait`/pipe write restarts after the handler, `sleep_ms`
+/// returns early.
+pub fn sigaction(sig: u64, handler: extern "C" fn(u64)) -> i64 {
+    sigaction_raw(sig, handler as usize as u64, __ulib_sigreturn as usize as u64)
+}
+
+/// `sigaction` with explicit `SIG_DFL` / `SIG_IGN` / address values.
+pub fn sigaction_raw(sig: u64, handler: u64, restorer: u64) -> i64 {
+    unsafe { raw_syscall(SYS_SIGACTION, sig, handler, restorer) as i64 }
+}
+
+/// Index of the CPU the caller runs on right now (0 = boot processor).
+pub fn getcpu() -> u64 {
+    unsafe { raw_syscall(SYS_GETCPU, 0, 0, 0) }
+}
+
+/// Number of CPUs online.
+pub fn cpu_count() -> u64 {
+    unsafe { raw_syscall(SYS_GETCPU, 1, 0, 0) }
+}
+
+/// `socket(SOCK_DGRAM)`: a new UDP socket descriptor, or -1.
+pub fn socket() -> i64 {
+    unsafe { raw_syscall(SYS_SOCKET, SOCK_DGRAM, 0, 0) as i64 }
+}
+
+/// `bind(fd, port)`: 0, or -1 (bad fd, port 0, already bound, port in use).
+pub fn bind(fd: u64, port: u16) -> i64 {
+    unsafe { raw_syscall(SYS_BIND, fd, port as u64, 0) as i64 }
+}
+
+/// `sendto(fd, buf, to)`: bytes sent or -1. An unbound socket gets an
+/// ephemeral port.
+pub fn sendto(fd: u64, buf: &[u8], to: &SockAddr) -> i64 {
+    unsafe {
+        raw_syscall4(SYS_SENDTO, fd, buf.as_ptr() as u64, buf.len() as u64, to as *const SockAddr as u64)
+            as i64
+    }
+}
+
+/// `recvfrom(fd, buf, addr)`: blocks for a datagram unless `addr.flags` has
+/// `MSG_DONTWAIT` (then -1 when none is queued); fills `addr` with the sender
+/// and returns the bytes copied (truncating), or -1.
+pub fn recvfrom(fd: u64, buf: &mut [u8], addr: &mut SockAddr) -> i64 {
+    unsafe {
+        raw_syscall4(SYS_RECVFROM, fd, buf.as_mut_ptr() as u64, buf.len() as u64, addr as *mut SockAddr as u64)
+            as i64
+    }
+}
+
+/// An IPv4 address in the host order the socket calls use.
+pub const fn ip4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a as u32) << 24 | (b as u32) << 16 | (c as u32) << 8 | d as u32
+}
+
+/// Parse a decimal number (digits only, no sign), at most `max`.
+pub fn parse_num(s: &[u8], max: u64) -> Option<u64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v = 0u64;
+    for &c in s {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (c - b'0') as u64;
+        if v > max {
+            return None;
+        }
+    }
+    Some(v)
+}
+
+/// Parse dotted-quad IPv4 text (`10.0.2.2`).
+pub fn parse_ip4(s: &[u8]) -> Option<u32> {
+    let mut ip = 0u32;
+    let mut parts = 0;
+    for part in s.split(|&c| c == b'.') {
+        ip = ip << 8 | parse_num(part, 255)? as u32;
+        parts += 1;
+    }
+    if parts == 4 {
+        Some(ip)
+    } else {
+        None
+    }
+}
+
+/// Ignore `sig` (`SIG_IGN`).
+pub fn sig_ignore(sig: u64) -> i64 {
+    sigaction_raw(sig, SIG_IGN, 0)
+}
+
+/// Restore the default action of `sig` (`SIG_DFL`).
+pub fn sig_default(sig: u64) -> i64 {
+    sigaction_raw(sig, SIG_DFL, 0)
 }
 
 /// `set_foreground(pid)`: 0 clears the foreground set Ctrl-C interrupts;
@@ -351,6 +541,14 @@ impl Line {
             self.len += 1;
         }
         self
+    }
+
+    /// Append an IPv4 address (host order) as `a.b.c.d`.
+    pub fn ip(&mut self, ip: u32) -> &mut Line {
+        self.num((ip >> 24) as u64).str(".");
+        self.num((ip >> 16 & 0xff) as u64).str(".");
+        self.num((ip >> 8 & 0xff) as u64).str(".");
+        self.num((ip & 0xff) as u64)
     }
 
     /// Append `v` in decimal, left-padded with zeros to `width` digits.

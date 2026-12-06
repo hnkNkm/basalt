@@ -145,3 +145,27 @@ path = "src/bin/mmapt.rs"
 [[bin]]
 name = "forkt"
 path = "src/bin/forkt.rs"
+
+[[bin]]
+name = "exect"
+path = "src/bin/exect.rs"
+
+[[bin]]
+name = "sigt"
+path = "src/bin/sigt.rs"
+
+[[bin]]
+name = "smpt"
+path = "src/bin/smpt.rs"
+
+[[bin]]
+name = "udpecho"
+path = "src/bin/udpecho.rs"
+
+[[bin]]
+name = "udpsend"
+path = "src/bin/udpsend.rs"
+
+[[bin]]
+name = "nett"
+path = "src/bin/nett.rs"

@@ -1,9 +1,13 @@
 //! Minimal ELF64 loader: header + program headers, PT_LOAD segments only.
 //! Reports errors instead of panicking (unlike the boot loader's copy).
 //!
-//! `parse` is the trust boundary for user images. Addresses, W^X, overlap,
-//! entry point and total size are validated here so `process::build_user_as`
-//! can assume a well-formed image and never has to guess.
+//! `parse` is the trust boundary for user images. It never sees the whole
+//! file: it reads the 64-byte header and each 56-byte program header through
+//! a `read(offset, buf)` callback and knows the file length, so segment file
+//! ranges are checked against the real size. Addresses, W^X, overlap, entry
+//! point and total size are validated here so `process::build_user_as` can
+//! assume a well-formed image and stream each segment's bytes straight into
+//! its frames.
 
 extern crate alloc;
 
@@ -62,18 +66,30 @@ pub struct Segment {
     page_end: u64,
 }
 
-pub struct Image<'a> {
+pub struct Image {
     pub entry: u64,
     pub segments: Vec<Segment>,
-    _img: core::marker::PhantomData<&'a [u8]>,
 }
 
-pub fn parse(img: &[u8]) -> Result<Image<'_>, &'static str> {
+/// Most program headers `parse` looks at (a hostile header could claim
+/// 65535 of them; every one costs a disk read).
+pub const MAX_PHNUM: u16 = 64;
+
+/// Validate the ELF image of `file_len` bytes that `read(offset, buf)` fills
+/// (true when all of `buf` was read).
+pub fn parse(
+    file_len: u64,
+    read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+) -> Result<Image, &'static str> {
     let ehdr_size = core::mem::size_of::<Elf64Ehdr>();
-    if img.len() < ehdr_size {
+    if file_len < ehdr_size as u64 {
         return Err("too small");
     }
-    let ehdr: Elf64Ehdr = unsafe { core::ptr::read_unaligned(img.as_ptr() as *const Elf64Ehdr) };
+    let mut hdr = [0u8; core::mem::size_of::<Elf64Ehdr>()];
+    if !read(0, &mut hdr) {
+        return Err("read error");
+    }
+    let ehdr: Elf64Ehdr = unsafe { core::ptr::read_unaligned(hdr.as_ptr() as *const Elf64Ehdr) };
     if &ehdr.ident[0..4] != b"\x7fELF" || ehdr.ident[4] != 2 {
         return Err("not a 64-bit ELF");
     }
@@ -84,6 +100,9 @@ pub fn parse(img: &[u8]) -> Result<Image<'_>, &'static str> {
     if (ehdr.phentsize as usize) < phdr_size {
         return Err("program header entry too small");
     }
+    if ehdr.phnum > MAX_PHNUM {
+        return Err("too many program headers");
+    }
 
     let mut segments: Vec<Segment> = Vec::new();
     let mut total_pages: u64 = 0;
@@ -91,13 +110,16 @@ pub fn parse(img: &[u8]) -> Result<Image<'_>, &'static str> {
         let off = ehdr
             .phoff
             .checked_add(i.checked_mul(ehdr.phentsize as u64).ok_or("program header offset overflow")?)
-            .ok_or("program header offset overflow")? as usize;
-        let off_end = off.checked_add(phdr_size).ok_or("program header out of range")?;
-        if off_end > img.len() {
+            .ok_or("program header offset overflow")?;
+        let off_end = off.checked_add(phdr_size as u64).ok_or("program header out of range")?;
+        if off_end > file_len {
             return Err("program header out of range");
         }
-        let ph: Elf64Phdr =
-            unsafe { core::ptr::read_unaligned(img.as_ptr().add(off) as *const Elf64Phdr) };
+        let mut raw = [0u8; core::mem::size_of::<Elf64Phdr>()];
+        if !read(off, &mut raw) {
+            return Err("read error");
+        }
+        let ph: Elf64Phdr = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const Elf64Phdr) };
         if ph.ptype != PT_LOAD {
             continue;
         }
@@ -121,7 +143,7 @@ pub fn parse(img: &[u8]) -> Result<Image<'_>, &'static str> {
             .offset
             .checked_add(ph.filesz)
             .ok_or("segment file range overflow")?;
-        if file_end > img.len() as u64 {
+        if file_end > file_len {
             return Err("PT_LOAD segment out of file bounds");
         }
         // Strictly below the lower canonical half: never kernel space.
@@ -182,6 +204,5 @@ pub fn parse(img: &[u8]) -> Result<Image<'_>, &'static str> {
     Ok(Image {
         entry: ehdr.entry,
         segments,
-        _img: core::marker::PhantomData,
     })
 }

@@ -52,11 +52,16 @@ pub const SYS_GETPID: u64 = 8;
 /// `u64::MAX`. The child starts Runnable with `_start(argc, argv)` in
 /// `rdi`/`rsi`; the caller keeps running.
 pub const SYS_SPAWN: u64 = 9;
-/// `wait(pid, status)`; `rdi` = child pid or 0 for any child, `rsi` = user
-/// pointer for the 8-byte exit status or 0. Blocks until a matching child has
+/// `wait(pid, status, flags)`; `rdi` = child pid or 0 for any child, `rsi` =
+/// user pointer for the 8-byte exit status or 0, `rdx` = flags (0 or
+/// `WNOHANG`; any other bit is an error). Blocks until a matching child has
 /// exited, reaps it and returns its pid; `u64::MAX` when there is no matching
-/// child or the status pointer is invalid.
+/// child or the status pointer is invalid. With `WNOHANG` it returns 0 instead
+/// of blocking when matching children exist but none has exited. A signal
+/// that interrupts the blocked wait runs its handler and the wait restarts.
 pub const SYS_WAIT: u64 = 10;
+/// `wait` flag: do not block (see `SYS_WAIT`).
+pub const WNOHANG: u64 = 1;
 /// `getdents(fd, buf, len)`; `rdi` = directory fd, `rsi` = user buffer of
 /// `DirEnt` records, `rdx` = buffer length in bytes. Returns the number of
 /// bytes written (a multiple of `size_of::<DirEnt>()`), 0 at the end of the
@@ -85,10 +90,15 @@ pub const SYS_TIME: u64 = 15;
 /// its children, or 0; anything else (or a full set) returns `u64::MAX`.
 /// Returns 0.
 pub const SYS_SETFG: u64 = 16;
-/// `kill(pid)`: terminate `pid` with exit status 137 (128 + SIGKILL). The
-/// kill is deferred to a safe point in the kernel and takes effect before the
-/// target runs again in ring 3. Returns 0, or `u64::MAX` for pid 0, an
-/// unknown pid or a process that already exited.
+/// `kill(pid, sig)`: post signal `sig` (`rsi`) to `pid`. Delivery is deferred
+/// to a safe point in the kernel and happens before the target runs again in
+/// ring 3 (default actions terminate with status 128 + sig: SIGKILL = 137).
+/// Signal 0 is the POSIX existence probe: nothing is posted, and the result is
+/// 0 when `pid` is live (not a Zombie/Dead process), else `u64::MAX`. Returns
+/// 0, or `u64::MAX` for pid 0, an unknown pid, a process that already exited,
+/// or a signal number the kernel does not support. There is no permission
+/// model: any process may signal any live pid (single-user system; a shell's
+/// `kill` must reach its background jobs).
 pub const SYS_KILL: u64 = 17;
 /// `unlink(path)`: remove a file (not a directory); `rdi` = NUL-terminated
 /// path. Returns 0 or `u64::MAX`.
@@ -136,6 +146,147 @@ pub const SYS_MPROTECT: u64 = 26;
 /// descriptors (same numbers, same open-file objects) with the parent.
 pub const SYS_FORK: u64 = 27;
 
+/// `exec(path, argv, argc)`: replace the calling process's image with the ELF
+/// at `path` (POSIX `execve`-style; `argv`/`argc` as for `SYS_SPAWN`, same
+/// limits). The new address space is built completely before the old one is
+/// touched, so on ANY failure (bad pointer, missing file, invalid ELF, out of
+/// frames) the result is `u64::MAX` and the caller continues unchanged. On
+/// success it does not return: the process restarts at the new entry as
+/// `_start(argc, argv)` with pid, parent, ALL open descriptors (there is no
+/// close-on-exec), current directory and foreground membership kept.
+pub const SYS_EXEC: u64 = 28;
+/// `chdir(path)`: set the current directory. `path` is resolved against the
+/// current directory (`.`/`..`/duplicate slashes normalized lexically; `..`
+/// stops at `/`). 0, or `u64::MAX` when the path is missing, not a
+/// directory, or its normalized form is longer than `CWD_MAX`.
+pub const SYS_CHDIR: u64 = 29;
+/// `getcwd(buf, len)`: write the NUL-terminated absolute current directory
+/// (at most `CWD_MAX` = 255 bytes) to `buf` and return its length without the NUL;
+/// `u64::MAX` when `len` is too small or `buf` is not writable user memory.
+pub const SYS_GETCWD: u64 = 30;
+/// Longest current-directory path in bytes (without the NUL).
+pub const CWD_MAX: usize = 255;
+
+/// `sigaction(sig, handler, restorer)`: set the disposition of `sig`
+/// (`SIGINT`, `SIGUSR1`, `SIGTERM`, `SIGCHLD`; `SIGKILL` and unknown numbers
+/// are -1). `handler` is `SIG_DFL` (0), `SIG_IGN` (1) or the user address of
+/// `extern "C" fn(signo)`; for a real handler `restorer` is the user address
+/// of the trampoline that executes `SYS_SIGRETURN` (the handler's return
+/// address). Both addresses must be below `USER_TOP` (anything else is -1). 0
+/// on success. While a handler runs its signal is blocked (stays pending).
+pub const SYS_SIGACTION: u64 = 31;
+/// `sigreturn()`: end of a signal handler. Restores the `SigFrame` body the
+/// kernel stored on the user stack (read at the current user `rsp`, which is
+/// just above the popped return address) after validating it: user CS/SS,
+/// `rip` and `rsp` below `USER_TOP`; RFLAGS is masked to the arithmetic flags,
+/// DF and AC with IF forced on (TF and RF are dropped on purpose: there is no
+/// debugger support, so a trap flag never survives a signal). A frame that cannot be read or fails
+/// validation kills the process with status `SIGFRAME_STATUS`. Does not
+/// return to its caller (the interrupted context resumes).
+pub const SYS_SIGRETURN: u64 = 32;
+
+/// `getcpu(what)`: `rdi` = 0: the index (0 = the boot processor) of the CPU the
+/// caller is running on right now (it can change at any later instruction: the
+/// scheduler moves processes between CPUs; with one CPU it is always 0);
+/// `rdi` = 1: the number of CPUs online (indices `0..n`); anything else is -1.
+pub const SYS_GETCPU: u64 = 33;
+
+/// `socket(type)`: `rdi` = `SOCK_DGRAM` (the only type: UDP over IPv4). Returns
+/// a new descriptor (3 and up) that only the socket calls accept (`read`/
+/// `write`/`lseek` fail on it; `close`, `dup`, `dup2` and `fork` work like
+/// for any descriptor and share the one socket). -1 for another type, no free
+/// descriptor or no free socket (8 exist).
+pub const SYS_SOCKET: u64 = 34;
+/// `bind(fd, port)`: `rdi` = socket descriptor, `rsi` = port 1..=65535 (host
+/// order). 0, or -1 for a bad/non-socket fd, port 0, a socket that is already
+/// bound (also by an implicit `sendto` bind), or a port another socket owns.
+pub const SYS_BIND: u64 = 35;
+/// `sendto(fd, buf, len, addr)`: `rdi` = socket, `rsi`/`rdx` = payload and its
+/// length (at most `UDP_MAX_PAYLOAD`), `r10` = pointer to a `SockAddr` with the
+/// destination `ip`/`port` (`flags` ignored). An unbound socket is bound to an
+/// ephemeral port (49152 and up) first. Returns `len`, or -1 (bad fd or
+/// pointer, too long, port 0, no route, a refused destination (255.255.255.255
+/// and the subnet's network/broadcast addresses 10.0.2.0/10.0.2.255: no
+/// broadcast support), or the datagram could not be queued: a full TX ring, or
+/// a second datagram while another waits for an ARP answer). UDP gives no
+/// delivery report: a datagram to a port nobody listens on is sent (or,
+/// locally, dropped) and still returns `len`; likewise a datagram accepted
+/// while its next hop's MAC is being resolved is dropped later, silently but
+/// counted, when nobody answers the ARP requests. Destinations 10.0.2.15 and
+/// 127.x.x.x are delivered locally without the NIC.
+pub const SYS_SENDTO: u64 = 36;
+/// `recvfrom(fd, buf, len, addr)`: `rdi` = socket, `rsi`/`rdx` = destination
+/// buffer and its size, `r10` = pointer to a `SockAddr` or 0. With `addr`, the
+/// caller sets `flags` (`MSG_DONTWAIT`); on return `ip`/`port` hold the sender.
+/// Takes the oldest queued datagram and returns the bytes copied (a datagram
+/// longer than `len` is truncated, the rest discarded). With nothing queued it
+/// blocks (restart-style, so a signal handler runs and the call resumes; a
+/// default-fatal signal kills the process), or returns -1 with
+/// `MSG_DONTWAIT`. -1 also for a bad fd or pointer. Limitation: the flags
+/// travel in the `SockAddr`, so a call with `addr` = 0 can only block; pass an
+/// address block (its `ip`/`port` may be ignored on return) to poll.
+pub const SYS_RECVFROM: u64 = 37;
+
+/// `socket` type: datagram (UDP).
+pub const SOCK_DGRAM: u64 = 2;
+/// `SockAddr::flags` bit for `recvfrom`: return -1 instead of blocking.
+pub const MSG_DONTWAIT: u16 = 1;
+/// Largest UDP payload (1500 MTU - 20 IPv4 - 8 UDP).
+pub const UDP_MAX_PAYLOAD: usize = 1472;
+
+/// IPv4 endpoint passed to `sendto`/`recvfrom`: 8 bytes, `repr(C)`. `ip` is in
+/// host order with the first octet in the top byte (10.0.2.15 =
+/// `0x0a00020f`); `port` in host order.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SockAddr {
+    pub ip: u32,
+    pub port: u16,
+    pub flags: u16,
+}
+
+/// Signal numbers (Linux values). SIGKILL cannot be caught or ignored.
+pub const SIGINT: u64 = 2;
+pub const SIGKILL: u64 = 9;
+pub const SIGUSR1: u64 = 10;
+pub const SIGTERM: u64 = 15;
+pub const SIGCHLD: u64 = 17;
+/// One more than the largest signal number (disposition tables are indexed by
+/// signal number).
+pub const NSIG: usize = 18;
+/// `sigaction` handler values: default action, ignore.
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
+/// Exit status of a process killed because its signal frame could not be
+/// written (no stack) or a `sigreturn` frame was unreadable or invalid
+/// (128 + 11, the SIGSEGV convention).
+pub const SIGFRAME_STATUS: u64 = 139;
+
+/// The frame the kernel builds on the user stack to run a signal handler
+/// (`SYS_SIGACTION`). `ret` sits at the handler's initial `rsp`, which is
+/// 8 mod 16 (the SysV state right after a `call`); the handler's `ret` pops
+/// it, so `SYS_SIGRETURN` runs with `rsp` pointing at `regs`. Everything after
+/// `ret` is the saved context in `CpuRegs` order (`r15` first, `rax` last)
+/// followed by the iretq fields; `signo` is the signal being handled and
+/// `old_mask` the set of signals blocked before it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SigFrame {
+    pub ret: u64,
+    pub regs: [u64; 15],
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+    pub signo: u64,
+    pub old_mask: u64,
+    pub reserved: u64,
+}
+
+pub const SIGFRAME_SIZE: usize = core::mem::size_of::<SigFrame>();
+const _: () = assert!(SIGFRAME_SIZE == 24 * 8);
+
 /// `prot` bits. Only `PROT_READ` and `PROT_READ | PROT_WRITE` are accepted;
 /// `PROT_EXEC` is defined so it can be rejected (W^X).
 pub const PROT_READ: u64 = 1;
@@ -158,9 +309,10 @@ pub const STDERR_FILENO: u64 = 2;
 /// `open` flags. Exactly one of `O_RDONLY` / `O_WRONLY` must be given
 /// (`O_RDONLY` alone; the others only with `O_WRONLY`).
 pub const O_RDONLY: u64 = 1;
-/// Open for writing. The file is held in a whole-file buffer (max 1 MiB) and
-/// written to disk on `close` (or when the process's descriptors are torn
-/// down).
+/// Open for writing. Data is written through to disk as it is written (no
+/// whole-file buffer, no size cap beyond FAT's own); the size and first
+/// cluster are committed when the last reference to the open file goes away
+/// (`close`, or when the process's descriptors are torn down).
 pub const O_WRONLY: u64 = 2;
 /// Create the file if it does not exist (an 8.3 name, or a long file name
 /// stored with LFN entries and a generated alias).

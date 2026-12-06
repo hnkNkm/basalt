@@ -12,20 +12,29 @@
 
 use crate::fd::{self, Io};
 use crate::idt::InterruptFrame;
+use crate::path::{self, Cwd};
 use crate::print;
 use crate::process::{self, Wait, WaitResult};
+use alloc::string::String;
 use alloc::vec::Vec;
 use common::{
-    DirEnt, Stat, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SYS_BRK,
-    SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXIT, SYS_FORK, SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN,
-    SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_SETFG, SYS_SLEEP, SYS_SPAWN, SYS_STAT, SYS_TIME, SYS_UNLINK,
-    SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
+    DirEnt, Stat, CWD_MAX, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
+    SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FORK, SYS_GETCWD,
+    SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN, SYS_MMAP, SYS_MPROTECT,
+    SYS_MUNMAP, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_SETFG, SYS_SLEEP, SYS_SPAWN, SYS_STAT, SYS_TIME,
+    SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD, SYS_SIGACTION, SYS_SIGRETURN, SYS_GETCPU,
+    SockAddr, MSG_DONTWAIT, SOCK_DGRAM, SYS_BIND, SYS_RECVFROM, SYS_SENDTO, SYS_SOCKET,
+    UDP_MAX_PAYLOAD, SIGFRAME_STATUS,
 };
 
 const SYSCALL_ERR: u64 = u64::MAX;
 
-/// Upper bound for one `write` (same as the old sys_write limit).
-const MAX_WRITE_LEN: u64 = 1 << 20;
+/// Upper bound for one `write` to stdout/stderr: the whole call runs with
+/// IF=0 at serial speed, so a huge console write would stall timers and
+/// keyboard for as long. Files and pipes have no per-call cap: a file write
+/// is copied and written in 4 KiB chunks and is bounded by the volume (and
+/// the 4 GiB FAT file size), a pipe takes one 4 KiB chunk per call anyway.
+const MAX_CONSOLE_WRITE_LEN: u64 = 1 << 20;
 
 /// One `read` returns at most this many bytes; user programs loop for more.
 const MAX_READ_LEN: u64 = 4096;
@@ -58,12 +67,27 @@ pub enum Flow {
 /// Called from the IDT common handler for vector 0x80. `frame` points at the
 /// stub's saved register block on the process kernel stack.
 pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
-    // `fork` copies the whole saved frame, so it is handled before a `&mut`
-    // into the frame's register block is taken.
-    if unsafe { (*frame).regs.rax } == SYS_FORK {
+    // `fork` and `exec` read/rewrite the whole saved frame, so they are
+    // handled before a `&mut` into the frame's register block is taken.
+    let nr = unsafe { (*frame).regs.rax };
+    if nr == SYS_FORK {
         let r = process::fork(frame);
         unsafe { (*frame).regs.rax = r };
         return Flow::Resume;
+    }
+    if nr == SYS_EXEC {
+        sys_exec(frame);
+        return Flow::Resume;
+    }
+    // `sigreturn` replaces the whole frame (every register, rip, rsp), so it
+    // also runs before the register borrow. A frame it refuses kills the
+    // process (nothing was changed).
+    if nr == SYS_SIGRETURN {
+        return if process::sigreturn(frame) {
+            Flow::Resume
+        } else {
+            Flow::Exit(SIGFRAME_STATUS)
+        };
     }
     let regs = unsafe { &mut (*frame).regs };
     match regs.rax {
@@ -101,7 +125,8 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         }
         SYS_GETPID => regs.rax = process::current_pid(),
         SYS_SPAWN => regs.rax = sys_spawn(regs.rdi, regs.rsi, regs.rdx),
-        SYS_WAIT => match process::wait_child(regs.rdi, regs.rsi) {
+        SYS_WAIT => match process::wait_child(regs.rdi, regs.rsi, regs.rdx) {
+            WaitResult::NoneYet => regs.rax = 0,
             WaitResult::Reaped(pid) => regs.rax = pid,
             WaitResult::Error => regs.rax = SYSCALL_ERR,
             WaitResult::Block(want) => {
@@ -127,15 +152,43 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
             }
         }
         SYS_KILL => {
-            regs.rax = if process::kill_pid(regs.rdi) {
+            regs.rax = if process::kill_pid(regs.rdi, regs.rsi) {
                 0
             } else {
                 SYSCALL_ERR
             }
         }
+        SYS_SIGACTION => {
+            regs.rax = if process::sigaction(regs.rdi, regs.rsi, regs.rdx) {
+                0
+            } else {
+                SYSCALL_ERR
+            }
+        }
+        SYS_GETCPU => {
+            regs.rax = match regs.rdi {
+                0 => crate::percpu::this_index() as u64,
+                1 => crate::smp::online_count() as u64,
+                _ => SYSCALL_ERR,
+            }
+        }
+        SYS_SOCKET => regs.rax = sys_socket(regs.rdi),
+        SYS_BIND => regs.rax = sys_bind(regs.rdi, regs.rsi),
+        SYS_SENDTO => regs.rax = sys_sendto(regs.rdi, regs.rsi, regs.rdx, regs.r10),
+        SYS_RECVFROM => match sys_recvfrom(regs.rdi, regs.rsi, regs.rdx, regs.r10) {
+            SysIo::Done(v) => regs.rax = v,
+            SysIo::Block(wait) => {
+                // Nothing queued: nothing was consumed, so re-execute the
+                // `int` once a datagram arrived (or a signal handler ran).
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Block(wait);
+            }
+        },
         SYS_UNLINK => regs.rax = sys_path_op(regs.rdi, crate::fat::unlink),
         SYS_MKDIR => regs.rax = sys_path_op(regs.rdi, crate::fat::mkdir),
         SYS_RMDIR => regs.rax = sys_path_op(regs.rdi, crate::fat::rmdir),
+        SYS_CHDIR => regs.rax = sys_chdir(regs.rdi),
+        SYS_GETCWD => regs.rax = sys_getcwd(regs.rdi, regs.rsi),
         SYS_DUP => regs.rax = sys_dup(regs.rdi),
         SYS_DUP2 => regs.rax = sys_dup2(regs.rdi, regs.rsi),
         SYS_PIPE => regs.rax = sys_pipe(regs.rdi),
@@ -160,46 +213,122 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
     Flow::Resume
 }
 
-/// `spawn(path, argv, argc)`: copy the path and argv out of the caller (every
-/// pointer validated by the `copy_*_from_user` helpers) and start the child.
-/// Limits: `argc <= MAX_ARGC`, each string `< MAX_ARG_LEN` bytes plus NUL,
-/// `MAX_ARGV_BYTES` of strings in total. Any failure returns -1 and consumes
-/// no slot. `argv` is ignored when `argc == 0`.
-fn sys_spawn(path_ptr: u64, argv_ptr: u64, argc: u64) -> u64 {
+/// Copy a NUL-terminated user path and resolve it against the caller's
+/// current directory (`path::resolve_path`): the single entry point through
+/// which every path-taking syscall (`open`, `stat`, `spawn`, `exec`,
+/// `unlink`, `mkdir`, `rmdir`, `chdir`) reaches the FAT layer. `None` for a
+/// bad pointer, a missing NUL, a non-UTF-8 string or a result longer than
+/// `CWD_MAX`.
+fn user_path(ptr: u64) -> Option<String> {
+    let bytes = process::copy_cstr_from_user(ptr, MAX_PATH_LEN).ok()?;
+    let s = core::str::from_utf8(&bytes).ok()?;
+    path::resolve_path(process::cwd().as_str(), s).ok()
+}
+
+/// Copy `argc` user C strings out of the pointer array at `argv_ptr` (the
+/// `spawn`/`exec` argument vector). Limits: `argc <= MAX_ARGC`, each string
+/// `< MAX_ARG_LEN` bytes plus NUL, `MAX_ARGV_BYTES` of strings in total.
+/// `argv_ptr` is ignored when `argc == 0`.
+fn copy_argv(argv_ptr: u64, argc: u64) -> Option<Vec<Vec<u8>>> {
     if argc > process::MAX_ARGC as u64 {
-        return SYSCALL_ERR;
+        return None;
     }
     let argc = argc as usize;
-    let Ok(path_bytes) = process::copy_cstr_from_user(path_ptr, MAX_PATH_LEN) else {
-        return SYSCALL_ERR;
-    };
-    let Ok(path) = core::str::from_utf8(&path_bytes) else {
-        return SYSCALL_ERR;
-    };
-
     let mut args: Vec<Vec<u8>> = Vec::with_capacity(argc);
     if argc > 0 {
         let mut raw = [0u8; process::MAX_ARGC * 8];
-        if process::copy_from_user(&mut raw[..argc * 8], argv_ptr).is_err() {
-            return SYSCALL_ERR;
-        }
+        process::copy_from_user(&mut raw[..argc * 8], argv_ptr).ok()?;
         let mut total = 0usize;
         for i in 0..argc {
             let mut word = [0u8; 8];
             word.copy_from_slice(&raw[i * 8..i * 8 + 8]);
-            let Ok(s) = process::copy_cstr_from_user(u64::from_le_bytes(word), process::MAX_ARG_LEN)
-            else {
-                return SYSCALL_ERR;
-            };
+            let s = process::copy_cstr_from_user(u64::from_le_bytes(word), process::MAX_ARG_LEN)
+                .ok()?;
             total += s.len() + 1;
             if total > process::MAX_ARGV_BYTES {
-                return SYSCALL_ERR;
+                return None;
             }
             args.push(s);
         }
     }
+    Some(args)
+}
+
+/// `spawn(path, argv, argc)`: copy the path and argv out of the caller (every
+/// pointer validated by the `copy_*_from_user` helpers) and start the child.
+/// Limits: see `copy_argv`. Any failure returns -1 and consumes no slot. The
+/// child inherits the caller's current directory.
+fn sys_spawn(path_ptr: u64, argv_ptr: u64, argc: u64) -> u64 {
+    if argc > process::MAX_ARGC as u64 {
+        return SYSCALL_ERR;
+    }
+    let Some(path) = user_path(path_ptr) else {
+        return SYSCALL_ERR;
+    };
+    let Some(args) = copy_argv(argv_ptr, argc) else {
+        return SYSCALL_ERR;
+    };
     let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
-    process::spawn(path, &refs).unwrap_or(SYSCALL_ERR)
+    process::spawn(&path, &refs).unwrap_or(SYSCALL_ERR)
+}
+
+/// `exec(path, argv, argc)`: same argument handling and limits as `spawn`;
+/// `process::exec` replaces the image or fails with the caller untouched. On
+/// success the frame was rewritten for the new image (rax = 0, unused: exec
+/// does not return), on failure rax = -1.
+fn sys_exec(frame: *mut InterruptFrame) {
+    let (path_ptr, argv_ptr, argc) = unsafe {
+        let r = &(*frame).regs;
+        (r.rdi, r.rsi, r.rdx)
+    };
+    let ok = (|| {
+        let path = user_path(path_ptr)?;
+        let args = copy_argv(argv_ptr, argc)?;
+        let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
+        process::exec(frame, &path, &refs).then_some(())
+    })()
+    .is_some();
+    if !ok {
+        unsafe { (*frame).regs.rax = SYSCALL_ERR };
+    }
+}
+
+/// `chdir(path)`: resolve against the current directory, require an existing
+/// directory and store the normalized absolute path (as typed, not
+/// re-cased). -1 otherwise.
+fn sys_chdir(ptr: u64) -> u64 {
+    let Some(path) = user_path(ptr) else {
+        return SYSCALL_ERR;
+    };
+    match crate::fat::stat(&path) {
+        Some((_, true)) => {}
+        _ => return SYSCALL_ERR,
+    }
+    match Cwd::new(&path) {
+        Some(cwd) => {
+            process::set_cwd(cwd);
+            0
+        }
+        None => SYSCALL_ERR,
+    }
+}
+
+/// `getcwd(buf, len)`: write the absolute current directory plus a NUL and
+/// return its length without the NUL. -1 when `len` cannot hold it, or when
+/// `buf` is not writable user memory (`copy_to_user` checks every page for
+/// WRITABLE, so read-only text/rodata is refused).
+fn sys_getcwd(ptr: u64, len: u64) -> u64 {
+    let cwd = process::cwd();
+    let s = cwd.as_str().as_bytes();
+    if (s.len() as u64) >= len {
+        return SYSCALL_ERR;
+    }
+    let mut out = [0u8; CWD_MAX + 1];
+    out[..s.len()].copy_from_slice(s);
+    match process::copy_to_user(ptr, &out[..s.len() + 1]) {
+        Ok(()) => s.len() as u64,
+        Err(_) => SYSCALL_ERR,
+    }
 }
 
 /// Timer tick at which a `sleep(ms)` ends: the duration rounded up to whole
@@ -218,10 +347,13 @@ enum SysIo {
 
 /// `write(fd, buf, len)`: stdout/stderr, writable FAT descriptors (the data
 /// lands in the descriptor's buffer; the disk is written when the last
-/// reference closes) and pipe write ends. The whole user range is validated
-/// first, then copied page-by-page through the physmap and handed to the fd
-/// layer. A pipe takes ONE chunk of at most 4096 bytes per call and returns
-/// that (possibly partial) count; it blocks only when nothing fits, so callers
+/// reference closes) and pipe write ends. A file or console range is
+/// validated in full first, then copied in 4 KiB chunks through the physmap
+/// and handed to the fd layer; when a later chunk fails after some were
+/// written, the call returns the bytes written so far (the descriptor's
+/// position already moved past them), and -1 only when nothing was written.
+/// A pipe takes ONE chunk of at most 4096 bytes per call and returns that
+/// (possibly partial) count; it blocks only when nothing fits, so callers
 /// loop (`ulib::write_all`).
 fn sys_write(fd: u64, ptr: u64, len: u64) -> SysIo {
     let Ok(file) = process::fds().get(fd) else {
@@ -234,17 +366,15 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysIo {
             Err(_) => SYSCALL_ERR,
         });
     }
-    if len > MAX_WRITE_LEN {
+    if file.is_console() && len > MAX_CONSOLE_WRITE_LEN {
         return SysIo::Done(SYSCALL_ERR);
     }
-    if process::validate_user_range(ptr, len, false).is_err() {
-        return SysIo::Done(SYSCALL_ERR);
-    }
-
     let mut buf = [0u8; MAX_READ_LEN as usize];
     if file.is_pipe() {
         let chunk = core::cmp::min(len, buf.len() as u64) as usize;
-        if process::copy_from_user(&mut buf[..chunk], ptr).is_err() {
+        if process::validate_user_range(ptr, chunk as u64, false).is_err()
+            || process::copy_from_user(&mut buf[..chunk], ptr).is_err()
+        {
             return SysIo::Done(SYSCALL_ERR);
         }
         return match file.write(&buf[..chunk]) {
@@ -253,16 +383,25 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysIo {
             Err(_) => SysIo::Done(SYSCALL_ERR),
         };
     }
+    if process::validate_user_range(ptr, len, false).is_err() {
+        return SysIo::Done(SYSCALL_ERR);
+    }
     let mut done = 0u64;
     while done < len {
         let chunk = core::cmp::min(len - done, buf.len() as u64) as usize;
-        if process::copy_from_user(&mut buf[..chunk], ptr + done).is_err() {
-            return SysIo::Done(SYSCALL_ERR);
+        let wrote = match process::copy_from_user(&mut buf[..chunk], ptr + done) {
+            Ok(()) => match file.write(&buf[..chunk]) {
+                Ok(Io::Done(n)) if n > 0 => n as u64,
+                _ => 0,
+            },
+            Err(_) => 0,
+        };
+        if wrote == 0 {
+            // Report what already landed: a retry of the whole call would
+            // duplicate it.
+            return SysIo::Done(if done > 0 { done } else { SYSCALL_ERR });
         }
-        match file.write(&buf[..chunk]) {
-            Ok(Io::Done(n)) => done += n as u64,
-            _ => return SysIo::Done(SYSCALL_ERR),
-        }
+        done += wrote;
     }
     SysIo::Done(done)
 }
@@ -302,7 +441,7 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysIo {
 }
 
 /// `open(path, flags)`: copy a NUL-terminated path (max 256 bytes) and open a
-/// read-only FAT file snapshot or a directory snapshot for `getdents`
+/// read-only streaming FAT file or a directory snapshot for `getdents`
 /// (`O_RDONLY` alone), or a writable file (`O_WRONLY` plus any of `O_CREAT`,
 /// `O_TRUNC`, `O_APPEND`). Exactly one of `O_RDONLY`/`O_WRONLY` is required;
 /// every other bit pattern is rejected.
@@ -313,13 +452,10 @@ fn sys_open(ptr: u64, flags: u64) -> u64 {
         O_WRONLY if flags & !(O_WRONLY | WRITE_BITS) == 0 => true,
         _ => return SYSCALL_ERR,
     };
-    let bytes = match process::copy_cstr_from_user(ptr, MAX_PATH_LEN) {
-        Ok(b) => b,
-        Err(_) => return SYSCALL_ERR,
-    };
-    let Ok(path) = core::str::from_utf8(&bytes) else {
+    let Some(path) = user_path(ptr) else {
         return SYSCALL_ERR;
     };
+    let path = path.as_str();
     let r = if writable {
         process::fds().open_write(path, flags)
     } else {
@@ -335,12 +471,10 @@ fn sys_open(ptr: u64, flags: u64) -> u64 {
 /// 0 on success and -1 on any failure (bad pointer, missing path, a name that
 /// is neither a valid 8.3 nor a valid long file name, directory not empty, ...).
 fn sys_path_op(ptr: u64, op: fn(&str) -> Result<(), &'static str>) -> u64 {
-    let Ok(bytes) = process::copy_cstr_from_user(ptr, MAX_PATH_LEN) else {
+    let Some(path) = user_path(ptr) else {
         return SYSCALL_ERR;
     };
-    let Ok(path) = core::str::from_utf8(&bytes) else {
-        return SYSCALL_ERR;
-    };
+    let path = path.as_str();
     match op(path) {
         Ok(()) => 0,
         Err(_) => SYSCALL_ERR,
@@ -419,6 +553,120 @@ fn sys_pipe(ptr: u64) -> u64 {
     0
 }
 
+/// `socket(type)`: a new UDP socket descriptor.
+fn sys_socket(kind: u64) -> u64 {
+    if kind != SOCK_DGRAM {
+        return SYSCALL_ERR;
+    }
+    let Some(sock) = crate::net::socket() else {
+        return SYSCALL_ERR;
+    };
+    let file = fd::new_udp(sock);
+    let installed = process::fds().install_new(file);
+    match installed {
+        Ok(n) => n,
+        Err(file) => {
+            drop(file); // closes the socket, outside the table borrow
+            SYSCALL_ERR
+        }
+    }
+}
+
+/// The socket slot behind `fd`, if it is a socket.
+fn socket_of(fd: u64) -> Option<usize> {
+    let file = process::fds().get(fd).ok()?;
+    file.udp_sock()
+}
+
+/// `bind(fd, port)`.
+fn sys_bind(fd: u64, port: u64) -> u64 {
+    let Some(sock) = socket_of(fd) else {
+        return SYSCALL_ERR;
+    };
+    if port == 0 || port > 0xffff || !crate::net::bind(sock, port as u16) {
+        return SYSCALL_ERR;
+    }
+    0
+}
+
+fn read_sockaddr(ptr: u64) -> Option<SockAddr> {
+    let mut raw = [0u8; 8];
+    process::copy_from_user(&mut raw, ptr).ok()?;
+    Some(SockAddr {
+        ip: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+        port: u16::from_le_bytes([raw[4], raw[5]]),
+        flags: u16::from_le_bytes([raw[6], raw[7]]),
+    })
+}
+
+/// `sendto(fd, buf, len, addr)`.
+fn sys_sendto(fd: u64, buf: u64, len: u64, addr: u64) -> u64 {
+    let Some(sock) = socket_of(fd) else {
+        return SYSCALL_ERR;
+    };
+    if len > UDP_MAX_PAYLOAD as u64 {
+        return SYSCALL_ERR;
+    }
+    let Some(to) = read_sockaddr(addr) else {
+        return SYSCALL_ERR;
+    };
+    let mut data = [0u8; UDP_MAX_PAYLOAD];
+    let data = &mut data[..len as usize];
+    if process::copy_from_user(data, buf).is_err() {
+        return SYSCALL_ERR;
+    }
+    if crate::net::sendto(sock, to.ip, to.port, data) {
+        len
+    } else {
+        SYSCALL_ERR
+    }
+}
+
+/// `recvfrom(fd, buf, len, addr)`.
+fn sys_recvfrom(fd: u64, buf: u64, len: u64, addr: u64) -> SysIo {
+    let Some(sock) = socket_of(fd) else {
+        return SysIo::Done(SYSCALL_ERR);
+    };
+    let want = len.min(UDP_MAX_PAYLOAD as u64);
+    let mut flags = 0u16;
+    if addr != 0 {
+        // The address block is read (flags) and written back: both checked
+        // before a datagram is consumed.
+        if process::validate_user_range(addr, 8, true).is_err() {
+            return SysIo::Done(SYSCALL_ERR);
+        }
+        match read_sockaddr(addr) {
+            Some(a) => flags = a.flags,
+            None => return SysIo::Done(SYSCALL_ERR),
+        }
+    }
+    if process::validate_user_range(buf, want, true).is_err() {
+        return SysIo::Done(SYSCALL_ERR);
+    }
+    crate::net::rx_poll(); // pick up what the NIC already has
+    let mut data = [0u8; UDP_MAX_PAYLOAD];
+    let Some((n, ip, port)) = crate::net::recv(sock, &mut data) else {
+        if flags & MSG_DONTWAIT != 0 {
+            return SysIo::Done(SYSCALL_ERR);
+        }
+        return SysIo::Block(Wait::Udp(sock as u64));
+    };
+    let n = n.min(want as usize);
+    if process::copy_to_user(buf, &data[..n]).is_err() {
+        return SysIo::Done(SYSCALL_ERR);
+    }
+    if addr != 0 {
+        let mut raw = [0u8; 8];
+        raw[0..4].copy_from_slice(&ip.to_le_bytes());
+        raw[4..6].copy_from_slice(&port.to_le_bytes());
+        raw[6..8].copy_from_slice(&flags.to_le_bytes());
+        if process::copy_to_user(addr, &raw).is_err() {
+            return SysIo::Done(SYSCALL_ERR);
+        }
+    }
+    SysIo::Done(n as u64)
+}
+
 /// `lseek(fd, offset, whence)` for FAT descriptors (pipes are not seekable).
 fn sys_lseek(fd: u64, offset: u64, whence: u64) -> u64 {
     let Ok(file) = process::fds().get(fd) else {
@@ -459,12 +707,10 @@ fn sys_stat(path_ptr: u64, out_ptr: u64) -> u64 {
     if process::validate_user_range(out_ptr, core::mem::size_of::<Stat>() as u64, true).is_err() {
         return SYSCALL_ERR;
     }
-    let Ok(bytes) = process::copy_cstr_from_user(path_ptr, MAX_PATH_LEN) else {
+    let Some(path) = user_path(path_ptr) else {
         return SYSCALL_ERR;
     };
-    let Ok(path) = core::str::from_utf8(&bytes) else {
-        return SYSCALL_ERR;
-    };
+    let path = path.as_str();
     let Some((size, is_dir)) = crate::fat::stat(path) else {
         return SYSCALL_ERR;
     };

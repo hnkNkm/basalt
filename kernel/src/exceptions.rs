@@ -62,6 +62,22 @@ pub fn log_fault(frame: *const InterruptFrame, vector: u32, prefix: &str) {
     }
 }
 
+/// NMI (2) and machine check (18): fatal, and handled WITHOUT the BKL. They
+/// can land while this CPU is queued in `bkl::lock()`; taking a second ticket
+/// behind its own would deadlock, and the lock holder may be the dead CPU. Serial
+/// output only plus a best-effort console line (`try_lock`); `halt_forever`
+/// also tells the other CPUs.
+pub fn on_fatal_nobkl(vector: u32) -> ! {
+    crate::bkl::PANICKING.store(true, core::sync::atomic::Ordering::Relaxed);
+    crate::serial::write_str("\nKERNEL FATAL: ");
+    crate::serial::write_str(if vector == 2 { "NMI" } else { "machine check" });
+    crate::serial::write_str(" (vector ");
+    crate::serial::write_hex(vector as u64);
+    crate::serial::write_str("), halting\n");
+    crate::console::try_write_str("\nKERNEL FATAL: NMI/machine check - halting.\n");
+    crate::irq::halt_forever()
+}
+
 /// Ring-0 exception: log and halt (no recovery).
 pub fn on_exception(frame: *const InterruptFrame, vector: u32) -> ! {
     log_fault(frame, vector, "EXCEPTION");
