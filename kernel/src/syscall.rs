@@ -17,7 +17,7 @@ use crate::process::{self, Wait, WaitResult};
 use alloc::vec::Vec;
 use common::{
     DirEnt, Stat, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SYS_BRK,
-    SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXIT, SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN,
+    SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXIT, SYS_FORK, SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN,
     SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_SETFG, SYS_SLEEP, SYS_SPAWN, SYS_STAT, SYS_TIME, SYS_UNLINK,
     SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
 };
@@ -58,6 +58,13 @@ pub enum Flow {
 /// Called from the IDT common handler for vector 0x80. `frame` points at the
 /// stub's saved register block on the process kernel stack.
 pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
+    // `fork` copies the whole saved frame, so it is handled before a `&mut`
+    // into the frame's register block is taken.
+    if unsafe { (*frame).regs.rax } == SYS_FORK {
+        let r = process::fork(frame);
+        unsafe { (*frame).regs.rax = r };
+        return Flow::Resume;
+    }
     let regs = unsafe { &mut (*frame).regs };
     match regs.rax {
         SYS_EXIT => return Flow::Exit(regs.rdi),

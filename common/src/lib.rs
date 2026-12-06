@@ -128,6 +128,12 @@ pub const SYS_MUNMAP: u64 = 25;
 /// entirely covered by mappings; same `prot` rules as `mmap`; 0 or `u64::MAX`.
 pub const SYS_MPROTECT: u64 = 26;
 
+/// `fork()`: duplicate the calling process. Returns the child's pid to the
+/// parent, 0 to the child, or `u64::MAX` (no free slot, out of frames). The
+/// child gets a copy-on-write copy of the address space and shares ALL open
+/// descriptors (same numbers, same open-file objects) with the parent.
+pub const SYS_FORK: u64 = 27;
+
 /// `prot` bits. Only `PROT_READ` and `PROT_READ | PROT_WRITE` are accepted;
 /// `PROT_EXEC` is defined so it can be rejected (W^X).
 pub const PROT_READ: u64 = 1;

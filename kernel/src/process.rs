@@ -24,7 +24,7 @@ use crate::print;
 use alloc::vec::Vec;
 use crate::elf::Image;
 use crate::fd::FdTable;
-use crate::frames::{alloc_frame, free_frame};
+use crate::frames::{self, alloc_frame, free_frame};
 use crate::gdt::{USER_CODE_SEL, USER_DATA_SEL};
 use crate::idt::InterruptFrame;
 use crate::paging::{NX, PCD, PRESENT, WRITABLE};
@@ -46,6 +46,15 @@ const PTE_ADDR: u64 = 0x000f_ffff_ffff_f000;
 /// to the allocator: the framebuffer was never allocated from it, and freeing
 /// it would hand out device memory as RAM.
 const DEV_NOFREE: u64 = 1 << 52;
+
+/// Software PTE bit 9 (ignored by hardware; `PTE_ADDR` excludes it): copy on
+/// write. Set by `fork` on every page that was writable and is now shared, in
+/// BOTH address spaces, together with W cleared. A write fault (or a kernel
+/// write through `copy_to_user`) on such a page gets a private copy
+/// (`cow_break`); the bit therefore also means "writable in principle".
+/// `mprotect` to read-only clears it, `mprotect` to writable sets it instead
+/// of W while the frame is shared.
+const PTE_COW: u64 = 1 << 9;
 
 /// User stack: 8 pages with the top at this address.
 const USER_STACK_TOP: u64 = 0x0000_0000_7fff_f000;
@@ -406,9 +415,8 @@ pub fn munmap(addr: u64, len: u64) -> Result<(), &'static str> {
             if let Some(pte) = unsafe { leaf_slot(p.pml4, page) } {
                 let e = unsafe { *pte };
                 if e & PRESENT != 0 {
-                    // Step 5: with shared (CoW) frames this becomes a
-                    // refcount drop instead of an unconditional free.
-                    free_frame(e & PTE_ADDR);
+                    // Shared (forked) frames only lose one owner.
+                    frames::release(e & PTE_ADDR);
                     unsafe { *pte = 0 };
                     unsafe { asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags)) };
                 }
@@ -436,7 +444,15 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> Result<(), &'static str> {
         if let Some(pte) = unsafe { leaf_slot(p.pml4, page) } {
             let e = unsafe { *pte };
             if e & PRESENT != 0 {
-                let new = if prot & PROT_WRITE != 0 { e | WRITABLE } else { e & !WRITABLE };
+                let new = if prot & PROT_WRITE == 0 {
+                    e & !(WRITABLE | PTE_COW)
+                } else if frames::is_shared(e & PTE_ADDR) {
+                    // Shared with a forked relative: writable only through a
+                    // copy on the first write.
+                    (e & !WRITABLE) | PTE_COW
+                } else {
+                    (e | WRITABLE) & !PTE_COW
+                };
                 if new != e {
                     unsafe { *pte = new };
                     unsafe { asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags)) };
@@ -446,6 +462,42 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> Result<(), &'static str> {
         page += 0x1000;
     }
     Ok(())
+}
+
+/// Resolve a write to a copy-on-write page of the ACTIVE address space `root`
+/// at `va`: with no other owner of the frame just make the PTE writable,
+/// otherwise copy the 4 KiB into a fresh frame, map that writable and drop one
+/// owner of the old frame. `Ok(false)` = not a copy-on-write page (a real
+/// protection fault); `Err` = out of frames. Callers: the user write-fault
+/// path and `validate_user_range` (kernel writes into user memory). IF=0,
+/// lock-free like the rest of the fault path.
+unsafe fn cow_break(root: u64, va: u64) -> Result<bool, &'static str> {
+    if va >= common::USER_TOP {
+        return Ok(false);
+    }
+    let Some(pte) = leaf_slot(root, va) else {
+        return Ok(false);
+    };
+    let e = *pte;
+    if e & (PRESENT | USER) != (PRESENT | USER) || e & PTE_COW == 0 || e & WRITABLE != 0 {
+        return Ok(false);
+    }
+    let old = e & PTE_ADDR;
+    if !frames::is_shared(old) {
+        *pte = (e | WRITABLE) & !PTE_COW;
+    } else {
+        let new = alloc_frame().ok_or("out of frames for a copy-on-write page")?;
+        core::ptr::copy_nonoverlapping(
+            (PHYSMAP_BASE + old) as *const u8,
+            (PHYSMAP_BASE + new) as *mut u8,
+            PAGE_SIZE as usize,
+        );
+        *pte = ((e & !PTE_ADDR & !PTE_COW) | WRITABLE) | new;
+        frames::release(old);
+    }
+    let page = va & !0xfff;
+    asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags));
+    Ok(true)
 }
 
 /// Pointer to the 4 KiB leaf PTE for `virt` under `root`, or `None` when an
@@ -584,16 +636,25 @@ pub unsafe fn try_demand_page(
     frame: *const crate::idt::InterruptFrame,
 ) -> Result<bool, &'static str> {
     let f = &*frame;
-    // Only ring-3 not-present faults are demand candidates. Protection
-    // faults (a write to a present read-only page, e.g. a `PROT_READ` mmap
-    // page), supervisor accesses and address 0 stay fatal.
-    //
-    // CoW hook (fork, step 5): a present + write fault on a page whose PTE
-    // carries the copy-on-write software bit (bits 9-11 are free) is resolved
-    // HERE, before this early return, by copying/re-owning the frame.
-    if f.cs & 3 != 3 || f.error & PF_USER == 0 || f.error & PF_PRESENT != 0 {
+    // Ring-3 faults only.
+    if f.cs & 3 != 3 || f.error & PF_USER == 0 {
         return Ok(false);
     }
+    // Present page + write: a copy-on-write page (fork) gets its private
+    // copy and the store is retried; any other protection fault (a write to a
+    // `PROT_READ` mmap page, to ELF text...) stays fatal.
+    if f.error & PF_PRESENT != 0 {
+        if f.error & PF_WRITE == 0 {
+            return Ok(false);
+        }
+        let p = pcb();
+        if p.pml4 == 0 {
+            return Ok(false);
+        }
+        return cow_break(p.pml4, read_cr2());
+    }
+    // Not-present faults are demand candidates; address 0 and anything
+    // outside the heap, stack and mmap areas stay fatal.
     let cr2 = read_cr2();
     if cr2 == 0 {
         return Ok(false);
@@ -747,7 +808,16 @@ pub fn validate_user_range(ptr: u64, len: u64, write: bool) -> Result<(), &'stat
     let mut va = ptr;
     while va < end {
         if unsafe { translate_user(cr3, va, write) }.is_none() {
-            return Err("user: unmapped user page");
+            // A write destination that is a copy-on-write page (fork) gets
+            // its private copy first: the kernel writes through the physmap
+            // alias, which ignores page protection, so it must never write
+            // into a shared frame.
+            let broke = write
+                && matches!(unsafe { cow_break(cr3, va) }, Ok(true))
+                && unsafe { translate_user(cr3, va, true) }.is_some();
+            if !broke {
+                return Err("user: unmapped user page");
+            }
         }
         // Jump to the next page boundary, or to `end` within this page.
         va += core::cmp::min(end - va, 0x1000 - (va & 0xfff));
@@ -883,7 +953,8 @@ unsafe fn destroy_pt(pt: u64) {
         if l1[p1] & PRESENT == 0 {
             continue;
         }
-        free_frame(l1[p1] & 0x000f_ffff_ffff_f000);
+        // A user data leaf: possibly shared with a forked relative.
+        frames::release(l1[p1] & PTE_ADDR);
     }
 }
 
@@ -1175,6 +1246,160 @@ pub fn spawn(path: &str, argv: &[&[u8]]) -> Option<u64> {
         (p.pid, p.fds.clone_std())
     };
     load(path, argv, ppid, Some(std)).ok().map(|l| l.pid)
+}
+
+/// Allocate a zeroed page-table frame for the child.
+unsafe fn new_table() -> Result<u64, &'static str> {
+    let t = alloc_frame().ok_or("fork: out of frames for page tables")?;
+    ptable(t).fill(0);
+    Ok(t)
+}
+
+/// Pass 1 of `fork`: build the child's tables as a copy of `parent`'s user
+/// half (slots 0..256) WITHOUT touching the parent. Every present 4 KiB leaf
+/// gains an owner (`frames::share`); a writable one is entered in the child
+/// with W cleared and `PTE_COW` set, anything else (read-only: ELF text and
+/// rodata, `PROT_READ` mmaps; already-COW pages) is copied unchanged. 2 MiB
+/// leaves must be the framebuffer (`DEV_NOFREE`): same physical address, never
+/// counted. Each child table is linked in BEFORE it is filled, so on any
+/// failure `destroy(child)` finds everything built so far: it drops exactly the
+/// owners taken and frees every table, and the parent is as it was.
+unsafe fn fork_tables(parent: u64) -> Result<u64, &'static str> {
+    let child = new_user_pml4().ok_or("fork: out of frames for the page directory")?;
+    if let Err(e) = fork_level(parent, child, 4) {
+        destroy(child);
+        return Err(e);
+    }
+    Ok(child)
+}
+
+/// Copy one table level. `level` 4 = PML4 (user slots only), 3 = PDPT,
+/// 2 = PD, 1 = PT (leaves).
+unsafe fn fork_level(src: u64, dst: u64, level: u32) -> Result<(), &'static str> {
+    let s = ptable(src);
+    let d = ptable(dst);
+    let n = if level == 4 { 256 } else { 512 };
+    for i in 0..n {
+        let e = s[i];
+        if e & PRESENT == 0 {
+            continue;
+        }
+        match level {
+            1 => {
+                if !frames::share(e & PTE_ADDR) {
+                    return Err("fork: frame reference count overflow");
+                }
+                d[i] = if e & WRITABLE != 0 { (e & !WRITABLE) | PTE_COW } else { e };
+            }
+            2 if e & HUGE != 0 => {
+                if e & DEV_NOFREE == 0 {
+                    return Err("fork: unexpected 2 MiB user page");
+                }
+                d[i] = e;
+            }
+            _ => {
+                if e & HUGE != 0 {
+                    return Err("fork: unexpected huge user page");
+                }
+                let t = new_table()?;
+                d[i] = t | (e & !PTE_ADDR);
+                fork_level(e & PTE_ADDR, t, level - 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pass 2 of `fork` (cannot fail): the parent's writable leaves become
+/// copy-on-write too, matching what pass 1 gave the child.
+unsafe fn fork_mark_parent(root: u64, level: u32) {
+    let t = ptable(root);
+    let n = if level == 4 { 256 } else { 512 };
+    for i in 0..n {
+        let e = t[i];
+        if e & PRESENT == 0 {
+            continue;
+        }
+        if level == 1 {
+            if e & WRITABLE != 0 {
+                t[i] = (e & !WRITABLE) | PTE_COW;
+            }
+        } else if e & HUGE == 0 {
+            fork_mark_parent(e & PTE_ADDR, level - 1);
+        }
+    }
+}
+
+/// `SYS_FORK`: duplicate the calling process. Returns the child's pid, or
+/// `u64::MAX` with everything rolled back.
+///
+/// The child is a Runnable copy: new pid, `ppid` = the caller, the same heap,
+/// stack and mmap bookkeeping (`VmaTable` is plain data), all fds shared by
+/// reference (POSIX fork; `spawn` passes only 0/1/2), a copy-on-write copy of
+/// the address space (`fork_tables`) and its own kernel stack whose top holds
+/// a copy of the caller's syscall frame with `rax = 0`. Nothing of the parent
+/// is modified until every step that can fail has succeeded, so a failure
+/// (no slot, out of frames, counter overflow) only has to `destroy` the
+/// half-built child address space; the parent's PTEs and TLB never change.
+/// Runs in the caller's syscall (IF=0, its own CR3 active); `frame` is the
+/// syscall stub's saved frame.
+pub fn fork(frame: *const InterruptFrame) -> u64 {
+    const FAIL: u64 = u64::MAX;
+    reap_dead();
+    let Some(slot) = sched().slots.iter().position(|p| p.state == State::Free) else {
+        return FAIL;
+    };
+    let (ppid, parent_pml4, heap_base, brk, stack_low, vmas) = {
+        let p = pcb();
+        (p.pid, p.pml4, p.heap_base, p.brk, p.stack_low, p.vmas)
+    };
+    let child_pml4 = match unsafe { fork_tables(parent_pml4) } {
+        Ok(v) => v,
+        Err(_) => return FAIL,
+    };
+    let kstack = match unsafe { map_slot_kstack(slot) } {
+        Ok(f) => f,
+        Err(_) => {
+            unsafe { destroy(child_pml4) };
+            return FAIL;
+        }
+    };
+    // The child resumes from a copy of the caller's frame, `fork()` = 0.
+    let cframe = (stack_top(slot) - core::mem::size_of::<InterruptFrame>() as u64)
+        as *mut InterruptFrame;
+    unsafe {
+        core::ptr::copy_nonoverlapping(frame, cframe, 1);
+        (*cframe).regs.rax = 0;
+    }
+    let fds = pcb().fds.clone_all();
+    let pid = {
+        let s = sched();
+        let pid = s.next_pid;
+        s.next_pid += 1;
+        pid
+    };
+    let c = &mut sched().slots[slot];
+    c.pid = pid;
+    c.ppid = ppid;
+    c.exit_code = 0;
+    c.pending_kill = None;
+    c.pml4 = child_pml4;
+    c.kstack = kstack;
+    c.kstack_mapped = true;
+    c.frame_rsp = cframe as u64;
+    c.heap_base = heap_base;
+    c.brk = brk;
+    c.stack_low = stack_low;
+    c.vmas = vmas;
+    c.fds = fds;
+    c.state = State::Runnable;
+    // Commit: the parent's writable pages become copy-on-write as well, and
+    // its stale writable TLB entries go away.
+    unsafe {
+        fork_mark_parent(parent_pml4, 4);
+        asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack, preserves_flags));
+    }
+    pid
 }
 
 /// `SYS_GETPID`.
