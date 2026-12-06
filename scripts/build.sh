@@ -21,6 +21,10 @@ cp target/x86_64-user/release/heap build/esp/heap.elf
 cp target/x86_64-user/release/fdtest build/esp/fdtest.elf
 cp target/x86_64-user/release/spin_a build/esp/spin_a.elf
 cp target/x86_64-user/release/spin_b build/esp/spin_b.elf
+cp target/x86_64-user/release/panic build/esp/panic.elf
+cp target/x86_64-user/release/sleep build/esp/sleep.elf
+cp target/x86_64-user/release/args build/esp/args.elf
+cp target/x86_64-user/release/spawnt build/esp/spawnt.elf
 
 # FAT image: 64 MiB, geometry C=130 H=16 S=63 (only mtools cares; OVMF boots
 # it via block I/O).
@@ -40,5 +44,9 @@ mcopy -i build/os.img build/esp/heap.elf ::HEAP.ELF
 mcopy -i build/os.img build/esp/fdtest.elf ::FDTEST.ELF
 mcopy -i build/os.img build/esp/spin_a.elf ::SPIN_A.ELF
 mcopy -i build/os.img build/esp/spin_b.elf ::SPIN_B.ELF
+mcopy -i build/os.img build/esp/panic.elf ::PANIC.ELF
+mcopy -i build/os.img build/esp/sleep.elf ::SLEEP.ELF
+mcopy -i build/os.img build/esp/args.elf ::ARGS.ELF
+mcopy -i build/os.img build/esp/spawnt.elf ::SPAWNT.ELF
 
 echo "build: OK (build/os.img)"

@@ -41,3 +41,19 @@ path = "src/bin/spin_a.rs"
 [[bin]]
 name = "spin_b"
 path = "src/bin/spin_b.rs"
+
+[[bin]]
+name = "panic"
+path = "src/bin/panic.rs"
+
+[[bin]]
+name = "sleep"
+path = "src/bin/sleep.rs"
+
+[[bin]]
+name = "args"
+path = "src/bin/args.rs"
+
+[[bin]]
+name = "spawnt"
+path = "src/bin/spawnt.rs"
