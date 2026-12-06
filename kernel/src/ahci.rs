@@ -217,7 +217,7 @@ pub fn init() {
 static mut CT: u64 = 0; // command table physical address
 
 /// Hold PxSCTL.DET = 1 (COMRESET) for at least 1 ms, then release it. The
-/// delay is a count of MMIO reads, not `pit::sleep_ms`: recovery runs inside
+/// delay is a count of MMIO reads, not `timer::sleep_ms`: recovery runs inside
 /// syscalls with interrupts masked, where the tick counter does not advance
 /// and a halt would never wake. (An MMIO read takes well over 100 ns, so
 /// 20 000 of them are well over the 1 ms the spec asks for.)

@@ -106,7 +106,7 @@ pub enum Wait {
     /// `read(0)` found no complete line; woken by any keyboard IRQ and the
     /// syscall is re-executed (the caller rewound `rip`).
     Stdin,
-    /// `sleep`; woken by the timer once `pit::ticks() >= until_tick`. The
+    /// `sleep`; woken by the timer once `timer::ticks() >= until_tick`. The
     /// syscall already completed (`rax = 0`), so no re-execution.
     Sleep { until_tick: u64 },
     /// `wait(pid)`: children exist but none is a Zombie yet. `0` = any child,
@@ -1689,7 +1689,7 @@ pub fn wake_sleepers() {
     if s.current >= MAX_PROCS {
         return;
     }
-    let now = crate::pit::ticks();
+    let now = crate::timer::ticks();
     for p in s.slots.iter_mut() {
         if let State::Blocked(Wait::Sleep { until_tick }) = p.state {
             if until_tick <= now {

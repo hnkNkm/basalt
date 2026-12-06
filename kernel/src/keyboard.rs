@@ -77,6 +77,14 @@ static CTRL_R: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::
 /// the interrupt. Like a newline it completes a blocking `read(0)`.
 pub const CTRL_C: u8 = 0x03;
 
+/// Discard whatever the 8042 output buffer holds (called once, IF=0, when the
+/// keyboard interrupt moves to the I/O APIC).
+pub fn drain_controller() {
+    while KBD_STATUS.inb() & 1 != 0 {
+        KBD_DATA.inb();
+    }
+}
+
 /// IRQ1 handler: translate scancodes to characters and queue them.
 pub fn on_irq() {
     if KBD_STATUS.inb() & 1 == 0 {

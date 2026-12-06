@@ -1,19 +1,118 @@
-//! Interrupt bootstrap: PIC + PIT + sti, plus idle helper.
+//! Interrupt bootstrap and bookkeeping: controller selection, vector numbers,
+//! EOI routing, per-source counters, plus idle helpers.
+//!
+//! Two modes, one dispatch path. The default is the APIC mode: the local APIC
+//! timer (vector 32) and the I/O APIC (ISA IRQ1 -> vector 33), found through
+//! the ACPI MADT, with the 8259 remapped to 32..47 and fully masked. If the
+//! CPU has no local APIC or the RSDP/MADT cannot be used, the PIC + PIT path
+//! stays: the same vectors 32/33, with the PIC unmasking IRQ0/IRQ1. Handlers
+//! never care which one is active; they acknowledge through `eoi`.
 
+use common::BootInfo;
 use core::arch::asm;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-pub fn init() {
-    crate::serial::write_str("[os] irq: pic\n");
-    crate::pic::init();
-    crate::serial::write_str("[os] irq: pit\n");
-    crate::pit::init();
-    crate::serial::write_str("[os] irq: on\n");
-    unsafe {
-        core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+/// Timer interrupt (PIC IRQ0 in the fallback, LAPIC timer otherwise).
+pub const VEC_TIMER: u32 = 32;
+/// Keyboard interrupt (PIC IRQ1 in the fallback, I/O APIC route otherwise).
+pub const VEC_KEYBOARD: u32 = 33;
+/// Reserved for the AHCI MSI (APIC mode only; the dispatch arm EOIs the LAPIC).
+pub const VEC_AHCI: u32 = 0x40;
+/// LAPIC spurious-interrupt vector: delivered without an in-service bit, so
+/// it must NOT be acknowledged.
+pub const VEC_SPURIOUS: u32 = 0xff;
+
+/// True once the APIC path is committed (set with IF=0, before the final `sti`).
+static APIC_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Per-source interrupt counters (`irqs` built-in). Plain atomics: bumped in
+/// IRQ context, read from the shell.
+pub static TIMER_COUNT: AtomicU64 = AtomicU64::new(0);
+pub static KEYBOARD_COUNT: AtomicU64 = AtomicU64::new(0);
+pub static SPURIOUS_COUNT: AtomicU64 = AtomicU64::new(0);
+pub static UNKNOWN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Acknowledge the interrupt on `vector` (32..47 for the PIC path). Never
+/// called for spurious vectors.
+pub fn eoi(vector: u32) {
+    if APIC_MODE.load(Ordering::Relaxed) {
+        crate::apic::eoi();
+    } else {
+        crate::pic::send_eoi(vector - 32);
     }
-    crate::serial::write_str("[os] irq: interrupts enabled\n");
 }
 
+/// Remap the PIC, start the PIT, enable interrupts, then try to switch to the
+/// APIC path. Returns with IF=1.
+pub fn init(bi: &BootInfo) {
+    crate::pic::init();
+    crate::pit::init();
+    crate::serial::write_str("[os] irq: pic remapped to 32..47, pit 100 Hz\n");
+    unsafe {
+        asm!("sti", options(nomem, nostack, preserves_flags));
+    }
+    match switch_to_apic(bi) {
+        Ok(()) => crate::serial::write_str("[os] irq: apic mode, pic masked, interrupts enabled\n"),
+        Err(reason) => crate::print!("[os] irq: pic/pit fallback ({})\n", reason),
+    }
+}
+
+/// Bring up the local APIC and I/O APIC. Everything fallible happens before
+/// anything is switched over, so `Err` leaves the PIC+PIT path running (the
+/// APIC is software-disabled again); the commit step cannot fail.
+fn switch_to_apic(bi: &BootInfo) -> Result<(), &'static str> {
+    if !crate::apic::supported() {
+        return Err("no local apic");
+    }
+    let madt = crate::acpi::parse(bi)?;
+    crate::acpi::log(&madt);
+    crate::apic::enable(madt.lapic_addr)?;
+    let prepared = (|| {
+        let per_tick = crate::apic::calibrate()?;
+        let chips = crate::ioapic::init(&madt)?;
+        let route = chips.route_isa(&madt, 1, VEC_KEYBOARD, crate::apic::id())?;
+        Ok::<_, &'static str>((per_tick, chips, route))
+    })();
+    let (per_tick, chips, route) = match prepared {
+        Ok(p) => p,
+        Err(e) => {
+            crate::apic::disable();
+            return Err(e);
+        }
+    };
+
+    // Commit, IF=0: LAPIC timer on, keyboard route live, PIC silenced.
+    unsafe {
+        asm!("cli", options(nomem, nostack, preserves_flags));
+    }
+    crate::apic::start_timer(per_tick);
+    chips.unmask(&route);
+    crate::pic::mask_all();
+    // A scancode already latched in the 8042 holds its output line high, so
+    // the IOAPIC would never see the edge of the next key: empty it.
+    crate::keyboard::drain_controller();
+    APIC_MODE.store(true, Ordering::Relaxed);
+    crate::print!(
+        "[os] apic: lapic id {}, timer {} Hz ({} counts/tick)\n",
+        crate::apic::id(),
+        crate::timer::HZ,
+        per_tick
+    );
+    crate::print!(
+        "[os] ioapic: irq1 -> gsi {} (pin {} of ioapic id {}) vector {}, fixed, physical dest {}, {}, {}\n",
+        route.gsi,
+        route.pin,
+        route.ioapic_id,
+        route.vector,
+        crate::apic::id(),
+        if route.level { "level" } else { "edge" },
+        if route.active_low { "active low" } else { "active high" }
+    );
+    unsafe {
+        asm!("sti", options(nomem, nostack, preserves_flags));
+    }
+    Ok(())
+}
 
 /// Disable interrupts.
 pub fn disable_interrupts() {

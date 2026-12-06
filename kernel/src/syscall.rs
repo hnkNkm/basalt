@@ -110,7 +110,7 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
             regs.rax = 0;
             return Flow::Yield;
         }
-        SYS_UPTIME => regs.rax = crate::pit::ticks() * 1000 / crate::pit::HZ,
+        SYS_UPTIME => regs.rax = crate::timer::ticks() * 1000 / crate::timer::HZ,
         SYS_TIME => regs.rax = crate::rtc::unix_time(),
         SYS_SETFG => {
             regs.rax = if process::set_foreground(regs.rdi) {
@@ -182,11 +182,11 @@ fn sys_spawn(path_ptr: u64, argv_ptr: u64, argc: u64) -> u64 {
     process::spawn(path, &refs).unwrap_or(SYSCALL_ERR)
 }
 
-/// PIT tick at which a `sleep(ms)` ends: the duration rounded up to whole
+/// Timer tick at which a `sleep(ms)` ends: the duration rounded up to whole
 /// ticks (so at least one tick for any `ms > 0`), saturating.
 fn sleep_deadline(ms: u64) -> u64 {
-    let ticks = ms.saturating_mul(crate::pit::HZ).div_ceil(1000);
-    crate::pit::ticks().saturating_add(ticks)
+    let ticks = ms.saturating_mul(crate::timer::HZ).div_ceil(1000);
+    crate::timer::ticks().saturating_add(ticks)
 }
 
 /// Outcome of a `read`/`write`: a result for `rax`, or block the caller (the
