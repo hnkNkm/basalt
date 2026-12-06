@@ -7,12 +7,29 @@
 
 #![no_std]
 
+mod heap;
+mod mem;
+
+/// `alloc` for every program (`Vec`, `String`, `Box`, `format!`): the global
+/// allocator lives in this crate and grows only through `brk`. Programs use
+/// it as `ulib::alloc::...` and need no `extern crate alloc;` of their own.
+pub extern crate alloc;
+
 use core::arch::asm;
 
 pub use common::{
-    O_RDONLY, SEEK_CUR, SEEK_END, SEEK_SET, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO,
-    SYS_BRK, SYS_CLOSE, SYS_EXIT, SYS_LSEEK, SYS_OPEN, SYS_READ, SYS_WRITE,
+    civil_from_days, civil_from_epoch, days_from_civil, epoch_from_civil, DirEnt, Stat, KIND_DIR,
+    KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
+    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, SYS_BRK, SYS_CLOSE, SYS_EXIT, SYS_GETDENTS,
+    SYS_DUP, SYS_DUP2, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ,
+    SYS_RMDIR, SYS_SETFG, SYS_SLEEP, SYS_SPAWN, SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
+    SYS_YIELD,
 };
+
+use core::ffi::{c_char, CStr};
+
+/// Most arguments `spawn` accepts (the kernel enforces the same limit).
+pub const MAX_ARGC: usize = 16;
 
 /// Raw `int 0x80` call. `unsafe`: the kernel may read or write memory behind
 /// the pointer arguments; callers must uphold each syscall's buffer contract.
@@ -50,9 +67,8 @@ pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
 
 /// `open(path, flags)` for a NUL-terminated path. Returns a fd or -1.
 ///
-/// Takes `&CStr` (`c"demo.txt"`) so no stack copy is needed: the freestanding
-/// user target has no `memset`/`memcpy`, and a zeroed path buffer would pull
-/// one in at link time.
+/// Takes `&CStr` (`c"demo.txt"`), which is already NUL-terminated, so no
+/// path buffer has to be built.
 pub fn open_cstr(path: &core::ffi::CStr, flags: u64) -> i64 {
     unsafe { raw_syscall(SYS_OPEN, path.as_ptr() as u64, flags, 0) as i64 }
 }
@@ -73,7 +89,293 @@ pub fn brk(addr: u64) -> u64 {
     unsafe { raw_syscall(SYS_BRK, addr, 0, 0) }
 }
 
-/// Write a string to stdout; returns bytes written or -1.
+/// `sleep(ms)`: block this process for at least `ms` milliseconds (10 ms
+/// granularity); other processes keep running. Returns 0.
+pub fn sleep_ms(ms: u64) -> i64 {
+    unsafe { raw_syscall(SYS_SLEEP, ms, 0, 0) as i64 }
+}
+
+/// `yield()`: let the next Runnable process run now (round-robin). Returns 0;
+/// resumes at once when nothing else is Runnable.
+pub fn yield_now() -> i64 {
+    unsafe { raw_syscall(SYS_YIELD, 0, 0, 0) as i64 }
+}
+
+/// `uptime()`: milliseconds since boot (10 ms granularity).
+pub fn uptime_ms() -> u64 {
+    unsafe { raw_syscall(SYS_UPTIME, 0, 0, 0) }
+}
+
+/// `time()`: wall clock in Unix epoch seconds, UTC (the kernel assumes the
+/// RTC holds UTC, QEMU's default). Display it with `civil_from_epoch`, which
+/// is the exact inverse of the kernel's `epoch_from_civil` (one shared
+/// definition in `common`).
+pub fn time() -> u64 {
+    unsafe { raw_syscall(SYS_TIME, 0, 0, 0) }
+}
+
+/// `getpid()`: the caller's process id (starts at 1, never reused).
+pub fn getpid() -> i64 {
+    unsafe { raw_syscall(SYS_GETPID, 0, 0, 0) as i64 }
+}
+
+/// `spawn(path, argv)`: start `path` as a child with `argv` and return its pid,
+/// or -1 (also for more than `MAX_ARGC` arguments). The child starts as
+/// `_start(argc, argv)`. The caller keeps running; `wait` for the status.
+///
+pub fn spawn(path: &CStr, argv: &[&CStr]) -> i64 {
+    if argv.len() > MAX_ARGC {
+        return -1;
+    }
+    let mut ptrs = [0u64; MAX_ARGC];
+    for (slot, a) in ptrs.iter_mut().zip(argv) {
+        *slot = a.as_ptr() as u64;
+    }
+    unsafe {
+        raw_syscall(
+            SYS_SPAWN,
+            path.as_ptr() as u64,
+            ptrs.as_ptr() as u64,
+            argv.len() as u64,
+        ) as i64
+    }
+}
+
+/// `wait(pid, status)`: block until the child `pid` (0 = any child) has
+/// exited, reap it and return its pid, storing its exit status in `status`.
+/// Returns -1 when there is no such child.
+pub fn wait(pid: u64, status: Option<&mut u64>) -> i64 {
+    let ptr = match status {
+        Some(r) => r as *mut u64 as u64,
+        None => 0,
+    };
+    unsafe { raw_syscall(SYS_WAIT, pid, ptr, 0) as i64 }
+}
+
+/// `kill(pid)`: terminate `pid` (exit status 137). Returns 0, or -1 for pid 0,
+/// an unknown pid or a process that already exited.
+pub fn kill(pid: u64) -> i64 {
+    unsafe { raw_syscall(SYS_KILL, pid, 0, 0) as i64 }
+}
+
+/// `set_foreground(pid)`: 0 clears the foreground set Ctrl-C interrupts;
+/// any other `pid` (the caller or one of its children) is ADDED to it, so a
+/// pipeline's stages can all be interrupted together. Returns 0, or -1 for
+/// any other pid.
+pub fn set_foreground(pid: u64) -> i64 {
+    unsafe { raw_syscall(SYS_SETFG, pid, 0, 0) as i64 }
+}
+
+/// `dup(fd)`: another descriptor (the lowest free) for the same open file.
+/// Returns it, or -1.
+pub fn dup(fd: u64) -> i64 {
+    unsafe { raw_syscall(SYS_DUP, fd, 0, 0) as i64 }
+}
+
+/// `dup2(old, new)`: make `new` an alias of `old`, closing `new` first. Returns
+/// `new`, or -1 for a bad descriptor.
+pub fn dup2(old: u64, new: u64) -> i64 {
+    unsafe { raw_syscall(SYS_DUP2, old, new, 0) as i64 }
+}
+
+/// `pipe()`: returns `(read_fd, write_fd)`, or `None`.
+pub fn pipe() -> Option<(u64, u64)> {
+    let mut fds = [0u64; 2];
+    let r = unsafe { raw_syscall(SYS_PIPE, fds.as_mut_ptr() as u64, 0, 0) as i64 };
+    if r < 0 {
+        None
+    } else {
+        Some((fds[0], fds[1]))
+    }
+}
+
+/// Write all of `buf` to `fd`, looping over partial writes (a pipe takes at
+/// most what fits per call). False on an error, e.g. a pipe whose reader is
+/// gone.
+pub fn write_all(fd: u64, mut buf: &[u8]) -> bool {
+    while !buf.is_empty() {
+        let n = write(fd, buf);
+        if n <= 0 {
+            return false;
+        }
+        buf = &buf[n as usize..];
+    }
+    true
+}
+
+/// `getdents(fd, entries)`: fill `entries` with the next directory records of
+/// the directory fd (from `open_cstr` on a directory path). Returns the number
+/// of entries written (0 at the end of the directory) or -1 (not a directory,
+/// empty `entries`). Directory snapshots never contain `.` or `..`.
+pub fn getdents(fd: u64, entries: &mut [DirEnt]) -> i64 {
+    let r = unsafe {
+        raw_syscall(
+            SYS_GETDENTS,
+            fd,
+            entries.as_mut_ptr() as u64,
+            (entries.len() * core::mem::size_of::<DirEnt>()) as u64,
+        ) as i64
+    };
+    if r > 0 {
+        r / core::mem::size_of::<DirEnt>() as i64
+    } else {
+        r
+    }
+}
+
+/// `stat(path, out)`: size and kind (`KIND_FILE`/`KIND_DIR`) of a path.
+/// Returns 0, or -1 for a missing path.
+pub fn stat(path: &CStr, out: &mut Stat) -> i64 {
+    unsafe { raw_syscall(SYS_STAT, path.as_ptr() as u64, out as *mut Stat as u64, 0) as i64 }
+}
+
+/// `unlink(path)`: remove a file. Returns 0, or -1 (missing, a directory).
+pub fn unlink(path: &CStr) -> i64 {
+    unsafe { raw_syscall(SYS_UNLINK, path.as_ptr() as u64, 0, 0) as i64 }
+}
+
+/// `mkdir(path)`: create a directory (8.3 name). Returns 0 or -1.
+pub fn mkdir(path: &CStr) -> i64 {
+    unsafe { raw_syscall(SYS_MKDIR, path.as_ptr() as u64, 0, 0) as i64 }
+}
+
+/// `rmdir(path)`: remove an empty directory. Returns 0 or -1.
+pub fn rmdir(path: &CStr) -> i64 {
+    unsafe { raw_syscall(SYS_RMDIR, path.as_ptr() as u64, 0, 0) as i64 }
+}
+
+/// Print `<prog>: <path>: <reason>\n` on stdout (the error format of the
+/// file utilities).
+pub fn report(prog: &str, path: &CStr, reason: &str) {
+    write(STDOUT_FILENO, prog.as_bytes());
+    write(STDOUT_FILENO, b": ");
+    write(STDOUT_FILENO, path.to_bytes());
+    write(STDOUT_FILENO, b": ");
+    write(STDOUT_FILENO, reason.as_bytes());
+    write(STDOUT_FILENO, b"\n");
+}
+
+/// `argv[i]` of a program started as `_start(argc, argv)`.
+///
+/// # Safety
+/// `argv` must be the pointer the kernel passed in `rsi` and `i < argc`.
+/// Scans for the NUL by hand with volatile reads: `CStr::from_ptr` would call
+/// `strlen`, which the user target does not provide, and a plain loop is
+/// turned into a `strlen` call by LLVM's loop-idiom pass.
+pub unsafe fn arg<'a>(argv: *const *const c_char, i: usize) -> &'a CStr {
+    let p = *argv.add(i) as *const u8;
+    let mut n = 0;
+    while core::ptr::read_volatile(p.add(n)) != 0 {
+        n += 1;
+    }
+    CStr::from_bytes_with_nul_unchecked(core::slice::from_raw_parts(p, n + 1))
+}
+
+/// Allocation-free, `core::fmt`-free line builder: collect pieces, then
+/// `flush` them with ONE `write`, so the line cannot interleave with another
+/// process's output. Anything beyond 320 bytes is dropped (room for a
+/// 255-byte file name, padding and a number).
+pub struct Line {
+    buf: [u8; 320],
+    len: usize,
+}
+
+impl Line {
+    pub fn new() -> Line {
+        Line {
+            buf: [0; 320],
+            len: 0,
+        }
+    }
+
+    pub fn bytes(&mut self, s: &[u8]) -> &mut Line {
+        let mut i = 0;
+        while i < s.len() && self.len < self.buf.len() {
+            self.buf[self.len] = s[i];
+            self.len += 1;
+            i += 1;
+        }
+        self
+    }
+
+    pub fn str(&mut self, s: &str) -> &mut Line {
+        self.bytes(s.as_bytes())
+    }
+
+    /// Append `v` in decimal.
+    pub fn num(&mut self, mut v: u64) -> &mut Line {
+        let mut digits = [0u8; 20];
+        let mut n = 0;
+        loop {
+            digits[n] = b'0' + (v % 10) as u8;
+            n += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        while n > 0 && self.len < self.buf.len() {
+            n -= 1;
+            self.buf[self.len] = digits[n];
+            self.len += 1;
+        }
+        self
+    }
+
+    /// Append `v` in decimal, left-padded with zeros to `width` digits.
+    pub fn num_pad(&mut self, v: u64, width: usize) -> &mut Line {
+        let mut digits = [0u8; 20];
+        let mut n = 0;
+        let mut x = v;
+        loop {
+            digits[n] = b'0' + (x % 10) as u8;
+            n += 1;
+            x /= 10;
+            if x == 0 {
+                break;
+            }
+        }
+        let mut pad = width.saturating_sub(n);
+        while pad > 0 && self.len < self.buf.len() {
+            self.buf[self.len] = b'0';
+            self.len += 1;
+            pad -= 1;
+        }
+        while n > 0 && self.len < self.buf.len() {
+            n -= 1;
+            self.buf[self.len] = digits[n];
+            self.len += 1;
+        }
+        self
+    }
+
+    /// Write the collected bytes to stdout (all of them, even through a
+    /// pipe that takes them in parts). Returns the length, or -1.
+    pub fn flush(&self) -> i64 {
+        if write_all(STDOUT_FILENO, &self.buf[..self.len]) {
+            self.len as i64
+        } else {
+            -1
+        }
+    }
+}
+
+/// Write a string to stdout (all of it); returns its length or -1.
 pub fn puts(s: &str) -> i64 {
-    write(STDOUT_FILENO, s.as_bytes())
+    if write_all(STDOUT_FILENO, s.as_bytes()) {
+        s.len() as i64
+    } else {
+        -1
+    }
+}
+
+/// Shared panic handler for every program that links `ulib`: report on stderr
+/// and exit with status 101 (the Rust convention for a panicking process), so
+/// `run` returns instead of hanging. The message is fixed (no formatting, no
+/// allocation), so a panic raised by the allocator itself (out of memory)
+/// cannot recurse.
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    write(STDERR_FILENO, b"panic\n");
+    exit(101)
 }
