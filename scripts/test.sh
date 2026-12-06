@@ -311,7 +311,7 @@ sh_fork_session() {
 }
 
 # sh_write_warmup: the write-path programs once, in the warm-up session, so
-# their ELF snapshots, the write buffers and the large `cp` have grown the
+# the large `cp` and the directory snapshots have grown the
 # kernel heap before the measured session's baseline.
 sh_write_warmup() {
     sh_cmd "wr note.txt hello disk" || return 1
@@ -436,6 +436,27 @@ sh_cwd_session() {
     fi
 }
 
+# sh_big_warmup: the >1 MiB paths once in the warm-up session (copy, append,
+# read through a pipe, delete), on a scratch copy so BIG.BIN stays pristine.
+sh_big_warmup() {
+    sh_cmd "cp big.bin w1.bin" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "wr -a w1.bin x" || return 1
+    sh_cmd "cat w1.bin | wc" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "rm w1.bin" || return 1
+}
+
+# sh_big_session: the measured >1 MiB session. BIG.BIN is 3145728 bytes (build.sh);
+# BIG2.BIN stays as an exact copy and BIG.BIN gets "tail\n" appended, both for
+# the host-side checks.
+sh_big_session() {
+    sh_cmd "ls big.bin" || return 1
+    sh_cmd "cat big.bin | wc" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "cp big.bin big2.bin" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "ls big2.bin" || return 1
+    sh_cmd "wr -a big.bin tail" || return 1
+    sh_cmd "ls big.bin" || return 1
+}
+
 # sh_exec_hello: `exec hello` replaces sh with hello.elf (same pid, same
 # stdin/stdout). hello prints its line and exits; sh is gone, so no `$ `
 # returns and the batch ends: the kernel prompt is the next thing. Ends the
@@ -456,6 +477,13 @@ drive_shell() {
     wait_for_log "^sh: type 'help'" "the sh greeting" "$BOOT_TIMEOUT" || return 1
     wait_sh_prompt 1 "boot (auto-started sh)" "$BOOT_TIMEOUT" || return 1
     sh_cmd "echo booted" || return 1
+    # Heap bound for big files: the kernel heap never shrinks and logs one
+    # `[os] heap: grow` line per 4 KiB page, so the lines added while a 3 MiB
+    # file is copied (read + write path) and removed are the heap growth.
+    HEAP_G0=$(log_count 'heap: grow ')
+    sh_cmd "cp big.bin heapchk.bin" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "rm heapchk.bin" || return 1
+    HEAP_G1=$(log_count 'heap: grow ')
     send_keys "exit"
     wait_for_log "ready. Type" "the shell ready banner" "$BOOT_TIMEOUT" || return 1
     wait_for_log "^> " "the initial shell prompt" "$BOOT_TIMEOUT" || return 1
@@ -476,6 +504,9 @@ drive_shell() {
     run_cmd "bogus" || return 1
     run_cmd "cat /demo.txt" || return 1
     run_cmd "cat long-file-name.txt" || return 1
+    # Streaming read: `cat` of the 3 MiB BIG.BIN is not cut at 1 MiB (binary:
+    # the hex preview shows the true size).
+    run_cmd "cat big.bin" || return 1
 
     # Timer calibration against real time: guest uptime across a 3 s kernel
     # `sleep` must advance like the host clock (see the assertions at the end).
@@ -534,6 +565,7 @@ drive_shell() {
     sh_ctrl_c_session || return 1
     sh_write_warmup || return 1
     sh_cwd_session cleanup || return 1
+    sh_big_warmup || return 1
     sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
     before=$(prompt_count)
     send_keys "exit 3"
@@ -644,6 +676,7 @@ drive_shell() {
     sh_ctrl_c_session || return 1
     sh_write_session || return 1
     sh_cwd_session || return 1
+    sh_big_session || return 1
     # Dead-slot reaping proof. 8 slots - 1 (sh) = 7 usable. spawnt itself
     # needs 1 and, at its peak, one live child (args, panic, then the sleep
     # orphan) = 2 free slots. Every run leaves one orphaned sleep.elf that
@@ -1408,6 +1441,29 @@ if ! awk '/^> run sh\.elf$/{runs++; ins=(runs==2); next} ins && /^(\$ )?exec hel
     echo "test: FAIL - sh: 'exec hello' did not replace the shell (hello output, then the kernel prompt with no sh prompt)"
     status=1
 fi
+
+# Files over 1 MiB (measured session): BIG.BIN is exactly 3145728 bytes, a pipe
+# carries all of it, the copy has the same size, and `wr -a` appends to a file
+# over 1 MiB (5 more bytes). The kernel shell's `cat` no longer cuts at 1 MiB.
+sh_expect 1 "ls big.bin" '^BIG\.BIN +3145728$'
+sh_expect 1 "cat big.bin | wc" '^[0-9]+ [0-9]+ 3145728$'
+sh_expect 1 "cp big.bin big2.bin"
+sh_expect 1 "ls big2.bin" '^BIG2\.BIN +3145728$'
+sh_expect 1 "wr -a big.bin tail"
+sh_expect 2 "ls big.bin" '^BIG\.BIN +3145733$'
+if ! awk '/^> cat big\.bin$/{c=NR} c && NR > c && /^\(binary, 3145728 bytes\):/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - kernel shell: 'cat big.bin' did not report the full 3145728 bytes (still cut at 1 MiB?)"
+    status=1
+fi
+# Heap boundedness. The kernel heap only grows (one logged page at a time), so
+# the pages added during `cp big.bin heapchk.bin` + `rm` (a 3 MiB read and
+# write) are exactly its growth. Streaming needs a few directory snapshots and
+# FAT pre-images, well under 128 pages; any per-file buffer would add 768+
+# pages for 3 MiB (the old whole-file design grew by about 1 MiB per buffer).
+if [ -z "${HEAP_G0:-}" ] || [ -z "${HEAP_G1:-}" ] || [ $((HEAP_G1 - HEAP_G0)) -ge 128 ]; then
+    echo "test: FAIL - the kernel heap grew by $((${HEAP_G1:-0} - ${HEAP_G0:-0})) pages (>= 128 = 512 KiB) while a 3 MiB file was copied: file data is buffered in the heap"
+    status=1
+fi
 # `cat kernel.elf | wc` counts exactly the bytes `ls kernel.elf` reports.
 if ! awk "$SHS"' ins && /^\$ ls kernel\.elf$/{k=1; next} ins && k && /^KERNEL\.ELF +[0-9]+$/{match($0, /[0-9]+$/); a=substr($0, RSTART)+0; k=0} ins && /^\$ cat kernel\.elf \| wc$/{w=1; next} ins && w && /^[0-9]+ [0-9]+ [0-9]+$/{b=$3+0; w=0} END{exit (a>131072 && a==b)?0:1}' "$LOG"; then
     echo "test: FAIL - sh: 'cat kernel.elf | wc' did not count the byte size 'ls kernel.elf' shows (pipe full/EOF handling)"
@@ -1469,13 +1525,13 @@ if ! mtype -i "$IMG" ::D1/F.TXT > "$HOSTDIR/f.got" 2>> "$HOSTDIR/mtools.err" || 
 fi
 
 mdir -b -i "$IMG" :: > "$HOSTDIR/root.txt" 2>> "$HOSTDIR/mtools.err" || true
-for f in NOTE.TXT K2.ELF WRNC.TXT D1; do
+for f in NOTE.TXT K2.ELF WRNC.TXT D1 BIG.BIN BIG2.BIN; do
     if ! grep -qiE "^::/$f/?\$" "$HOSTDIR/root.txt"; then
         echo "test: FAIL - host: mdir :: does not list $f"
         status=1
     fi
 done
-for f in COPY.TXT SUB LEAK.TXT FDT.TMP FDTD EXD; do
+for f in COPY.TXT SUB LEAK.TXT FDT.TMP FDT.STR FDTD EXD W1.BIN HEAPCHK.BIN; do
     if grep -qiE "^::/$f/?\$" "$HOSTDIR/root.txt"; then
         echo "test: FAIL - host: mdir :: still lists $f"
         status=1
@@ -1512,6 +1568,21 @@ if ! mcopy -n -i "$IMG" ::K2.ELF "$HOSTDIR/k2.elf" 2>> "$HOSTDIR/mtools.err" || 
     status=1
 fi
 
+# BIG2.BIN is an exact copy of the generated 3 MiB file, and BIG.BIN is that
+# file plus the appended "tail\n" (streamed over cluster boundaries, 3x
+# the old 1 MiB cap).
+rm -f "$HOSTDIR/big2.bin" "$HOSTDIR/big.got" "$HOSTDIR/big.exp"
+if ! mcopy -n -i "$IMG" ::BIG2.BIN "$HOSTDIR/big2.bin" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/big2.bin" build/esp/big.bin; then
+    echo "test: FAIL - host: ::BIG2.BIN extracted with mcopy differs from the generated build/esp/big.bin"
+    status=1
+fi
+cat build/esp/big.bin > "$HOSTDIR/big.exp"
+printf 'tail\n' >> "$HOSTDIR/big.exp"
+if ! mcopy -n -i "$IMG" ::BIG.BIN "$HOSTDIR/big.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/big.got" "$HOSTDIR/big.exp"; then
+    echo "test: FAIL - host: ::BIG.BIN is not the generated file plus 'tail'"
+    status=1
+fi
+
 # FAT copies: offsets from the BPB (reserved sectors @14, FAT count @16,
 # sectors per FAT @22 for FAT16 or @36 for FAT32).
 bpb_num() { od -An -t "u$2" -j "$1" -N "$2" "$IMG" | tr -d ' '; }
@@ -1537,6 +1608,7 @@ if [ "$nfats" -lt 2 ]; then
 fi
 
 echo "host: NOTE.TXT=$(wc -c < "$HOSTDIR/note.got" | tr -d ' ') bytes, K2.ELF=$(wc -c < "$HOSTDIR/k2.elf" | tr -d ' ') bytes (cmp with kernel.elf ok), $nfats FAT copies x $fsz sectors identical"
+echo "host: BIG2.BIN=$(wc -c < "$HOSTDIR/big2.bin" | tr -d ' ') bytes (cmp with build/esp/big.bin: $(cmp -s "$HOSTDIR/big2.bin" build/esp/big.bin && echo identical || echo DIFFERENT)), BIG.BIN=$(wc -c < "$HOSTDIR/big.got" | tr -d ' ') bytes (cmp with big.bin + tail: $(cmp -s "$HOSTDIR/big.got" "$HOSTDIR/big.exp" && echo identical || echo DIFFERENT)), kernel heap growth during the 3 MiB copy: $((${HEAP_G1:-0} - ${HEAP_G0:-0})) pages"
 
 if command -v fsck.fat > /dev/null 2>&1; then
     if ! fsck.fat -n "$IMG" > "$HOSTDIR/fsck.out" 2>&1; then
