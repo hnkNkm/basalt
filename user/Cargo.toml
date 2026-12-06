@@ -141,3 +141,7 @@ path = "src/bin/cpuhard.rs"
 [[bin]]
 name = "mmapt"
 path = "src/bin/mmapt.rs"
+
+[[bin]]
+name = "forkt"
+path = "src/bin/forkt.rs"
