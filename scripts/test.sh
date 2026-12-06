@@ -24,7 +24,7 @@ BOOT_TIMEOUT=180   # seconds to reach the kernel banner + shell prompt
 PROMPT_TIMEOUT=30  # seconds for one command to return to the prompt
 SPIN_TIMEOUT=120  # seconds for the two-process round-robin run under TCG
 KEY_DELAY=0.1      # seconds between emulated key presses
-TOTAL_TIMEOUT=360  # hard cap for the whole QEMU run
+TOTAL_TIMEOUT=480  # hard cap for the whole QEMU run
 
 rm -f "$LOG" "$QEMU_LOG" "$MONITOR"
 mkfifo "$MONITOR"
@@ -275,6 +275,14 @@ sh_ctrl_c_session() {
     sh_cmd "kill 9999" || return 1
 }
 
+# sh_cpuhard_session: SMAP/UMIP user checks (run in the warm-up and the
+# measured session). `cpuhard` sets RFLAGS.AC and makes a syscall; `cpuhard
+# umip` runs sgdt in ring 3, which UMIP turns into #GP (process killed).
+sh_cpuhard_session() {
+    sh_cmd "cpuhard" || return 1
+    sh_cmd "cpuhard umip" || return 1
+}
+
 # sh_write_warmup: the write-path programs once, in the warm-up session, so
 # their ELF snapshots, the write buffers and the large `cp` have grown the
 # kernel heap before the measured session's baseline.
@@ -445,6 +453,7 @@ drive_shell() {
     sh_cmd "date" || return 1
     sh_cmd "uptime" || return 1
     sh_cmd "yieldt" "$SPIN_TIMEOUT" || return 1
+    sh_cpuhard_session || return 1
     sh_ctrl_c_session || return 1
     sh_write_warmup || return 1
     sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
@@ -535,6 +544,8 @@ drive_shell() {
     sh_cmd "sleep 50" || return 1
     sh_cmd "uptime" || return 1
     sh_cmd "yieldt" "$SPIN_TIMEOUT" || return 1
+    # CPU hardening: RFLAGS.AC cleared on kernel entry, UMIP #GP.
+    sh_cpuhard_session || return 1
     # Ctrl-C and kill: see sh_ctrl_c_session.
     sh_ctrl_c_session || return 1
     sh_write_session || return 1
@@ -966,6 +977,29 @@ fi
 
 if grep -q "yield: FAIL" "$LOG"; then
     echo "test: FAIL - yieldt reported a failing check"
+    status=1
+fi
+
+# CPU hardening: the boot line (QEMU `-cpu max` provides all three), then the
+# measured session's `cpuhard` (AC set across a syscall) and `cpuhard umip`
+# (sgdt in ring 3: #GP, vector 13, killed with status 128 + 13).
+if ! grep -q '^\[os\] cpu: smep on, smap on, umip on$' "$LOG"; then
+    echo "test: FAIL - boot log lacks '[os] cpu: smep on, smap on, umip on'"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ cpuhard$/{st=1; next} ins && st==1 && /^cpuhard: ac ok$/{st=2; next} ins && st==2{ok=/^\$ /; st=3} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'cpuhard' did not print 'cpuhard: ac ok' and return to the prompt without an exit-status line"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ cpuhard umip$/{st=1; next} ins && st==1 && /^process: fault 13 \(general-protection\)/{st=2; next} ins && st==2 && /^sh: cpuhard: exited with status 141$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'cpuhard umip' did not fault with vector 13 and 'exited with status 141'"
+    status=1
+fi
+
+if grep -q "cpuhard: .*FAIL" "$LOG"; then
+    echo "test: FAIL - cpuhard reported a failing check"
     status=1
 fi
 

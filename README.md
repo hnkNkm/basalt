@@ -29,7 +29,7 @@ nix develop -c scripts/test.sh
 
 `scripts/run.sh` (対話実行) で起動すると、カーネルは FAT 上に `SH.ELF` があれば起動時に自動でユーザ空間シェル `sh.elf` を init として起動し、そのまま `$ ` プロンプトに着地します (`[os] init: starting sh.elf` → `sh: type 'help' for commands, 'exit' for the kernel shell` → `$ `)。`exit` で sh を終了するとカーネルシェル (`> `) になり、`run sh.elf` で再び sh に入れます。`SH.ELF` がない、または読み込みに失敗した場合は 1 行メッセージを出してカーネルシェルから始まります。
 
-`test.sh` はブート順序 (バナー → `[os] init: starting sh.elf` → sh の挨拶 → `$ ` → `exit` → カーネルの `ready.` → `> `)、組み込みコマンド (help/version/ls/cat/date/uptime/clear)、異常系、全ユーザプログラム、stdin エコー、スケジューラの交互実行、`meminfo` によるフレームリーク確認、リング3 のクラッシュ復帰、ユーザ空間シェル `sh.elf` (組み込み・外部コマンド・終了コード・Dead スロットの遅延回収)、`dup`/`dup2`/`pipe` とリダイレクション・パイプライン (`wc`/`grep`、4 KiB のパイプを通る `cat kernel.elf | wc` のバイト数一致、`busy | wc` の Ctrl-C)、ファイル書き込み (`wr`/`cp`/`mkdir`/`rm`/`rmdir`、長いファイル名 (`build.sh` が `long-file-name.txt` を置き、ホスト側で `mtype`/`mdir` と `fsck.fat -n` により LFN エントリを検証)、256 セクタを超える `cp kernel.elf k2.elf`、`close` せず終了しても反映されること) とテスト終了後のホスト側検証 (mtools の `mtype`/`mdir`/`mcopy` で内容を確認し、2 つの FAT コピーの一致と `fsck.fat -n` も確認)、Ctrl-C (`busy`/`sleep 100000` の終了コード 130、`^C` での行破棄、カーネルシェルの `run busy.elf`) と `kill` (`killt`) までを検証します。
+`test.sh` はブート順序 (バナー → `[os] init: starting sh.elf` → sh の挨拶 → `$ ` → `exit` → カーネルの `ready.` → `> `)、組み込みコマンド (help/version/ls/cat/date/uptime/clear)、異常系、全ユーザプログラム、stdin エコー、スケジューラの交互実行、`meminfo` によるフレームリーク確認、リング3 のクラッシュ復帰、ユーザ空間シェル `sh.elf` (組み込み・外部コマンド・終了コード・Dead スロットの遅延回収)、`dup`/`dup2`/`pipe` とリダイレクション・パイプライン (`wc`/`grep`、4 KiB のパイプを通る `cat kernel.elf | wc` のバイト数一致、`busy | wc` の Ctrl-C)、ファイル書き込み (`wr`/`cp`/`mkdir`/`rm`/`rmdir`、長いファイル名 (`build.sh` が `long-file-name.txt` を置き、ホスト側で `mtype`/`mdir` と `fsck.fat -n` により LFN エントリを検証)、256 セクタを超える `cp kernel.elf k2.elf`、`close` せず終了しても反映されること) とテスト終了後のホスト側検証 (mtools の `mtype`/`mdir`/`mcopy` で内容を確認し、2 つの FAT コピーの一致と `fsck.fat -n` も確認)、CPU 保護機能 (起動ログの `smep on, smap on, umip on`、`cpuhard` / `cpuhard umip` の終了コード 141)、Ctrl-C (`busy`/`sleep 100000` の終了コード 130、`^C` での行破棄、カーネルシェルの `run busy.elf`) と `kill` (`killt`) までを検証します。
 
 ## ブートの流れ
 
@@ -58,6 +58,7 @@ nix develop -c scripts/test.sh
 | コンソール | フレームバッファに font8x8 の 8x8 グリフを描画。カーソル・スクロール・色付き |
 | AHCI | ICH9 (PCI 00:1f.2) を CF8/CFC で列挙し、BAR5 (ABAR) をページングでマップ。COMRESET・FIS 受信・コマンドエンジン起動までレジスタポーリングで手書き。READ DMA (0xc8) / WRITE DMA (0xca) で 28bit LBA の読み書き、FLUSH CACHE (0xe7) で書き込みを確定 |
 | FAT | ahci ドライバの上に実装した FAT16/FAT32 (読み書き)。ベアイメージと MBR パーティション両方に対応。8.3 名と VFAT の長いファイル名 (LFN)、ファイル読み出しは 1 MiB 上限、FAT はヒープにキャッシュ |
+| CPU 保護機能 | CPUID リーフ 7 で SMEP / SMAP / UMIP を検出して CR4 で有効化し、`[os] cpu: smep on, smap on, umip on` を出力 (非対応なら `off`)。カーネルは physmap 経由でのみユーザメモリに触れ、カーネル/共有マッピングに USER ビットは立たない。割り込みスタブはリング3 が立てた RFLAGS.AC をカーネル突入のたびにクリアする (SMAP を迂回させない)。UMIP により、リング3 の `sgdt` などは #GP でプロセス終了になる |
 | RTC | CMOS (ポート 0x70/0x71) から BCD 変換して日時を取得 |
 
 ## シェルのコマンド
@@ -155,6 +156,7 @@ PIT (100 Hz) の IRQ0 は EOI を送って tick を数えた後、割り込み�
 | `wrnc.elf` | テスト用: `wrnc [file text]` (既定 `wrnc.txt` / `teardown`) が `close` せずに書いて終了し、プロセス終了時の書き出しを確認する | なし |
 | `wc.elf` | `wc [file...]`: 標準入力 (または各ファイル) の行数・単語数・バイト数を `L W B` で表示 (複数ファイルは `L W B 名前` と `total` 行)。存在しなければ `wc: <f>: not found` | `3 14 73` |
 | `grep.elf` | `grep <pattern> [file...]`: 標準入力 (または各ファイル) から、パターンを部分文字列として含む行を表示 (正規表現なし。複数ファイルは `名前:行`)。一致なしは終了コード 1 | `This is line three.` |
+| `cpuhard.elf` | CPU 保護機能の検証。引数なし: RFLAGS.AC をセットしたまま `write` し、成功とユーザ側 AC の保存を確認して `cpuhard: ac ok` を出力 (カーネルが突入時に AC をクリアしている)。`cpuhard umip`: リング3 で `sgdt` を実行し、UMIP により #GP (ベクタ 13) でプロセスが終了コード 141 で終了する | `cpuhard: ac ok` |
 | `sh.elf` | ユーザ空間シェル (下記「ユーザシェル `sh`」)。プロンプト `$ `、組み込み `exit [code]` / `echo` / `help` / `pid`、それ以外の語は `<語>.elf` を `spawn` して `wait` する | `$ ` |
 | `sleep.elf` | `sleep_ms(ms)` で `ms` ミリ秒 (第 1 引数、省略時 300。`sleep 50`) ブロックしてから出力して終了。待機中は他のプロセスが走り、他に無ければカーネルがアイドルする | `sleep: ok` |
 | `panic.elf` | 意図的にパニックする。`ulib` 共通のパニックハンドラが stderr に `panic` を出力し、終了コード 101 で `exit` する | `panic` + `run: 'panic.elf' exited with status 101` |
