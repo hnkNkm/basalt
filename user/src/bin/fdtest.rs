@@ -17,12 +17,14 @@
 #![no_std]
 #![no_main]
 
+use core::arch::asm;
 use ulib::{
-    close, dup, dup2, exit, getdents, lseek, mkdir, open_cstr, pipe, raw_syscall, read, rmdir, stat,
-    unlink, write, DirEnt, Stat, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC,
-    O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET, STDIN_FILENO, STDOUT_FILENO, SYS_GETDENTS, SYS_MKDIR,
-    SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_STAT, SYS_UNLINK, SYS_WRITE, SYS_CHDIR, SYS_EXEC,
-    SYS_GETCWD, chdir,
+    close, dup, dup2, exit, fork, getdents, getpid, kill, lseek, mkdir, open_cstr, pipe,
+    raw_syscall, read, rmdir, sigaction_raw, stat, unlink, wait, wait_nohang, write, DirEnt, Stat,
+    KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END,
+    SEEK_SET, SIGKILL, SIGUSR1, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_GETCWD,
+    SYS_GETDENTS, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_SIGRETURN, SYS_STAT,
+    SYS_UNLINK, SYS_WAIT, SYS_WRITE, chdir,
 };
 
 
@@ -658,6 +660,40 @@ pub extern "C" fn _start() -> ! {
     check(read(tr as u64, &mut rb) == 10 && rb[..10] == *b"0123456789", 259);
     check(close(tr as u64) == 0, 260);
     check(open_cstr(c"fdt.str", O_RDONLY) == -1, 261);
+
+    // Signal ABI: kernel-address handlers/restorers, SIGKILL, unsupported
+    // numbers are rejected; `wait` takes only WNOHANG; a forked child whose
+    // `sigreturn` frame pointer is a kernel or unmapped address is killed
+    // (status 139), the kernel keeps running.
+    check(sigaction_raw(SIGUSR1, KERNEL_PTR, KERNEL_PTR) == -1, 262);
+    check(sigaction_raw(SIGUSR1, 0x40_0000, KERNEL_PTR) == -1, 263);
+    check(sigaction_raw(SIGKILL, 0x40_0000, 0x40_0000) == -1, 264);
+    check(sigaction_raw(0, 0x40_0000, 0x40_0000) == -1, 265);
+    check(sigaction_raw(64, 0x40_0000, 0x40_0000) == -1, 266);
+    check(kill(getpid() as u64, 3) == -1, 267); // not a supported signal
+    check(unsafe { raw_syscall(SYS_WAIT, 0, 0, 2) } == ERR, 268); // unknown flag
+    check(wait_nohang(0, None) == -1, 269); // no child at all
+    let mut sst = 0u64;
+    let bad_rsp = [KERNEL_PTR, UNMAPPED_PTR];
+    let mut s = 0;
+    while s < bad_rsp.len() {
+        let child = fork();
+        check(child >= 0, 270);
+        if child == 0 {
+            unsafe {
+                asm!(
+                    "mov rsp, {sp}",
+                    "mov eax, {nr}",
+                    "int 0x80",
+                    sp = in(reg) bad_rsp[s],
+                    nr = const SYS_SIGRETURN,
+                    options(noreturn)
+                )
+            }
+        }
+        check(wait(child as u64, Some(&mut sst)) == child && sst == 139, 271);
+        s += 1;
+    }
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)

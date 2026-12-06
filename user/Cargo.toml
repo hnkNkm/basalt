@@ -149,3 +149,7 @@ path = "src/bin/forkt.rs"
 [[bin]]
 name = "exect"
 path = "src/bin/exect.rs"
+
+[[bin]]
+name = "sigt"
+path = "src/bin/sigt.rs"

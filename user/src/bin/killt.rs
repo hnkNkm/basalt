@@ -1,7 +1,7 @@
 //! `kill`/`setfg` test. Numbered checks:
 //! 1. spawn `sleep 100000` (let it block), `kill` -> 0, `wait` -> status 137;
 //! 2. spawn `busy`, one `yield_now()`, `kill` -> 0, `wait` -> status 137;
-//! 3. `kill(9999)` -> -1;
+//! 3. `kill(9999, SIGKILL)` -> -1;
 //! 4. `kill` of an already reaped pid -> -1;
 //! 5. `set_foreground` of a pid that is not the caller or its child -> -1;
 //! 6. `set_foreground(self)` and `set_foreground(0)` -> 0.
@@ -11,7 +11,7 @@
 #![no_std]
 #![no_main]
 
-use ulib::{exit, getpid, kill, set_foreground, spawn, wait, yield_now, Line};
+use ulib::{exit, getpid, kill, set_foreground, spawn, wait, yield_now, Line, SIGKILL};
 
 fn fail(n: u64) -> ! {
     Line::new().str("killt: FAIL ").num(n).str("\n").flush();
@@ -28,7 +28,7 @@ pub extern "C" fn _start() -> ! {
         fail(1);
     }
     yield_now();
-    if kill(sleeper as u64) != 0 {
+    if kill(sleeper as u64, SIGKILL) != 0 {
         fail(1);
     }
     let mut status = 0u64;
@@ -42,7 +42,7 @@ pub extern "C" fn _start() -> ! {
         fail(2);
     }
     yield_now();
-    if kill(hog as u64) != 0 {
+    if kill(hog as u64, SIGKILL) != 0 {
         fail(2);
     }
     status = 0;
@@ -51,10 +51,10 @@ pub extern "C" fn _start() -> ! {
     }
 
     // (3) unknown pid, (4) already reaped pid.
-    if kill(9999) != -1 {
+    if kill(9999, SIGKILL) != -1 {
         fail(3);
     }
-    if kill(hog as u64) != -1 {
+    if kill(hog as u64, SIGKILL) != -1 {
         fail(4);
     }
 

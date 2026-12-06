@@ -1,33 +1,68 @@
-//! `kill <pid>`: terminate a process (exit status 137). Prints
-//! `kill: <pid>: no such process` and exits 1 when the kernel rejects the pid.
+//! `kill [-SIG] <pid>`: send a signal to a process. `SIG` is a number or a
+//! name (`INT`, `KILL`, `USR1`, `TERM`, `CHLD`, with or without a `SIG`
+//! prefix); the default is `KILL` (exit status 137). Prints
+//! `kill: <pid>: no such process` and exits 1 when the kernel rejects the pid
+//! or the signal, and `usage: kill [-SIG] <pid>` (exit 2) for bad arguments.
 
 #![no_std]
 #![no_main]
 
 use core::ffi::c_char;
-use ulib::{arg, exit, kill, puts, Line};
+use ulib::{arg, exit, kill, puts, Line, SIGCHLD, SIGINT, SIGKILL, SIGTERM, SIGUSR1};
+
+fn usage() -> ! {
+    puts("usage: kill [-SIG] <pid>\n");
+    exit(2)
+}
+
+/// Decimal number, or `None` for anything else (including empty).
+fn parse(a: &[u8]) -> Option<u64> {
+    if a.is_empty() {
+        return None;
+    }
+    let mut v = 0u64;
+    for &c in a {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v.saturating_mul(10).saturating_add((c - b'0') as u64);
+    }
+    Some(v)
+}
+
+/// Signal from `-N`, `-NAME` or `-SIGNAME` (without the dash).
+fn parse_sig(a: &[u8]) -> Option<u64> {
+    if let Some(n) = parse(a) {
+        return Some(n);
+    }
+    let name = a.strip_prefix(b"SIG").unwrap_or(a);
+    match name {
+        b"INT" => Some(SIGINT),
+        b"KILL" => Some(SIGKILL),
+        b"USR1" => Some(SIGUSR1),
+        b"TERM" => Some(SIGTERM),
+        b"CHLD" => Some(SIGCHLD),
+        _ => None,
+    }
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
-    if argc != 2 {
-        puts("usage: kill <pid>\n");
-        exit(2);
+    if argc != 2 && argc != 3 {
+        usage();
     }
-    let a = unsafe { arg(argv, 1) }.to_bytes();
-    let mut pid = 0u64;
-    let mut ok = !a.is_empty();
-    for &c in a {
-        if !c.is_ascii_digit() {
-            ok = false;
-            break;
+    let mut sig = SIGKILL;
+    if argc == 3 {
+        let s = unsafe { arg(argv, 1) }.to_bytes();
+        match s.strip_prefix(b"-").and_then(parse_sig) {
+            Some(v) => sig = v,
+            None => usage(),
         }
-        pid = pid.saturating_mul(10).saturating_add((c - b'0') as u64);
     }
-    if !ok {
-        puts("usage: kill <pid>\n");
-        exit(2);
-    }
-    if kill(pid) < 0 {
+    let Some(pid) = parse(unsafe { arg(argv, argc - 1) }.to_bytes()) else {
+        usage()
+    };
+    if kill(pid, sig) < 0 {
         Line::new()
             .str("kill: ")
             .num(pid)

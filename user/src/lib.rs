@@ -24,7 +24,9 @@ pub use common::{
     SYS_DUP, SYS_DUP2, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ,
     SYS_RMDIR, SYS_SETFG, SYS_SLEEP, SYS_SPAWN, SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
     SYS_YIELD, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, PROT_EXEC, PROT_READ, PROT_WRITE, SYS_MMAP,
-    SYS_MPROTECT, SYS_MUNMAP, SYS_FORK, SYS_EXEC, SYS_CHDIR, SYS_GETCWD, CWD_MAX,
+    SYS_MPROTECT, SYS_MUNMAP, SYS_FORK, SYS_EXEC, SYS_CHDIR, SYS_GETCWD, CWD_MAX, SYS_SIGACTION,
+    SYS_SIGRETURN, SIGCHLD, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGTERM, SIGUSR1,
+    SIG_DFL, SIG_IGN, SigFrame, WNOHANG, NSIG,
 };
 
 use core::ffi::{c_char, CStr};
@@ -182,7 +184,8 @@ pub fn getcwd(buf: &mut [u8]) -> i64 {
 
 /// `wait(pid, status)`: block until the child `pid` (0 = any child) has
 /// exited, reap it and return its pid, storing its exit status in `status`.
-/// Returns -1 when there is no such child.
+/// Returns -1 when there is no such child. A signal handler that runs while
+/// blocked here does not end the wait (it restarts afterwards).
 pub fn wait(pid: u64, status: Option<&mut u64>) -> i64 {
     let ptr = match status {
         Some(r) => r as *mut u64 as u64,
@@ -191,10 +194,64 @@ pub fn wait(pid: u64, status: Option<&mut u64>) -> i64 {
     unsafe { raw_syscall(SYS_WAIT, pid, ptr, 0) as i64 }
 }
 
-/// `kill(pid)`: terminate `pid` (exit status 137). Returns 0, or -1 for pid 0,
-/// an unknown pid or a process that already exited.
-pub fn kill(pid: u64) -> i64 {
-    unsafe { raw_syscall(SYS_KILL, pid, 0, 0) as i64 }
+/// `wait` with `WNOHANG`: like `wait`, but returns 0 at once when matching
+/// children exist and none has exited.
+pub fn wait_nohang(pid: u64, status: Option<&mut u64>) -> i64 {
+    let ptr = match status {
+        Some(r) => r as *mut u64 as u64,
+        None => 0,
+    };
+    unsafe { raw_syscall(SYS_WAIT, pid, ptr, WNOHANG) as i64 }
+}
+
+/// `kill(pid, sig)`: post signal `sig` (`SIGINT`, `SIGKILL`, `SIGUSR1`,
+/// `SIGTERM`, `SIGCHLD`; 0 means `SIGKILL`) to `pid`. The default action of
+/// all but `SIGCHLD` terminates the target with status 128 + `sig`. Returns
+/// 0, or -1 for pid 0, an unknown pid, a process that already exited or an
+/// unsupported signal.
+pub fn kill(pid: u64, sig: u64) -> i64 {
+    unsafe { raw_syscall(SYS_KILL, pid, sig, 0) as i64 }
+}
+
+// The handler's return address: `ret` from the handler lands here with `rsp`
+// pointing at the saved context, and `sigreturn` restores it.
+core::arch::global_asm!(
+    ".global __ulib_sigreturn",
+    "__ulib_sigreturn:",
+    "mov eax, {nr}",
+    "int 0x80",
+    "ud2",
+    nr = const SYS_SIGRETURN,
+);
+
+extern "C" {
+    fn __ulib_sigreturn();
+}
+
+/// `sigaction(sig, handler)`: run `handler(sig)` when `sig` (`SIGINT`,
+/// `SIGUSR1`, `SIGTERM`, `SIGCHLD`) is delivered; 0, or -1 for `SIGKILL`, an
+/// unsupported signal or a bad address. The handler runs on the process
+/// stack with `sig` blocked until it returns (`ulib` supplies the return
+/// trampoline that calls `sigreturn`); it may make syscalls or `exit`. A
+/// blocked `read`/`wait`/pipe write restarts after the handler, `sleep_ms`
+/// returns early.
+pub fn sigaction(sig: u64, handler: extern "C" fn(u64)) -> i64 {
+    sigaction_raw(sig, handler as usize as u64, __ulib_sigreturn as usize as u64)
+}
+
+/// `sigaction` with explicit `SIG_DFL` / `SIG_IGN` / address values.
+pub fn sigaction_raw(sig: u64, handler: u64, restorer: u64) -> i64 {
+    unsafe { raw_syscall(SYS_SIGACTION, sig, handler, restorer) as i64 }
+}
+
+/// Ignore `sig` (`SIG_IGN`).
+pub fn sig_ignore(sig: u64) -> i64 {
+    sigaction_raw(sig, SIG_IGN, 0)
+}
+
+/// Restore the default action of `sig` (`SIG_DFL`).
+pub fn sig_default(sig: u64) -> i64 {
+    sigaction_raw(sig, SIG_DFL, 0)
 }
 
 /// `set_foreground(pid)`: 0 clears the foreground set Ctrl-C interrupts;

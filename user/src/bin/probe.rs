@@ -6,8 +6,8 @@
 #![no_main]
 
 use ulib::{
-    exit, puts, raw_syscall, MMAP_BASE, MMAP_END, PROT_READ, PROT_WRITE, STDOUT_FILENO, SYS_MMAP,
-    SYS_CHDIR, SYS_EXEC, SYS_GETCWD, SYS_MPROTECT, SYS_MUNMAP, SYS_WRITE,
+    exit, puts, raw_syscall, MMAP_BASE, MMAP_END, PROT_READ, PROT_WRITE, SIGUSR1, STDOUT_FILENO,
+    SYS_CHDIR, SYS_EXEC, SYS_GETCWD, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_SIGACTION, SYS_WRITE,
 };
 
 static PROBE_OK: &str = "probe: no leak\n";
@@ -56,6 +56,11 @@ pub extern "C" fn _start() -> ! {
         path_bad |= unsafe { raw_syscall(SYS_EXEC, ptr, 0, 0) } != u64::MAX;
         path_bad |= unsafe { raw_syscall(SYS_CHDIR, ptr, 0, 0) } != u64::MAX;
         path_bad |= unsafe { raw_syscall(SYS_GETCWD, ptr, 64, 0) } != u64::MAX;
+    }
+    // `sigaction` with a kernel handler or restorer (the first two pointers).
+    for &ptr in &bad[..2] {
+        path_bad |= unsafe { raw_syscall(SYS_SIGACTION, SIGUSR1, ptr, 0x40_0000) } != u64::MAX;
+        path_bad |= unsafe { raw_syscall(SYS_SIGACTION, SIGUSR1, 0x40_0000, ptr) } != u64::MAX;
     }
     if path_bad {
         puts("probe: path FAIL\n");
