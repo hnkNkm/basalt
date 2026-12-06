@@ -293,6 +293,16 @@ sh_cpuhard_session() {
     sh_cmd "cpuhard umip" || return 1
 }
 
+# sh_mmap_session: anonymous mmap/munmap/mprotect from the user shell (the
+# warm-up and the measured session): the full check program, then the two
+# programs the kernel must kill (touch an unmapped hole, write a read-only
+# page).
+sh_mmap_session() {
+    sh_cmd "mmapt" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "mmapt hole" || return 1
+    sh_cmd "mmapt ro" || return 1
+}
+
 # sh_write_warmup: the write-path programs once, in the warm-up session, so
 # their ELF snapshots, the write buffers and the large `cp` have grown the
 # kernel heap before the measured session's baseline.
@@ -450,6 +460,8 @@ drive_shell() {
     run_cmd "run fdtest.elf" || return 1
     # panic.elf is warmed up here for the same reason (new ELF snapshot).
     run_cmd "run panic.elf" || return 1
+    # mmapt.elf: new ELF snapshot (same reason).
+    run_cmd "run mmapt.elf" "$SPIN_TIMEOUT" || return 1
     # The first two-process run grows the heap for both ELF snapshots; do it
     # before the baseline meminfo.
     run_cmd "run spin_a.elf spin_b.elf" "$SPIN_TIMEOUT" || return 1
@@ -474,6 +486,7 @@ drive_shell() {
     sh_cmd "uptime" || return 1
     sh_cmd "yieldt" "$SPIN_TIMEOUT" || return 1
     sh_cpuhard_session || return 1
+    sh_mmap_session || return 1
     sh_ctrl_c_session || return 1
     sh_write_warmup || return 1
     sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
@@ -513,6 +526,12 @@ drive_shell() {
     # Panic -> exit(101): the program must not hang `run`, and every frame
     # must come back (meminfo before/after a warmed-up run).
     run_cmd "run panic.elf" || return 1
+    run_cmd "meminfo" || return 1
+
+    # Anonymous mmap through the kernel shell: every mmap page (touched, and
+    # whatever the process left mapped at exit) must be freed with the address
+    # space, so the free-frame count around the warmed-up run is unchanged.
+    run_cmd "run mmapt.elf" "$SPIN_TIMEOUT" || return 1
     run_cmd "meminfo" || return 1
 
     # Blocking stdin must not starve other processes: echo blocks on read(0)
@@ -566,6 +585,8 @@ drive_shell() {
     sh_cmd "yieldt" "$SPIN_TIMEOUT" || return 1
     # CPU hardening: RFLAGS.AC cleared on kernel entry, UMIP #GP.
     sh_cpuhard_session || return 1
+    # Anonymous mmap: see sh_mmap_session.
+    sh_mmap_session || return 1
     # Ctrl-C and kill: see sh_ctrl_c_session.
     sh_ctrl_c_session || return 1
     sh_write_session || return 1
@@ -1078,6 +1099,36 @@ fi
 # TCG scheduling jitter.
 if ! awk -v h1="$TIME_H1" -v h2="$TIME_H2" '/^> sleep 3000$/{armed=1; next} /^up [0-9]+\.[0-9][0-9] s$/{if (!armed) prev=$2+0; else if (!t2) t2=$2+0} END{dt=t2-prev; dh=(h2-h1)/1000; exit (armed && t2 && dt >= 3.0 && dt >= dh*0.85-0.5 && dt <= dh*1.15+0.5)?0:1}' "$LOG"; then
     echo "test: FAIL - guest uptime across 'sleep 3000' ($TIME_H1 -> $TIME_H2 host ms) does not track the host clock (timer rate)"
+    status=1
+fi
+
+# Anonymous mmap (measured sh session): the full check, a touch inside an
+# unmapped hole (not-present fault outside every area: err=0x6) and a write to
+# a read-only page (protection fault: err=0x7), both killed with status 142.
+if ! awk "$SHS"' ins && /^\$ mmapt$/{st=1; next} ins && st==1 && /^mmapt: write from an mmap page$/{st=2; next} ins && st==2 && /^mmap: ok$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'mmapt' did not print the mmap-page write and 'mmap: ok' and return to the prompt"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ mmapt hole$/{st=1; next} ins && st==1 && /^mmapt: touching the hole$/{st=2; next} ins && st==2 && /^process: fault 14 \(page-fault\) err=0x6 cr2=0x[0-9a-f]+/{st=3; next} ins && st==3 && /^sh: mmapt: exited with status 142$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'mmapt hole' did not fault (err=0x6) and exit with status 142"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ mmapt ro$/{st=1; next} ins && st==1 && /^mmapt: writing a read-only page$/{st=2; next} ins && st==2 && /^process: fault 14 \(page-fault\) err=0x7 cr2=0x[0-9a-f]+/{st=3; next} ins && st==3 && /^sh: mmapt: exited with status 142$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'mmapt ro' did not fault (err=0x7) and exit with status 142"
+    status=1
+fi
+
+if grep -q "mmap: FAIL\|probe: mmap FAIL" "$LOG"; then
+    echo "test: FAIL - mmapt or probe reported a failing mmap check"
+    status=1
+fi
+
+# The measured kernel-shell `run mmapt.elf` (second one): it prints `mmap: ok`
+# and the free-frame count after it equals the one before it.
+if ! awk '/^> run mmapt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^mmap: ok$/{if (runs==2) done=1} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - free frame count changed around the measured run mmapt.elf (mmap pages leaked?)"
     status=1
 fi
 
