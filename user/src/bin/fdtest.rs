@@ -1,13 +1,16 @@
-//! Ring-3 fd table regression: FAT snapshot read/seek/close semantics and the
+//! Ring-3 fd table regression: FAT file read/seek/close semantics and the
 //! error paths (bad flags, missing files, std fds that are not readable,
 //! writable or seekable), plus directory fds (`getdents`) and `stat`,
 //! including their user-pointer hardening (kernel and unmapped buffers), and
 //! the write path: writable descriptors (create/truncate/append/overwrite,
-//! write-only, seek within the buffer, unlink while open), `unlink`, `mkdir`
+//! write-only, seek within the file, unlink while open), `unlink`, `mkdir`
 //! and `rmdir` with their error cases and bad pointers, long file names
 //! (create/lookup/list/remove, aliases, invalid names), and `dup`, `dup2` and
 //! `pipe` (bad fds and pointers, round trip, partial writes, EOF after the
-//! last writer closed, a write with no reader, `dup2` closing its target).
+//! last writer closed, a write with no reader, `dup2` closing its target), and
+//! streaming I/O (no 1 MiB cap: 1 MiB + 1 byte; reads at sector/cluster
+//! boundaries, in the middle and after seeking back; in-place overwrites and
+//! appends across clusters; two descriptors on one file; unlink while open).
 //! Leaves no file behind.
 //! Prints `fdtest: ok`, or `fdtest: FAIL <n>` naming the first failed check,
 //! then exits.
@@ -94,6 +97,36 @@ fn check(cond: bool, n: u32) {
     if !cond {
         fail(n);
     }
+}
+
+/// Byte `i` of the streaming test files: deterministic and not periodic over
+/// sector, cluster or page sizes, so a misplaced block shows up.
+fn pat(i: u64) -> u8 {
+    (i.wrapping_mul(31) ^ (i >> 7) ^ (i >> 15)) as u8
+}
+
+/// Fill `buf` with the pattern bytes starting at file offset `start`.
+fn fill(buf: &mut [u8], start: u64) {
+    let mut k = 0;
+    while k < buf.len() {
+        buf[k] = pat(start + k as u64);
+        k += 1;
+    }
+}
+
+/// Whether `buf` holds the pattern bytes of file offset `start`, except where
+/// `patched(offset)` says the byte was overwritten with `0xee`.
+fn matches(buf: &[u8], start: u64, patched: impl Fn(u64) -> bool) -> bool {
+    let mut k = 0;
+    while k < buf.len() {
+        let o = start + k as u64;
+        let want = if patched(o) { 0xee } else { pat(o) };
+        if buf[k] != want {
+            return false;
+        }
+        k += 1;
+    }
+    true
 }
 
 /// Write `n` as six decimal digits into `name[2..8]` (`RFnnnnnn`).
@@ -299,9 +332,9 @@ pub extern "C" fn _start() -> ! {
     check(stat(c"fdtd", &mut st) == -1, 101);
     check(rmdir(c"fdtd") == -1, 102);
 
-    // The 1 MiB write buffer: filled in 4 KiB writes (the kernel heap must
-    // grow far beyond a few pages), one more byte is refused, the file reads
-    // back at its full size.
+    // Files are not capped any more (no whole-file buffer): 1 MiB written in
+    // 4 KiB chunks, then one more byte, and the file reads back at its full
+    // size.
     let big = open_cstr(c"fdt.tmp", O_WRONLY | O_CREAT | O_TRUNC);
     check(big >= 3, 103);
     let chunk = [0x5au8; 4096];
@@ -310,15 +343,15 @@ pub extern "C" fn _start() -> ! {
         check(write(big as u64, &chunk) == 4096, 104);
         i += 1;
     }
-    check(write(big as u64, b"x") == -1, 105);
-    check(lseek(big as u64, 0, SEEK_END) == 1 << 20, 106);
+    check(write(big as u64, b"x") == 1, 105);
+    check(lseek(big as u64, 0, SEEK_END) == (1 << 20) + 1, 106);
     check(close(big as u64) == 0, 107);
-    check(stat(c"fdt.tmp", &mut st) == 0 && st.size == 1 << 20, 108);
+    check(stat(c"fdt.tmp", &mut st) == 0 && st.size == (1 << 20) + 1, 108);
     let r = open_cstr(c"fdt.tmp", O_RDONLY);
     check(r >= 3, 109);
     check(lseek(r as u64, (1 << 20) - 1, SEEK_SET) == (1 << 20) - 1, 110);
-    let mut last = [0u8; 2];
-    check(read(r as u64, &mut last) == 1 && last[0] == 0x5a, 111);
+    let mut last = [0u8; 4];
+    check(read(r as u64, &mut last) == 2 && last[0] == 0x5a && last[1] == b'x', 111);
     check(close(r as u64) == 0, 112);
     check(unlink(c"fdt.tmp") == 0, 113);
 
@@ -511,6 +544,120 @@ pub extern "C" fn _start() -> ! {
     check(stat(c"efi/../demo.txt", &mut st) == 0 && st.size == 73, 211);
     check(chdir(c"demo.txt") == -1 && chdir(c"nosuch") == -1, 212);
     check(chdir(c"efi/boot/../..") == 0 && stat(c"demo.txt", &mut st) == 0, 213);
+
+    // Streaming I/O. A 100 000-byte file is written in 777-byte chunks (the
+    // chunk edges fall inside sectors and clusters) and read back in
+    // 1000-byte chunks; reads at sector/cluster boundaries, in the middle and
+    // after seeking backwards; an in-place overwrite across boundaries; an
+    // append that crosses clusters; the view of a second descriptor.
+    const N: u64 = 100_000;
+    let sf = open_cstr(c"fdt.str", O_WRONLY | O_CREAT | O_TRUNC);
+    check(sf >= 3, 214);
+    let mut wb = [0u8; 777];
+    let mut o = 0u64;
+    while o < N {
+        let n = core::cmp::min(777, N - o) as usize;
+        fill(&mut wb[..n], o);
+        check(write(sf as u64, &wb[..n]) == n as i64, 215);
+        o += n as u64;
+    }
+    check(lseek(sf as u64, 0, SEEK_END) == N as i64, 216);
+    check(close(sf as u64) == 0, 217);
+    check(stat(c"fdt.str", &mut st) == 0 && st.size == N, 218);
+    let sr = open_cstr(c"fdt.str", O_RDONLY);
+    check(sr >= 3, 219);
+    let sr = sr as u64;
+    let mut rb = [0u8; 1000];
+    o = 0;
+    while o < N {
+        let n = read(sr, &mut rb);
+        check(n > 0 && matches(&rb[..n as usize], o, |_| false), 220);
+        o += n as u64;
+    }
+    check(o == N && read(sr, &mut rb) == 0, 221);
+    let spots = [
+        0u64, 1, 507, 508, 511, 512, 513, 1020, 1023, 1024, 1025, 2047, 2048, 4091, 4095, 4096,
+        50_001, N - 10,
+    ];
+    let mut s = 0;
+    while s < spots.len() {
+        let at = spots[s];
+        check(lseek(sr, at, SEEK_SET) == at as i64, 222);
+        let want = core::cmp::min(20, N - at) as usize;
+        let n = read(sr, &mut rb[..20]);
+        check(n == want as i64 && matches(&rb[..want], at, |_| false), 223);
+        s += 1;
+    }
+    let mut page = [0u8; 4096];
+    check(lseek(sr, 1000, SEEK_SET) == 1000, 224);
+    check(read(sr, &mut page) == 4096 && matches(&page, 1000, |_| false), 225);
+    check(close(sr) == 0, 226);
+
+    // Overwrite in place: three runs across sector/cluster boundaries and the
+    // very end; the size does not change.
+    let ow = open_cstr(c"fdt.str", O_WRONLY);
+    check(ow >= 3, 227);
+    let ow = ow as u64;
+    check(lseek(ow, 1020, SEEK_SET) == 1020 && write(ow, &[0xee; 20]) == 20, 228);
+    check(lseek(ow, 4090, SEEK_SET) == 4090 && write(ow, &[0xee; 12]) == 12, 229);
+    check(lseek(ow, N - 3, SEEK_SET) == (N - 3) as i64 && write(ow, &[0xee; 3]) == 3, 230);
+    check(close(ow) == 0, 231);
+    let patched = |o: u64| (1020..1040).contains(&o) || (4090..4102).contains(&o) || o >= N - 3;
+    check(stat(c"fdt.str", &mut st) == 0 && st.size == N, 232);
+    let sr = open_cstr(c"fdt.str", O_RDONLY) as u64;
+    o = 0;
+    while o < N {
+        let n = read(sr, &mut rb);
+        check(n > 0 && matches(&rb[..n as usize], o, patched), 233);
+        o += n as u64;
+    }
+    check(o == N, 234);
+    check(close(sr) == 0, 235);
+
+    // Append 5000 bytes in two writes: the file grows across clusters, the old
+    // tail stays.
+    let ap = open_cstr(c"fdt.str", O_WRONLY | O_APPEND);
+    check(ap >= 3, 236);
+    let mut ab = [0u8; 2500];
+    fill(&mut ab, N);
+    check(write(ap as u64, &ab) == 2500, 237);
+    fill(&mut ab, N + 2500);
+    check(write(ap as u64, &ab) == 2500, 238);
+    check(close(ap as u64) == 0, 239);
+    check(stat(c"fdt.str", &mut st) == 0 && st.size == N + 5000, 240);
+    let sr = open_cstr(c"fdt.str", O_RDONLY) as u64;
+    check(lseek(sr, N - 8, SEEK_SET) == (N - 8) as i64, 241);
+    let n = read(sr, &mut page[..20]);
+    check(n == 20, 242);
+    let patched = |o: u64| o >= N - 3 && o < N;
+    check(matches(&page[..20], N - 8, patched), 243);
+    check(lseek(sr, N + 4990, SEEK_SET) == (N + 4990) as i64, 244);
+    check(read(sr, &mut page) == 10 && matches(&page[..10], N + 4990, |_| false), 245);
+    check(read(sr, &mut page) == 0, 246);
+    check(close(sr) == 0, 247);
+
+    // Two descriptors on one file. A truncating writer empties the file for
+    // everybody at once and what it wrote is visible to a reader before it
+    // closes; `stat` (the directory entry) keeps the old size until the
+    // writer's commit.
+    let tw = open_cstr(c"fdt.str", O_WRONLY | O_TRUNC);
+    check(tw >= 3, 248);
+    let tr = open_cstr(c"fdt.str", O_RDONLY);
+    check(tr >= 3, 249);
+    check(read(tr as u64, &mut rb) == 0, 250);
+    check(write(tw as u64, b"0123456789") == 10, 251);
+    check(read(tr as u64, &mut rb) == 10 && rb[..10] == *b"0123456789", 252);
+    check(stat(c"fdt.str", &mut st) == 0 && st.size == N + 5000, 253);
+    check(close(tw as u64) == 0, 254);
+    check(stat(c"fdt.str", &mut st) == 0 && st.size == 10, 255);
+    // Unlinked while a reader has it open: the reader keeps working, the
+    // name is gone at once, and the space returns at the last close.
+    check(lseek(tr as u64, 0, SEEK_SET) == 0, 256);
+    check(unlink(c"fdt.str") == 0, 257);
+    check(stat(c"fdt.str", &mut st) == -1, 258);
+    check(read(tr as u64, &mut rb) == 10 && rb[..10] == *b"0123456789", 259);
+    check(close(tr as u64) == 0, 260);
+    check(open_cstr(c"fdt.str", O_RDONLY) == -1, 261);
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)

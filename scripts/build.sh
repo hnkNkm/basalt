@@ -49,6 +49,14 @@ cp target/x86_64-user/release/mmapt build/esp/mmapt.elf
 cp target/x86_64-user/release/forkt build/esp/forkt.elf
 cp target/x86_64-user/release/exect build/esp/exect.elf
 
+# A 3 MiB test file (larger than the old 1 MiB cap): 786432 four-byte words,
+# each unique (the word index in base 127, every digit +1, then a fixed byte), so
+# any misplaced or repeated block shows up in a comparison, and the first
+# bytes are control characters (the kernel `cat` prints a hex preview).
+# Bytes stay in 1..127: no NUL, no multibyte output from awk.
+LC_ALL=C awk 'BEGIN { for (i = 0; i < 786432; i++) printf "%c%c%c%c", i % 127 + 1, int(i / 127) % 127 + 1, int(i / 16129) % 127 + 1, 85 }' > build/esp/big.bin
+[ "$(wc -c < build/esp/big.bin | tr -d ' ')" -eq 3145728 ] || { echo "build: big.bin has the wrong size" >&2; exit 1; }
+
 # FAT image: 64 MiB, geometry C=130 H=16 S=63 (only mtools cares; OVMF boots
 # it via block I/O).
 rm -f build/os.img
@@ -96,5 +104,6 @@ mcopy -i build/os.img build/esp/cpuhard.elf ::CPUHARD.ELF
 mcopy -i build/os.img build/esp/mmapt.elf ::MMAPT.ELF
 mcopy -i build/os.img build/esp/forkt.elf ::FORKT.ELF
 mcopy -i build/os.img build/esp/exect.elf ::EXECT.ELF
+mcopy -i build/os.img build/esp/big.bin ::BIG.BIN
 
 echo "build: OK (build/os.img)"
