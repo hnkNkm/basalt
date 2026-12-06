@@ -41,19 +41,224 @@ pub const SYS_LSEEK: u64 = 5;
 /// `brk(addr)`; `rdi` = requested address (0 queries). Returns the new
 /// page-aligned break, or `u64::MAX` when the address is out of range.
 pub const SYS_BRK: u64 = 6;
+/// `sleep(ms)`; `rdi` = milliseconds (rounded up to 10 ms timer ticks; 0
+/// returns immediately). Blocks only the caller; returns 0.
+pub const SYS_SLEEP: u64 = 7;
+/// `getpid()`; returns the caller's pid (monotonic from 1, never reused).
+pub const SYS_GETPID: u64 = 8;
+/// `spawn(path, argv, argc)`; `rdi` = NUL-terminated path, `rsi` = array of
+/// `argc` pointers to NUL-terminated strings, `rdx` = argc (<= 16, each string
+/// <= 256 bytes incl. NUL, <= 4096 bytes in total). Returns the child's pid or
+/// `u64::MAX`. The child starts Runnable with `_start(argc, argv)` in
+/// `rdi`/`rsi`; the caller keeps running.
+pub const SYS_SPAWN: u64 = 9;
+/// `wait(pid, status)`; `rdi` = child pid or 0 for any child, `rsi` = user
+/// pointer for the 8-byte exit status or 0. Blocks until a matching child has
+/// exited, reaps it and returns its pid; `u64::MAX` when there is no matching
+/// child or the status pointer is invalid.
+pub const SYS_WAIT: u64 = 10;
+/// `getdents(fd, buf, len)`; `rdi` = directory fd, `rsi` = user buffer of
+/// `DirEnt` records, `rdx` = buffer length in bytes. Returns the number of
+/// bytes written (a multiple of `size_of::<DirEnt>()`), 0 at the end of the
+/// directory, `u64::MAX` for a non-directory fd, a bad buffer or a `len` too
+/// small for one entry.
+pub const SYS_GETDENTS: u64 = 11;
+/// `stat(path, out)`; `rdi` = NUL-terminated path, `rsi` = user pointer to a
+/// `Stat`. Returns 0 or `u64::MAX` (missing path, bad pointer).
+pub const SYS_STAT: u64 = 12;
+/// `yield()`: give the CPU to the next Runnable process at syscall exit
+/// (round-robin, the same choice as the timer tick). Returns 0; resumes at
+/// once when no other process is Runnable.
+pub const SYS_YIELD: u64 = 13;
+/// `uptime()`: milliseconds since boot (PIT ticks x 10 at 100 Hz).
+pub const SYS_UPTIME: u64 = 14;
+/// `time()`: wall clock as Unix epoch seconds. The kernel reads the CMOS RTC
+/// and assumes it holds UTC (QEMU's default), converting with
+/// `days_from_civil`; `civil_from_days` is the inverse.
+pub const SYS_TIME: u64 = 15;
+/// `setfg(pid)`: maintain the foreground SET that Ctrl-C interrupts; `rdi` =
+/// pid. 0 clears the set (Ctrl-C then reaches stdin as the byte 0x03); any
+/// other pid is ADDED to it (a pipeline's stages), and Ctrl-C kills every
+/// member and its live descendants. Allowed only for the caller itself, one of
+/// its children, or 0; anything else (or a full set) returns `u64::MAX`.
+/// Returns 0.
+pub const SYS_SETFG: u64 = 16;
+/// `kill(pid)`: terminate `pid` with exit status 137 (128 + SIGKILL). The
+/// kill is deferred to a safe point in the kernel and takes effect before the
+/// target runs again in ring 3. Returns 0, or `u64::MAX` for pid 0, an
+/// unknown pid or a process that already exited.
+pub const SYS_KILL: u64 = 17;
+/// `unlink(path)`: remove a file (not a directory); `rdi` = NUL-terminated
+/// path. Returns 0 or `u64::MAX`.
+pub const SYS_UNLINK: u64 = 18;
+/// `mkdir(path)`: create a directory (8.3 or long file name, existing
+/// parent); `rdi` = NUL-terminated path. Returns 0 or `u64::MAX`.
+pub const SYS_MKDIR: u64 = 19;
+/// `rmdir(path)`: remove an empty directory; `rdi` = NUL-terminated path.
+/// Returns 0 or `u64::MAX`.
+pub const SYS_RMDIR: u64 = 20;
+/// `dup(oldfd)`: another descriptor (the lowest free one, 0 included) for the
+/// same open file (shared position, pipe end or write buffer). Returns it or
+/// `u64::MAX`.
+pub const SYS_DUP: u64 = 21;
+/// `dup2(oldfd, newfd)`: make `newfd` refer to `oldfd`'s open file, closing
+/// `newfd` first. `oldfd == newfd` does nothing and returns `newfd`; a bad
+/// descriptor (`oldfd` not open, `newfd` out of range) returns `u64::MAX`.
+pub const SYS_DUP2: u64 = 22;
+/// `pipe(fds)`: `rdi` = user pointer to `[u64; 2]`; stores the read and the
+/// write descriptor and returns 0, or `u64::MAX` (bad pointer, no free
+/// descriptors). A 4 KiB ring: `read` blocks while empty with writers left and
+/// returns 0 at EOF; `write` stores what fits (a partial count), blocks when
+/// nothing fits, and fails when no reader is left.
+pub const SYS_PIPE: u64 = 23;
 
 /// Standard descriptors installed by `process::run`.
 pub const STDIN_FILENO: u64 = 0;
 pub const STDOUT_FILENO: u64 = 1;
 pub const STDERR_FILENO: u64 = 2;
 
-/// `open` flag: read-only (the only mode the FAT fd layer supports).
+/// `open` flags. Exactly one of `O_RDONLY` / `O_WRONLY` must be given
+/// (`O_RDONLY` alone; the others only with `O_WRONLY`).
 pub const O_RDONLY: u64 = 1;
+/// Open for writing. The file is held in a whole-file buffer (max 1 MiB) and
+/// written to disk on `close` (or when the process's descriptors are torn
+/// down).
+pub const O_WRONLY: u64 = 2;
+/// Create the file if it does not exist (an 8.3 name, or a long file name
+/// stored with LFN entries and a generated alias).
+pub const O_CREAT: u64 = 4;
+/// Start from an empty file instead of the existing contents.
+pub const O_TRUNC: u64 = 8;
+/// Every `write` goes to the end of the file.
+pub const O_APPEND: u64 = 16;
 
 /// `lseek` origins.
 pub const SEEK_SET: u64 = 0;
 pub const SEEK_CUR: u64 = 1;
 pub const SEEK_END: u64 = 2;
+
+/// `DirEnt::kind` / `Stat::kind` values.
+pub const KIND_FILE: u8 = 1;
+pub const KIND_DIR: u8 = 2;
+
+/// Longest name (UTF-8 bytes) a `DirEnt` holds: the VFAT limit of 255.
+pub const DIRENT_NAME_MAX: usize = 255;
+
+/// One directory record written by `SYS_GETDENTS`: 264 bytes, 4-byte aligned,
+/// no padding (offsets: `size` 0, `kind` 4, `name_len` 5, `name` 6,
+/// `_reserved` 262).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DirEnt {
+    /// File size in bytes (0 for directories).
+    pub size: u32,
+    /// `KIND_FILE` or `KIND_DIR`.
+    pub kind: u8,
+    /// Used bytes of `name` (at most `DIRENT_NAME_MAX`).
+    pub name_len: u8,
+    /// The entry name in UTF-8, NUL-padded to 256 bytes: the long file name
+    /// when the entry has a valid one, otherwise the 8.3 `NAME.EXT` form
+    /// (always upper case, the NT lower-case flags are not honoured).
+    pub name: [u8; DIRENT_NAME_MAX + 1],
+    /// Always zero; keeps the record free of padding.
+    pub _reserved: [u8; 2],
+}
+
+const _: () = assert!(core::mem::size_of::<DirEnt>() == 264);
+const _: () = assert!(core::mem::align_of::<DirEnt>() == 4);
+
+impl DirEnt {
+    pub const EMPTY: DirEnt = DirEnt {
+        size: 0,
+        kind: 0,
+        name_len: 0,
+        name: [0; DIRENT_NAME_MAX + 1],
+        _reserved: [0; 2],
+    };
+
+    /// The name bytes (`name[..name_len]`).
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len as usize]
+    }
+}
+
+/// Result of `SYS_STAT`: 16 bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Stat {
+    /// File size in bytes (0 for directories).
+    pub size: u64,
+    /// `KIND_FILE` or `KIND_DIR` (widened).
+    pub kind: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<Stat>() == 16);
+
+/// Days since 1970-01-01 of the proleptic Gregorian date `y-m-d` (`m` 1..=12,
+/// `d` 1..=31). Howard Hinnant's `days_from_civil`; shared by the kernel
+/// (`SYS_TIME`) and `ulib` so both directions use one definition.
+pub const fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = (if y >= 0 { y } else { y - 399 }) / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m as i64 - 3 } else { m as i64 + 9 };
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Inverse of `days_from_civil`: `(year, month, day)` for a day count since
+/// 1970-01-01.
+pub const fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    (y, m, d)
+}
+
+/// Unix epoch seconds for a UTC calendar time.
+pub const fn epoch_from_civil(y: i64, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> u64 {
+    (days_from_civil(y, mo, d) * 86_400 + h as i64 * 3600 + mi as i64 * 60 + s as i64) as u64
+}
+
+/// Calendar time `(y, mo, d, h, mi, s)` (UTC) for Unix epoch seconds.
+pub const fn civil_from_epoch(t: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let (y, mo, d) = civil_from_days((t / 86_400) as i64);
+    let r = t % 86_400;
+    (y, mo, d, (r / 3600) as u32, (r % 3600 / 60) as u32, (r % 60) as u32)
+}
+
+// Both directions must agree: known anchors and a round trip over the leap
+// day, a century boundary and the year-2000 leap rule.
+const _: () = {
+    assert!(days_from_civil(1970, 1, 1) == 0);
+    assert!(days_from_civil(2000, 1, 1) == 10_957);
+    assert!(epoch_from_civil(2024, 2, 29, 12, 34, 56) == 1_709_210_096);
+    let dates: [(i64, u32, u32); 6] = [
+        (1970, 1, 1),
+        (2000, 2, 29),
+        (2024, 2, 29),
+        (2026, 12, 6),
+        (2100, 3, 1),
+        (2099, 12, 31),
+    ];
+    let mut i = 0;
+    while i < dates.len() {
+        let (y, m, d) = dates[i];
+        let (y2, m2, d2) = civil_from_days(days_from_civil(y, m, d));
+        assert!(y == y2 && m == m2 && d == d2);
+        i += 1;
+    }
+    let t = epoch_from_civil(2026, 12, 6, 23, 59, 58);
+    let c = civil_from_epoch(t);
+    assert!(c.0 == 2026 && c.1 == 12 && c.2 == 6 && c.3 == 23 && c.4 == 59 && c.5 == 58);
+};
 
 /// UEFI memory-map type value for free, usable RAM (EfiConventionalMemory).
 pub const MEMTYPE_CONVENTIONAL: u32 = 7;

@@ -7,7 +7,28 @@ use crate::print;
 
 const VERSION: &str = "os 0.1.0 (x86_64, hobby kernel)";
 
+/// Init program started before the first kernel prompt (the user-space shell).
+const INIT_PATH: &str = "sh.elf";
+
+/// Start `INIT_PATH` through the same path as `run` (ppid 0, argv = [path])
+/// and return when it and everything it spawned is gone. A missing file or
+/// filesystem only prints one line: the kernel shell below is the fallback.
+fn start_init() {
+    if !crate::ahci::present() || !crate::fat::mounted() {
+        print!("[os] init: no filesystem, using the kernel shell\n");
+        return;
+    }
+    match crate::fat::stat(INIT_PATH) {
+        Some((_, false)) => {
+            print!("[os] init: starting {}\n", INIT_PATH);
+            crate::process::run(&[INIT_PATH]);
+        }
+        _ => print!("[os] init: {} not found, using the kernel shell\n", INIT_PATH),
+    }
+}
+
 pub fn run() -> ! {
+    start_init();
     print!("{} ready. Type 'help' for commands.\n", VERSION);
     loop {
         print!("> ");
@@ -18,6 +39,11 @@ pub fn run() -> ! {
                     if line.pop().is_some() {
                         print!("\x08");
                     }
+                }
+                Some(keyboard::CTRL_C) => {
+                    // Ctrl-C at the prompt: drop the line and re-prompt.
+                    print!("^C\n");
+                    break;
                 }
                 Some(b'\n') => {
                     print!("\n");

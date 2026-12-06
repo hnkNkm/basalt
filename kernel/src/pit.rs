@@ -23,6 +23,11 @@ pub fn on_tick() {
     UPTIME_TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Ticks since kernel start (monotonic, 100 Hz).
+pub fn ticks() -> u64 {
+    UPTIME_TICKS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Seconds since kernel start (fractional).
 pub fn uptime_secs() -> (u64, u32) {
     let t = UPTIME_TICKS.load(core::sync::atomic::Ordering::Relaxed);
