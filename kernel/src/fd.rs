@@ -517,13 +517,26 @@ impl OpenFile {
         )
     }
 
-    /// True for stdout/stderr.
+    /// True for console output: stdout/stderr and a writable `/dev/tty`.
     pub fn is_console(&self) -> bool {
-        matches!(&*self.kind.borrow(), FileKind::Stdout | FileKind::Stderr)
+        match &*self.kind.borrow() {
+            FileKind::Stdout | FileKind::Stderr => true,
+            FileKind::File { file } => file.console_output(),
+            _ => false,
+        }
     }
 
-    /// True for the console stdin object (the console tty's read side). The
-    /// line discipline (`stdin_gate`) applies only here.
+    /// True for console input: the stdin object and a readable `/dev/tty`.
+    /// The line discipline (`stdin_gate`) and `Wait::Stdin` apply to both.
+    pub fn is_console_input(&self) -> bool {
+        match &*self.kind.borrow() {
+            FileKind::Stdin => true,
+            FileKind::File { file } => file.console_input(),
+            _ => false,
+        }
+    }
+
+    /// True only for the fd-0 console stdin object (`tcsetpgrp`'s check).
     pub fn is_stdin(&self) -> bool {
         matches!(&*self.kind.borrow(), FileKind::Stdin)
     }
@@ -555,11 +568,19 @@ impl OpenFile {
                 }
                 Ok(Io::Done(n))
             }
-            FileKind::File { file } => match file.read(dst) {
-                Ok(n) => Ok(Io::Done(n)),
-                Err(crate::vfs::VfsError::NotReadable) => Err("fd: write-only descriptor"),
-                Err(_) => Err("fd: file read failed"),
-            },
+            FileKind::File { file } => {
+                // A readable `/dev/tty` is the console input behind the same
+                // line discipline as fd 0: wait for a complete line and let
+                // `wake_stdin` wake this `Wait::Stdin`.
+                if file.console_input() && !crate::keyboard::input_ready(dst.len()) {
+                    return Ok(Io::Block(Wait::Stdin));
+                }
+                match file.read(dst) {
+                    Ok(n) => Ok(Io::Done(n)),
+                    Err(crate::vfs::VfsError::NotReadable) => Err("fd: write-only descriptor"),
+                    Err(_) => Err("fd: file read failed"),
+                }
+            }
             FileKind::PipeRead(p) => {
                 let mut pp = p.borrow_mut();
                 if pp.len > 0 {
@@ -695,7 +716,7 @@ impl Drop for OpenFile {
 
 /// Emit raw bytes. Valid UTF-8 goes through `print!` (serial + console);
 /// binary data falls back to serial-only so it cannot garble the framebuffer.
-fn print_bytes(bytes: &[u8]) {
+pub(crate) fn print_bytes(bytes: &[u8]) {
     match core::str::from_utf8(bytes) {
         Ok(s) => crate::print!("{}", s),
         Err(_) => {

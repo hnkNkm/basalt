@@ -1642,6 +1642,57 @@ pub fn spawn(path: &str, argv: &[&[u8]], pgid: u64) -> Option<u64> {
     Some(l.pid)
 }
 
+/// Snapshot of one live process for procfs. `state`: 0 = runnable/running,
+/// 1 = blocked, 2 = stopped. `cpu`: the LAPIC index while Running, else 0xff.
+#[derive(Clone, Copy)]
+pub struct ProcInfo {
+    pub pid: u64,
+    pub ppid: u64,
+    pub pgid: u64,
+    pub state: u8,
+    pub cpu: u8,
+}
+
+fn proc_info_of(p: &Process) -> ProcInfo {
+    ProcInfo {
+        pid: p.pid,
+        ppid: p.ppid,
+        pgid: p.pgid,
+        state: match p.state {
+            State::Runnable | State::Running => 0,
+            State::Blocked(_) => 1,
+            _ => 2, // Stopped (only alive slots reach here)
+        },
+        cpu: if p.state == State::Running && p.on_cpu != NO_CPU {
+            p.on_cpu
+        } else {
+            0xff
+        },
+    }
+}
+
+/// `/proc/<pid>`: a live process (Stopped included; Zombie/Dead are not alive).
+pub fn proc_info(pid: u64) -> Option<ProcInfo> {
+    sched()
+        .slots
+        .iter()
+        .find(|p| p.state.is_alive() && p.pid == pid)
+        .map(proc_info_of)
+}
+
+/// Fill `out` with every live process (a fixed snapshot, no allocation) and
+/// return the count.
+pub fn proc_snapshot(out: &mut [ProcInfo; MAX_PROCS]) -> usize {
+    let mut n = 0;
+    for p in sched().slots.iter() {
+        if p.state.is_alive() && n < MAX_PROCS {
+            out[n] = proc_info_of(p);
+            n += 1;
+        }
+    }
+    n
+}
+
 /// The running process's current directory (a copy; `Cwd` is plain data).
 pub fn cwd() -> Cwd {
     pcb().cwd

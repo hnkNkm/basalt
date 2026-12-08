@@ -546,7 +546,7 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysIo {
     // The console line discipline: only the foreground group may read fd 0.
     // A background reader gets SIGTTIN to its group and restarts; with
     // SIGTTIN blocked/ignored, or with no foreground group, it is -1 (A2).
-    if file.is_stdin() {
+    if file.is_console_input() {
         match process::stdin_gate() {
             process::StdinGate::Allow => {}
             process::StdinGate::Deny => return SysIo::Done(SYSCALL_ERR),
