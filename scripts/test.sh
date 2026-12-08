@@ -1,6 +1,7 @@
 #!/bin/sh
-# Headless end-to-end test: boot in QEMU (no display), type commands through
-# the monitor's sendkey, then assert on the serial log.
+# Headless end-to-end test: boot in QEMU (no display), send commands over COM1,
+# then assert on the serial log. PS/2 sendkey is used only for the keyboard-path
+# proofs (Ctrl-C, line cancel, blocked stdin, Backspace).
 #
 # Determinism rules:
 # - serial.log is deleted before boot, so a stale log can never pass.

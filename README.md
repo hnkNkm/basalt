@@ -25,11 +25,11 @@ nix develop -c scripts/run.sh          # SMP=1 のように環境変数で CPU �
 # ホスト側ユニットテスト (kcore, QEMU 不要。test.sh も最初に実行する)
 nix develop -c scripts/unit.sh
 
-# ヘッドレス自動テスト (5シャードを並列実行し、各 serial.log を検証)
+# ヘッドレス自動テスト (5シャード。boot の後、残りを並列実行し、各 serial.log を検証)
 nix develop -c scripts/test.sh
 # 1シャードだけ (開発用): boot / kern / sh / fs / net
 nix develop -c scripts/test.sh fs
-# 同時実行数を制限 (0 = 全部同時。boot と sh は常に単独)
+# 同時実行数を制限 (0 = 全部同時。boot だけは常に単独)
 JOBS=2 nix develop -c scripts/test.sh
 ```
 
@@ -39,7 +39,7 @@ JOBS=2 nix develop -c scripts/test.sh
 
 `scripts/test.sh` も `ACCEL=kvm` を受け付けます（Linux のローカル用。SMEP/SMAP/UMIP と LAPIC 較正はホスト CPU 依存なので CI は TCG のままです）。`scripts/test.sh` は最初に `scripts/unit.sh` を実行します (kcore のホスト側 unit test。キャッシュ済みなら 1 秒未満)。ここで失敗すると QEMU は起動しません。`test.sh` の集計行には `unit Ns` が出ます。
 
-`test.sh` は QA を5つの独立した QEMU (`boot` / `kern` / `sh` / `fs` / `net`) に分割します。`build.sh` は1回だけ実行し、各シャードに `os.img` と `VARS.fd`、ホスト UDP ポート、シリアル/モニタ FIFO を複製します。`boot` (実時間との `sleep 3000`/`uptime` 検査) と `sh` (`killt`/`kill` が並列 TCG 起動に敏感) は単独で先に実行し、`kern`/`fs`/`net` を並列にします。`SHARDS="fs net"` または引数でサブセットを選べ、`JOBS` で同時数を制限できます。`boot` は最後に `crash panic`、`kern` は最後に `crash fault` を実行して診断経路を検証します（`> crash ...` のマーカー以降だけを許し、それ以外のパニック/例外は今までどおり失敗）。各シャードのログは `build/shard-<名前>/serial.log` にあり、親がそれらを `serial.log` にまとめます。通常のシェルコマンドは COM1 へ1行ずつ書き込み (`-chardev pipe`)、PS/2 の `sendkey` は Ctrl-C・行キャンセル・stdin・Backspace の経路証明だけに残しています。ゲスト側の `scripts/t/*.sh` は `sh <file>` で実行され、対話時と同じ `$ コマンド` を表示します。
+`test.sh` は QA を5つの独立した QEMU (`boot` / `kern` / `sh` / `fs` / `net`) に分割します。`build.sh` は1回だけ実行し、各シャードに `os.img` と `VARS.fd`、ホスト UDP ポート、シリアル/モニタ FIFO を複製します。`boot` (実時間との `sleep 3000`/`uptime` 検査) だけを単独で先に実行し、`sh` を含む残り4つを `JOBS` の範囲で並列にします。`sh` の `killt`/`kill` はシリアル入力で駆動するため、並列 TCG 起動と同時でも安定します。`SHARDS="fs net"` または引数でサブセットを選べ、`JOBS` で同時数を制限できます。`boot` は最後に `crash panic`、`kern` は最後に `crash fault` を実行して診断経路を検証します（`> crash ...` のマーカー以降だけを許し、それ以外のパニック/例外は今までどおり失敗）。各シャードのログは `build/shard-<名前>/serial.log` にあり、親がそれらを `serial.log` にまとめます。通常のシェルコマンドは COM1 へ1行ずつ書き込み (`-chardev pipe`)、PS/2 の `sendkey` は Ctrl-C・行キャンセル・stdin・Backspace の経路証明だけに残しています。ゲスト側の `scripts/t/*.sh` は `sh <file>` で実行され、対話時と同じ `$ コマンド` を表示します。
 
 ## ホスト側ユニットテスト (kcore)
 
@@ -114,12 +114,12 @@ CI (`.github/workflows/ci.yml`) は `ubuntu-latest` で push/PR (main) と手動
 | シリアル出力 | COM1 (0x3F8) を port I/O で直接駆動。`print!` はシリアルとフレームバッファの両方へ出力 |
 | GDT / IDT | 手書き。long モード用 16 バイト IDT エントリ、割り込みスタブは `global_asm!`。TSS (RSP0 + 例外用 IST1) を持つ |
 | 例外処理 | リング0 の例外はレジスタをログへ出力して halt。リング3 の例外は `process: fault` を出してそのプロセスだけを終了し、シェルは継続する。リング3 の not-present ページフォルトのうちヒープ窓・スタック伸長域・mmap 窓は需要マップで解決する。#DF (ベクタ 8) は専用の IST1 スタックで処理 |
-| 割り込み | ACPI の RSDP → XSDT/RSDT → MADT を (チェックサムと physmap 範囲を検証しながら) 読み、ローカル APIC と I/O APIC を MMIO でマップして使う。ローカル APIC タイマはまず PIT で較正 (分周 16、PIT 10 tick 分のカウント数) してから 100Hz の周期モード (ベクタ 32) で動かし、キーボード (ISA IRQ1。MADT の上書きがあれば GSI・極性・トリガも反映) は I/O APIC 経由でベクタ 33 に固定配送する。8259 PIC はリマップ (32〜47) した上で全ラインをマスクし、ローカル APIC のスプリアス (0xFF) や PIC のスプリアス IRQ7/15 には EOI を送らない。CPU に APIC がない・RSDP/MADT が使えない場合は PIC + PIT (100Hz) に戻り `[os] irq: pic/pit fallback (理由)` を出す。IDT は 256 エントリ (AHCI MSI 用にベクタ 0x40、AHCI 待機中のウォッチドッグ tick 用に 0x41 を予約) |
-| キーボード | IRQ1 PS/2 ドライバ。スキャンコードセット 1、US レイアウト、Shift・左右 Ctrl 対応 (Ctrl+C は割り込み、他の Ctrl+英字は捨てる)、SPSC リングバッファ |
+| 割り込み | ACPI の RSDP → XSDT/RSDT → MADT を (チェックサムと physmap 範囲を検証しながら) 読み、ローカル APIC と I/O APIC を MMIO でマップして使う。ローカル APIC タイマはまず PIT チャネル 2 の 59 659 カウント (50 ms = 5 tick) を下限未満のサンプルを捨てながら4窓測定し、その最小値で較正してから 100Hz の周期モード (ベクタ 32) で動かし、キーボード (ISA IRQ1。MADT の上書きがあれば GSI・極性・トリガも反映) と COM1 受信 (ISA IRQ4。同じく GSI・極性・トリガを反映) は I/O APIC 経由でそれぞれベクタ 33・36 に固定配送する。8259 PIC はリマップ (32〜47) した上で全ラインをマスクし、ローカル APIC のスプリアス (0xFF) や PIC のスプリアス IRQ7/15 には EOI を送らない。CPU に APIC がない・RSDP/MADT が使えない場合は PIC + PIT (100Hz) に戻り `[os] irq: pic/pit fallback (理由)` を出す。IDT は 256 エントリ (AHCI MSI 用にベクタ 0x40、AHCI 待機中のウォッチドッグ tick 用に 0x41、SMP の再スケジュール IPI 用に 0x42 を予約) |
+| キーボード | IRQ1 PS/2 ドライバと COM1 受信 (IRQ4、ベクタ 36)。スキャンコードセット 1、US レイアウト、Shift・左右 Ctrl 対応 (Ctrl+C は割り込み、他の Ctrl+英字は捨てる)。両経路は同じ SPSC リングバッファに 1 行ずつ入り、`run.sh` のシリアル端末からも操作できる |
 | フレームアロケータ | UEFI メモリマップ上のビットマップ方式。conventional メモリと、ExitBootServices 後に不要になる boot-services code/data (型 3/4) を解放対象とする (先頭 1 MiB は常に使用済み扱い)。physmap 経由でビットマップを操作 |
 | カーネルヒープ | フリーリスト方式の手書きアロケータで `alloc` クレートを有効化 |
 | コンソール | フレームバッファに font8x8 の 8x8 グリフを描画。カーソル・スクロール・色付き |
-| AHCI | ICH9 (PCI 00:1f.2) を CF8/CFC で列挙し、BAR5 (ABAR) をページングでマップ。COMRESET・FIS 受信・コマンドエンジン起動までレジスタポーリングで手書き。READ DMA (0xc8) / WRITE DMA (0xca) で 28bit LBA の読み書き、FLUSH CACHE (0xe7) で書き込みを確定。APIC モードで PCI の MSI ケーパビリティ (ステータスのビット 4、ポインタ 0x34 から探索。32/64 ビット両レイアウト対応) があれば MSI (ベクタ 0x40、宛先は BSP の LAPIC) を設定して INTx を止め、コマンドの完了待ちは `sti; hlt` による割り込み駆動になる (`[os] ahci: msi vector 0x40`)。待機中は LAPIC の TPR を 0x30 に上げてタイマ (32) とキーボード (33) を保留し、AHCI (0x40) と、LAPIC タイマを一時的に向けるウォッチドッグ tick (0x41) だけを通す (これらのハンドラは MMIO とアトミックしか触らないので、スケジューラ状態を借用中の syscall 内でも安全)。MSI がない・PIC フォールバック・MSI が届かない場合は従来どおりポーリング (`[os] ahci: polling (理由)`) |
+| AHCI | ICH9 (PCI 00:1f.2) を CF8/CFC で列挙し、BAR5 (ABAR) をページングでマップ。COMRESET・FIS 受信・コマンドエンジン起動までレジスタポーリングで手書き。READ DMA (0xc8) / WRITE DMA (0xca) で 28bit LBA の読み書き、FLUSH CACHE (0xe7) で書き込みを確定。APIC モードで PCI の MSI ケーパビリティ (ステータスのビット 4、ポインタ 0x34 から探索。32/64 ビット両レイアウト対応) があれば MSI (ベクタ 0x40、宛先は BSP の LAPIC) を設定して INTx を止め、コマンドの完了待ちは `sti; hlt` による割り込み駆動になる (`[os] ahci: msi vector 0x40`)。待機中は LAPIC の TPR を 0x30 に上げてタイマ (32) とキーボード (33) を保留し、class 4 の AHCI (0x40)・ウォッチドッグ tick (0x41)・再スケジュール IPI (0x42) は通す。0x40/0x41 は MMIO とアトミックしか触れず、0x42 は BKL 保持中なら EOI だけで戻るので、スケジューラ状態を借用中の syscall 内でも安全。MSI がない・PIC フォールバック・MSI が届かない場合は従来どおりポーリング (`[os] ahci: polling (理由)`) |
 | FAT | ahci ドライバの上に実装した FAT16/FAT32 (読み書き)。ベアイメージと MBR パーティション両方に対応。8.3 名と VFAT の長いファイル名 (LFN)、ファイルはヒープに載せずストリーミングで読み書き (サイズの上限は FAT の `u32` のみ)、FAT はヒープにキャッシュ |
 | CPU 保護機能 | CPUID リーフ 7 で SMEP / SMAP / UMIP を検出して CR4 で有効化し、`[os] cpu: smep on, smap on, umip on` を出力 (非対応なら `off`)。カーネルは physmap 経由でのみユーザメモリに触れ、カーネル/共有マッピングに USER ビットは立たない。割り込みスタブはリング3 が立てた RFLAGS.AC をカーネル突入のたびにクリアする (SMAP を迂回させない)。UMIP により、リング3 の `sgdt` などは #GP でプロセス終了になる |
 | RTC | CMOS (ポート 0x70/0x71) から BCD 変換して日時を取得 |
@@ -138,7 +138,7 @@ CI (`.github/workflows/ci.yml`) は `ubuntu-latest` で push/PR (main) と手動
 | `run <file> [<file>...]` | ユーザモード (リング3) で最大 8 個の ELF64 を (SMP 構成ではすべての CPU 上で、ビッグカーネルロック配下の) ラウンドロビンで実行し、全部 (`spawn` された子も含む) 終わるまで待つ (FAT から読み込み)。各プロセスは `argc = 1`、`argv[0]` = 渡したパスで始まる |
 | `uptime` | 起動からの経過時間を表示 (タイマ tick) |
 | `meminfo` | フレームの空き/使用数とヒープの使用量を表示 |
-| `irqs` | 割り込み元ごとのカウンタを表示 (`irqs: timer N, keyboard N, ahci N, spurious N, unknown N`) |
+| `irqs` | 割り込み元ごとのカウンタを表示 (`irqs: timer N, keyboard N, serial N, ahci N, spurious N, unknown N`) |
 | `version` | バージョン文字列を表示 |
 | `reboot` | 8042 キーボードコントローラ経由で再起動 |
 
