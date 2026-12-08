@@ -111,8 +111,14 @@ symbol_for() {
     fi
     sym_addr=${found%% *}
     sym=${found#* }
-    off=$((0x$hex - 0x$sym_addr))
-    off_hex=$(printf '%x' "$off")
+    # Shell arithmetic is not portable here: dash clamps hex literals above
+    # 2^63-1 to LLONG_MAX, and kernel addresses are above that. Do both the
+    # subtraction and the formatting in Python.
+    off_hex=$(python3 - "$hex" "$sym_addr" <<'PY'
+import sys
+print(f"{int(sys.argv[1], 16) - int(sys.argv[2], 16):x}")
+PY
+)
     annot="$sym+0x$off_hex"
     if [ -n "$ADDR2LINE" ]; then
         loc=$("$ADDR2LINE" -e "$ELF" -f -C "0x$hex" 2>/dev/null | tail -n 1 || true)
@@ -126,7 +132,10 @@ symbol_for() {
 
 adjust_for_return() {
     hex=$(printf '%s' "$1" | sed 's/^0[xX]//' | tr 'A-F' 'a-f')
-    printf '0x%016x' "$((0x$hex - 1))"
+    python3 - "$hex" <<'PY'
+import sys
+print(f"0x{int(sys.argv[1], 16) - 1:016x}")
+PY
 }
 
 annotate() {
