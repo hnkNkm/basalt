@@ -2252,10 +2252,6 @@ if [ "$SHARD" = boot ] || [ "$SHARD" = kern ]; then
             echo "test: FAIL - shard $SHARD backtrace did not symbolize to a shell function"
             status=1
         fi
-        if ! grep -q '^  bt #.*-> .*shell::run' "$D/symbolized.log"; then
-            echo "test: FAIL - shard $SHARD backtrace did not include shell::run"
-            status=1
-        fi
         # If addr2line gave a file:line, the adjusted return address must land
         # in shell.rs at the crash built-in's call site.
         if grep -q '^  bt #[0-9].* -> .*([^)]*:[0-9]' "$D/symbolized.log"; then

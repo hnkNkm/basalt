@@ -92,7 +92,7 @@ lldb build/kernel.debug.elf
 
 CI (`.github/workflows/ci.yml`) は `ubuntu-latest` で push/PR (main) と手動実行を契機に、`scripts/lint.sh` → `scripts/unit.sh` → 既定の `scripts/test.sh` を TCG で実行し、失敗時は `build/shard-*/{serial,driver,qemu}.log` と `serial.log` を artifact に残します。まだ push していないため、このワークフローは未実行です。
 
-`scripts/test.sh` は `boot` シャードの最後に `crash panic`、`kern` シャードの最後に `crash fault`（どちらもカーネル専用で `help` には出ない）を実行し、パニック/例外・2個以上の `bt`・シンボル化結果を検査します。通常のコマンド列の途中で起きたパニック/例外は従来どおり失敗です。
+`scripts/test.sh` は `boot` シャードの最後に `crash panic`、`kern` シャードの最後に `crash fault`（どちらもカーネル専用で `help` には出ない）を実行し、パニック/例外・2個以上の `bt`・シンボル化結果（`shell::exec` と `kernel/src/shell.rs` の対応）を検査します。通常のコマンド列の途中で起きたパニック/例外は従来どおり失敗です。
 
 ## ブートの流れ
 
