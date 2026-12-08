@@ -629,6 +629,12 @@ sh_write_session() {
     sh_script tests/write.sh
 }
 
+# sh_vfs_session: `vfst` (devfs/tmpfs/procfs/exec from /tmp) and the short
+# mount transcript; run in both the warm-up and the measured fs session.
+sh_vfs_session() {
+    sh_script tests/vfs.sh
+}
+
 # sh_cwd_session [cleanup]: current directory, relative paths and `exec` from
 # the user shell. `d1` and `d1/f.txt` are created; with `cleanup` (the
 # warm-up) a guest script removes them again, without it (the measured
@@ -808,6 +814,21 @@ sh_jobctl_session() {
 
 }
 
+# sh_tty_session: `/dev/tty` read side. `cat /dev/tty` is foreground, so its
+# new console handle reads one typed line through the same gate as fd 0; the
+# line appears on stdout, then serial Ctrl-C kills cat with status 130.
+sh_tty_session() {
+    before=$(sh_prompt_count)
+    line_before=$(log_count '^ttyline$')
+    exit_before=$(log_count '^sh: cat: exited with status 130$')
+    send_keys "cat /dev/tty"
+    type_serial "ttyline"
+    wait_log_count '^ttyline$' $((line_before + 1)) "cat /dev/tty to echo the typed line" "$PROMPT_TIMEOUT" || return 1
+    send_serial_ctrl_c
+    wait_sh_prompt $((before + 1)) "cat /dev/tty + Ctrl-C" "$SPIN_TIMEOUT" || return 1
+    wait_log_count '^sh: cat: exited with status 130$' $((exit_before + 1)) "cat /dev/tty to die of Ctrl-C" "$PROMPT_TIMEOUT"
+}
+
 # sh_big_warmup: the >1 MiB paths once in the warm-up session (copy, append,
 # read through a pipe, delete), on a scratch copy so BIG.BIN stays pristine.
 sh_big_warmup() {
@@ -896,6 +917,15 @@ drive_shard() {
     # Streaming read: `cat` of the 3 MiB BIG.BIN is not cut at 1 MiB (binary:
     # the hex preview shows the true size).
     run_cmd "cat big.bin" || return 1
+    if [ "$SHARD" = fs ]; then
+        # Mounts appear in the kernel's root listing after the FAT entries,
+        # including a run of slashes that needs normalizing.
+        run_cmd "ls /" || return 1
+        run_cmd "ls //" || return 1
+        # Warm up the vfst ELF snapshot and its /proc/tmpfs paths before the
+        # measured run below; the measured pair of meminfos must match.
+        run_cmd "run vfst.elf" || return 1
+    fi
 
     # Timer calibration against real time: guest uptime across a 3 s kernel
     # `sleep` must advance like the host clock. This is the only host-clock
@@ -974,6 +1004,7 @@ drive_shard() {
                 sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
                 ;;
             fs)
+                sh_vfs_session || return 1
                 sh_write_warmup || return 1
                 sh_interrupt "busy | wc" || return 1
                 sh_cwd_session cleanup || return 1
@@ -1090,6 +1121,7 @@ drive_shard() {
         sh_sig_session || return 1
         sh_jobs_session || return 1
         sh_jobctl_session || return 1
+        sh_tty_session || return 1
         # Dead-slot reaping proof. 8 slots - 1 (sh) = 7 usable. spawnt itself
         # needs 1 and, at its peak, one live child (args, panic, then the
         # sleep orphan) = 2 free slots. Every run leaves one orphaned sleep
@@ -1103,10 +1135,16 @@ drive_shard() {
         sh_exec_hello || return 1
         run_cmd "meminfo" || return 1
     elif [ "$SHARD" = fs ]; then
+        # vfst through the kernel shell, bracketed by meminfo: every tmpfs
+        # page, procfs snapshot and the ELF copy must be gone afterwards.
+        run_cmd "meminfo" || return 1
+        run_cmd "run vfst.elf" || return 1
+        run_cmd "meminfo" || return 1
         # FAT write/unlink/mkdir/rmdir, long names, pipes/redirection,
         # current directory, exec and the >1 MiB paths. Everything the
         # host-side mtools/fsck checks expect is produced here.
         sh_start || return 1
+        sh_vfs_session || return 1
         sh_write_session || return 1
         sh_interrupt "busy | wc" || return 1
         sh_cwd_session || return 1
@@ -2051,6 +2089,76 @@ fi
 
 fi
 if [ "$SHARD" = fs ]; then
+# --- VFS: devfs/tmpfs/procfs, the mount listing and exec from /tmp.
+# Kernel runs of vfst: the warm-up and the measured one bracketed by meminfos.
+if ! awk '/^> run vfst\.elf$/{ins=1; ok=0; next} /^> /{if (ins && ok) good++; ins=0} ins && /^vfst: ok$/{ok=1} END{exit (good>=2)?0:1}' "$LOG"; then
+    echo "test: FAIL - kernel 'run vfst.elf' did not print 'vfst: ok' in both runs"
+    status=1
+fi
+if grep -q "vfst: FAIL" "$LOG"; then
+    echo "test: FAIL - vfst reported a failing check"
+    status=1
+fi
+# The measured kernel run sits between two meminfos; its frames must return.
+if ! awk '
+    /^> meminfo$/ { if (phase==2) phase=3; else if (phase==0) phase=1; next }
+    phase==1 && /^frames:/ { match($0, /free [0-9]+/); f1=substr($0, RSTART+5, RLENGTH-5); phase=2; next }
+    phase==2 && /^> run vfst\.elf$/ { phase=3; next }
+    phase==3 && /^> meminfo$/ { next }
+    phase==3 && /^frames:/ {
+        match($0, /free [0-9]+/); f2=substr($0, RSTART+5, RLENGTH-5);
+        if (f1=="" || f2=="" || f1!=f2) bad=1; pairs++; phase=0; next
+    }
+    END { exit (pairs>=1 && !bad)?0:1 }' "$LOG"; then
+    echo "test: FAIL - free frames changed around the measured kernel 'run vfst.elf'"
+    status=1
+fi
+# /dev/tty writes (vfst writes one line per run) reach the console.
+if [ "$(grep -c '^vfst: tty$' "$LOG")" -lt 4 ]; then
+    echo "test: FAIL - /dev/tty writes from vfst did not reach the console"
+    status=1
+fi
+# ls / (kernel and user) shows the mounts after the FAT entries; ls // (a
+# run of slashes) must normalize to the same directory.
+if ! awk '/^> ls \/$/{ins=1; d=p=t=0; next} /^> /{ins=0} ins && /^KERNEL\.ELF/{seen=1} ins && /^dev +<DIR>$/{if (!seen) bad=1; d=1} ins && /^proc +<DIR>$/{if (!(d&&seen)) bad=1; p=1} ins && /^tmp +<DIR>$/{if (!(d&&p&&seen)) bad=1; t=1} END{exit (d&&p&&t&&!bad)?0:1}' "$LOG"; then
+    echo "test: FAIL - kernel 'ls /' did not list dev/proc/tmp <DIR> after the FAT entries"
+    status=1
+fi
+if ! awk '/^> ls \/\/$/{ins=1; d=p=t=0; next} /^> /{ins=0} ins && /^dev +<DIR>$/{d=1} ins && /^proc +<DIR>$/{p=1} ins && /^tmp +<DIR>$/{t=1} END{exit (d&&p&&t)?0:1}' "$LOG"; then
+    echo "test: FAIL - kernel 'ls //' did not list the mounts"
+    status=1
+fi
+# The sh listings and vfst print other lines too; check each command block.
+if ! awk '/^\$ vfst$/{ins=1; ok=0; next} /^\$ /{if (ins&&ok) good++; ins=0} ins && /^vfst: ok$/{ok=1} END{exit (good>=2)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'vfst' did not print 'vfst: ok' in both sessions"
+    status=1
+fi
+if ! awk '/^\$ ls \/$/{ins=1; d=p=t=0; seen=0; next} /^\$ /{ins=0} ins && /^KERNEL\.ELF/{seen=1} ins && /^dev +<DIR>$/{if (!seen) bad=1; d=1} ins && /^proc +<DIR>$/{if (!(d&&seen)) bad=1; p=1} ins && /^tmp +<DIR>$/{if (!(d&&p&&seen)) bad=1; t=1} END{exit (d&&p&&t&&!bad)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ls /' did not list dev/proc/tmp <DIR> after the FAT entries"
+    status=1
+fi
+if ! awk '/^\$ ls \/\/$/{ins=1; d=p=t=0; next} /^\$ /{ins=0} ins && /^dev +<DIR>$/{d=1} ins && /^proc +<DIR>$/{p=1} ins && /^tmp +<DIR>$/{t=1} END{exit (d&&p&&t)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ls //' did not list the mounts"
+    status=1
+fi
+sh_expect 1 "ls /dev" '^null +0$' '^zero +0$' '^tty +0$'
+sh_expect 1 "cat /proc/uptime" '^up [0-9]+\.[0-9][0-9] s$'
+sh_expect 1 "wr /tmp/a.txt hi"
+sh_expect 1 "cat /tmp/a.txt" '^hi$'
+sh_expect 1 "ls /tmp" '^a\.txt +3$'
+sh_expect 1 "rm /tmp/a.txt"
+sh_expect 1 "cd /tmp"
+sh_expect 1 "wr rel.txt hi"
+sh_expect 1 "cat rel.txt" '^hi$'
+sh_expect 1 "rm rel.txt"
+sh_expect 1 "cd /dev"
+sh_expect 1 "cat null"
+sh_expect 1 "cd /proc"
+sh_expect 1 "cat uptime" '^up [0-9]+\.[0-9][0-9] s$'
+sh_expect 1 "cd /TMP" '^sh: cd: /TMP: not found$'
+sh_expect 2 "cat uptime" '^up [0-9]+\.[0-9][0-9] s$'
+sh_expect 1 "cd /"
+
 # --- Write path (measured sh session): sh_expect OCC CMD PATTERN...: the OCC-th
 # prompt line `$ CMD` of the measured session is followed by exactly one line per
 # PATTERN (anchored regexes), then the next prompt line. Patterns travel through
