@@ -25,12 +25,12 @@ use uefi::proto::media::file::{
 use uefi::mem::memory_map::MemoryMap;
 
 use common::{
-    BootInfo, MemEntry, BOOTINFO_VIRT, BOOT_STACK_TOP, MEMTYPE_BOOT_SERVICES_CODE,
-    MEMTYPE_BOOT_SERVICES_DATA, MEMTYPE_CONVENTIONAL, memtype_is_free_ram, PAGE_SIZE,
-    PHYSMAP_BASE,
+    BootInfo, MemEntry, BOOTINFO_VIRT, BOOT_STACK_SIZE, BOOT_STACK_TOP,
+    MEMTYPE_BOOT_SERVICES_CODE, MEMTYPE_BOOT_SERVICES_DATA, MEMTYPE_CONVENTIONAL,
+    memtype_is_free_ram, PAGE_SIZE, PHYSMAP_BASE,
 };
 
-const BOOT_STACK_PAGES: u64 = 64; // 256 KiB
+const BOOT_STACK_PAGES: u64 = BOOT_STACK_SIZE / PAGE_SIZE; // 256 KiB
 const BOOTINFO_PAGES: u64 = 16; // 64 KiB (struct + compacted memory map)
 
 /// MSR + control-register bits needed before the final page tables are used.

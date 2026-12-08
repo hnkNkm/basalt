@@ -91,7 +91,7 @@ const KERNEL_STACK_STRIDE: u64 = 0x2_0000;
 /// the single 2 MiB page-table range `0xfffffffffee00000..0xffffffffff000000`
 /// (so no extra page tables), far above the AHCI ABAR (`0xffffffffc0000000`)
 /// and the heap, and below the DF stack (`0xffffffffff0fc000..`).
-const MAX_PROCS: usize = 8;
+pub const MAX_PROCS: usize = 8;
 /// `Sched::current` sentinel: no process owns the CPU (shell context).
 const NO_CURRENT: usize = MAX_PROCS;
 /// `Sched::current` while a CPU idles in the scheduler (`percpu::CUR_IDLE`).
@@ -427,6 +427,23 @@ fn pcb() -> &'static mut Process {
 /// Top of `slot`'s kernel stack.
 fn stack_top(slot: usize) -> u64 {
     KERNEL_STACK_TOP - slot as u64 * KERNEL_STACK_STRIDE
+}
+
+/// Virtual range of `slot`'s always-mapped kernel stack (when mapped).
+pub fn kernel_stack_range(slot: usize) -> (u64, u64) {
+    let top = stack_top(slot);
+    (top - KERNEL_STACK_PAGES * 0x1000, top)
+}
+
+/// Virtual range of the boot CPU's #DF IST stack.
+pub fn df_stack_range() -> (u64, u64) {
+    (DF_STACK_TOP - DF_STACK_PAGES * 0x1000, DF_STACK_TOP)
+}
+
+/// Virtual range that can hold a user stack (demand-grown pages inside it are
+/// not necessarily present; readers must use `copy_from_user`).
+pub fn user_stack_range() -> (u64, u64) {
+    (USER_STACK_FLOOR, USER_STACK_TOP)
 }
 
 /// Set boot constants and allocate the permanent double-fault IST stack.

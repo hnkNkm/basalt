@@ -63,6 +63,7 @@ pub fn run() -> ! {
     }
 }
 
+#[inline(never)]
 fn exec(line: &str) {
     let mut parts = line.split_whitespace();
     let cmd = match parts.next() {
@@ -138,6 +139,16 @@ fn exec(line: &str) {
                     }
                 }
             }
+        },
+        "crash" => match args.first().copied() {
+            Some("panic") => panic!("shell: crash panic"),
+            Some("fault") => unsafe {
+                // Ring 0 cannot otherwise reach an unmapped kernel address:
+                // this is the deliberate exception-path test trigger.
+                let addr = 0xffff_ffff_0000_0000u64;
+                core::arch::asm!("mov rax, [{addr}]", addr = in(reg) addr, out("rax") _, options(nostack));
+            },
+            _ => print!("usage: crash panic|fault\n"),
         },
         "run" => {
             if args.is_empty() {

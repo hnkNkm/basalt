@@ -5,6 +5,11 @@ cd "$(dirname "$0")/.."
 export RUST_TARGET_PATH="$PWD/kernel:$PWD/user"
 export RUSTC_BOOTSTRAP=1
 
+HOST=$(rustc -vV | sed -n 's/^host: //p')
+LLVM_TOOLS="$(rustc --print sysroot)/lib/rustlib/$HOST/bin"
+LLVM_OBJCOPY="$LLVM_TOOLS/llvm-objcopy"
+[ -x "$LLVM_OBJCOPY" ] || { echo "build: llvm-objcopy not found in $LLVM_TOOLS" >&2; exit 1; }
+
 cargo build --release -p boot --target x86_64-unknown-uefi
 cargo build --release -p kernel --target x86_64-os
 cargo build --release -p user --target x86_64-user
@@ -12,6 +17,7 @@ cargo build --release -p user --target x86_64-user
 rm -rf build
 mkdir -p build/esp/EFI/BOOT
 cp target/x86_64-unknown-uefi/release/boot.efi build/esp/EFI/BOOT/BOOTX64.EFI
+cp target/x86_64-os/release/kernel build/kernel.debug.elf
 cp target/x86_64-os/release/kernel build/esp/kernel.elf
 cp target/x86_64-user/release/hello build/esp/hello.elf
 cp target/x86_64-user/release/crash build/esp/crash.elf
@@ -53,6 +59,14 @@ cp target/x86_64-user/release/smpt build/esp/smpt.elf
 cp target/x86_64-user/release/udpecho build/esp/udpecho.elf
 cp target/x86_64-user/release/udpsend build/esp/udpsend.elf
 cp target/x86_64-user/release/nett build/esp/nett.elf
+
+# Install stripped copies: the image carries no debug sections, while
+# build/kernel.debug.elf keeps the kernel's (and its deps') full DWARF for
+# scripts/symbolize.sh. --strip-debug keeps .symtab, which the offline
+# symbolizer uses even without addr2line.
+for elf in build/esp/*.elf; do
+    "$LLVM_OBJCOPY" --strip-debug "$elf"
+done
 
 # A 3 MiB test file (larger than the old 1 MiB cap): 786432 four-byte words,
 # each unique (the word index in base 127, every digit +1, then a fixed byte), so

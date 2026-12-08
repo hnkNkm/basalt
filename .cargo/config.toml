@@ -1,6 +1,7 @@
 [target.x86_64-os]
 rustflags = [
   "-Zunstable-options",
+  "-C", "force-frame-pointers=yes",
   "-C", "link-arg=-Tkernel/linker.ld",
   "-C", "link-arg=--gc-sections",
   "-C", "link-arg=--nmagic",
@@ -9,6 +10,7 @@ rustflags = [
 [target.x86_64-user]
 rustflags = [
   "-Zunstable-options",
+  "-C", "force-frame-pointers=yes",
   "-C", "link-arg=-Tuser/link.ld",
 ]
 

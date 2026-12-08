@@ -47,18 +47,27 @@ const NAMES: [&str; 32] = [
 /// offsets live in exactly one place. `prefix` distinguishes the fatal
 /// kernel path ("EXCEPTION") from the process kill path ("process: fault").
 pub fn log_fault(frame: *const InterruptFrame, vector: u32, prefix: &str) {
+    let user = saved_cs(frame) & 3 == 3;
+    let (rip, rbp) = unsafe { ((*frame).rip, (*frame).regs.rbp) };
     unsafe {
         let f = &*frame;
         let r = &f.regs;
         let name = NAMES.get(vector as usize).copied().unwrap_or("?");
         let cr2: u64;
         core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
-        print!(
+        // This path may interrupt code that holds the console lock, so never
+        // block on it: serial always, framebuffer only with try_lock.
+        crate::print::print_args_try(format_args!(
             "\n{} {} ({}) err={:#x} cr2={:#x}\n  rip={:#x} rflags={:#x} rsp={:#x}\n  rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x}\n  rsi={:#x} rdi={:#x} rbp={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}\n",
             prefix, vector, name, f.error, cr2, f.rip, f.rflags, f.rsp,
             r.rax, r.rbx, r.rcx, r.rdx,
             r.rsi, r.rdi, r.rbp, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15
-        );
+        ));
+    }
+    if user {
+        crate::backtrace::user(rip, rbp);
+    } else {
+        crate::backtrace::kernel(Some(rip), rbp, frame as u64);
     }
 }
 
