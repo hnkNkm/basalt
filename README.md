@@ -21,13 +21,19 @@ nix develop -c scripts/build.sh
 # ウィンドウ付きで対話実行
 nix develop -c scripts/run.sh          # SMP=1 のように環境変数で CPU 数を変えられる (既定 4)。NET=0 で NIC なし (既定は virtio-net)
 
-# ヘッドレス自動テスト (build.sh で再ビルドし、sendkey でシェルコマンドを打ち込んで serial.log を検証)
+# ヘッドレス自動テスト (5シャードを並列実行し、各 serial.log を検証)
 nix develop -c scripts/test.sh
+# 1シャードだけ (開発用): boot / kern / sh / fs / net
+nix develop -c scripts/test.sh fs
+# 同時実行数を制限 (0 = 全部同時。boot と sh は常に単独)
+JOBS=2 nix develop -c scripts/test.sh
 ```
 
 `scripts/run.sh` は `build/os.img` がない場合にだけビルドするため、ソースを変更したら先に `scripts/build.sh` を実行してください。`build.sh` は `build/` を丸ごと作り直す (`build/VARS.fd` の NVRAM も初期化される)。イメージには 1 MiB を超えるファイルのテスト用に、awk で生成した 3 MiB の `BIG.BIN` (4 バイトずつ一意な 786432 語。ブロックの取り違えが比較で分かる) も置く。
 
 `scripts/run.sh` (対話実行) で起動すると、カーネルは FAT 上に `SH.ELF` があれば起動時に自動でユーザ空間シェル `sh.elf` を init として起動し、そのまま `$ ` プロンプトに着地します (`[os] init: starting sh.elf` → `sh: type 'help' for commands, 'exit' for the kernel shell` → `$ `)。`exit` で sh を終了するとカーネルシェル (`> `) になり、`run sh.elf` で再び sh に入れます。`SH.ELF` がない、または読み込みに失敗した場合は 1 行メッセージを出してカーネルシェルから始まります。
+
+`test.sh` は QA を5つの独立した QEMU (`boot` / `kern` / `sh` / `fs` / `net`) に分割します。`build.sh` は1回だけ実行し、各シャードに `os.img` と `VARS.fd`、ホスト UDP ポート、シリアル/モニタ FIFO を複製します。`boot` (実時間との `sleep 3000`/`uptime` 検査) と `sh` (`killt`/`kill` が並列 TCG 起動に敏感) は単独で先に実行し、`kern`/`fs`/`net` を並列にします。`SHARDS="fs net"` または引数でサブセットを選べ、`JOBS` で同時数を制限できます。各シャードのログは `build/shard-<名前>/serial.log` にあり、親がそれらを `serial.log` にまとめます。通常のシェルコマンドは COM1 へ1行ずつ書き込み (`-chardev pipe`)、PS/2 の `sendkey` は Ctrl-C・行キャンセル・stdin・Backspace の経路証明だけに残しています。ゲスト側の `scripts/t/*.sh` は `sh <file>` で実行され、対話時と同じ `$ コマンド` を表示します。
 
 `test.sh` はブート順序 (バナー → `[os] init: starting sh.elf` → sh の挨拶 → `$ ` → `exit` → カーネルの `ready.` → `> `)、組み込みコマンド (help/version/ls/cat/date/uptime/clear)、異常系、全ユーザプログラム、stdin エコー、スケジューラの交互実行、`meminfo` によるフレームリーク確認、リング3 のクラッシュ復帰、ユーザ空間シェル `sh.elf` (組み込み・外部コマンド・終了コード・Dead スロットの遅延回収)、`dup`/`dup2`/`pipe` とリダイレクション・パイプライン (`wc`/`grep`、4 KiB のパイプを通る `cat kernel.elf | wc` のバイト数一致、`busy | wc` の Ctrl-C)、ファイル書き込み (`wr`/`cp`/`mkdir`/`rm`/`rmdir`、長いファイル名 (`build.sh` が `long-file-name.txt` を置き、ホスト側で `mtype`/`mdir` と `fsck.fat -n` により LFN エントリを検証)、256 セクタを超える `cp kernel.elf k2.elf`、`close` せず終了しても反映されること) とテスト終了後のホスト側検証 (mtools の `mtype`/`mdir`/`mcopy` で内容を確認し、2 つの FAT コピーの一致と `fsck.fat -n` も確認)、割り込み (ACPI/APIC/IOAPIC の起動ログ、`irqs` のカウンタ (AHCI の MSI 完了割り込みを含む)、`sleep 3000` を挟んだ `uptime` がホストの時計と合うこと)、`fork` と CoW (`forkt`、`run forkt.elf` 前後のフレーム数一致で参照カウントの収支を確認)、無名 mmap (`mmapt` / `mmapt hole` / `mmapt ro` の 142、`run mmapt.elf` 前後のフレーム数一致)、CPU 保護機能 (起動ログの `smep on, smap on, umip on`、`cpuhard` / `cpuhard umip` の終了コード 141)、Ctrl-C (`busy`/`sleep 100000` の終了コード 130、`^C` での行破棄、カーネルシェルの `run busy.elf`) と `kill` (`killt`)、1 MiB を超えるファイル (3 MiB の `BIG.BIN` の `ls` / `cat | wc` / `cp` / `wr -a`、カーネルシェルの `cat` が 1 MiB で切れないこと、`cp` 中のカーネルヒープの増加が 512 KiB 未満であること、ホスト側の `cmp`)、`exec` とカレントディレクトリ (`cd`/`pwd`、相対パス、`/` と `/bin` からのコマンド検索、`exect`、測定セッション末尾の `exec hello` で `sh` が置き換わりカーネルの `> ` に戻ること、ホスト側の `D1/F.TXT`) までを検証します。 ネットワークは `nett` (ソケット)、ホストとの UDP エコー往復 (`host: udp echo ok`)、ゲストからホストへの送信 (`host: udp recv ok`) を検証します (`NET=0` では NIC なしの経路になり、`nett` だけが実行されます)。
 
