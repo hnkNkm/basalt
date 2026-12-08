@@ -444,6 +444,13 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
                 crate::irq::eoi(vector);
                 crate::process::on_resched(frame)
             }
+            crate::irq::VEC_SERIAL => {
+                crate::irq::SERIAL_COUNT.fetch_add(1, Ordering::Relaxed);
+                crate::serial::on_irq();
+                crate::process::wake_stdin();
+                crate::irq::eoi(vector);
+                crate::process::on_resched(frame)
+            }
             // The reschedule IPI: its job was to get here (deliver signals,
             // let an idle CPU pick work).
             _ => crate::process::on_resched(frame),

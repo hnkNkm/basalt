@@ -110,7 +110,7 @@ impl Chips {
         let idx = self.chips[..self.count]
             .iter()
             .position(|c| gsi >= c.gsi_base && gsi < c.gsi_base + c.pins)
-            .ok_or("no ioapic covers the keyboard gsi")?;
+            .ok_or("no ioapic covers the gsi")?;
         let c = &self.chips[idx];
         let pin = gsi - c.gsi_base;
         // MPS INTI flags: polarity bits 0-1 (3 = active low), trigger bits

@@ -1,6 +1,7 @@
-//! PS/2 keyboard driver: scancode set 1, US layout, shift handling,
-//! lock-free single-producer/single-consumer ring buffer (IRQ pushes,
-//! shell polls).
+//! Keyboard input: PS/2 scancode set 1 (US layout, shift handling) and the
+//! COM1 serial receiver, feeding one lock-free ring (IRQ pushes, shell
+//! polls). IRQ1 and IRQ4 both target the boot CPU and run with IF=0 under the
+//! BKL, so their `push` calls never interleave.
 
 use crate::port::Port;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -8,23 +9,28 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 const KBD_DATA: Port = Port(0x60);
 const KBD_STATUS: Port = Port(0x64);
 
+/// Ring capacity. A serial command line is at most 130 bytes (the shells cap
+/// a line at 128); the test driver keeps at most one line in flight, so the
+/// producer cannot overrun this.
+const RING_SIZE: usize = 256;
+const RING_MASK: usize = RING_SIZE - 1;
+
 static RING: Ring = Ring::new();
 
 struct Ring {
-    buf: core::cell::UnsafeCell<[u8; 64]>,
-    head: AtomicUsize, // written by the IRQ handler
+    buf: core::cell::UnsafeCell<[u8; RING_SIZE]>,
+    head: AtomicUsize, // written by the IRQ handlers
     tail: AtomicUsize, // written by the consumer
 }
 
-// Single-producer (IRQ, under the BKL) / single-consumer (the shell or a
-// `read(0)`, also under the BKL) ring buffer; accesses are synchronized via
-// the atomics above.
+// Producers are the IRQ1 and IRQ4 handlers (both on the boot CPU, IF=0, under
+// the BKL); the consumer is the shell or a `read(0)` (also under the BKL).
 unsafe impl Sync for Ring {}
 
 impl Ring {
     const fn new() -> Self {
         Ring {
-            buf: core::cell::UnsafeCell::new([0; 64]),
+            buf: core::cell::UnsafeCell::new([0; RING_SIZE]),
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
         }
@@ -33,7 +39,7 @@ impl Ring {
     fn push(&self, b: u8) {
         let h = self.head.load(Ordering::Relaxed);
         let t = self.tail.load(Ordering::Relaxed);
-        let next = (h + 1) & (63);
+        let next = (h + 1) & RING_MASK;
         if next == t {
             return; // full: drop
         }
@@ -46,15 +52,15 @@ impl Ring {
     fn input_ready(&self, len: usize) -> bool {
         let t = self.tail.load(Ordering::Relaxed);
         let h = self.head.load(Ordering::Acquire);
-        let count = h.wrapping_sub(t) & 63;
+        let count = h.wrapping_sub(t) & RING_MASK;
         if count == 0 {
             return false;
         }
-        if count >= len || count == 63 {
+        if count >= len || count == RING_MASK {
             return true;
         }
         let buf = unsafe { &*self.buf.get() };
-        (0..count).any(|i| matches!(buf[(t + i) & 63], b'\n' | CTRL_C))
+        (0..count).any(|i| matches!(buf[(t + i) & RING_MASK], b'\n' | CTRL_C))
     }
 
     fn pop(&self) -> Option<u8> {
@@ -64,7 +70,7 @@ impl Ring {
             return None;
         }
         let b = unsafe { (*self.buf.get())[t] };
-        self.tail.store((t + 1) & 63, Ordering::Relaxed);
+        self.tail.store((t + 1) & RING_MASK, Ordering::Relaxed);
         Some(b)
     }
 }
@@ -77,6 +83,29 @@ static CTRL_R: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::
 /// ETX, the byte Ctrl-C delivers to stdin when no foreground process claims
 /// the interrupt. Like a newline it completes a blocking `read(0)`.
 pub const CTRL_C: u8 = 0x03;
+
+/// Ctrl-C from any source: interrupt the foreground set, or queue ETX for
+/// stdin when no process claims it (the shells treat ETX like a cancelled
+/// line).
+fn ctrl_c() {
+    if !crate::process::on_interrupt_key() {
+        RING.push(CTRL_C);
+    }
+}
+
+/// Feed one byte received on COM1 through the same path as a translated
+/// scancode. CR/LF both complete a line, DEL and BS both delete, ETX goes
+/// through `process::on_interrupt_key`, and all other control bytes are
+/// dropped. Producer side only (IRQ4, IF=0).
+pub fn inject_serial(b: u8) {
+    match b {
+        0x03 => ctrl_c(),
+        0x0d | 0x0a => RING.push(b'\n'),
+        0x08 | 0x7f => RING.push(0x08),
+        b if b == b' ' || b.is_ascii_graphic() => RING.push(b),
+        _ => {}
+    }
+}
 
 /// Discard whatever the 8042 output buffer holds (called once, IF=0, when the
 /// keyboard interrupt moves to the I/O APIC).
@@ -121,11 +150,7 @@ pub fn on_irq() {
         0x0e => RING.push(0x08), // backspace
         0x1c => RING.push(b'\n'),
         // Ctrl+C: interrupt the foreground process, or queue ETX as input.
-        0x2e if ctrl => {
-            if !crate::process::on_interrupt_key() {
-                RING.push(CTRL_C);
-            }
-        }
+        0x2e if ctrl => ctrl_c(),
         _ => {
             if let Some(c) = lookup(sc, SHIFT.load(Ordering::Relaxed)) {
                 // Other Ctrl+letter combinations are dropped.

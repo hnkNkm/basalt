@@ -10,8 +10,8 @@ const MASTER_DATA: Port = Port(0x21);
 const SLAVE_CMD: Port = Port(0xa0);
 const SLAVE_DATA: Port = Port(0xa1);
 
-/// Remap both PICs to vectors 32..47, enable IRQ0/1/2 (timer, keyboard,
-/// cascade), mask everything else.
+/// Remap both PICs to vectors 32..47, enable IRQ0/1/2/4 (timer, keyboard,
+/// cascade, COM1 RX), mask everything else.
 pub fn init() {
     MASTER_CMD.outb(0x11);
     io_wait();
@@ -29,8 +29,8 @@ pub fn init() {
     io_wait();
     SLAVE_DATA.outb(0x01);
     io_wait();
-    // Unmask 0 (timer), 1 (keyboard), 2 (cascade).
-    MASTER_DATA.outb(!0b0000_0111);
+    // Unmask 0 (timer), 1 (keyboard), 2 (cascade), 4 (COM1 RX).
+    MASTER_DATA.outb(!0b0001_0111);
     SLAVE_DATA.outb(0xff);
 }
 

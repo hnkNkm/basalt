@@ -10,8 +10,44 @@ pub fn init() {
     Port(COM1 + 0).outb(0x01); // 115200 baud
     Port(COM1 + 1).outb(0x00);
     Port(COM1 + 3).outb(0x03); // 8N1, DLAB off
-    Port(COM1 + 2).outb(0xc7); // FIFO enable + clear
-    Port(COM1 + 4).outb(0x0b); // DTR + RTS + OUT2
+    Port(COM1 + 2).outb(0x07); // FIFO enable + clear, 1-byte RX trigger
+    Port(COM1 + 4).outb(0x0b); // DTR + RTS + OUT2 (OUT2 gates the IRQ)
+}
+
+/// Enable the "received data available" interrupt (IRQ4). Called by
+/// `irq::init` after the PIC is remapped and before the first `sti`; the
+/// I/O APIC route replaces the PIC one when the APIC path is committed.
+pub fn enable_rx() {
+    Port(COM1 + 1).outb(0x01);
+}
+
+/// Drain the UART receive FIFO into the stdin ring without waiting for an
+/// interrupt. Also used once with IF=0 after the I/O APIC route goes live,
+/// because a byte that arrived while both controllers were masked leaves the
+/// UART line high and produces no new edge.
+pub fn drain_rx() {
+    while Port(COM1 + 5).inb() & 0x01 != 0 {
+        let b = Port(COM1).inb();
+        crate::keyboard::inject_serial(b);
+    }
+}
+
+/// IRQ4 handler: drain every pending byte. IIR bit 0 = no interrupt; 0b010 /
+/// 0b110 = RX data / FIFO timeout; 0b011 = line status (read LSR to clear).
+pub fn on_irq() {
+    loop {
+        let iir = Port(COM1 + 2).inb();
+        if iir & 0x01 != 0 {
+            return;
+        }
+        match (iir >> 1) & 0x07 {
+            0b010 | 0b110 => drain_rx(),
+            0b011 => {
+                let _ = Port(COM1 + 5).inb();
+            }
+            _ => return,
+        }
+    }
 }
 
 pub fn write_byte(b: u8) {
