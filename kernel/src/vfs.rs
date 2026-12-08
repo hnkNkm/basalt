@@ -257,9 +257,9 @@ pub fn list(path: &str) -> Option<Vec<(String, u32, bool)>> {
         // devfs/procfs have a single fixed directory: a deeper path is not
         // one (the fd layer falls back to `list` on a failed read-open, so a
         // permissive backend here would turn `/dev/nosuch` into a directory).
-        Some((Fs::Dev, rel, _)) if rel == "/" => devfs::list(),
+        Some((Fs::Dev, "/", _)) => devfs::list(),
         Some((Fs::Tmp, rel, _)) => tmpfs::list(rel)?,
-        Some((Fs::Proc, rel, _)) if rel == "/" => procfs::list(),
+        Some((Fs::Proc, "/", _)) => procfs::list(),
         Some(_) => return None,
         None if virtual_dir(abs) => Vec::new(),
         None => return None,
@@ -305,10 +305,7 @@ pub enum OpenMode {
 }
 
 enum FsHandle {
-    Fat {
-        id: fat::FileId,
-        cur: fat::Cursor,
-    },
+    Fat { id: fat::FileId, cur: fat::Cursor },
     Dev(devfs::DevId),
     Tmp(tmpfs::Handle),
     Proc(procfs::Snapshot),

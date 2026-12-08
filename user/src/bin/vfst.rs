@@ -22,7 +22,7 @@
 
 use core::ffi::CStr;
 use ulib::{
-    close, exit, getpid, getpgid, getdents, lseek, mkdir, open_cstr, read, rmdir, sleep_ms, spawn,
+    close, exit, getdents, getpgid, getpid, lseek, mkdir, open_cstr, read, rmdir, sleep_ms, spawn,
     stat, unlink, wait, write, DirEnt, Line, Stat, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT,
     O_RDONLY, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
@@ -32,7 +32,11 @@ const ERR: i64 = -1;
 type Buf = [u8; 4096];
 
 fn fail(n: u32) -> ! {
-    Line::new().str("vfst: FAIL ").num(n as u64).str("\n").flush();
+    Line::new()
+        .str("vfst: FAIL ")
+        .num(n as u64)
+        .str("\n")
+        .flush();
     exit(1)
 }
 
@@ -207,7 +211,6 @@ fn dir_has(path: &CStr, name: &[u8]) -> bool {
     found
 }
 
-
 /// A path in `buf` (`/tmp/<name>` or `/proc/<pid>`), returned as a CStr.
 fn make_path<'a>(buf: &'a mut [u8; 96], prefix: &[u8], tail: &[u8]) -> &'a CStr {
     let mut n = 0;
@@ -226,7 +229,7 @@ fn make_path<'a>(buf: &'a mut [u8; 96], prefix: &[u8], tail: &[u8]) -> &'a CStr 
 }
 
 /// `/tmp/` + a run of `len` `'n'` bytes.
-fn long_name_path<'a>(buf: &'a mut [u8; 96], len: usize) -> &'a CStr {
+fn long_name_path(buf: &mut [u8; 96], len: usize) -> &CStr {
     let mut n = 0;
     for &b in b"/tmp/" {
         buf[n] = b;
@@ -244,7 +247,7 @@ fn long_name_path<'a>(buf: &'a mut [u8; 96], len: usize) -> &'a CStr {
 }
 
 /// `/proc/` + `pid` decimal.
-fn pid_path<'a>(buf: &'a mut [u8; 96], pid: u64) -> &'a CStr {
+fn pid_path(buf: &mut [u8; 96], pid: u64) -> &CStr {
     let mut digits = [0u8; 20];
     let mut n = 0;
     let mut v = pid;
@@ -285,15 +288,24 @@ fn devfs(buf: &mut Buf, st: &mut Stat) {
     check(fd >= 0, 2);
     check(write(fd as u64, b"abc") == 3, 2);
     check(read(fd as u64, buf) == ERR, 2);
-    check(stat(c"/dev/null", st) == 0 && st.size == 0 && st.kind == KIND_FILE as u64, 2);
+    check(
+        stat(c"/dev/null", st) == 0 && st.size == 0 && st.kind == KIND_FILE as u64,
+        2,
+    );
     check(close(fd as u64) == 0, 2);
 
     // 3. zero: reads fill zeros.
     let fd = open_cstr(c"/dev/zero", O_RDONLY);
     check(fd >= 0, 3);
     buf.fill(0x55);
-    check(read(fd as u64, buf) == 4096 && buf.iter().all(|b| *b == 0), 3);
-    check(read(fd as u64, &mut buf[..2]) == 2 && buf[0] == 0 && buf[1] == 0, 3);
+    check(
+        read(fd as u64, buf) == 4096 && buf.iter().all(|b| *b == 0),
+        3,
+    );
+    check(
+        read(fd as u64, &mut buf[..2]) == 2 && buf[0] == 0 && buf[1] == 0,
+        3,
+    );
     check(close(fd as u64) == 0, 3);
 
     // 4. zero: writes are discarded and report their count.
@@ -302,7 +314,10 @@ fn devfs(buf: &mut Buf, st: &mut Stat) {
     check(close(fd as u64) == 0, 4);
 
     // 5. tty stat is an empty regular file.
-    check(stat(c"/dev/tty", st) == 0 && st.size == 0 && st.kind == KIND_FILE as u64, 5);
+    check(
+        stat(c"/dev/tty", st) == 0 && st.size == 0 && st.kind == KIND_FILE as u64,
+        5,
+    );
 
     // 6. tty write side (console output is checked by test.sh).
     let fd = open_cstr(c"/dev/tty", O_WRONLY | O_APPEND);
@@ -340,7 +355,10 @@ fn tmpfs(buf: &mut Buf) {
     fill(buf, 0);
     check(write_n(fd as u64, &buf[..4095]) == 4095, 11);
     check(close(fd as u64) == 0, 11);
-    check(stat(c"/tmp/a", &mut st) == 0 && st.size == 4095 && st.kind == KIND_FILE as u64, 11);
+    check(
+        stat(c"/tmp/a", &mut st) == 0 && st.size == 4095 && st.kind == KIND_FILE as u64,
+        11,
+    );
 
     // 12. read back 4095, then EOF (two calls: 4096 + 1).
     let fd = open_cstr(c"/tmp/a", O_RDONLY);
@@ -363,7 +381,10 @@ fn tmpfs(buf: &mut Buf) {
     check(fd >= 0, 14);
     check(read_n(fd as u64, buf) == 4096 && matches(buf, 0), 14);
     buf.fill(0);
-    check(read_n(fd as u64, &mut buf[..3]) == 3 && matches(&buf[..3], 4096), 14);
+    check(
+        read_n(fd as u64, &mut buf[..3]) == 3 && matches(&buf[..3], 4096),
+        14,
+    );
     check(read(fd as u64, &mut buf[..1]) == 0, 14);
     check(close(fd as u64) == 0, 14);
 
@@ -391,7 +412,10 @@ fn tmpfs(buf: &mut Buf) {
     let fd = open_cstr(c"/tmp/a", O_RDONLY);
     check(fd >= 0, 16);
     check(lseek(fd as u64, 4, SEEK_SET) == 4, 16);
-    check(read_n(fd as u64, &mut buf[..3]) == 3 && matches(&buf[..3], 104), 16);
+    check(
+        read_n(fd as u64, &mut buf[..3]) == 3 && matches(&buf[..3], 104),
+        16,
+    );
     check(lseek(fd as u64, 2, SEEK_CUR) == 9, 16);
     check(lseek(fd as u64, 0, SEEK_END) == 10, 16);
     check(lseek(fd as u64, 11, SEEK_SET) == ERR, 16);
@@ -401,7 +425,10 @@ fn tmpfs(buf: &mut Buf) {
     let fd = open_cstr(c"/tmp/a", O_WRONLY);
     check(fd >= 0, 17);
     check(lseek(fd as u64, 11, SEEK_SET) == ERR, 17);
-    check(lseek(fd as u64, 10, SEEK_SET) == 10 && write_n(fd as u64, b"z") == 1, 17);
+    check(
+        lseek(fd as u64, 10, SEEK_SET) == 10 && write_n(fd as u64, b"z") == 1,
+        17,
+    );
     check(close(fd as u64) == 0, 17);
     check(stat(c"/tmp/a", &mut st) == 0 && st.size == 11, 17);
     check(unlink(c"/tmp/a") == 0, 17);
@@ -433,7 +460,10 @@ fn tmpfs(buf: &mut Buf) {
 
     // 19. mkdir/nested files/getdents/rmdir.
     check(mkdir(c"/tmp/d") == 0, 19);
-    check(stat(c"/tmp/d", &mut st) == 0 && st.size == 0 && st.kind == KIND_DIR as u64, 19);
+    check(
+        stat(c"/tmp/d", &mut st) == 0 && st.size == 0 && st.kind == KIND_DIR as u64,
+        19,
+    );
     check(dir_has(c"/tmp", b"d"), 19);
     check(mkdir(c"/tmp/d/e") == 0, 19);
     let fd = open_cstr(c"/tmp/d/e/f", O_WRONLY | O_CREAT | O_TRUNC);
@@ -480,7 +510,10 @@ fn tmpfs(buf: &mut Buf) {
     check(read(fd as u64, buf) == 0, 22);
     check(lseek(fd as u64, 262_100, SEEK_SET) == 262_100, 22);
     buf.fill(0);
-    check(read_n(fd as u64, &mut buf[..44]) == 44 && matches(&buf[..44], 262_100), 22);
+    check(
+        read_n(fd as u64, &mut buf[..44]) == 44 && matches(&buf[..44], 262_100),
+        22,
+    );
     check(close(fd as u64) == 0, 22);
     check(unlink(c"/tmp/big") == 0, 22);
 
@@ -580,7 +613,10 @@ fn procfs(buf: &mut Buf) {
     }
     check(dir_has(c"/proc", &name[..k]), 26);
     let mut st = Stat { size: 0, kind: 0 };
-    check(stat(c"/proc/meminfo", &mut st) == 0 && st.size == 0 && st.kind == KIND_FILE as u64, 26);
+    check(
+        stat(c"/proc/meminfo", &mut st) == 0 && st.size == 0 && st.kind == KIND_FILE as u64,
+        26,
+    );
 
     // 27. meminfo parses (frames/free/heap).
     let n = read_file(c"/proc/meminfo", buf);
@@ -651,7 +687,10 @@ fn procfs(buf: &mut Buf) {
     let n = read_file(p, buf);
     check(n > 0, 29);
     check(parse_after(&buf[..n as usize], 0, b"pid ") == Some(me), 29);
-    check(parse_after(&buf[..n as usize], 0, b"pgid ") == Some(pgid), 29);
+    check(
+        parse_after(&buf[..n as usize], 0, b"pgid ") == Some(pgid),
+        29,
+    );
 
     // 30. /proc is read-only; a missing pid is -1.
     check(open_cstr(c"/proc/meminfo", O_WRONLY) == ERR, 30);
@@ -688,7 +727,10 @@ fn exec_from_tmp(buf: &mut Buf) {
     let pid = spawn(c"/tmp/h.elf", &[c"h.elf"]);
     check(pid > 0, 32);
     let mut status = 0u64;
-    check(wait(pid as u64, Some(&mut status)) == pid && status == 0, 32);
+    check(
+        wait(pid as u64, Some(&mut status)) == pid && status == 0,
+        32,
+    );
     check(unlink(c"/tmp/h.elf") == 0, 33);
 
     // 34. /tmp is empty again and every frame is back.

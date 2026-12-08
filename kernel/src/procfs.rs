@@ -81,18 +81,18 @@ fn ps(out: &mut Out) {
     let n = proc_snapshot(&mut infos);
     for info in &infos[..n] {
         let _ = match cpu_num(info.cpu) {
-            Some(cpu) => write!(
+            Some(cpu) => writeln!(
                 out,
-                "pid {} ppid {} pgid {} state {} cpu {} name ?\n",
+                "pid {} ppid {} pgid {} state {} cpu {} name ?",
                 info.pid,
                 info.ppid,
                 info.pgid,
                 state_name(info.state),
                 cpu
             ),
-            None => write!(
+            None => writeln!(
                 out,
-                "pid {} ppid {} pgid {} state {} cpu - name ?\n",
+                "pid {} ppid {} pgid {} state {} cpu - name ?",
                 info.pid,
                 info.ppid,
                 info.pgid,
@@ -104,18 +104,18 @@ fn ps(out: &mut Out) {
 
 fn status(out: &mut Out, info: &ProcInfo) {
     let _ = match cpu_num(info.cpu) {
-        Some(cpu) => write!(
+        Some(cpu) => writeln!(
             out,
-            "pid {} ppid {} pgid {} state {} cpu {}\n",
+            "pid {} ppid {} pgid {} state {} cpu {}",
             info.pid,
             info.ppid,
             info.pgid,
             state_name(info.state),
             cpu
         ),
-        None => write!(
+        None => writeln!(
             out,
-            "pid {} ppid {} pgid {} state {} cpu -\n",
+            "pid {} ppid {} pgid {} state {} cpu -",
             info.pid,
             info.ppid,
             info.pgid,
@@ -188,7 +188,7 @@ pub fn open(name: &str) -> Result<Snapshot, VfsError> {
         "meminfo" => {
             let (free, used, total) = crate::frames::stats();
             let (hused, hfree) = crate::heap::stats();
-            let _ = write!(
+            let _ = writeln!(
                 out,
                 "frames: total {} ({} MiB), free {}, used {}\nheap:   used {} B, free {} B\n",
                 total,
@@ -201,7 +201,7 @@ pub fn open(name: &str) -> Result<Snapshot, VfsError> {
         }
         "uptime" => {
             let (s, cs) = crate::timer::uptime_secs();
-            let _ = write!(out, "up {}.{:02} s\n", s, cs);
+            let _ = writeln!(out, "up {}.{:02} s", s, cs);
         }
         "ps" => ps(&mut out),
         _ => {
