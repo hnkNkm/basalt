@@ -813,7 +813,8 @@ pub extern "C" fn _start() -> ! {
     check(open_cstr(c"fdt.str", O_RDONLY) == -1, 261);
 
     // Signal ABI: kernel-address handlers/restorers, SIGKILL, unsupported
-    // numbers are rejected; `wait` takes only WNOHANG; a forked child whose
+    // numbers are rejected; `wait` takes only WNOHANG/WUNTRACED/WCONTINUED; a
+    // forked child whose
     // `sigreturn` frame pointer is a kernel or unmapped address is killed
     // (status 139), the kernel keeps running.
     check(sigaction_raw(SIGUSR1, KERNEL_PTR, KERNEL_PTR) == -1, 262);
@@ -822,7 +823,7 @@ pub extern "C" fn _start() -> ! {
     check(sigaction_raw(0, 0x40_0000, 0x40_0000) == -1, 265);
     check(sigaction_raw(64, 0x40_0000, 0x40_0000) == -1, 266);
     check(kill(getpid() as u64, 3) == -1, 267); // not a supported signal
-    check(unsafe { raw_syscall(SYS_WAIT, 0, 0, 2) } == ERR, 268); // unknown flag
+    check(unsafe { raw_syscall(SYS_WAIT, 0, 0, 8) } == ERR, 268); // unknown flag
     check(wait_nohang(0, None) == -1, 269); // no child at all
     let mut sst = 0u64;
     let bad_rsp = [KERNEL_PTR, UNMAPPED_PTR];

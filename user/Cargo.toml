@@ -155,6 +155,10 @@ name = "sigt"
 path = "src/bin/sigt.rs"
 
 [[bin]]
+name = "jobt"
+path = "src/bin/jobt.rs"
+
+[[bin]]
 name = "smpt"
 path = "src/bin/smpt.rs"
 

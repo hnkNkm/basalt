@@ -55,6 +55,7 @@ cp target/x86_64-user/release/mmapt build/esp/mmapt.elf
 cp target/x86_64-user/release/forkt build/esp/forkt.elf
 cp target/x86_64-user/release/exect build/esp/exect.elf
 cp target/x86_64-user/release/sigt build/esp/sigt.elf
+cp target/x86_64-user/release/jobt build/esp/jobt.elf
 cp target/x86_64-user/release/smpt build/esp/smpt.elf
 cp target/x86_64-user/release/udpecho build/esp/udpecho.elf
 cp target/x86_64-user/release/udpsend build/esp/udpsend.elf
@@ -136,6 +137,7 @@ mcopy -i build/os.img build/esp/mmapt.elf ::MMAPT.ELF
 mcopy -i build/os.img build/esp/forkt.elf ::FORKT.ELF
 mcopy -i build/os.img build/esp/exect.elf ::EXECT.ELF
 mcopy -i build/os.img build/esp/sigt.elf ::SIGT.ELF
+mcopy -i build/os.img build/esp/jobt.elf ::JOBT.ELF
 mcopy -i build/os.img build/esp/smpt.elf ::SMPT.ELF
 mcopy -i build/os.img build/esp/udpecho.elf ::UDPECHO.ELF
 mcopy -i build/os.img build/esp/udpsend.elf ::UDPSEND.ELF
