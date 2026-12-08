@@ -11,3 +11,4 @@ pwd
 cat d1/f.txt
 cd nosuch
 exect
+exect cloexec

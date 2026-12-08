@@ -280,7 +280,7 @@ fn wait_ticks(n: u64) {
 }
 
 /// Start every AP the MADT lists. Call with the BKL held (boot), IF=1, after
-/// `percpu::init_bsp` and `fat::init`.
+/// `percpu::init_bsp` and `vfs::init`.
 pub fn start(bi: &BootInfo) {
     let n = MADT_COUNT.load(Ordering::Relaxed);
     if !crate::irq::apic_mode() {

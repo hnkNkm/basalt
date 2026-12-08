@@ -2,7 +2,7 @@
 //! `run sh.elf`). Prints a one-line greeting, then reads a line from stdin one byte at a
 //! time (echoing it itself, like the kernel shell) and runs it:
 //!
-//! - builtins (`exit`, `echo`, `help`, `pid`, `cd`, `pwd`, `exec`, `jobs`, `fg`), or
+//! - builtins (`exit`, `echo`, `help`, `pid`, `cd`, `pwd`, `exec`, `jobs`, `fg`, `bg`), or
 //! - a command: a word without `/` is searched as `<word>.elf` (the word
 //!   itself when it already ends in `.elf`) in `/`, then `/bin`; a word with
 //!   `/` is a path used as given (relative to the current directory), with
@@ -12,7 +12,8 @@
 //!   owns stdin. The current directory is per process (`cd`/`pwd`) and
 //!   inherited by children, so commands found in `/` still run after `cd`.
 //!   `exec <cmd> [args]` replaces the shell itself with the command (same
-//!   lookup, `SYS_EXEC`; the shell's fds stay open in the new image).
+//!   lookup, `SYS_EXEC`; the descriptors 0/1/2 and any other unflagged fd
+//!   stay open in the new image).
 //!
 //! A line is a pipeline of up to 4 stages separated by `|`, with `<` (stdin of
 //! the first stage), `>` and `>>` (stdout of the last stage: create/truncate
@@ -21,31 +22,40 @@
 //! fds 0 and 1: before each `spawn` the stage's input/output is `dup2`ed onto
 //! 0/1 (the child inherits fds 0-2 by reference, higher fds are not
 //! inherited), after it the saved fds are restored and every temporary fd is
-//! closed, so the children hold the only pipe ends and EOF works. Builtins
-//! honour `>`/`>>` the same way but cannot be pipeline stages.
+//! closed, so the children hold the only pipe ends and EOF works. Every
+//! internal descriptor the shell keeps (the script file, the `dup`-saved 0/1,
+//! the redirection files and the pipe ends) is marked `FD_CLOEXEC`, so the
+//! `exec` builtin cannot leak it into the new image. Builtins honour `>`/`>>`
+//! the same way but cannot be pipeline stages.
 //!
-//! Every stage is added to the foreground set after its `spawn` (so Ctrl-C
-//! kills the whole pipeline); the shell waits for all stages (any-child
-//! `wait`, so neither end of a pipe has to exit first) and reports the last
-//! stage's status when it is non-zero.
+//! Job control: the shell is its own process group and the console foreground
+//! group while it reads. Each foreground line gets a NEW group (the first
+//! stage's `spawn` carries `SPAWN_PGID_NEW_FG`, later stages join its
+//! pid), so Ctrl-C/Ctrl-Z reach exactly that job and the kernel's tty never
+//! lets a background reader steal input (SIGTTIN stops it). The shell waits
+//! for all stages (any-child `wait`, so neither end of a pipe has to exit
+//! first) with `WUNTRACED`: Ctrl-Z prints `[N] stopped <cmd>` and leaves a job
+//! in the table, `fg [N]` continues it in the foreground (`tcsetpgrp` +
+//! SIGCONT) and `bg [N]` in the background. After every wait the shell takes
+//! the tty back (allowed because the target is its own group). It ignores
+//! SIGINT/SIGTSTP/SIGTTIN/SIGTTOU: at the prompt Ctrl-C then falls back to
+//! the kernel's ETX, which `read_line` renders as `^C` and a fresh prompt.
 //!
-//! A line ending in `&` runs in the background (a pipeline or redirections
-//! work too; a builtin ignores the `&` and runs in the foreground): the stages
-//! are spawned, not waited for and not added to the foreground set (Ctrl-C
-//! does not touch them), and the shell prints `[N] <pid>` (the last stage's
-//! pid) and prompts again. Before each prompt it reaps finished jobs with
-//! `WNOHANG` and prints `[N] done (status S)` (S = the last stage's status).
-//! `jobs` lists the running ones (`[N] <pid> running <command>`), `fg [N]`
-//! (default: the highest-numbered job) makes a job the foreground set and
-//! waits for it; `kill [-SIG] <pid>` is the external `kill.elf`. Background
-//! jobs share the terminal with the shell and with each other: there is no
-//! SIGTTIN, so a background reader of stdin competes with the shell for keys.
+//! A line ending in `&` runs in the background: the stages are spawned in
+//! their own group (`SPAWN_PGID_NEW`), not waited for, and the shell prints
+//! `[N] <pid>` (the last stage's pid) and prompts again. Before each prompt it
+//! reaps finished jobs with `WNOHANG|WUNTRACED|WCONTINUED` and prints `[N] done
+//! (status S)` (S = the last stage's status) or `[N] stopped <cmd>`; `jobs`
+//! lists `[N] <pid> running|stopped <command>`. `kill [-SIG] <pid>` is the
+//! external `kill.elf`. On `exit` the shell SIGKILLs every stopped job (the
+//! kernel would also kill a stopped group orphaned by the exit; this makes it
+//! visible) and prints one `sh: killing stopped job [N]` line per job.
 //!
 //! Script mode (`sh <file>`) runs a file through a 1 KiB reader on an fd >= 3.
-//! Ctrl-C during a script interrupts only the current foreground child (the
-//! shell calls `setfg(0)` at every line and `setfg(stage)` around a child), so
-//! the script continues with the next line; a background job started by the
-//! script outlives it at EOF, exactly as with an interactive shell.
+//! Ctrl-C during a script interrupts only the current foreground child (each
+//! line is its own group), so the script continues with the next line; a
+//! background job started by the script outlives it at EOF, exactly as with an
+//! interactive shell.
 //!
 //! No allocator: every buffer is a fixed array on the stack.
 
@@ -54,10 +64,12 @@
 
 use core::ffi::{c_char, CStr};
 use ulib::{
-    arg, chdir, close, dup, dup2, exec, exit, getcwd, getpid, kill, open_cstr, pipe, puts, read,
-    set_foreground, spawn, stat, wait, wait_nohang, write, write_all, Line, Stat, CWD_MAX,
-    KIND_FILE, MAX_ARGC, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGKILL, STDIN_FILENO,
-    STDOUT_FILENO,
+    arg, chdir, close, dup, dup2, exec, exit, getcwd, getpid, kill_group, open_cstr, pipe_flags,
+    puts, read, set_cloexec, setpgid, sig_default, sig_ignore, spawn_flags, stat, tcgetpgrp,
+    tcsetpgrp, wait_flags, wifcontinued, wifstopped, write, write_all, Line, Stat, CWD_MAX,
+    KIND_FILE, MAX_ARGC, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGCONT,
+    SIGINT, SIGKILL, SIGTSTP, SIGTTIN, SIGTTOU, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDIN_FILENO,
+    STDOUT_FILENO, WCONTINUED, WNOHANG, WUNTRACED,
 };
 
 /// Longest input line, matching the kernel shell.
@@ -77,10 +89,10 @@ const PATH_BUF: usize = MAX_LINE + 16;
 /// Directories searched for a command word without `/`, in order.
 const SEARCH_DIRS: [&[u8]; 2] = [b"/", b"/bin/"];
 
-const HELP: &str = "builtins: exit [code], echo <args...>, help, pid, cd [dir], pwd, exec <cmd> [args...], jobs, fg [N]\n\
+const HELP: &str = "builtins: exit [code], echo <args...>, help, pid, cd [dir], pwd, exec <cmd> [args...], jobs, fg [N], bg [N]\n\
 a command word runs <word>.elf from / or /bin (a word with / is a path; .elf is added when missing)\n\
 cmd1 | cmd2 ..., < file, > file, >> file work for programs; builtins honour > and >>\n\
-a trailing & runs the command in the background ([N] <pid>; jobs, fg [N]); kill [-SIG] <pid> signals a process\n";
+a trailing & runs the command in the background ([N] <pid>; jobs, fg [N], bg [N]); Ctrl-Z stops the foreground job; kill [-SIG] <pid> signals a process\n";
 
 /// Result of `read_line`.
 enum Input {
@@ -375,14 +387,14 @@ fn find_cmd(word: &[u8], out: &mut [u8; PATH_BUF]) -> Option<usize> {
 /// Spawn the program `word` resolves to (`find_cmd`) with `argv`; the child
 /// inherits the current fds 0-2 and the current directory. Returns the pid or
 /// -1 (also when no program was found).
-fn spawn_word(word: &CStr, argv: &[&CStr]) -> i64 {
+fn spawn_word(word: &CStr, argv: &[&CStr], pgid: u64) -> i64 {
     let mut path = [0u8; PATH_BUF];
     let Some(n) = find_cmd(word.to_bytes(), &mut path) else {
         return -1;
     };
     // SAFETY: `find_cmd` wrote a NUL at `path[n]` and words hold no other NUL.
     let path = unsafe { CStr::from_bytes_with_nul_unchecked(&path[..=n]) };
-    spawn(path, argv)
+    spawn_flags(path, argv, pgid)
 }
 
 /// `close` for an fd that may be absent (-1).
@@ -405,7 +417,7 @@ fn open_redirs(
     let name = |i: usize| unsafe { CStr::from_bytes_with_nul_unchecked(&buf[starts[i]..=ends[i]]) };
     let mut infd = -1;
     if let Some(t) = p.infile {
-        infd = open_cstr(name(t), O_RDONLY);
+        infd = open_cstr(name(t), O_RDONLY | O_CLOEXEC);
         if infd < 0 {
             report(name(t).to_bytes(), "cannot open\n");
             return None;
@@ -414,7 +426,7 @@ fn open_redirs(
     let mut outfd = -1;
     if let Some(t) = p.outfile {
         let mode = if p.append { O_APPEND } else { O_TRUNC };
-        outfd = open_cstr(name(t), O_WRONLY | O_CREAT | mode);
+        outfd = open_cstr(name(t), O_WRONLY | O_CREAT | mode | O_CLOEXEC);
         if outfd < 0 {
             close_opt(infd);
             report(name(t).to_bytes(), "cannot open\n");
@@ -430,10 +442,10 @@ fn run_builtin(argv: &[&CStr]) {
     let argc = argv.len();
     if cmd == b"exit" {
         if argc == 1 {
-            exit(0);
+            sh_quit(0);
         }
         match parse_u64(argv[1].to_bytes()) {
-            Some(code) if argc == 2 => exit(code),
+            Some(code) if argc == 2 => sh_quit(code),
             _ => puts("sh: exit: numeric argument required\n"),
         };
     } else if cmd == b"echo" {
@@ -475,13 +487,21 @@ fn run_builtin(argv: &[&CStr]) {
         if let Some(n) = find_cmd(argv[1].to_bytes(), &mut path) {
             // SAFETY: `find_cmd` wrote a NUL at `path[n]`.
             let p = unsafe { CStr::from_bytes_with_nul_unchecked(&path[..=n]) };
-            // The new image takes over the terminal: make it the foreground
-            // process (the shell's pid is kept) so Ctrl-C reaches it.
-            set_foreground(getpid() as u64);
+            // The new image takes over the terminal (the shell is foreground
+            // at the prompt and keeps its pid); restore the default stop and
+            // interrupt dispositions, which the shell ignores.
+            sig_default(SIGINT);
+            sig_default(SIGTSTP);
+            sig_default(SIGTTIN);
+            sig_default(SIGTTOU);
             exec(p, &argv[1..]);
-            set_foreground(0);
+            // `exec` returns only on failure: the shell must keep ignoring
+            // the terminal signals, or the next Ctrl-C would kill it.
+            let _ = sig_ignore(SIGINT);
+            let _ = sig_ignore(SIGTSTP);
+            let _ = sig_ignore(SIGTTIN);
+            let _ = sig_ignore(SIGTTOU);
         }
-        // `exec` returns only on failure.
         report_arg(b"exec", argv[1].to_bytes(), "not found\n");
     } else if cmd == b"jobs" {
         reap_jobs();
@@ -494,7 +514,7 @@ fn run_builtin(argv: &[&CStr]) {
                     .num(i as u64 + 1)
                     .str("] ")
                     .num(j.pids[j.n - 1])
-                    .str(" running ")
+                    .str(if j.stopped { " stopped " } else { " running " })
                     .bytes(&j.name[..j.name_len])
                     .str("\n")
                     .flush();
@@ -503,6 +523,8 @@ fn run_builtin(argv: &[&CStr]) {
         }
     } else if cmd == b"fg" {
         run_fg(argv);
+    } else if cmd == b"bg" {
+        run_bg(argv);
     }
 }
 
@@ -516,6 +538,7 @@ fn is_builtin(cmd: &[u8]) -> bool {
         || cmd == b"exec"
         || cmd == b"jobs"
         || cmd == b"fg"
+        || cmd == b"bg"
 }
 
 /// Most background jobs.
@@ -523,7 +546,8 @@ const MAX_JOBS: usize = 8;
 /// Longest command name kept for `jobs`.
 const NAME_MAX: usize = 15;
 
-/// A background job: the stages of one command line.
+/// A job: the stages of one command line, their process group and whether a
+/// stop signal is outstanding (`stopped`; cleared by `fg`/`bg`/SIGCONT).
 #[derive(Clone, Copy)]
 struct Job {
     used: bool,
@@ -534,6 +558,13 @@ struct Job {
     /// Exit status of the last stage (valid once it is done; `STATUS_UNKNOWN`
     /// when the stage vanished without a status being recorded).
     status: u64,
+    /// Process group of the job (the first stage's pid).
+    pgid: u64,
+    /// At least one live stage is stopped; `jobs` prints `stopped`.
+    stopped: bool,
+    /// The current stop event was already printed (a stop consumed by a
+    /// foreground `wait` is printed by the next `reap_jobs` prompt).
+    stop_printed: bool,
     name: [u8; NAME_MAX],
     name_len: usize,
 }
@@ -544,6 +575,9 @@ const NO_JOB: Job = Job {
     pids: [0; MAX_STAGES],
     done: [false; MAX_STAGES],
     status: 0,
+    pgid: 0,
+    stopped: false,
+    stop_printed: false,
     name: [0; NAME_MAX],
     name_len: 0,
 };
@@ -605,9 +639,35 @@ fn job_note(pid: u64, status: u64) -> bool {
     false
 }
 
-/// Poll every running job with `WNOHANG`; print `[N] done (status S)` for the
-/// ones that finished (also those a foreground `wait` already reaped) and
-/// free their slots. Called before each prompt.
+/// `pid` (just reported stopped by `wait`) belongs to a job: mark that job
+/// stopped. True when a job has this pid.
+fn job_note_stop(pid: u64) -> bool {
+    let mut i = 0;
+    while i < MAX_JOBS {
+        let j = &mut jobs()[i];
+        if j.used {
+            let mut k = 0;
+            while k < j.n {
+                if j.pids[k] == pid && !j.done[k] {
+                    j.stopped = true;
+                    j.stop_printed = false;
+                    return true;
+                }
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Poll every job with `WNOHANG|WUNTRACED|WCONTINUED`; print `[N] done
+/// (status S)` for the ones that finished, `[N] stopped <cmd>` once when a job
+/// stops (SIGTTIN on a background reader, Ctrl-Z), and free finished slots.
+/// `WCONTINUED` clears a stale stop flag on an external SIGCONT; a job whose
+/// stages all finished while stopped is marked done regardless (a stopped job
+/// can be killed without `bg`/`fg`, so `stopped` must not pin the slot).
+/// Called before each prompt.
 fn reap_jobs() {
     let mut i = 0;
     while i < MAX_JOBS {
@@ -617,9 +677,18 @@ fn reap_jobs() {
                 let (pid, done) = (jobs()[i].pids[k], jobs()[i].done[k]);
                 if !done {
                     let mut st = 0u64;
-                    let r = wait_nohang(pid, Some(&mut st));
+                    let r = wait_flags(pid, Some(&mut st), WNOHANG | WUNTRACED | WCONTINUED);
                     if r == pid as i64 {
-                        job_note(pid, st);
+                        if wifstopped(st) {
+                            // The stop notice is emitted after the per-stage
+                            // scan: a foreground `wait` may already have
+                            // consumed this event (stop_printed stays false).
+                            jobs()[i].stopped = true;
+                        } else if wifcontinued(st) {
+                            jobs()[i].stopped = false;
+                        } else {
+                            job_note(pid, st);
+                        }
                     } else if r < 0 {
                         // Gone and no status recorded by whoever reaped it.
                         jobs()[i].done[k] = true;
@@ -630,13 +699,20 @@ fn reap_jobs() {
                 }
                 k += 1;
             }
-            if job_finished(&jobs()[i]) {
+            // A job can stop, then die (SIGKILL or an external SIGCONT+exit)
+            // without fg/bg ever clearing `stopped`: all stages done wins.
+            if jobs()[i].used && job_finished(&jobs()[i]) {
+                jobs()[i].stopped = false;
+            }
+            if jobs()[i].used && jobs()[i].stopped && !jobs()[i].stop_printed {
+                print_stopped(i);
+            }
+            if jobs()[i].used && !jobs()[i].stopped && job_finished(&jobs()[i]) {
+                let number = i as u64 + 1;
+                let status = jobs()[i].status;
                 add_status(
-                    Line::new()
-                        .str("[")
-                        .num(i as u64 + 1)
-                        .str("] done (status "),
-                    jobs()[i].status,
+                    Line::new().str("[").num(number).str("] done (status "),
+                    status,
                 )
                 .str(")\n")
                 .flush();
@@ -646,10 +722,15 @@ fn reap_jobs() {
         i += 1;
     }
 }
+/// Register a job (all stages running) in group `pgid`; its number is the
+/// lowest free one. `None` when the table is full.
+fn add_job(pids: &[u64], pgid: u64, name: &[u8]) -> Option<usize> {
+    add_job_at(pids, &[false; MAX_STAGES], pgid, name)
+}
 
-/// Register a job; its number is the lowest free one. `None` when the table
-/// is full.
-fn add_job(pids: &[u64], name: &[u8]) -> Option<usize> {
+/// `add_job` with already-reaped stages marked (`done`), for a foreground job
+/// that stopped after some stages had exited.
+fn add_job_at(pids: &[u64], done: &[bool; MAX_STAGES], pgid: u64, name: &[u8]) -> Option<usize> {
     let mut i = 0;
     while i < MAX_JOBS {
         if !jobs()[i].used {
@@ -657,9 +738,11 @@ fn add_job(pids: &[u64], name: &[u8]) -> Option<usize> {
             *j = NO_JOB;
             j.used = true;
             j.n = pids.len();
+            j.pgid = pgid;
             let mut k = 0;
             while k < pids.len() {
                 j.pids[k] = pids[k];
+                j.done[k] = done[k];
                 k += 1;
             }
             let n = if name.len() < NAME_MAX {
@@ -680,23 +763,25 @@ fn add_job(pids: &[u64], name: &[u8]) -> Option<usize> {
 /// its running stages join the foreground set (Ctrl-C reaches them) and the
 /// shell waits for all of them. Reports a non-zero status like a foreground
 /// command; a job that had already finished is just reported as done.
-fn run_fg(argv: &[&CStr]) {
-    let mut idx = MAX_JOBS;
+/// Select the job for `fg [N]`/`bg [N]`: N when given, else the
+/// highest-numbered one. Reports errors like the old builtins.
+fn select_job(argv: &[&CStr], cmd: &[u8]) -> Option<usize> {
     if argv.len() > 2 {
-        report(b"fg", "too many arguments\n");
-        return;
+        report(cmd, "too many arguments\n");
+        return None;
     }
     if argv.len() == 2 {
         match parse_u64(argv[1].to_bytes()) {
             Some(n) if n >= 1 && (n as usize) <= MAX_JOBS && jobs()[n as usize - 1].used => {
-                idx = n as usize - 1;
+                Some(n as usize - 1)
             }
             _ => {
-                report(b"fg", "no such job\n");
-                return;
+                report(cmd, "no such job\n");
+                None
             }
         }
     } else {
+        let mut idx = MAX_JOBS;
         let mut i = 0;
         while i < MAX_JOBS {
             if jobs()[i].used {
@@ -705,32 +790,31 @@ fn run_fg(argv: &[&CStr]) {
             i += 1;
         }
         if idx == MAX_JOBS {
-            report(b"fg", "no current job\n");
-            return;
+            report(cmd, "no current job\n");
+            None
+        } else {
+            Some(idx)
         }
     }
-    let mut k = 0;
-    while k < jobs()[idx].n {
-        if !jobs()[idx].done[k] {
-            set_foreground(jobs()[idx].pids[k]);
-        }
-        k += 1;
-    }
-    while !job_finished(&jobs()[idx]) {
-        let mut st = 0u64;
-        let r = wait(0, Some(&mut st));
-        if r < 0 {
-            break;
-        }
-        job_note(r as u64, st);
-    }
-    set_foreground(0);
-    if !job_finished(&jobs()[idx]) {
-        // `wait` failed while a stage may still run: keep the job (so
-        // `jobs`/`kill` can still reach it and the prompt reaper retries).
-        report(b"fg", "wait failed, the job is still running\n");
-        return;
-    }
+}
+
+/// `[N] stopped <cmd>` for job `idx` (one write, so another process's output
+/// cannot land inside the line).
+fn print_stopped(idx: usize) {
+    let number = idx as u64 + 1;
+    let j = &jobs()[idx];
+    let mut line = Line::new();
+    line.str("[")
+        .num(number)
+        .str("] stopped ")
+        .bytes(&j.name[..j.name_len])
+        .str("\n");
+    line.flush();
+    jobs()[idx].stop_printed = true;
+}
+
+/// `sh: <cmd>: exited with status N` for a finished job (non-zero only).
+fn print_job_exit(idx: usize) {
     let (status, name_len) = (jobs()[idx].status, jobs()[idx].name_len);
     if status != 0 {
         write(STDOUT_FILENO, b"sh: ");
@@ -739,31 +823,138 @@ fn run_fg(argv: &[&CStr]) {
             .str("\n")
             .flush();
     }
-    jobs()[idx] = NO_JOB;
 }
 
-/// Wait for `n` foreground children (any order, so a writer blocked on a pipe
-/// whose reader exited, or the reverse, is always reaped); returns the status
-/// of `last_pid` (0 if it was not among them). A background job that exits
-/// meanwhile is recorded in the job table and not counted.
-fn reap(n: usize, last_pid: u64) -> u64 {
-    let mut last_status = 0;
-    let mut got = 0;
-    while got < n {
-        let mut status = 0u64;
-        let r = wait(0, Some(&mut status));
+/// `fg [N]`: give job N the terminal, continue its group and wait for it. A
+/// job stopped again is reported and kept; a finished one prints its non-zero
+/// status. The shell always takes the terminal back; it ignores SIGTTOU (as
+/// real shells do), so the kernel's foreground-group rule lets it through.
+fn run_fg(argv: &[&CStr]) {
+    let Some(idx) = select_job(argv, b"fg") else {
+        return;
+    };
+    let pgid = jobs()[idx].pgid;
+    if tcsetpgrp(STDIN_FILENO, pgid) < 0 {
+        report(b"fg", "cannot take the terminal\n");
+        return;
+    }
+    jobs()[idx].stopped = false;
+    kill_group(pgid, SIGCONT);
+    // Announce the job after the hand-over (bash does the same): tests and a
+    // person at the console can see exactly when the job owns the tty.
+    let name_len = jobs()[idx].name_len;
+    Line::new()
+        .str("fg: ")
+        .bytes(&jobs()[idx].name[..name_len])
+        .str("\n")
+        .flush();
+    loop {
+        let mut st = 0u64;
+        let r = wait_flags(0, Some(&mut st), WUNTRACED);
         if r < 0 {
             break;
         }
-        if job_note(r as u64, status) {
+        if wifstopped(st) {
+            job_note_stop(r as u64);
+            if jobs()[idx].stopped {
+                print_stopped(idx);
+                tcsetpgrp(STDIN_FILENO, getpid() as u64);
+                return;
+            }
             continue;
         }
-        got += 1;
-        if r as u64 == last_pid {
-            last_status = status;
+        if wifcontinued(st) {
+            continue;
+        }
+        job_note(r as u64, st);
+        if job_finished(&jobs()[idx]) {
+            break;
         }
     }
-    last_status
+    tcsetpgrp(STDIN_FILENO, getpid() as u64);
+    if jobs()[idx].stopped {
+        return;
+    }
+    if !job_finished(&jobs()[idx]) {
+        report(b"fg", "wait failed, the job is still running\n");
+        return;
+    }
+    print_job_exit(idx);
+    jobs()[idx] = NO_JOB;
+}
+
+/// `bg [N]`: continue job N's group in the background; the shell keeps the
+/// terminal. Quiet on success (like a resumed job), reports unknown jobs.
+fn run_bg(argv: &[&CStr]) {
+    let Some(idx) = select_job(argv, b"bg") else {
+        return;
+    };
+    let pgid = jobs()[idx].pgid;
+    if kill_group(pgid, SIGCONT) < 0 {
+        report(b"bg", "no such job\n");
+        return;
+    }
+    jobs()[idx].stopped = false;
+}
+
+/// Exit the shell: print and SIGKILL every stopped job (the kernel also kills
+/// a stopped group orphaned by the exit; this makes it visible), leave running
+/// background jobs alone, then exit.
+fn sh_quit(code: u64) -> ! {
+    let mut i = 0;
+    while i < MAX_JOBS {
+        if jobs()[i].used && jobs()[i].stopped {
+            let number = i as u64 + 1;
+            Line::new()
+                .str("sh: killing stopped job [")
+                .num(number)
+                .str("]\n")
+                .flush();
+            kill_group(jobs()[i].pgid, SIGKILL);
+            jobs()[i] = NO_JOB;
+        }
+        i += 1;
+    }
+    exit(code)
+}
+
+/// Wait for a foreground line: `pids[..n]` (already foreground, one group).
+/// Marks exited stages in `done`, stores the last stage's status in `last` and
+/// returns true when the line STOPPED (SIGTSTP/SIGTTIN/SIGTTOU), false when
+/// every stage exited (or the wait failed).
+fn wait_line(pids: &[u64], n: usize, done: &mut [bool; MAX_STAGES], last: &mut u64) -> bool {
+    let mut got = 0usize;
+    while got < n {
+        let mut st = 0u64;
+        let r = wait_flags(0, Some(&mut st), WUNTRACED);
+        if r < 0 {
+            break;
+        }
+        if wifstopped(st) {
+            if job_note_stop(r as u64) {
+                continue; // a background job stopped; this line goes on
+            }
+            return true;
+        }
+        if wifcontinued(st) {
+            continue;
+        }
+        if job_note(r as u64, st) {
+            continue;
+        }
+        let mut k = 0;
+        while k < n {
+            if pids[k] == r as u64 && !done[k] {
+                done[k] = true;
+                got += 1;
+            }
+            k += 1;
+        }
+        if r as u64 == pids[n - 1] {
+            *last = st;
+        }
+    }
+    false
 }
 
 /// Run one parsed line.
@@ -816,6 +1007,9 @@ fn run_line(
         let mut saved = -1;
         if outfd >= 0 {
             saved = dup(STDOUT_FILENO);
+            if saved >= 0 {
+                set_cloexec(saved as u64, true);
+            }
             dup2(outfd as u64, STDOUT_FILENO);
         }
         close_opt(outfd);
@@ -830,7 +1024,13 @@ fn run_line(
 
     // Pipeline. `saved_in`/`saved_out` are the shell's own 0 and 1.
     let saved_in = dup(STDIN_FILENO);
+    if saved_in >= 0 {
+        set_cloexec(saved_in as u64, true);
+    }
     let saved_out = dup(STDOUT_FILENO);
+    if saved_out >= 0 {
+        set_cloexec(saved_out as u64, true);
+    }
     let mut pids = [0u64; MAX_STAGES];
     let mut spawned = 0;
     let mut prev_rd: i64 = -1;
@@ -839,7 +1039,7 @@ fn run_line(
     while s < p.stages {
         let (mut rd_next, mut wr) = (-1i64, -1i64);
         if s + 1 < p.stages {
-            let Some((r, w)) = pipe() else {
+            let Some((r, w)) = pipe_flags(O_CLOEXEC) else {
                 puts("sh: cannot create a pipe\n");
                 failed = true;
                 break;
@@ -855,7 +1055,19 @@ fn run_line(
         if out_src >= 0 {
             dup2(out_src as u64, STDOUT_FILENO);
         }
-        let pid = spawn_word(argv[s][0], &argv[s][..p.len[s]]);
+        // Stage 0 starts the job's process group (and makes it foreground
+        // atomically for a foreground line); later stages join that group
+        // (plain pgid values; the sentinels are above every pid).
+        let pgid = if s == 0 {
+            if background {
+                SPAWN_PGID_NEW
+            } else {
+                SPAWN_PGID_NEW_FG
+            }
+        } else {
+            pids[0]
+        };
+        let pid = spawn_word(argv[s][0], &argv[s][..p.len[s]], pgid);
         // Restore the shell's fds and drop this stage's pipe ends: the child
         // now holds the only references.
         dup2(saved_in as u64, STDIN_FILENO);
@@ -868,11 +1080,6 @@ fn run_line(
             failed = true;
             break;
         }
-        // A foreground stage joins the foreground set: Ctrl-C kills the
-        // pipeline. A background stage does not.
-        if !background {
-            set_foreground(pid as u64);
-        }
         pids[spawned] = pid as u64;
         spawned += 1;
         s += 1;
@@ -884,19 +1091,21 @@ fn run_line(
     close_opt(saved_out);
 
     if failed {
-        // Abort: kill what already runs, then reap it so nothing is leaked.
-        let mut k = 0;
-        while k < spawned {
-            kill(pids[k], SIGKILL);
-            k += 1;
+        // Abort: kill what already runs (the whole job group), reap it.
+        if spawned > 0 {
+            kill_group(pids[0], SIGKILL);
         }
-        reap(spawned, 0);
-        set_foreground(0);
+        let mut done = [false; MAX_STAGES];
+        let mut last = 0u64;
+        wait_line(&pids[..spawned], spawned, &mut done, &mut last);
+        if !background {
+            tcsetpgrp(STDIN_FILENO, getpid() as u64);
+        }
         return;
     }
     if background {
-        // Not waited for, not in the foreground set (Ctrl-C leaves it alone).
-        if let Some(i) = add_job(&pids[..spawned], argv[0][0].to_bytes()) {
+        // Its own group, not waited for; the prompt reaper reports events.
+        if let Some(i) = add_job(&pids[..spawned], pids[0], argv[0][0].to_bytes()) {
             Line::new()
                 .str("[")
                 .num(i as u64 + 1)
@@ -907,8 +1116,26 @@ fn run_line(
         }
         return;
     }
-    let status = reap(spawned, pids[spawned - 1]);
-    set_foreground(0);
+    let mut done = [false; MAX_STAGES];
+    let mut status = 0u64;
+    let stopped = wait_line(&pids[..spawned], spawned, &mut done, &mut status);
+    // Take the terminal back (the job group is foreground until now). The
+    // shell ignores SIGTTOU, so the kernel's rule lets this through even
+    // while a stopped job still owns the foreground.
+    tcsetpgrp(STDIN_FILENO, getpid() as u64);
+    if stopped {
+        if let Some(i) = add_job_at(&pids[..spawned], &done, pids[0], argv[0][0].to_bytes()) {
+            jobs()[i].stopped = true;
+            print_stopped(i);
+        } else {
+            // No table slot: never leave a stopped job unreachable. Kill the
+            // group and reap it; A1 terminates the stopped stages themselves.
+            puts("sh: too many jobs, killing stopped job\n");
+            kill_group(pids[0], SIGKILL);
+            wait_line(&pids[..spawned], spawned, &mut done, &mut status);
+        }
+        return;
+    }
     if status != 0 {
         let w = argv[p.stages - 1][0].to_bytes();
         write(STDOUT_FILENO, b"sh: ");
@@ -1025,6 +1252,21 @@ fn script_done(path: &CStr) {
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
+    // Job control: the shell owns its process group and, when it owns the
+    // console, the foreground group. It handles Ctrl-C itself through the
+    // kernel's ETX fallback (it ignores SIGINT, so the tty queues 0x03) and
+    // ignores the terminal-stop signals the way real shells do; children get
+    // fresh default dispositions (`spawn`).
+    let me = getpid() as u64;
+    let _ = sig_ignore(SIGINT);
+    let _ = sig_ignore(SIGTSTP);
+    let _ = sig_ignore(SIGTTIN);
+    let _ = sig_ignore(SIGTTOU);
+    let _ = setpgid(0, 0);
+    let fg = tcgetpgrp(STDIN_FILENO);
+    if fg == 0 || fg == me as i64 {
+        let _ = tcsetpgrp(STDIN_FILENO, me);
+    }
     let mut buf = [0u8; LINE_BUF];
     let mut exp = [0u8; EXP_BUF];
     let mut starts = [0usize; MAX_TOK];
@@ -1035,7 +1277,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         None
     };
     let mut script = script_path.map(|path| {
-        let fd = open_cstr(path, O_RDONLY);
+        let fd = open_cstr(path, O_RDONLY | O_CLOEXEC);
         if fd < 0 {
             report(path.to_bytes(), "cannot open\n");
             exit(1);
@@ -1053,7 +1295,6 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         puts("sh: type 'help' for commands, 'exit' for the kernel shell\n");
     }
     loop {
-        set_foreground(0);
         reap_jobs();
         let len = match script.as_mut() {
             Some(sc) => match sc.next_visible_line(&mut buf) {
@@ -1063,7 +1304,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                     // and terminates before this point, so it prints no done
                     // marker.
                     script_done(sc.path);
-                    exit(0)
+                    sh_quit(0)
                 }
             },
             None => {
@@ -1071,7 +1312,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                 match read_line(&mut buf) {
                     Input::Line(len) => len,
                     Input::Interrupted => continue,
-                    Input::Eof => exit(1),
+                    Input::Eof => sh_quit(1),
                 }
             }
         };
@@ -1088,7 +1329,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         }
         let elen = expand(&buf, len, &mut exp);
         let Some(ntok) = split(&mut exp, elen, &mut starts, &mut ends) else {
-            puts("sh: too many arguments (max 16)\n");
+            puts("sh: too many words (max 40)\n");
             continue;
         };
         if ntok == 0 {

@@ -25,6 +25,7 @@ cp target/x86_64-user/release/probe build/esp/probe.elf
 cp target/x86_64-user/release/echo build/esp/echo.elf
 cp target/x86_64-user/release/heap build/esp/heap.elf
 cp target/x86_64-user/release/fdtest build/esp/fdtest.elf
+cp target/x86_64-user/release/vfst build/esp/vfst.elf
 cp target/x86_64-user/release/spin_a build/esp/spin_a.elf
 cp target/x86_64-user/release/spin_b build/esp/spin_b.elf
 cp target/x86_64-user/release/panic build/esp/panic.elf
@@ -55,6 +56,8 @@ cp target/x86_64-user/release/mmapt build/esp/mmapt.elf
 cp target/x86_64-user/release/forkt build/esp/forkt.elf
 cp target/x86_64-user/release/exect build/esp/exect.elf
 cp target/x86_64-user/release/sigt build/esp/sigt.elf
+cp target/x86_64-user/release/jobt build/esp/jobt.elf
+cp target/x86_64-user/release/selfstop build/esp/selfstop.elf
 cp target/x86_64-user/release/smpt build/esp/smpt.elf
 cp target/x86_64-user/release/udpecho build/esp/udpecho.elf
 cp target/x86_64-user/release/udpsend build/esp/udpsend.elf
@@ -100,12 +103,14 @@ mcopy -i build/os.img scripts/t/dcln.sh ::TESTS/DCLN.SH
 mcopy -i build/os.img scripts/t/bigw.sh ::TESTS/BIGW.SH
 mcopy -i build/os.img scripts/t/big.sh ::TESTS/BIG.SH
 mcopy -i build/os.img scripts/t/stdin.sh ::TESTS/STDIN.SH
+mcopy -i build/os.img scripts/t/vfs.sh ::TESTS/VFS.SH
 mcopy -i build/os.img build/esp/crash.elf ::CRASH.ELF
 mcopy -i build/os.img build/esp/hello.elf ::HELLO.ELF
 mcopy -i build/os.img build/esp/probe.elf ::PROBE.ELF
 mcopy -i build/os.img build/esp/echo.elf ::ECHO.ELF
 mcopy -i build/os.img build/esp/heap.elf ::HEAP.ELF
 mcopy -i build/os.img build/esp/fdtest.elf ::FDTEST.ELF
+mcopy -i build/os.img build/esp/vfst.elf ::VFST.ELF
 mcopy -i build/os.img build/esp/spin_a.elf ::SPIN_A.ELF
 mcopy -i build/os.img build/esp/spin_b.elf ::SPIN_B.ELF
 mcopy -i build/os.img build/esp/panic.elf ::PANIC.ELF
@@ -136,6 +141,8 @@ mcopy -i build/os.img build/esp/mmapt.elf ::MMAPT.ELF
 mcopy -i build/os.img build/esp/forkt.elf ::FORKT.ELF
 mcopy -i build/os.img build/esp/exect.elf ::EXECT.ELF
 mcopy -i build/os.img build/esp/sigt.elf ::SIGT.ELF
+mcopy -i build/os.img build/esp/jobt.elf ::JOBT.ELF
+mcopy -i build/os.img build/esp/selfstop.elf ::SELFSTOP.ELF
 mcopy -i build/os.img build/esp/smpt.elf ::SMPT.ELF
 mcopy -i build/os.img build/esp/udpecho.elf ::UDPECHO.ELF
 mcopy -i build/os.img build/esp/udpsend.elf ::UDPSEND.ELF

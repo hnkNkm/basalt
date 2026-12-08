@@ -1,17 +1,17 @@
-//! `kill`/`setfg` test. Numbered checks:
+//! `kill`/process-group test. Numbered checks:
 //! 1. spawn `sleep 100000` (let it block), `kill` -> 0, `wait` -> status 137;
 //! 2. spawn `busy`, one `yield_now()`, `kill` -> 0, `wait` -> status 137;
 //! 3. `kill(9999, SIGKILL)` -> -1;
 //! 4. `kill` of an already reaped pid -> -1;
-//! 5. `set_foreground` of a pid that is not the caller or its child -> -1;
-//! 6. `set_foreground(self)` and `set_foreground(0)` -> 0.
+//! 5. `setpgid` of an unknown pid -> -1;
+//! 6. `setpgid(0, 0)` and `getpgid(0)` name the caller's own group.
 //!
 //! Prints `killt: ok`, or `killt: FAIL <n>` and exits 1.
 
 #![no_std]
 #![no_main]
 
-use ulib::{exit, getpid, kill, set_foreground, spawn, wait, yield_now, Line, SIGKILL};
+use ulib::{exit, getpgid, getpid, kill, setpgid, spawn, wait, yield_now, Line, SIGKILL};
 
 fn fail(n: u64) -> ! {
     Line::new().str("killt: FAIL ").num(n).str("\n").flush();
@@ -58,12 +58,13 @@ pub extern "C" fn _start() -> ! {
         fail(4);
     }
 
-    // (5) only the caller, its children and 0 may be the foreground.
-    if set_foreground(me as u64 + 1000) != -1 {
+    // (5) an unknown pid cannot be moved.
+    if setpgid(me as u64 + 1000, 0) != -1 {
         fail(5);
     }
-    // (6) the caller itself and "none" are accepted.
-    if set_foreground(me as u64) != 0 || set_foreground(0) != 0 {
+    // (6) the caller may (re)join its own group; pgid 0 means its own pid.
+    let pid = me as u64;
+    if setpgid(0, 0) != 0 || getpgid(0) != pid as i64 || getpgid(pid) != pid as i64 {
         fail(6);
     }
 

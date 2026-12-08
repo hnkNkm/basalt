@@ -24,29 +24,38 @@
 //! Standard descriptors 0/1/2 are installed by `process::run` (fresh objects)
 //! or inherited from the parent by `spawn`; fds 3 and above are NOT
 //! inherited (an implicit close-on-spawn), which keeps pipe ends and a shell's
-//! saved descriptors out of children so EOF works. `read(0)` never waits here:
+//! saved descriptors out of children so EOF works. A descriptor may carry the
+//! POSIX `FD_CLOEXEC` flag, which belongs to the SLOT (not the shared open
+//! file): `dup`/`dup2` give the new slot a clear flag, `fork` copies it, and
+//! a successful `exec` closes every flagged slot AFTER the new image is
+//! committed (see `process::close_on_exec`); a failed exec touches nothing.
+//! `spawn` is fork+exec-like: a flagged slot among 0/1/2 is not installed in
+//! the child either (the child gets it empty). `open`/`pipe`/`socket` take the
+//! flag at creation, `fcntl` reads and changes it. `read(0)` never waits here:
 //! when no complete line is queued (`keyboard::input_ready`) it consumes
 //! nothing and reports `Io::Block(Wait::Stdin)`, and the syscall layer blocks
-//! the process and restarts the syscall after the next keyboard IRQ. FAT file
-//! descriptors (`FileKind::File`) stream: nothing of the file is held in the
-//! kernel heap, `read`/`write` go to `fat::{read_at, write_at}` at the
-//! object's position `pos` (shared by `dup`s, private to separate `open`s) with
-//! a `fat::Cursor` chain cache. Directory descriptors are snapshots of
-//! `fat::list` (without `.`/`..`) as ready-to-copy `DirEnt` records.
+//! the process and restarts the syscall after the next keyboard IRQ. Regular
+//! file descriptors (`FileKind::File`) hold a VFS handle (`vfs::VfsFile`):
+//! nothing of the file is held in the kernel heap, `read`/`write` go through
+//! the mounted filesystem at the descriptor's position (shared by `dup`s,
+//! private to separate `open`s) and a backend chain cache. Directory
+//! descriptors are snapshots of `vfs::list` (without `.`/`..`) as
+//! ready-to-copy `DirEnt` records.
 //!
 //! `open` with `O_WRONLY` creates a missing file (`O_CREAT`), empties an
 //! existing one (`O_TRUNC`, the old data stays on disk until the commit) and
 //! otherwise writes in place; `O_APPEND` moves `pos` to the live end before
 //! every write. Data is written through to disk as it is written; the file's
-//! metadata (size, first cluster) is made durable by `fat::commit`, which runs
-//! when the LAST reference to the object goes away: at `close`, at an
-//! overwriting `dup2`, or when the process's table is dropped as the process
-//! terminates (exit, kill, fault: in `terminate_current`, before it switches
-//! away, not at reap), and ends with the object's `fat::close`. Those I/O
-//! calls poll AHCI with IF=0, so for their duration PIT ticks are lost (a
-//! large file costs uptime, nothing else). Several descriptors opened on the
-//! same file share one live size and chain inside `fat` (a reader sees what
-//! any writer has written so far; `stat` shows the size of the last commit);
+//! metadata is made durable by `vfs::VfsFile::commit` (the backend's drop
+//! hook), which runs when the LAST reference to the object goes away: at
+//! `close`, at an overwriting `dup2`, or when the process's table is dropped
+//! as the process terminates (exit, kill, fault: in `terminate_current`,
+//! before it switches away, not at reap), and ends with `VfsFile::close`.
+//! Those FAT I/O calls poll AHCI with IF=0, so for their duration PIT ticks
+//! are lost (a large file costs uptime, nothing else). Several descriptors
+//! opened on the same file share one live size and chain inside the backend
+//! (a reader sees what any writer has written so far; `stat` shows the size
+//! of the last commit);
 //! a file unlinked while open stays readable and writable until the last
 //! close, then its clusters are freed. `lseek` accepts offsets up to the LIVE
 //! size; there is no `O_RDWR`: a descriptor is read-only or write-only.
@@ -76,8 +85,8 @@ use crate::process::Wait;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use common::{
-    DirEnt, DIRENT_NAME_MAX, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_TRUNC, SEEK_CUR, SEEK_END,
-    SEEK_SET, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO,
+    DirEnt, DIRENT_NAME_MAX, FD_CLOEXEC, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_TRUNC,
+    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO,
 };
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -116,16 +125,10 @@ pub enum FileKind {
     Stdin,
     Stdout,
     Stderr,
-    /// A FAT file; see the module notes. `pos` is the byte offset of the
-    /// next transfer.
+    /// A regular file on a mounted filesystem; the VFS handle owns the
+    /// backend state and the byte position of the next transfer.
     File {
-        id: crate::fat::FileId,
-        cur: crate::fat::Cursor,
-        pos: u64,
-        readable: bool,
-        writable: bool,
-        /// `O_APPEND`: every write goes to the live end.
-        append: bool,
+        file: crate::vfs::VfsFile,
     },
     /// Directory snapshot; `pos` is the next entry `getdents` returns.
     Dir {
@@ -205,6 +208,10 @@ pub fn release(f: FileRef) -> Result<(), &'static str> {
 
 pub struct FdTable {
     slots: [Option<FileRef>; MAX_FDS],
+    /// `FD_CLOEXEC` per descriptor SLOT (POSIX: the flag belongs to the
+    /// descriptor, not to the shared open-file object). Meaningful only while
+    /// the slot is occupied; every install path sets it explicitly.
+    cloexec: [bool; MAX_FDS],
 }
 
 impl FdTable {
@@ -213,32 +220,45 @@ impl FdTable {
     pub const fn new() -> Self {
         FdTable {
             slots: [const { None }; MAX_FDS],
+            cloexec: [false; MAX_FDS],
         }
     }
 
     /// Install the standard descriptors (inherited or fresh). Existing
-    /// entries are replaced.
+    /// entries are replaced. Every installed (or emptied) slot starts with a
+    /// clear flag: `spawn` passes `None` for an inherited flagged slot.
     pub fn install_std(&mut self, std: [Option<FileRef>; 3]) {
-        let [i, o, e] = std;
-        self.slots[STDIN_FILENO as usize] = i;
-        self.slots[STDOUT_FILENO as usize] = o;
-        self.slots[STDERR_FILENO as usize] = e;
+        for (i, f) in std.into_iter().enumerate() {
+            self.slots[i] = f;
+            self.cloexec[i] = false;
+        }
     }
 
-    /// References to fds 0/1/2 for a child (`spawn`).
+    /// References to fds 0/1/2 for a child (`spawn`). A flagged slot is NOT
+    /// handed over (`None`): the child gets it empty, exactly as if the
+    /// inherited descriptor had been closed by an exec.
     pub fn clone_std(&self) -> [Option<FileRef>; 3] {
         [
-            self.slots[STDIN_FILENO as usize].clone(),
-            self.slots[STDOUT_FILENO as usize].clone(),
-            self.slots[STDERR_FILENO as usize].clone(),
+            STDIN_FILENO as usize,
+            STDOUT_FILENO as usize,
+            STDERR_FILENO as usize,
         ]
+        .map(|i| {
+            if self.cloexec[i] {
+                None
+            } else {
+                self.slots[i].clone()
+            }
+        })
     }
 
-    /// References to EVERY open descriptor, same numbers (`fork`: the child
-    /// shares all open files with the parent, unlike `spawn`'s fds 0/1/2).
+    /// References to EVERY open descriptor, same numbers and flags (`fork`:
+    /// the child shares all open files with the parent, unlike `spawn`'s fds
+    /// 0/1/2).
     pub fn clone_all(&self) -> FdTable {
         FdTable {
             slots: self.slots.clone(),
+            cloexec: self.cloexec,
         }
     }
 
@@ -255,26 +275,32 @@ impl FdTable {
     /// must `release` it (outside any table borrow).
     pub fn take(&mut self, fd: u64) -> Result<FileRef, &'static str> {
         match self.slots.get_mut(fd as usize) {
-            Some(slot) => slot.take().ok_or("fd: closed descriptor"),
+            Some(slot) => {
+                let f = slot.take().ok_or("fd: closed descriptor")?;
+                self.cloexec[fd as usize] = false;
+                Ok(f)
+            }
             None => Err("fd: bad descriptor"),
         }
     }
 
-    /// `dup`: another fd (the lowest free one) for the same open file.
+    /// `dup`: another fd (the lowest free one) for the same open file; the
+    /// new descriptor's flag is clear.
     pub fn dup(&mut self, old: u64) -> Result<u64, &'static str> {
         let f = self.get(old)?;
         for i in 0..MAX_FDS {
             if self.slots[i].is_none() {
                 self.slots[i] = Some(f);
+                self.cloexec[i] = false;
                 return Ok(i as u64);
             }
         }
         Err("fd: no free descriptor")
     }
 
-    /// `dup2`: make `new` refer to `old`'s open file. Returns `new` and the
-    /// reference `new` held before (the caller must `release` it). `old ==
-    /// new` changes nothing.
+    /// `dup2`: make `new` refer to `old`'s open file and clear `new`'s flag.
+    /// Returns `new` and the reference `new` held before (the caller must
+    /// `release` it). `old == new` changes nothing (POSIX: the flag stays).
     pub fn dup2(&mut self, old: u64, new: u64) -> Result<(u64, Option<FileRef>), &'static str> {
         let f = self.get(old)?;
         if new as usize >= MAX_FDS {
@@ -284,27 +310,31 @@ impl FdTable {
             return Ok((new, None));
         }
         let displaced = self.slots[new as usize].replace(f);
+        self.cloexec[new as usize] = false;
         Ok((new, displaced))
     }
 
     /// Put `f` into the first free file descriptor (3 and up).
-    fn install(&mut self, f: FileRef) -> Result<u64, &'static str> {
+    fn install(&mut self, f: FileRef, cloexec: bool) -> Result<u64, &'static str> {
         for i in FIRST_FILE_FD..MAX_FDS {
             if self.slots[i].is_none() {
                 self.slots[i] = Some(f);
+                self.cloexec[i] = cloexec;
                 return Ok(i as u64);
             }
         }
         Err("fd: no free descriptor")
     }
 
-    /// Put a new open file into the first free descriptor (3 and up); on
-    /// failure it is handed back so the caller drops it outside the borrow.
-    pub fn install_new(&mut self, f: FileRef) -> Result<u64, FileRef> {
+    /// Put a new open file into the first free descriptor (3 and up) with
+    /// `cloexec` applied; on failure it is handed back so the caller drops it
+    /// outside the borrow.
+    pub fn install_new(&mut self, f: FileRef, cloexec: bool) -> Result<u64, FileRef> {
         let slot = (FIRST_FILE_FD..MAX_FDS).find(|&i| self.slots[i].is_none());
         match slot {
             Some(i) => {
                 self.slots[i] = Some(f);
+                self.cloexec[i] = cloexec;
                 Ok(i as u64)
             }
             None => Err(f),
@@ -312,7 +342,8 @@ impl FdTable {
     }
 
     /// Install both ends of a pipe in the two lowest free descriptors (any
-    /// number, 0 included); nothing is installed unless both fit.
+    /// number, 0 included), with `cloexec` set on both; nothing is installed
+    /// unless both fit.
     ///
     /// On failure the ends are handed back so the caller drops them outside
     /// the table borrow (dropping a pipe end wakes processes).
@@ -320,6 +351,7 @@ impl FdTable {
         &mut self,
         r: FileRef,
         w: FileRef,
+        cloexec: bool,
     ) -> Result<(u64, u64), (FileRef, FileRef)> {
         let mut free = (0..MAX_FDS).filter(|&i| self.slots[i].is_none());
         let (Some(a), Some(b)) = (free.next(), free.next()) else {
@@ -327,27 +359,67 @@ impl FdTable {
         };
         self.slots[a] = Some(r);
         self.slots[b] = Some(w);
+        self.cloexec[a] = cloexec;
+        self.cloexec[b] = cloexec;
         Ok((a as u64, b as u64))
     }
 
-    /// Open a FAT file or directory read-only and return its descriptor. A
-    /// file is opened for streaming reads (`fat::open_file`); a directory
-    /// becomes a `FileKind::Dir` snapshot of `fat::list` without `.`/`..`.
-    pub fn open_path(&mut self, path: &str) -> Result<u64, &'static str> {
+    /// `fd`'s descriptor flags (`FD_CLOEXEC` or 0), or an error for a closed
+    /// or out-of-range descriptor (`fcntl` `F_GETFD`).
+    pub fn get_flags(&self, fd: u64) -> Result<u64, &'static str> {
+        match self.slots.get(fd as usize) {
+            Some(Some(_)) => Ok(if self.cloexec[fd as usize] {
+                FD_CLOEXEC
+            } else {
+                0
+            }),
+            Some(None) => Err("fd: closed descriptor"),
+            None => Err("fd: bad descriptor"),
+        }
+    }
+
+    /// Set `fd`'s descriptor flags (`fcntl` `F_SETFD`). `flags` must be 0 or
+    /// `FD_CLOEXEC`; a closed/out-of-range descriptor or any other bit is an
+    /// error and changes nothing.
+    pub fn set_flags(&mut self, fd: u64, flags: u64) -> Result<(), &'static str> {
+        if flags & !FD_CLOEXEC != 0 {
+            return Err("fd: bad descriptor flags");
+        }
+        match self.slots.get(fd as usize) {
+            Some(Some(_)) => {
+                self.cloexec[fd as usize] = flags & FD_CLOEXEC != 0;
+                Ok(())
+            }
+            Some(None) => Err("fd: closed descriptor"),
+            None => Err("fd: bad descriptor"),
+        }
+    }
+
+    /// Remove every close-on-exec descriptor and hand the references to the
+    /// caller, who must `release` them outside any table borrow (`exec`).
+    /// Returns them by value, so no allocation is needed.
+    pub fn take_cloexec(&mut self) -> [Option<FileRef>; MAX_FDS] {
+        let mut taken: [Option<FileRef>; MAX_FDS] = [const { None }; MAX_FDS];
+        for i in 0..MAX_FDS {
+            if self.cloexec[i] {
+                taken[i] = self.slots[i].take();
+                self.cloexec[i] = false;
+            }
+        }
+        taken
+    }
+
+    /// Open a file or directory read-only and return its descriptor. A file is
+    /// opened through the VFS; a directory becomes a `FileKind::Dir` snapshot
+    /// of `vfs::list` without `.`/`..`.
+    pub fn open_path(&mut self, path: &str, cloexec: bool) -> Result<u64, &'static str> {
         if !self.slots[FIRST_FILE_FD..].iter().any(|s| s.is_none()) {
             return Err("fd: no free descriptor");
         }
-        let kind = match crate::fat::open_file(path, false, false) {
-            Ok(id) => FileKind::File {
-                id,
-                cur: crate::fat::Cursor::new(),
-                pos: 0,
-                readable: true,
-                writable: false,
-                append: false,
-            },
+        let kind = match crate::vfs::open(path, crate::vfs::OpenMode::Read) {
+            Ok(file) => FileKind::File { file },
             Err(_) => {
-                let list = crate::fat::list(path).ok_or("fd: cannot open path")?;
+                let list = crate::vfs::list(path).ok_or("fd: cannot open path")?;
                 let mut entries = Vec::with_capacity(list.len());
                 for (name, size, is_dir) in &list {
                     if name == "." || name == ".." {
@@ -364,25 +436,31 @@ impl FdTable {
                 FileKind::Dir { entries, pos: 0 }
             }
         };
-        self.install(new_ref(kind))
+        self.install(new_ref(kind), cloexec)
     }
 
     /// Open a regular FAT file for writing (`O_WRONLY` plus the `O_CREAT` /
-    /// `O_TRUNC` / `O_APPEND` bits of `flags`). A missing file is created on
-    /// disk right away (so errors surface here).
-    pub fn open_write(&mut self, path: &str, flags: u64) -> Result<u64, &'static str> {
+    /// `O_TRUNC` / `O_APPEND` bits of `flags`, `cloexec` from `O_CLOEXEC`).
+    /// A missing file is created on disk right away (so errors surface here).
+    pub fn open_write(
+        &mut self,
+        path: &str,
+        flags: u64,
+        cloexec: bool,
+    ) -> Result<u64, &'static str> {
         if !self.slots[FIRST_FILE_FD..].iter().any(|s| s.is_none()) {
             return Err("fd: no free descriptor");
         }
-        let id = crate::fat::open_file(path, flags & O_CREAT != 0, flags & O_TRUNC != 0)?;
-        self.install(new_ref(FileKind::File {
-            id,
-            cur: crate::fat::Cursor::new(),
-            pos: 0,
-            readable: false,
-            writable: true,
-            append: flags & O_APPEND != 0,
-        }))
+        let file = crate::vfs::open(
+            path,
+            crate::vfs::OpenMode::Write {
+                create: flags & O_CREAT != 0,
+                trunc: flags & O_TRUNC != 0,
+                append: flags & O_APPEND != 0,
+            },
+        )
+        .map_err(|_| "fd: cannot open path")?;
+        self.install(new_ref(FileKind::File { file }), cloexec)
     }
 }
 
@@ -439,9 +517,28 @@ impl OpenFile {
         )
     }
 
-    /// True for stdout/stderr.
+    /// True for console output: stdout/stderr and a writable `/dev/tty`.
     pub fn is_console(&self) -> bool {
-        matches!(&*self.kind.borrow(), FileKind::Stdout | FileKind::Stderr)
+        match &*self.kind.borrow() {
+            FileKind::Stdout | FileKind::Stderr => true,
+            FileKind::File { file } => file.console_output(),
+            _ => false,
+        }
+    }
+
+    /// True for console input: the stdin object and a readable `/dev/tty`.
+    /// The line discipline (`stdin_gate`) and `Wait::Stdin` apply to both.
+    pub fn is_console_input(&self) -> bool {
+        match &*self.kind.borrow() {
+            FileKind::Stdin => true,
+            FileKind::File { file } => file.console_input(),
+            _ => false,
+        }
+    }
+
+    /// True only for the fd-0 console stdin object (`tcsetpgrp`'s check).
+    pub fn is_stdin(&self) -> bool {
+        matches!(&*self.kind.borrow(), FileKind::Stdin)
     }
 
     /// Read up to `dst.len()` bytes. Stdin without a complete line and an
@@ -471,19 +568,18 @@ impl OpenFile {
                 }
                 Ok(Io::Done(n))
             }
-            FileKind::File {
-                id,
-                cur,
-                pos,
-                readable,
-                ..
-            } => {
-                if !*readable {
-                    return Err("fd: write-only descriptor");
+            FileKind::File { file } => {
+                // A readable `/dev/tty` is the console input behind the same
+                // line discipline as fd 0: wait for a complete line and let
+                // `wake_stdin` wake this `Wait::Stdin`.
+                if file.console_input() && !crate::keyboard::input_ready(dst.len()) {
+                    return Ok(Io::Block(Wait::Stdin));
                 }
-                let n = crate::fat::read_at(*id, cur, *pos, dst)?;
-                *pos += n as u64;
-                Ok(Io::Done(n))
+                match file.read(dst) {
+                    Ok(n) => Ok(Io::Done(n)),
+                    Err(crate::vfs::VfsError::NotReadable) => Err("fd: write-only descriptor"),
+                    Err(_) => Err("fd: file read failed"),
+                }
             }
             FileKind::PipeRead(p) => {
                 let mut pp = p.borrow_mut();
@@ -522,24 +618,11 @@ impl OpenFile {
                 print_bytes(src);
                 Ok(Io::Done(src.len()))
             }
-            FileKind::File {
-                id,
-                cur,
-                pos,
-                writable,
-                append,
-                ..
-            } => {
-                if !*writable {
-                    return Err("fd: file is read-only");
-                }
-                if *append {
-                    *pos = crate::fat::size(*id);
-                }
-                crate::fat::write_at(*id, cur, *pos, src)?;
-                *pos += src.len() as u64;
-                Ok(Io::Done(src.len()))
-            }
+            FileKind::File { file } => match file.write(src) {
+                Ok(n) => Ok(Io::Done(n)),
+                Err(crate::vfs::VfsError::NotWritable) => Err("fd: file is read-only"),
+                Err(_) => Err("fd: file write failed"),
+            },
             FileKind::PipeWrite(p) => {
                 let mut pp = p.borrow_mut();
                 if src.is_empty() {
@@ -576,33 +659,19 @@ impl OpenFile {
     pub fn lseek(&self, offset: u64, whence: u64) -> Result<u64, &'static str> {
         let mut k = self.kind.borrow_mut();
         match &mut *k {
-            FileKind::File { id, pos, .. } => {
-                let size = crate::fat::size(*id);
-                let base = match whence {
-                    SEEK_SET => 0u64,
-                    SEEK_CUR => *pos,
-                    SEEK_END => size,
-                    _ => return Err("fd: bad whence"),
-                };
-                let new = base.checked_add(offset).ok_or("fd: seek overflow")?;
-                if new > size {
-                    return Err("fd: seek out of range");
-                }
-                *pos = new;
-                Ok(new)
-            }
+            FileKind::File { file } => file.lseek(offset, whence).map_err(|_| "fd: seek failed"),
             _ => Err("fd: not seekable"),
         }
     }
 
-    /// Make a writable file's metadata durable (`fat::commit`; a no-op for
-    /// everything else and when nothing changed). The file counts as clean
+    /// Make a writable file's metadata durable (the backend's commit; a no-op
+    /// for everything else and when nothing changed). The file counts as clean
     /// afterwards even when the commit failed: the error is reported once,
     /// not retried at drop.
     fn flush(&self) -> Result<(), &'static str> {
-        let k = self.kind.borrow();
-        match &*k {
-            FileKind::File { id, writable, .. } if *writable => crate::fat::commit(*id),
+        let mut k = self.kind.borrow_mut();
+        match &mut *k {
+            FileKind::File { file } => file.commit().map_err(|_| "vfs: commit failed"),
             _ => Ok(()),
         }
     }
@@ -634,9 +703,9 @@ impl Drop for OpenFile {
                 };
                 crate::process::wake_pipe(id, false); // readers must see EOF
             }
-            FileKind::File { id, .. } => {
-                if let Err(e) = crate::fat::close(*id) {
-                    crate::print!("[os] fd: close failed: {}\n", e);
+            FileKind::File { file } => {
+                if file.close().is_err() {
+                    crate::print!("[os] fd: close failed: vfs: close failed\n");
                 }
             }
             FileKind::Udp { sock } => crate::net::close(*sock),
@@ -647,7 +716,7 @@ impl Drop for OpenFile {
 
 /// Emit raw bytes. Valid UTF-8 goes through `print!` (serial + console);
 /// binary data falls back to serial-only so it cannot garble the framebuffer.
-fn print_bytes(bytes: &[u8]) {
+pub(crate) fn print_bytes(bytes: &[u8]) {
     match core::str::from_utf8(bytes) {
         Ok(s) => crate::print!("{}", s),
         Err(_) => {

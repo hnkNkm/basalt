@@ -17,13 +17,15 @@ use crate::process::{self, Wait, WaitResult};
 use alloc::string::String;
 use alloc::vec::Vec;
 use common::{
-    DirEnt, SockAddr, Stat, CWD_MAX, KIND_DIR, KIND_FILE, MSG_DONTWAIT, O_APPEND, O_CREAT,
-    O_RDONLY, O_TRUNC, O_WRONLY, SIGFRAME_STATUS, SOCK_DGRAM, SYS_BIND, SYS_BRK, SYS_CHDIR,
-    SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FORK, SYS_GETCPU, SYS_GETCWD,
-    SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP,
-    SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO, SYS_SETFG, SYS_SIGACTION,
-    SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME,
-    SYS_WAIT, SYS_WRITE, SYS_YIELD, UDP_MAX_PAYLOAD,
+    DirEnt, SockAddr, Stat, CWD_MAX, F_GETFD, F_SETFD, KIND_DIR, KIND_FILE, MSG_DONTWAIT, O_APPEND,
+    O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGFRAME_STATUS, SOCK_DGRAM,
+    SPAWN_PGID_NEW_FG, STDIN_FILENO, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP, SYS_DUP2,
+    SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID,
+    SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN,
+    SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SIGACTION,
+    SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_TCGETPGRP,
+    SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
+    UDP_MAX_PAYLOAD,
 };
 use kcore::path::{self, Cwd};
 
@@ -94,6 +96,10 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         SYS_EXIT => return Flow::Exit(regs.rdi),
         SYS_WRITE => match sys_write(regs.rdi, regs.rsi, regs.rdx) {
             SysIo::Done(v) => regs.rax = v,
+            SysIo::Restart => {
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Resume;
+            }
             SysIo::Block(wait) => {
                 // A full pipe: nothing was consumed; re-execute the `int`
                 // after a reader drained it (or the last reader closed).
@@ -103,6 +109,12 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         },
         SYS_READ => match sys_read(regs.rdi, regs.rsi, regs.rdx) {
             SysIo::Done(v) => regs.rax = v,
+            SysIo::Restart => {
+                // SIGTTIN was posted: the read is re-executed after `fg`/
+                // SIGCONT (or after the handler), like a blocking read.
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Resume;
+            }
             SysIo::Block(wait) => {
                 // Restart semantics: nothing was consumed, rax still holds
                 // SYS_READ and the args are intact; re-execute the `int`.
@@ -124,10 +136,19 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
             }
         }
         SYS_GETPID => regs.rax = process::current_pid(),
-        SYS_SPAWN => regs.rax = sys_spawn(regs.rdi, regs.rsi, regs.rdx),
+        SYS_SPAWN => match sys_spawn(regs.rdi, regs.rsi, regs.rdx, regs.r10) {
+            SpawnOutcome::Pid(pid) => regs.rax = pid,
+            SpawnOutcome::Failed => regs.rax = SYSCALL_ERR,
+            SpawnOutcome::Restart => {
+                // SIGTTOU was posted (A4); re-execute the call, which stops
+                // or, once the caller owns the terminal, proceeds.
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Resume;
+            }
+        },
         SYS_WAIT => match process::wait_child(regs.rdi, regs.rsi, regs.rdx) {
             WaitResult::NoneYet => regs.rax = 0,
-            WaitResult::Reaped(pid) => regs.rax = pid,
+            WaitResult::Reaped(pid) | WaitResult::Reported(pid) => regs.rax = pid,
             WaitResult::Error => regs.rax = SYSCALL_ERR,
             WaitResult::Block(want) => {
                 // Restart semantics, as for `read(0)`: re-execute the `int`
@@ -144,13 +165,26 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         }
         SYS_UPTIME => regs.rax = crate::timer::ticks() * 1000 / crate::timer::HZ,
         SYS_TIME => regs.rax = crate::rtc::unix_time(),
-        SYS_SETFG => {
-            regs.rax = if process::set_foreground(regs.rdi) {
+        SYS_SETPGID => {
+            regs.rax = if process::setpgid(regs.rdi, regs.rsi) {
                 0
             } else {
                 SYSCALL_ERR
             }
         }
+        SYS_GETPGID => {
+            regs.rax = process::getpgid(regs.rdi).unwrap_or(SYSCALL_ERR);
+        }
+        SYS_TCSETPGRP => match sys_tcsetpgrp(regs.rdi, regs.rsi) {
+            TcResult::Ok => regs.rax = 0,
+            TcResult::Failed => regs.rax = SYSCALL_ERR,
+            TcResult::Restart => {
+                // SIGTTOU was posted (A4): restart the syscall.
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Resume;
+            }
+        },
+        SYS_TCGETPGRP => regs.rax = sys_tcgetpgrp(regs.rdi),
         SYS_KILL => {
             regs.rax = if process::kill_pid(regs.rdi, regs.rsi) {
                 0
@@ -165,6 +199,12 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
                 SYSCALL_ERR
             }
         }
+        SYS_SIGPROCMASK => {
+            regs.rax = match process::sigprocmask(regs.rdi, regs.rsi) {
+                Some(prev) => prev as u64,
+                None => SYSCALL_ERR,
+            }
+        }
         SYS_GETCPU => {
             regs.rax = match regs.rdi {
                 0 => crate::percpu::this_index() as u64,
@@ -177,6 +217,10 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         SYS_SENDTO => regs.rax = sys_sendto(regs.rdi, regs.rsi, regs.rdx, regs.r10),
         SYS_RECVFROM => match sys_recvfrom(regs.rdi, regs.rsi, regs.rdx, regs.r10) {
             SysIo::Done(v) => regs.rax = v,
+            SysIo::Restart => {
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Resume;
+            }
             SysIo::Block(wait) => {
                 // Nothing queued: nothing was consumed, so re-execute the
                 // `int` once a datagram arrived (or a signal handler ran).
@@ -184,14 +228,15 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
                 return Flow::Block(wait);
             }
         },
-        SYS_UNLINK => regs.rax = sys_path_op(regs.rdi, crate::fat::unlink),
-        SYS_MKDIR => regs.rax = sys_path_op(regs.rdi, crate::fat::mkdir),
-        SYS_RMDIR => regs.rax = sys_path_op(regs.rdi, crate::fat::rmdir),
+        SYS_UNLINK => regs.rax = sys_path_op(regs.rdi, PathOp::Unlink),
+        SYS_MKDIR => regs.rax = sys_path_op(regs.rdi, PathOp::Mkdir),
+        SYS_RMDIR => regs.rax = sys_path_op(regs.rdi, PathOp::Rmdir),
         SYS_CHDIR => regs.rax = sys_chdir(regs.rdi),
         SYS_GETCWD => regs.rax = sys_getcwd(regs.rdi, regs.rsi),
         SYS_DUP => regs.rax = sys_dup(regs.rdi),
         SYS_DUP2 => regs.rax = sys_dup2(regs.rdi, regs.rsi),
-        SYS_PIPE => regs.rax = sys_pipe(regs.rdi),
+        SYS_PIPE => regs.rax = sys_pipe(regs.rdi, regs.rsi),
+        SYS_FCNTL => regs.rax = sys_fcntl(regs.rdi, regs.rsi, regs.rdx),
         SYS_MMAP => regs.rax = process::mmap(regs.rdi, regs.rsi, regs.rdx).unwrap_or(SYSCALL_ERR),
         SYS_MUNMAP => {
             regs.rax = match process::munmap(regs.rdi, regs.rsi) {
@@ -254,28 +299,96 @@ fn copy_argv(argv_ptr: u64, argc: u64) -> Option<Vec<Vec<u8>>> {
     Some(args)
 }
 
-/// `spawn(path, argv, argc)`: copy the path and argv out of the caller (every
-/// pointer validated by the `copy_*_from_user` helpers) and start the child.
-/// Limits: see `copy_argv`. Any failure returns -1 and consumes no slot. The
-/// child inherits the caller's current directory.
-fn sys_spawn(path_ptr: u64, argv_ptr: u64, argc: u64) -> u64 {
-    if argc > process::MAX_ARGC as u64 {
+/// `tcsetpgrp` outcome (SIGTTOU can restart the call, A4).
+enum TcResult {
+    Ok,
+    Failed,
+    Restart,
+}
+
+/// True when `fd` is the console stdin (fd 0 with the console stdin object).
+fn console_stdin(fd: u64) -> bool {
+    fd == STDIN_FILENO
+        && process::fds()
+            .get(fd)
+            .map(|f| f.is_stdin())
+            .unwrap_or(false)
+}
+
+/// `tcsetpgrp(fd, pgid)`: fd 0 must be the console stdin. The group must
+/// exist; a caller outside the current foreground group gets SIGTTOU and the
+/// call restarts unless it blocks/ignores SIGTTOU (POSIX).
+fn sys_tcsetpgrp(fd: u64, pgid: u64) -> TcResult {
+    if !console_stdin(fd) {
+        return TcResult::Failed;
+    }
+    // pgid 0 means "no foreground group" to the kernel internals, but a user
+    // must not create that state: it would deny the shell its next stdin read.
+    if pgid == 0 {
+        return TcResult::Failed;
+    }
+    if !process::tty_access_allowed() {
+        return TcResult::Restart;
+    }
+    if process::tty_setpgrp(pgid, true) {
+        TcResult::Ok
+    } else {
+        TcResult::Failed
+    }
+}
+
+/// `tcgetpgrp(fd)`: the console foreground group for fd 0, -1 otherwise.
+fn sys_tcgetpgrp(fd: u64) -> u64 {
+    if !console_stdin(fd) {
         return SYSCALL_ERR;
     }
+    process::tty_getpgrp()
+}
+
+/// Outcome of `sys_spawn` (the FG case can restart on SIGTTOU, A4).
+enum SpawnOutcome {
+    Pid(u64),
+    Failed,
+    Restart,
+}
+
+/// `spawn(path, argv, argc, pgid_flags)`: copy the path and argv out of the
+/// caller (every pointer validated by the `copy_*_from_user` helpers) and start
+/// the child in the group `r10` requests. Limits: see `copy_argv`. Any failure
+/// returns -1 and consumes no slot. The child inherits the caller's current
+/// directory. `SPAWN_PGID_NEW_FG` from a caller outside the current
+/// foreground group posts SIGTTOU to its group and restarts before anything
+/// is created (A4).
+fn sys_spawn(path_ptr: u64, argv_ptr: u64, argc: u64, pgid: u64) -> SpawnOutcome {
+    // The only flag-like r10 value is the foreground sentinel; every other
+    // value is either 0, the new-group sentinel, or a group to join (validated
+    // by `process::spawn`). Sentinels are far above every pid, so a real
+    // group can never be confused with one (A6).
+    if pgid == SPAWN_PGID_NEW_FG && !process::tty_access_allowed() {
+        return SpawnOutcome::Restart;
+    }
+    if argc > process::MAX_ARGC as u64 {
+        return SpawnOutcome::Failed;
+    }
     let Some(path) = user_path(path_ptr) else {
-        return SYSCALL_ERR;
+        return SpawnOutcome::Failed;
     };
     let Some(args) = copy_argv(argv_ptr, argc) else {
-        return SYSCALL_ERR;
+        return SpawnOutcome::Failed;
     };
     let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
-    process::spawn(&path, &refs).unwrap_or(SYSCALL_ERR)
+    match process::spawn(&path, &refs, pgid) {
+        Some(pid) => SpawnOutcome::Pid(pid),
+        None => SpawnOutcome::Failed,
+    }
 }
 
 /// `exec(path, argv, argc)`: same argument handling and limits as `spawn`;
 /// `process::exec` replaces the image or fails with the caller untouched. On
 /// success the frame was rewritten for the new image (rax = 0, unused: exec
-/// does not return), on failure rax = -1.
+/// does not return) and every close-on-exec descriptor is closed NOW, after
+/// the new image is committed (a failed exec closes nothing); on failure
+/// rax = -1.
 fn sys_exec(frame: *mut InterruptFrame) {
     let (path_ptr, argv_ptr, argc) = unsafe {
         let r = &(*frame).regs;
@@ -288,7 +401,11 @@ fn sys_exec(frame: *mut InterruptFrame) {
         process::exec(frame, &path, &refs).then_some(())
     })()
     .is_some();
-    if !ok {
+    if ok {
+        // Syscall context with no fd-table borrow live; the last-reference
+        // drops may commit a FAT file or wake pipe peers (invariant 12).
+        process::close_on_exec();
+    } else {
         unsafe { (*frame).regs.rax = SYSCALL_ERR };
     }
 }
@@ -300,7 +417,7 @@ fn sys_chdir(ptr: u64) -> u64 {
     let Some(path) = user_path(ptr) else {
         return SYSCALL_ERR;
     };
-    match crate::fat::stat(&path) {
+    match crate::vfs::lookup(&path) {
         Some((_, true)) => {}
         _ => return SYSCALL_ERR,
     }
@@ -342,6 +459,10 @@ fn sleep_deadline(ms: u64) -> u64 {
 /// dispatcher rewinds `rip` so the syscall is re-executed on wake-up).
 enum SysIo {
     Done(u64),
+    /// Restart the syscall at once (rewind `rip`, keep `rax`): console
+    /// SIGTTIN/SIGTTOU was posted, and the tail `deliver_signals` stops the
+    /// caller or runs its handler; a later SIGCONT re-executes the call.
+    Restart,
     Block(Wait),
 }
 
@@ -413,16 +534,28 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysIo {
 /// no writer left. Requests are capped at 4096 bytes per call (documented in
 /// the README); the user loops for more.
 fn sys_read(fd: u64, ptr: u64, len: u64) -> SysIo {
+    // The descriptor is checked BEFORE the length: a zero-length read on a
+    // closed or bad fd is -1 (as a zero-length `write` is), not a silent 0.
+    let Ok(file) = process::fds().get(fd) else {
+        return SysIo::Done(SYSCALL_ERR);
+    };
     let len = core::cmp::min(len, MAX_READ_LEN);
     if len == 0 {
         return SysIo::Done(0);
     }
+    // The console line discipline: only the foreground group may read fd 0.
+    // A background reader gets SIGTTIN to its group and restarts; with
+    // SIGTTIN blocked/ignored, or with no foreground group, it is -1 (A2).
+    if file.is_console_input() {
+        match process::stdin_gate() {
+            process::StdinGate::Allow => {}
+            process::StdinGate::Deny => return SysIo::Done(SYSCALL_ERR),
+            process::StdinGate::Restart => return SysIo::Restart,
+        }
+    }
     if process::validate_user_range(ptr, len, true).is_err() {
         return SysIo::Done(SYSCALL_ERR);
     }
-    let Ok(file) = process::fds().get(fd) else {
-        return SysIo::Done(SYSCALL_ERR);
-    };
 
     let mut buf = [0u8; MAX_READ_LEN as usize];
     let dst = &mut buf[..len as usize];
@@ -444,9 +577,12 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysIo {
 /// read-only streaming FAT file or a directory snapshot for `getdents`
 /// (`O_RDONLY` alone), or a writable file (`O_WRONLY` plus any of `O_CREAT`,
 /// `O_TRUNC`, `O_APPEND`). Exactly one of `O_RDONLY`/`O_WRONLY` is required;
-/// every other bit pattern is rejected.
+/// every other bit pattern is rejected. `O_CLOEXEC` is accepted with either
+/// and sets the new descriptor's flag.
 fn sys_open(ptr: u64, flags: u64) -> u64 {
     const WRITE_BITS: u64 = O_CREAT | O_TRUNC | O_APPEND;
+    let cloexec = flags & O_CLOEXEC != 0;
+    let flags = flags & !O_CLOEXEC;
     let writable = match flags & (O_RDONLY | O_WRONLY) {
         O_RDONLY if flags == O_RDONLY => false,
         O_WRONLY if flags & !(O_WRONLY | WRITE_BITS) == 0 => true,
@@ -457,9 +593,9 @@ fn sys_open(ptr: u64, flags: u64) -> u64 {
     };
     let path = path.as_str();
     let r = if writable {
-        process::fds().open_write(path, flags)
+        process::fds().open_write(path, flags, cloexec)
     } else {
-        process::fds().open_path(path)
+        process::fds().open_path(path, cloexec)
     };
     match r {
         Ok(fd) => fd,
@@ -467,15 +603,28 @@ fn sys_open(ptr: u64, flags: u64) -> u64 {
     }
 }
 
-/// `unlink`/`mkdir`/`rmdir(path)`: copy the path, run the FAT operation,
-/// 0 on success and -1 on any failure (bad pointer, missing path, a name that
-/// is neither a valid 8.3 nor a valid long file name, directory not empty, ...).
-fn sys_path_op(ptr: u64, op: fn(&str) -> Result<(), &'static str>) -> u64 {
+/// Which directory mutation `sys_path_op` runs.
+enum PathOp {
+    Unlink,
+    Mkdir,
+    Rmdir,
+}
+
+/// `unlink`/`mkdir`/`rmdir(path)`: copy the path, run the VFS operation, 0 on
+/// success and -1 on any failure (bad pointer, missing path, a name that is
+/// neither a valid 8.3 nor a valid long file name, directory not empty, a
+/// mount point, an I/O error).
+fn sys_path_op(ptr: u64, op: PathOp) -> u64 {
     let Some(path) = user_path(ptr) else {
         return SYSCALL_ERR;
     };
     let path = path.as_str();
-    match op(path) {
+    let r = match op {
+        PathOp::Unlink => crate::vfs::unlink(path),
+        PathOp::Mkdir => crate::vfs::mkdir(path),
+        PathOp::Rmdir => crate::vfs::rmdir(path),
+    };
+    match r {
         Ok(()) => 0,
         Err(_) => SYSCALL_ERR,
     }
@@ -520,17 +669,34 @@ fn sys_dup2(old: u64, new: u64) -> u64 {
     }
 }
 
-/// `pipe(fds)`: create a pipe and store its read and write descriptors (two
-/// u64) at the user pointer. The pointer is validated before anything is
-/// created; two free descriptors are needed.
-fn sys_pipe(ptr: u64) -> u64 {
-    if process::validate_user_range(ptr, 16, true).is_err() {
+/// `fcntl(fd, cmd, arg)`: descriptor flags. `F_GETFD` returns them
+/// (`FD_CLOEXEC` or 0) and ignores `arg`; `F_SETFD` sets them from `arg`,
+/// which must be 0 or `FD_CLOEXEC`. An unknown command, an unknown flag bit or
+/// a bad descriptor is -1 and changes nothing.
+fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> u64 {
+    match cmd {
+        F_GETFD => process::fds().get_flags(fd).unwrap_or(SYSCALL_ERR),
+        F_SETFD => match process::fds().set_flags(fd, arg) {
+            Ok(()) => 0,
+            Err(_) => SYSCALL_ERR,
+        },
+        _ => SYSCALL_ERR,
+    }
+}
+
+/// `pipe(fds, flags)`: create a pipe and store its read and write descriptors
+/// (two u64) at the user pointer. The pointer is validated before anything is
+/// created; two free descriptors are needed. `flags` is 0 or `O_CLOEXEC`
+/// (both ends flagged); any other bit is rejected before anything exists.
+fn sys_pipe(ptr: u64, flags: u64) -> u64 {
+    let cloexec = flags & O_CLOEXEC != 0;
+    if flags & !O_CLOEXEC != 0 || process::validate_user_range(ptr, 16, true).is_err() {
         return SYSCALL_ERR;
     }
     let Ok((r, w)) = fd::new_pipe() else {
         return SYSCALL_ERR;
     };
-    let installed = process::fds().install_pipe(r, w);
+    let installed = process::fds().install_pipe(r, w, cloexec);
     let (rfd, wfd) = match installed {
         Ok(p) => p,
         Err(ends) => {
@@ -553,16 +719,18 @@ fn sys_pipe(ptr: u64) -> u64 {
     0
 }
 
-/// `socket(type)`: a new UDP socket descriptor.
+/// `socket(type)`: a new UDP socket descriptor. `type` is `SOCK_DGRAM`,
+/// optionally ORed with `O_CLOEXEC` (sets the new descriptor's flag).
 fn sys_socket(kind: u64) -> u64 {
-    if kind != SOCK_DGRAM {
+    let cloexec = kind & O_CLOEXEC != 0;
+    if kind & !O_CLOEXEC != SOCK_DGRAM {
         return SYSCALL_ERR;
     }
     let Some(sock) = crate::net::socket() else {
         return SYSCALL_ERR;
     };
     let file = fd::new_udp(sock);
-    let installed = process::fds().install_new(file);
+    let installed = process::fds().install_new(file, cloexec);
     match installed {
         Ok(n) => n,
         Err(file) => {
@@ -711,12 +879,12 @@ fn sys_stat(path_ptr: u64, out_ptr: u64) -> u64 {
         return SYSCALL_ERR;
     };
     let path = path.as_str();
-    let Some((size, is_dir)) = crate::fat::stat(path) else {
+    let Some((size, is_dir)) = crate::vfs::lookup(path) else {
         return SYSCALL_ERR;
     };
     let kind = if is_dir { KIND_DIR } else { KIND_FILE };
     let mut out = [0u8; 16];
-    out[..8].copy_from_slice(&(size as u64).to_le_bytes());
+    out[..8].copy_from_slice(&size.to_le_bytes());
     out[8..].copy_from_slice(&(kind as u64).to_le_bytes());
     match process::copy_to_user(out_ptr, &out) {
         Ok(()) => 0,

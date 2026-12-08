@@ -357,6 +357,13 @@ send_serial_ctrl_c() {
     printf '\003' >&4
 }
 
+# send_ctrl_z: Ctrl-Z through the monitor (SIGTSTP to the console foreground
+# process group; the keyboard driver sees Ctrl down, Z down, Z up, Ctrl up).
+send_ctrl_z() {
+    printf 'sendkey ctrl-z\n' >&3
+    sleep "$KEY_DELAY"
+}
+
 # wait_prompt WANT LABEL [TIMEOUT]: bounded wait until at least WANT prompts.
 wait_prompt() {
     want=$1
@@ -587,6 +594,11 @@ sh_interrupt() {
 # sh_ctrl_c_session: Ctrl-C and kill coverage inside sh (used by the warm-up
 # and the measured session, so the measured one allocates nothing new).
 sh_ctrl_c_session() {
+    # A failed exec must restore the shell's ignored terminal dispositions:
+    # otherwise the `ech` + Ctrl-C check below would kill the shell instead of
+    # cancelling the line. kernel.elf exists but is not a user ELF.
+    sh_cmd "exec kernel.elf" || return 1
+    wait_log_count '^sh: exec: kernel\.elf: not found$' 1 "a failing exec" "$PROMPT_TIMEOUT" || return 1
     # A CPU hog that makes no syscalls, and a sleeper blocked in the kernel.
     sh_interrupt "busy" '^busy: start$' || return 1
     sh_interrupt "sleep 100000" || return 1
@@ -615,6 +627,12 @@ sh_write_warmup() {
 # verify exactly that state on the disk image.
 sh_write_session() {
     sh_script tests/write.sh
+}
+
+# sh_vfs_session: `vfst` (devfs/tmpfs/procfs/exec from /tmp) and the short
+# mount transcript; run in both the warm-up and the measured fs session.
+sh_vfs_session() {
+    sh_script tests/vfs.sh
 }
 
 # sh_cwd_session [cleanup]: current directory, relative paths and `exec` from
@@ -698,6 +716,117 @@ sh_jobs_session() {
     fg_start=$(now_ms)
     sh_cmd "fg" "$SPIN_TIMEOUT" || return 1
     FG_MS=$(( $(now_ms) - fg_start ))
+}
+
+# sh_jobctl_session: process groups and the console tty. `jobt` proves the
+# syscalls; a background tcsetpgrp stops on SIGTTOU and `fg` continues the
+# restarted call; a background console reader stops on SIGTTIN instead of
+# stealing the line the foreground reader gets; Ctrl-Z stops `busy`, `bg`
+# resumes it in the background and `fg` + Ctrl-C ends it with 130; a stopped
+# child orphaned by its parent's exit is killed (A3; the prompt and the frame
+# checks prove nothing is left stopped).
+sh_jobctl_session() {
+    sh_cmd "jobt" || return 1
+
+    # A background tcsetpgrp: SIGTTOU stops the job; fg continues it. The job
+    # stops 500 ms after it starts, while `sleep 1500` is already waiting, so
+    # the foreground `wait` consumes the stop event: the shell must keep the
+    # notice unprinted and emit it at the next prompt (reap_jobs).
+    tty_before=$(log_count 'jobt: tty ready$')
+    stop_before=$(log_count '\] stopped jobt$')
+    send_keys "jobt ttylate &"
+    wait_log_count 'jobt: tty ready$' $((tty_before + 1)) "background jobt ttylate to start" "$PROMPT_TIMEOUT" || return 1
+    sh_cmd "sleep 1500" "$SPIN_TIMEOUT" || return 1
+    wait_log_count '\] stopped jobt$' $((stop_before + 1)) "jobt ttylate to stop on SIGTTOU during sleep" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "jobs" || return 1
+    wait_log_count '^\[[0-9]*\] [0-9]* stopped jobt$' 1 "jobs to list the stopped tty job" "$PROMPT_TIMEOUT" || return 1
+    ok_before=$(log_count 'jobt: tty ok$')
+    fg_before=$(log_count '^fg: jobt$')
+    sh_cmd "fg" || return 1
+    wait_log_count '^fg: jobt$' $((fg_before + 1)) "fg to announce the tty job" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count 'jobt: tty ok$' $((ok_before + 1)) "fg to continue the restarted tcsetpgrp" "$PROMPT_TIMEOUT" || return 1
+
+    # A background console reader stops on SIGTTIN; the foreground reader
+    # gets the line, and fg resumes the restarted read.
+    rdy_before=$(log_count 'jobt: reader ready$')
+    stop_before=$(log_count '\] stopped jobt$')
+    send_keys "jobt reader &"
+    wait_log_count 'jobt: reader ready$' $((rdy_before + 1)) "background jobt reader to start" "$PROMPT_TIMEOUT" || return 1
+    sh_cmd "echo ttyr" || return 1
+    wait_log_count '\] stopped jobt$' $((stop_before + 1)) "background jobt reader to stop on SIGTTIN" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "jobs" || return 1
+    line_before=$(log_count 'jobt: line fg-line$')
+    sh_cmd_input "jobt reader" "fg-line" || return 1
+    wait_log_count 'jobt: line fg-line$' $((line_before + 1)) "the foreground reader's line" "$PROMPT_TIMEOUT" || return 1
+    line_before=$(log_count 'jobt: line back-line$')
+    fg_before=$(log_count '^fg: jobt$')
+    before=$(sh_prompt_count)
+    send_keys "fg"
+    wait_log_count '^fg: jobt$' $((fg_before + 1)) "fg to announce the reader" "$PROMPT_TIMEOUT" || return 1
+    send_keys "back-line"
+    wait_sh_prompt $((before + 1)) "fg of the stopped background reader" "$SPIN_TIMEOUT" || return 1
+    wait_log_count 'jobt: line back-line$' $((line_before + 1)) "the continued reader's line" "$PROMPT_TIMEOUT" || return 1
+
+    # Ctrl-Z stops the foreground CPU hog; jobs/bg/fg + Ctrl-C finish it.
+    busy_before=$(log_count '^busy: start$')
+    stop_before=$(log_count '\] stopped busy$')
+    send_keys "busy ctrlz"
+    wait_log_count '^busy: start$' $((busy_before + 1)) "busy to start" "$PROMPT_TIMEOUT" || return 1
+    send_ctrl_z
+    wait_log_count '\] stopped busy$' $((stop_before + 1)) "Ctrl-Z to stop busy" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "jobs" || return 1
+    wait_log_count '^\[[0-9]*\] [0-9]* stopped busy$' 1 "jobs to list the stopped busy" "$PROMPT_TIMEOUT" || return 1
+    sh_cmd "bg" || return 1
+    sh_cmd "jobs" || return 1
+    wait_log_count '^\[[0-9]*\] [0-9]* running busy$' 1 "bg to resume busy in the background" "$PROMPT_TIMEOUT" || return 1
+    exit_before=$(log_count '^sh: busy: exited with status 130$')
+    fg_before=$(log_count '^fg: busy$')
+    before=$(sh_prompt_count)
+    send_keys "fg"
+    wait_log_count '^fg: busy$' $((fg_before + 1)) "fg to hand the tty to busy" "$PROMPT_TIMEOUT" || return 1
+    send_ctrl_c
+    wait_sh_prompt $((before + 1)) "fg busy + Ctrl-C" "$SPIN_TIMEOUT" || return 1
+    wait_log_count '^sh: busy: exited with status 130$' $((exit_before + 1)) "fg'd busy to die of Ctrl-C" "$PROMPT_TIMEOUT" || return 1
+
+    # A stopped background job that dies without fg/bg must still be reported
+    # done and freed (the stop flag must not pin the job slot).
+    stop_before=$(log_count '\] stopped jobt$')
+    done_before=$(log_count '^\[[0-9]*\] done (status 137)$')
+    launch_before=$(log_count '^\[[0-9]*\] [0-9]*$')
+    send_keys "jobt tty &"
+    wait_log_count '^\[[0-9]*\] [0-9]*$' $((launch_before + 1)) "the background tty job to start" "$PROMPT_TIMEOUT" || return 1
+    stopped_pid=$(grep '^\[[0-9]*\] [0-9]*$' "$LOG" | tail -1 | awk '{print $2}')
+    # The shell is at the prompt; only a foreground command returns it to
+    # reap_jobs, which prints the stop notice.
+    sh_cmd "sleep 300" || return 1
+    wait_log_count '\] stopped jobt$' $((stop_before + 1)) "the background tty job to stop" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "kill -9 $stopped_pid" || return 1
+    # SIGKILL only makes a stopped slot runnable; it terminates on its own
+    # stack, so give it a scheduler turn and return to a prompt that reaps.
+    sh_cmd "sleep 300" || return 1
+    wait_log_count '^\[[0-9]*\] done (status 137)$' $((done_before + 1)) "the killed stopped job to be reported done" "$PROMPT_TIMEOUT" || return 1
+    sh_cmd "jobs" || return 1
+
+    # A stopped child orphaned by its parent's exit must not keep the batch
+    # alive (A3): jobt exits without killing it; the kernel does.
+    sh_cmd "jobt orphan" || return 1
+    wait_log_count '^jobt: orphan stopped$' 1 "jobt orphan to report the stopped child" "$PROMPT_TIMEOUT" || return 1
+
+}
+
+# sh_tty_session: `/dev/tty` read side. `cat /dev/tty` is foreground, so its
+# new console handle reads one typed line through the same gate as fd 0; the
+# line appears on stdout, then serial Ctrl-C kills cat with status 130.
+sh_tty_session() {
+    before=$(sh_prompt_count)
+    line_before=$(log_count '^ttyline$')
+    exit_before=$(log_count '^sh: cat: exited with status 130$')
+    send_keys "cat /dev/tty"
+    type_serial "ttyline"
+    wait_log_count '^ttyline$' $((line_before + 1)) "cat /dev/tty to echo the typed line" "$PROMPT_TIMEOUT" || return 1
+    send_serial_ctrl_c
+    wait_sh_prompt $((before + 1)) "cat /dev/tty + Ctrl-C" "$SPIN_TIMEOUT" || return 1
+    wait_log_count '^sh: cat: exited with status 130$' $((exit_before + 1)) "cat /dev/tty to die of Ctrl-C" "$PROMPT_TIMEOUT"
 }
 
 # sh_big_warmup: the >1 MiB paths once in the warm-up session (copy, append,
@@ -788,6 +917,15 @@ drive_shard() {
     # Streaming read: `cat` of the 3 MiB BIG.BIN is not cut at 1 MiB (binary:
     # the hex preview shows the true size).
     run_cmd "cat big.bin" || return 1
+    if [ "$SHARD" = fs ]; then
+        # Mounts appear in the kernel's root listing after the FAT entries,
+        # including a run of slashes that needs normalizing.
+        run_cmd "ls /" || return 1
+        run_cmd "ls //" || return 1
+        # Warm up the vfst ELF snapshot and its /proc/tmpfs paths before the
+        # measured run below; the measured pair of meminfos must match.
+        run_cmd "run vfst.elf" || return 1
+    fi
 
     # Timer calibration against real time: guest uptime across a 3 s kernel
     # `sleep` must advance like the host clock. This is the only host-clock
@@ -840,6 +978,10 @@ drive_shard() {
         # Warm up spawn/wait (loads args.elf, panic.elf and sleep.elf from
         # inside a process; the orphaned sleep child outlives spawnt).
         run_cmd "run spawnt.elf" "$SPIN_TIMEOUT" || return 1
+        # Process-group/tty/stop syscalls (new ELF snapshot) and the
+        # self-stopping batch (deadlock breaker).
+        run_cmd "run jobt.elf" "$SPIN_TIMEOUT" || return 1
+        run_cmd "run selfstop.elf" "$SPIN_TIMEOUT" || return 1
     fi
 
     if [ "$SHARD" = sh ] || [ "$SHARD" = fs ] || [ "$SHARD" = net ]; then
@@ -857,10 +999,12 @@ drive_shard() {
                 sh_interrupt "busy | wc" || return 1
                 sh_sig_session || return 1
                 sh_jobs_session || return 1
+                sh_jobctl_session || return 1
                 sh_stdin_script_check || return 1
                 sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
                 ;;
             fs)
+                sh_vfs_session || return 1
                 sh_write_warmup || return 1
                 sh_interrupt "busy | wc" || return 1
                 sh_cwd_session cleanup || return 1
@@ -870,6 +1014,17 @@ drive_shard() {
                 sh_net_session || return 1
                 ;;
         esac
+        if [ "$SHARD" = sh ]; then
+            # Leave a stopped job behind: sh must SIGKILL it and say so
+            # before exiting 3 (A3; the kernel also kills a stopped group
+            # orphaned by an exit).
+            busy_before=$(log_count '^busy: start$')
+            stop_before=$(log_count '\] stopped busy$')
+            send_keys "busy"
+            wait_log_count '^busy: start$' $((busy_before + 1)) "busy to start before exit 3" "$PROMPT_TIMEOUT" || return 1
+            send_ctrl_z
+            wait_log_count '\] stopped busy$' $((stop_before + 1)) "Ctrl-Z before exit 3" "$SPIN_TIMEOUT" || return 1
+        fi
         before=$(prompt_count)
         send_keys "exit 3"
         wait_prompt $((before + 1)) "exit 3 (sh)" || return 1
@@ -922,6 +1077,15 @@ drive_shard() {
     run_cmd "run forkt.elf" "$SPIN_TIMEOUT" || return 1
     run_cmd "meminfo" || return 1
 
+    # Process groups, tty foreground, stop/continue: every forked/spawned
+    # helper and the (A3-killed) orphan must return their frames.
+    run_cmd "run jobt.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "meminfo" || return 1
+    # A batch whose only process SIGSTOPs itself: nobody can continue it, so
+    # the scheduler SIGKILLs it (A1) and `run` reports 137.
+    run_cmd "run selfstop.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "meminfo" || return 1
+
     # Blocking stdin must not starve other processes: echo blocks on read(0)
     # while spin_b runs to completion; only then is the line typed. Frames
     # must come back after each warmed-up run (meminfo before/after).
@@ -956,6 +1120,8 @@ drive_shard() {
         sh_ps2_echo_session || return 1
         sh_sig_session || return 1
         sh_jobs_session || return 1
+        sh_jobctl_session || return 1
+        sh_tty_session || return 1
         # Dead-slot reaping proof. 8 slots - 1 (sh) = 7 usable. spawnt itself
         # needs 1 and, at its peak, one live child (args, panic, then the
         # sleep orphan) = 2 free slots. Every run leaves one orphaned sleep
@@ -969,10 +1135,16 @@ drive_shard() {
         sh_exec_hello || return 1
         run_cmd "meminfo" || return 1
     elif [ "$SHARD" = fs ]; then
+        # vfst through the kernel shell, bracketed by meminfo: every tmpfs
+        # page, procfs snapshot and the ELF copy must be gone afterwards.
+        run_cmd "meminfo" || return 1
+        run_cmd "run vfst.elf" || return 1
+        run_cmd "meminfo" || return 1
         # FAT write/unlink/mkdir/rmdir, long names, pipes/redirection,
         # current directory, exec and the >1 MiB paths. Everything the
         # host-side mtools/fsck checks expect is produced here.
         sh_start || return 1
+        sh_vfs_session || return 1
         sh_write_session || return 1
         sh_interrupt "busy | wc" || return 1
         sh_cwd_session || return 1
@@ -1746,6 +1918,16 @@ if ! awk '/^> run forkt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{matc
     status=1
 fi
 
+if ! awk '/^> run jobt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^jobt: ok$/{if (runs==2) done=1} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - free frame count changed around the measured run jobt.elf (stopped/orphaned children leaked frames?)"
+    status=1
+fi
+
+if ! awk '/^> run selfstop\.elf$/{st=1; next} st==1 && /^selfstop: stopping$/{st=2; next} st==2 && /^run: .selfstop\.elf. exited with status 137$/{st=3; next} st==3 && /^> /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - a run batch stopped by its only process did not get SIGKILLed (status 137)"
+    status=1
+fi
+
 fi
 if [ "$SHARD" = sh ]; then
 # CPU hardening: the boot line (QEMU `-cpu max` provides all three), then the
@@ -1777,7 +1959,7 @@ if [ "$SHARD" = sh ]; then
 # at the loop in drive_shell), all ok. The only other legitimate "not found"
 # lines in the session are the write session's `ls sub` after `rmdir sub` and
 # `ls my-long-note.txt` after `rm my-long-note.txt`.
-if ! awk "$SHS"' ins && /^spawntest: ok$/{n++} ins && /spawntest: FAIL/{bad=1} ins && /not found/ && !/nosuch/ && !/^ls: sub: not found$/ && !/^ls: my-long-note\.txt: not found$/{bad=1} END{exit (n==7 && !bad)?0:1}' "$LOG"; then
+if ! awk "$SHS"' ins && /^spawntest: ok$/{n++} ins && /spawntest: FAIL/{bad=1} ins && /not found/ && !/nosuch/ && !/^ls: sub: not found$/ && !/^ls: my-long-note\.txt: not found$/ && !/^sh: exec: kernel\.elf: not found$/{bad=1} END{exit (n==7 && !bad)?0:1}' "$LOG"; then
     echo "test: FAIL - sh: seven spawnt runs in one session did not all print 'spawntest: ok' (Dead slots not reaped?) or a program other than 'nosuch' was 'not found'"
     status=1
 fi
@@ -1826,6 +2008,68 @@ if grep -q "killt: FAIL" "$LOG"; then
     status=1
 fi
 
+# jobt: the process-group/tty/stop syscalls from a ring-3 program (the same
+# run also happens in the kernel shell, measured between meminfos).
+if ! awk "$SHS"' ins && /^\$ jobt$/{st=1; next} ins && st==1 && /^jobt: ok$/{st=2; next} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'jobt' did not print 'jobt: ok' and return to the prompt"
+    status=1
+fi
+
+if grep -q "jobt: FAIL" "$LOG"; then
+    echo "test: FAIL - jobt reported a failing check"
+    status=1
+fi
+
+# A background tcsetpgrp stops on SIGTTOU (jobs shows it stopped); fg
+# continues the job, whose restarted tcsetpgrp now succeeds.
+if ! awk "$SHS"' ins && /^\$ jobt ttylate &$/{st=1; next} ins && st==1 && /jobt: tty ready$/{st=2; next} ins && st==2 && /\] stopped jobt$/{st=3; next} ins && st==3 && /^\[[0-9]*\] [0-9]* stopped jobt$/{st=4; next} ins && st==4 && /^\$ fg$/{st=5; next} ins && st==5 && /^fg: jobt$/{st=6; next} ins && st==6 && /jobt: tty ok$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: a background tcsetpgrp did not stop on SIGTTOU (notice printed after a foreground wait) and succeed after fg"
+    status=1
+fi
+
+# A background console reader stops on SIGTTIN, so the foreground reader gets
+# its line; fg resumes the restarted read and it gets the next line.
+if ! awk "$SHS"' ins && /^\$ jobt reader &$/{st=1; next} ins && st==1 && /jobt: reader ready$/{st=2; next} ins && st==2 && /\] stopped jobt$/{st=3; next} ins && st==3 && /^\[[0-9]*\] [0-9]* stopped jobt$/{st=4; next} ins && st==4 && /^\$ jobt reader$/{st=5; next} ins && st==5 && /jobt: line fg-line$/{st=6; next} ins && st==6 && /^\$ fg$/{st=7; next} ins && st==7 && /^fg: jobt$/{st=8; next} ins && st==8 && /jobt: line back-line$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: a background reader stole (or lost) console input (SIGTTIN/fg restart)"
+    status=1
+fi
+
+# Ctrl-Z stops the foreground CPU hog, jobs shows stopped, bg resumes it in
+# the background, fg brings it back and Ctrl-C ends it with 130.
+
+# A stopped background job killed without fg/bg is reported done (137) and
+# the following `jobs` (the last one in the measured session) is empty.
+if ! awk '/^\[[0-9]+\] done \(status 137\)$/{seen=1; next} seen && /^\$ jobs$/{ins=1; bad=0; next} ins && /^\$ /{lastbad=bad; ins=0; seen=0} ins && /^\[[0-9]+\] [0-9]+ (running|stopped) /{bad=1} END{exit (ins==0 && lastbad==0 && seen==0)?0:1}' "$LOG"; then
+    echo "test: FAIL - a killed stopped job was not reaped, or jobs still listed it"
+    status=1
+fi
+if ! awk "$SHS"' ins && /^\$ busy ctrlz$/{st=1; next} ins && st==1 && /^busy: start$/{st=2; next} ins && st==2 && /\] stopped busy$/{st=3; next} ins && st==3 && /^\[[0-9]*\] [0-9]* stopped busy$/{st=4; next} ins && st==4 && /^\$ bg$/{st=5; next} ins && st==5 && /^\[[0-9]*\] [0-9]* running busy$/{st=6; next} ins && st==6 && /^\$ fg$/{st=7; next} ins && st==7 && /^fg: busy$/{st=8; next} ins && st==8 && /^sh: busy: exited with status 130$/{st=9; next} ins && st==9 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: Ctrl-Z/bg/fg + Ctrl-C did not stop, resume and finish busy with 130"
+    status=1
+fi
+
+# A stopped child orphaned by its parent's exit is killed by the kernel; the
+# session and the frame checks prove nothing stays stopped.
+if ! awk "$SHS"' ins && /^\$ jobt orphan$/{st=1; next} ins && st==1 && /^jobt: orphan stopped$/{st=2; next} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'jobt orphan' did not report its stopped child and return to the prompt"
+    status=1
+fi
+
+# A failed exec (kernel.elf is not a user ELF) must restore the shell's
+# ignored terminal dispositions: the following `ech` + Ctrl-C still cancels
+# the line instead of killing sh.
+if ! awk "$SHS"' ins && /^\$ exec kernel\.elf$/{st=1; next} ins && st==1 && /^sh: exec: kernel\.elf: not found$/{st=2; next} ins && st==2 && /^\$ ech\^C$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: a failed exec did not leave the shell able to ignore Ctrl-C (ech^C missing)"
+    status=1
+fi
+
+# exit with a stopped job: sh SIGKILLs it (one visible line per job) and the
+# warm-up session still ends with status 3.
+if ! awk '/^> run sh\.elf$/{runs++; ins=(runs==1); next} /^> /{ins=0} ins && /^sh: killing stopped job \[[0-9]+\]$/{k=NR} ins && /^run: .sh\.elf. exited with status 3$/{s=NR} END{exit (k && s && k<s)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: exiting with a stopped job did not print 'sh: killing stopped job [N]' before status 3"
+    status=1
+fi
+
 if ! awk "$SHS"' ins && /^\$ kill 9999$/{st=1; next} ins && st==1 && /^kill: 9999: no such process$/{st=2; next} ins && st==2 && /^sh: kill: exited with status 1$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - sh: 'kill 9999' did not print 'kill: 9999: no such process' then 'exited with status 1'"
     status=1
@@ -1845,6 +2089,96 @@ fi
 
 fi
 if [ "$SHARD" = fs ]; then
+# --- VFS: devfs/tmpfs/procfs, the mount listing and exec from /tmp.
+# Kernel runs of vfst: the warm-up and the measured one bracketed by meminfos.
+if ! awk '/^> run vfst\.elf$/{ins=1; ok=0; next} /^> /{if (ins && ok) good++; ins=0} ins && /^vfst: ok$/{ok=1} END{exit (good>=2)?0:1}' "$LOG"; then
+    echo "test: FAIL - kernel 'run vfst.elf' did not print 'vfst: ok' in both runs"
+    status=1
+fi
+if grep -q "vfst: FAIL" "$LOG"; then
+    echo "test: FAIL - vfst reported a failing check"
+    status=1
+fi
+# The measured kernel run sits between two meminfos; its frames must return.
+if ! awk '
+    function free_at(s) { match(s, /free [0-9]+/); return substr(s, RSTART+5, RLENGTH-5) }
+    /^frames:/ {
+        v = free_at($0)
+        if (state == 1) { before = v; have_pre = 1 }
+        else if (state == 3) { after = v; have_post = 1 }
+        next
+    }
+    /^> / {
+        cmd = $0
+        if (state == 1) {
+            if (cmd == "> run vfst.elf" && have_pre) state = 2
+            else state = 0
+        } else if (state == 2) {
+            if (cmd == "> meminfo") { state = 3; have_post = 0 } else state = 0
+        } else if (state == 3) {
+            if (have_post && before != "" && after != "" && before == after) pairs++
+            else bad = 1
+            state = 0
+        }
+        if (state == 0 && cmd == "> meminfo") { state = 1; have_pre = 0; before = "" }
+        next
+    }
+    END {
+        if (state == 3) {
+            if (have_post && before != "" && after != "" && before == after) pairs++
+            else bad = 1
+        }
+        exit (pairs >= 1 && !bad) ? 0 : 1
+    }' "$LOG"; then
+    echo "test: FAIL - free frames changed around the measured kernel 'run vfst.elf'"
+    status=1
+fi
+# /dev/tty writes (vfst writes one line per run) reach the console.
+if [ "$(grep -c '^vfst: tty$' "$LOG")" -lt 4 ]; then
+    echo "test: FAIL - /dev/tty writes from vfst did not reach the console"
+    status=1
+fi
+# ls / (kernel and user) shows the mounts after the FAT entries; ls // (a
+# run of slashes) must normalize to the same directory.
+if ! awk '/^> ls \/$/{ins=1; d=p=t=0; next} /^> /{ins=0} ins && /^KERNEL\.ELF/{seen=1} ins && /^dev +<DIR>$/{if (!seen) bad=1; d=1} ins && /^proc +<DIR>$/{if (!(d&&seen)) bad=1; p=1} ins && /^tmp +<DIR>$/{if (!(d&&p&&seen)) bad=1; t=1} END{exit (d&&p&&t&&!bad)?0:1}' "$LOG"; then
+    echo "test: FAIL - kernel 'ls /' did not list dev/proc/tmp <DIR> after the FAT entries"
+    status=1
+fi
+if ! awk '/^> ls \/\/$/{ins=1; d=p=t=0; next} /^> /{ins=0} ins && /^dev +<DIR>$/{d=1} ins && /^proc +<DIR>$/{p=1} ins && /^tmp +<DIR>$/{t=1} END{exit (d&&p&&t)?0:1}' "$LOG"; then
+    echo "test: FAIL - kernel 'ls //' did not list the mounts"
+    status=1
+fi
+# The sh listings and vfst print other lines too; check each command block.
+if ! awk '/^\$ vfst$/{ins=1; ok=0; next} /^\$ /{if (ins&&ok) good++; ins=0} ins && /^vfst: ok$/{ok=1} END{exit (good>=2)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'vfst' did not print 'vfst: ok' in both sessions"
+    status=1
+fi
+if ! awk '/^\$ ls \/$/{ins=1; d=p=t=0; seen=0; next} /^\$ /{ins=0} ins && /^KERNEL\.ELF/{seen=1} ins && /^dev +<DIR>$/{if (!seen) bad=1; d=1} ins && /^proc +<DIR>$/{if (!(d&&seen)) bad=1; p=1} ins && /^tmp +<DIR>$/{if (!(d&&p&&seen)) bad=1; t=1} END{exit (d&&p&&t&&!bad)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ls /' did not list dev/proc/tmp <DIR> after the FAT entries"
+    status=1
+fi
+if ! awk '/^\$ ls \/\/$/{ins=1; d=p=t=0; next} /^\$ /{ins=0} ins && /^dev +<DIR>$/{d=1} ins && /^proc +<DIR>$/{p=1} ins && /^tmp +<DIR>$/{t=1} END{exit (d&&p&&t)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ls //' did not list the mounts"
+    status=1
+fi
+sh_expect 1 "ls /dev" '^null +0$' '^zero +0$' '^tty +0$'
+sh_expect 1 "cat /proc/uptime" '^up [0-9]+\.[0-9][0-9] s$'
+sh_expect 1 "wr /tmp/a.txt hi"
+sh_expect 1 "cat /tmp/a.txt" '^hi$'
+sh_expect 1 "ls /tmp" '^a\.txt +3$'
+sh_expect 1 "rm /tmp/a.txt"
+sh_expect 1 "cd /tmp"
+sh_expect 1 "wr rel.txt hi"
+sh_expect 1 "cat rel.txt" '^hi$'
+sh_expect 1 "rm rel.txt"
+sh_expect 1 "cd /dev"
+sh_expect 1 "cat null"
+sh_expect 1 "cd /proc"
+sh_expect 1 "cat uptime" '^up [0-9]+\.[0-9][0-9] s$'
+sh_expect 1 "cd /TMP" '^sh: cd: /TMP: not found$'
+sh_expect 2 "cat uptime" '^up [0-9]+\.[0-9][0-9] s$'
+sh_expect 1 "cd /"
+
 # --- Write path (measured sh session): sh_expect OCC CMD PATTERN...: the OCC-th
 # prompt line `$ CMD` of the measured session is followed by exactly one line per
 # PATTERN (anchored regexes), then the next prompt line. Patterns travel through
@@ -1929,6 +2263,13 @@ sh_expect 3 "pwd" '^/$'
 sh_expect 1 "cat d1/f.txt" '^hi$'
 sh_expect 1 "cd nosuch" '^sh: cd: nosuch: not found$'
 sh_expect 1 "exect" '^args: pid=[0-9]+ argc=3$' '^args\.elf$' '^p$' '^q$' '^exec: ok$'
+# Close-on-exec across exec and spawn: the warm-up pass (run 1) and the
+# measured pass (`sh_expect` scopes to run 2) must both print the ok line.
+if ! awk '/^> run sh\.elf$/{runs++; ins=(runs==1); next} /^> /{ins=0} ins && /^\$ exect cloexec$/{st=1; next} ins && st==1 && /^exec: cloexec ok$/{st=2; next} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: the warm-up 'exect cloexec' did not print 'exec: cloexec ok'"
+    status=1
+fi
+sh_expect 1 "exect cloexec" '^exec: cloexec ok$'
 if grep -q "exec: FAIL" "$LOG"; then
     echo "test: FAIL - exect reported a failing check"
     status=1
