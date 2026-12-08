@@ -12,7 +12,8 @@
 //!   owns stdin. The current directory is per process (`cd`/`pwd`) and
 //!   inherited by children, so commands found in `/` still run after `cd`.
 //!   `exec <cmd> [args]` replaces the shell itself with the command (same
-//!   lookup, `SYS_EXEC`; the shell's fds stay open in the new image).
+//!   lookup, `SYS_EXEC`; the descriptors 0/1/2 and any other unflagged fd
+//!   stay open in the new image).
 //!
 //! A line is a pipeline of up to 4 stages separated by `|`, with `<` (stdin of
 //! the first stage), `>` and `>>` (stdout of the last stage: create/truncate
@@ -21,8 +22,11 @@
 //! fds 0 and 1: before each `spawn` the stage's input/output is `dup2`ed onto
 //! 0/1 (the child inherits fds 0-2 by reference, higher fds are not
 //! inherited), after it the saved fds are restored and every temporary fd is
-//! closed, so the children hold the only pipe ends and EOF works. Builtins
-//! honour `>`/`>>` the same way but cannot be pipeline stages.
+//! closed, so the children hold the only pipe ends and EOF works. Every
+//! internal descriptor the shell keeps (the script file, the `dup`-saved 0/1,
+//! the redirection files and the pipe ends) is marked `FD_CLOEXEC`, so the
+//! `exec` builtin cannot leak it into the new image. Builtins honour `>`/`>>`
+//! the same way but cannot be pipeline stages.
 //!
 //! Every stage is added to the foreground set after its `spawn` (so Ctrl-C
 //! kills the whole pipeline); the shell waits for all stages (any-child
@@ -54,10 +58,10 @@
 
 use core::ffi::{c_char, CStr};
 use ulib::{
-    arg, chdir, close, dup, dup2, exec, exit, getcwd, getpid, kill, open_cstr, pipe, puts, read,
-    set_foreground, spawn, stat, wait, wait_nohang, write, write_all, Line, Stat, CWD_MAX,
-    KIND_FILE, MAX_ARGC, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGKILL, STDIN_FILENO,
-    STDOUT_FILENO,
+    arg, chdir, close, dup, dup2, exec, exit, getcwd, getpid, kill, open_cstr, pipe_flags, puts,
+    read, set_cloexec, set_foreground, spawn, stat, wait, wait_nohang, write, write_all, Line,
+    Stat, CWD_MAX, KIND_FILE, MAX_ARGC, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
+    SIGKILL, STDIN_FILENO, STDOUT_FILENO,
 };
 
 /// Longest input line, matching the kernel shell.
@@ -405,7 +409,7 @@ fn open_redirs(
     let name = |i: usize| unsafe { CStr::from_bytes_with_nul_unchecked(&buf[starts[i]..=ends[i]]) };
     let mut infd = -1;
     if let Some(t) = p.infile {
-        infd = open_cstr(name(t), O_RDONLY);
+        infd = open_cstr(name(t), O_RDONLY | O_CLOEXEC);
         if infd < 0 {
             report(name(t).to_bytes(), "cannot open\n");
             return None;
@@ -414,7 +418,7 @@ fn open_redirs(
     let mut outfd = -1;
     if let Some(t) = p.outfile {
         let mode = if p.append { O_APPEND } else { O_TRUNC };
-        outfd = open_cstr(name(t), O_WRONLY | O_CREAT | mode);
+        outfd = open_cstr(name(t), O_WRONLY | O_CREAT | mode | O_CLOEXEC);
         if outfd < 0 {
             close_opt(infd);
             report(name(t).to_bytes(), "cannot open\n");
@@ -816,6 +820,9 @@ fn run_line(
         let mut saved = -1;
         if outfd >= 0 {
             saved = dup(STDOUT_FILENO);
+            if saved >= 0 {
+                set_cloexec(saved as u64, true);
+            }
             dup2(outfd as u64, STDOUT_FILENO);
         }
         close_opt(outfd);
@@ -830,7 +837,13 @@ fn run_line(
 
     // Pipeline. `saved_in`/`saved_out` are the shell's own 0 and 1.
     let saved_in = dup(STDIN_FILENO);
+    if saved_in >= 0 {
+        set_cloexec(saved_in as u64, true);
+    }
     let saved_out = dup(STDOUT_FILENO);
+    if saved_out >= 0 {
+        set_cloexec(saved_out as u64, true);
+    }
     let mut pids = [0u64; MAX_STAGES];
     let mut spawned = 0;
     let mut prev_rd: i64 = -1;
@@ -839,7 +852,7 @@ fn run_line(
     while s < p.stages {
         let (mut rd_next, mut wr) = (-1i64, -1i64);
         if s + 1 < p.stages {
-            let Some((r, w)) = pipe() else {
+            let Some((r, w)) = pipe_flags(O_CLOEXEC) else {
                 puts("sh: cannot create a pipe\n");
                 failed = true;
                 break;
@@ -1035,7 +1048,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         None
     };
     let mut script = script_path.map(|path| {
-        let fd = open_cstr(path, O_RDONLY);
+        let fd = open_cstr(path, O_RDONLY | O_CLOEXEC);
         if fd < 0 {
             report(path.to_bytes(), "cannot open\n");
             exit(1);
