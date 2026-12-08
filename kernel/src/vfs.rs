@@ -246,8 +246,11 @@ pub fn lookup(path: &str) -> Option<(u64, bool)> {
 }
 
 /// Directory listing: the backend's entries plus direct child mount points
-/// sorted by name (`0`, directory), shadowed by a same-named backend entry.
-/// FAT/tmpfs keep their `.`/`..` convention; `fd` filters them for `getdents`.
+/// sorted by name (`0`, directory). A direct child mount HIDES a backend entry
+/// with the exact same name (case-sensitive, matching resolution: a FAT `TMP`
+/// and the `tmp` mount coexist, while a backend entry literally named `tmp`
+/// is hidden). FAT/tmpfs keep their `.`/`..` convention; `fd` filters them for
+/// `getdents`.
 pub fn list(path: &str) -> Option<Vec<(String, u32, bool)>> {
     let mut ib = [0u8; RESOLVED_MAX];
     let mut ob = [0u8; RESOLVED_MAX];
@@ -273,8 +276,11 @@ pub fn list(path: &str) -> Option<Vec<(String, u32, bool)>> {
             continue;
         }
         let name = &m.path[m.path.rfind('/').expect("vfs: mount without /") + 1..];
-        if out.iter().any(|(existing, _, _)| existing == name) {
-            continue;
+        // Resolution is case-sensitive, so only an exact-name entry loses:
+        // the mount is the directory the path resolves to. FAT's case-folded
+        // names are compared as listed (a `TMP` entry does not hide `tmp`).
+        if let Some(pos) = out.iter().position(|(existing, _, _)| existing == name) {
+            out.remove(pos);
         }
         extra[ne] = name;
         ne += 1;
