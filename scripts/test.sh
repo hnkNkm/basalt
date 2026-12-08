@@ -2101,17 +2101,35 @@ if grep -q "vfst: FAIL" "$LOG"; then
 fi
 # The measured kernel run sits between two meminfos; its frames must return.
 if ! awk '
+    function free_at(s) { match(s, /free [0-9]+/); return substr(s, RSTART+5, RLENGTH-5) }
     /^frames:/ {
-        match($0, /free [0-9]+/); after=substr($0, RSTART+5, RLENGTH-5);
-        if (want) {
-            if (before=="" || after=="" || before!=after) bad=1;
-            pairs++; want=0; armed=0;
-        }
-        last=after; next
+        v = free_at($0)
+        if (state == 1) { before = v; have_pre = 1 }
+        else if (state == 3) { after = v; have_post = 1 }
+        next
     }
-    /^> run vfst\.elf$/ { if (last != "") { before=last; armed=1 } next }
-    armed && /^> meminfo$/ { want=1; armed=0; next }
-    END { exit (pairs>=1 && !bad)?0:1 }' "$LOG"; then
+    /^> / {
+        cmd = $0
+        if (state == 1) {
+            if (cmd == "> run vfst.elf" && have_pre) state = 2
+            else state = 0
+        } else if (state == 2) {
+            if (cmd == "> meminfo") { state = 3; have_post = 0 } else state = 0
+        } else if (state == 3) {
+            if (have_post && before != "" && after != "" && before == after) pairs++
+            else bad = 1
+            state = 0
+        }
+        if (state == 0 && cmd == "> meminfo") { state = 1; have_pre = 0; before = "" }
+        next
+    }
+    END {
+        if (state == 3) {
+            if (have_post && before != "" && after != "" && before == after) pairs++
+            else bad = 1
+        }
+        exit (pairs >= 1 && !bad) ? 0 : 1
+    }' "$LOG"; then
     echo "test: FAIL - free frames changed around the measured kernel 'run vfst.elf'"
     status=1
 fi
