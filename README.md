@@ -10,7 +10,7 @@ kernel/   フリースタンディングカーネル (x86_64-os 独自ターゲ�
 kcore/    カーネルと共有する純粋ロジック (path / VMA / ELF 検証 / FAT の名前・BPB / ネットの checksum)。ホストで unit test
 user/     リング3 プログラム (init のユーザシェル sh を含む, x86_64-user 独自ターゲット, no_std)
 common/   boot・kernel・user で共有する BootInfo 構造体・アドレス定数・システムコール番号・fd/seek 定数
-scripts/  build.sh / run.sh / test.sh / unit.sh
+scripts/  build.sh / run.sh / test.sh / unit.sh / debug.sh / symbolize.sh
 ```
 
 ## ビルド・実行・テスト
@@ -39,7 +39,7 @@ JOBS=2 nix develop -c scripts/test.sh
 
 `scripts/test.sh` は最初に `scripts/unit.sh` を実行します (kcore のホスト側 unit test。キャッシュ済みなら 1 秒未満)。ここで失敗すると QEMU は起動しません。`test.sh` の集計行には `unit Ns` が出ます。
 
-`test.sh` は QA を5つの独立した QEMU (`boot` / `kern` / `sh` / `fs` / `net`) に分割します。`build.sh` は1回だけ実行し、各シャードに `os.img` と `VARS.fd`、ホスト UDP ポート、シリアル/モニタ FIFO を複製します。`boot` (実時間との `sleep 3000`/`uptime` 検査) と `sh` (`killt`/`kill` が並列 TCG 起動に敏感) は単独で先に実行し、`kern`/`fs`/`net` を並列にします。`SHARDS="fs net"` または引数でサブセットを選べ、`JOBS` で同時数を制限できます。各シャードのログは `build/shard-<名前>/serial.log` にあり、親がそれらを `serial.log` にまとめます。通常のシェルコマンドは COM1 へ1行ずつ書き込み (`-chardev pipe`)、PS/2 の `sendkey` は Ctrl-C・行キャンセル・stdin・Backspace の経路証明だけに残しています。ゲスト側の `scripts/t/*.sh` は `sh <file>` で実行され、対話時と同じ `$ コマンド` を表示します。
+`test.sh` は QA を5つの独立した QEMU (`boot` / `kern` / `sh` / `fs` / `net`) に分割します。`build.sh` は1回だけ実行し、各シャードに `os.img` と `VARS.fd`、ホスト UDP ポート、シリアル/モニタ FIFO を複製します。`boot` (実時間との `sleep 3000`/`uptime` 検査) と `sh` (`killt`/`kill` が並列 TCG 起動に敏感) は単独で先に実行し、`kern`/`fs`/`net` を並列にします。`SHARDS="fs net"` または引数でサブセットを選べ、`JOBS` で同時数を制限できます。`boot` は最後に `crash panic`、`kern` は最後に `crash fault` を実行して診断経路を検証します（`> crash ...` のマーカー以降だけを許し、それ以外のパニック/例外は今までどおり失敗）。各シャードのログは `build/shard-<名前>/serial.log` にあり、親がそれらを `serial.log` にまとめます。通常のシェルコマンドは COM1 へ1行ずつ書き込み (`-chardev pipe`)、PS/2 の `sendkey` は Ctrl-C・行キャンセル・stdin・Backspace の経路証明だけに残しています。ゲスト側の `scripts/t/*.sh` は `sh <file>` で実行され、対話時と同じ `$ コマンド` を表示します。
 
 ## ホスト側ユニットテスト (kcore)
 
@@ -56,6 +56,29 @@ nix develop -c scripts/unit.sh -- --nocapture
 `scripts/unit.sh` はホスト triple を `rustc -vV` から取り、`-Zbuild-std=` で build-std を空にして std との衝突を避けます (`RUSTC_BOOTSTRAP=1` はスクリプトが設定)。カーネル側で純粋関数を移したときはテストも一緒に移し、カーネルは `kcore::<module>::...` を import します。同じロジックやテストを `kernel/` に二重に置かないでください。
 
 `test.sh` はブート順序 (バナー → `[os] init: starting sh.elf` → sh の挨拶 → `$ ` → `exit` → カーネルの `ready.` → `> `)、組み込みコマンド (help/version/ls/cat/date/uptime/clear)、異常系、全ユーザプログラム、stdin エコー、スケジューラの交互実行、`meminfo` によるフレームリーク確認、リング3 のクラッシュ復帰、ユーザ空間シェル `sh.elf` (組み込み・外部コマンド・終了コード・Dead スロットの遅延回収)、`dup`/`dup2`/`pipe` とリダイレクション・パイプライン (`wc`/`grep`、4 KiB のパイプを通る `cat kernel.elf | wc` のバイト数一致、`busy | wc` の Ctrl-C)、ファイル書き込み (`wr`/`cp`/`mkdir`/`rm`/`rmdir`、長いファイル名 (`build.sh` が `long-file-name.txt` を置き、ホスト側で `mtype`/`mdir` と `fsck.fat -n` により LFN エントリを検証)、256 セクタを超える `cp kernel.elf k2.elf`、`close` せず終了しても反映されること) とテスト終了後のホスト側検証 (mtools の `mtype`/`mdir`/`mcopy` で内容を確認し、2 つの FAT コピーの一致と `fsck.fat -n` も確認)、割り込み (ACPI/APIC/IOAPIC の起動ログ、`irqs` のカウンタ (AHCI の MSI 完了割り込みを含む)、`sleep 3000` を挟んだ `uptime` がホストの時計と合うこと)、`fork` と CoW (`forkt`、`run forkt.elf` 前後のフレーム数一致で参照カウントの収支を確認)、無名 mmap (`mmapt` / `mmapt hole` / `mmapt ro` の 142、`run mmapt.elf` 前後のフレーム数一致)、CPU 保護機能 (起動ログの `smep on, smap on, umip on`、`cpuhard` / `cpuhard umip` の終了コード 141)、Ctrl-C (`busy`/`sleep 100000` の終了コード 130、`^C` での行破棄、カーネルシェルの `run busy.elf`) と `kill` (`killt`)、1 MiB を超えるファイル (3 MiB の `BIG.BIN` の `ls` / `cat | wc` / `cp` / `wr -a`、カーネルシェルの `cat` が 1 MiB で切れないこと、`cp` 中のカーネルヒープの増加が 512 KiB 未満であること、ホスト側の `cmp`)、`exec` とカレントディレクトリ (`cd`/`pwd`、相対パス、`/` と `/bin` からのコマンド検索、`exect`、測定セッション末尾の `exec hello` で `sh` が置き換わりカーネルの `> ` に戻ること、ホスト側の `D1/F.TXT`) までを検証します。 ネットワークは `nett` (ソケット)、ホストとの UDP エコー往復 (`host: udp echo ok`)、ゲストからホストへの送信 (`host: udp recv ok`) を検証します (`NET=0` では NIC なしの経路になり、`nett` だけが実行されます)。
+
+## デバッグ（パニック・例外・バックトレース）
+
+カーネルのパニックは `KERNEL PANIC: file:line: message`、リング0例外は `EXCEPTION N (...) err=...` の後に、フレームポインタをたどった `  bt #N 0x...` を出します（最大24フレーム、8バイト境界・単調増加・既知のカーネルスタック内だけを読む）。リング3の `process: fault` では `  ubt #N 0x...` も出ます。ユーザ側の連鎖は `copy_from_user` 経由で読むので、壊れた `rbp` でもカーネルを巻き込みません。この処理は BKL・ヒープ・コンソールロックを取らず、AP上でも panic 中でも動きます。
+
+`scripts/symbolize.sh [log [elf]]` はシリアルログ（省略時は stdin）の `bt`/`ubt` と `rip=` のアドレスに `function+0xoffset` を付けます。ログと一緒に `build/kernel.debug.elf` を渡すと、`addr2line` が使える環境では `file:line` も付きます。`llvm-nm` は rust sysroot の llvm-tools から取ります。
+
+```sh
+nix develop -c scripts/symbolize.sh build/shard-kern/serial.log build/kernel.debug.elf
+```
+
+`scripts/build.sh` はデバッグ情報付きのカーネルを `build/kernel.debug.elf` に残し、イメージには `--strip-debug` した ELF を入れます（`.symtab` は残るのでシンボル化できます）。
+
+`scripts/debug.sh` は `scripts/run.sh` と同じ SMP/NET/OVMF 設定で QEMU を `-s -S`（gdbstub 1234、停止状態）で起動し、lldb の手順を表示します。別端末（nix develop 内）で:
+
+```sh
+lldb build/kernel.debug.elf
+(lldb) gdb-remote 127.0.0.1:1234
+(lldb) breakpoint set -n kernel_main
+(lldb) continue
+```
+
+`scripts/test.sh` は `boot` シャードの最後に `crash panic`、`kern` シャードの最後に `crash fault`（どちらもカーネル専用で `help` には出ない）を実行し、パニック/例外・2個以上の `bt`・シンボル化結果を検査します。通常のコマンド列の途中で起きたパニック/例外は従来どおり失敗です。
 
 ## ブートの流れ
 
