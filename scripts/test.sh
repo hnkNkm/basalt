@@ -53,7 +53,9 @@ if [ -z "${P5_SHARD:-}" ]; then
         exit 1
     fi
 
+    run_t0=$(date +%s)
     scripts/build.sh
+    build_seconds=$(( $(date +%s) - run_t0 ))
     : > serial.log
     if [ "$NET" = 1 ]; then
         python3 scripts/udp_host.py ports $((2 * shard_count)) > build/shard-ports.txt
@@ -118,7 +120,7 @@ if [ -z "${P5_SHARD:-}" ]; then
     done
     wait || true
 
-    printf 'test: build OK; shards:' >&2
+    printf 'test: build %ss; shards:' "$build_seconds" >&2
     for s in $SHARD_LIST; do
         printf ' %s=%ss' "$s" "$(cat "build/shard-$s/seconds" 2>/dev/null || echo '?')" >&2
     done
@@ -152,6 +154,7 @@ if [ -z "${P5_SHARD:-}" ]; then
     if [ "$failed" -ne 0 ]; then
         exit 1
     fi
+    printf 'test: total %ss\n' "$(( $(date +%s) - run_t0 ))"
     echo "test: OK (5 shards: boot + kernel shell/runs/leaks + user sh core/Ctrl-C/signals/jobs/SMP + FAT write/read/cwd/exec/big files with host-side mtools verification + networking: virtio-net, ARP/IPv4/UDP, sockets, host echo and receive)"
     exit 0
 fi
