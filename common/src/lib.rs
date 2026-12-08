@@ -99,6 +99,8 @@ pub const SYS_SETFG: u64 = 16;
 /// `kill(pid, sig)`: post signal `sig` (`rsi`) to `pid`. Delivery is deferred
 /// to a safe point in the kernel and happens before the target runs again in
 /// ring 3 (default actions terminate with status 128 + sig: SIGKILL = 137).
+/// A signal the target blocks stays pending there and does not wake a process
+/// blocked in a wait (it is delivered when the target unblocks it).
 /// Signal 0 is the POSIX existence probe: nothing is posted, and the result is
 /// 0 when `pid` is live (not a Zombie/Dead process), else `u64::MAX`. Returns
 /// 0, or `u64::MAX` for pid 0, an unknown pid, a process that already exited,
@@ -247,6 +249,18 @@ pub const SYS_RECVFROM: u64 = 37;
 /// new fd, `fork` copies it and `exec` closes the flagged descriptors after
 /// the new image is committed.
 pub const SYS_FCNTL: u64 = 38;
+
+/// `sigprocmask(how, set)`: change the caller's blocked-signal set (its signal
+/// mask). `how` is `SIG_BLOCK`, `SIG_UNBLOCK` or `SIG_SETMASK`; `set` is passed
+/// BY VALUE as a bitmask (bit n = signal n, i.e. `1 << sig`; `NSIG` is 18, so
+/// it fits in `rdi`/`rsi`). Returns the PREVIOUS mask, or `u64::MAX` for an
+/// unknown `how` or a set bit naming no supported signal (strict: a typo must
+/// not be silently ignored) -- except SIGKILL, which is silently dropped from
+/// the applied set because it can never be blocked. A blocked signal stays
+/// pending and does not wake a process blocked in a wait; unblocking a pending
+/// signal delivers it at THIS syscall's exit, before user code resumes. There
+/// is no pointer argument (nothing for `probe` to check).
+pub const SYS_SIGPROCMASK: u64 = 39;
 /// `fcntl` command: get the descriptor flags.
 pub const F_GETFD: u64 = 1;
 /// `fcntl` command: set the descriptor flags (`arg` = 0 or `FD_CLOEXEC`).
@@ -284,6 +298,10 @@ pub const NSIG: usize = 18;
 /// `sigaction` handler values: default action, ignore.
 pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
+/// `sigprocmask` commands (Linux values).
+pub const SIG_BLOCK: u64 = 0;
+pub const SIG_UNBLOCK: u64 = 1;
+pub const SIG_SETMASK: u64 = 2;
 /// Exit status of a process killed because its signal frame could not be
 /// written (no stack) or a `sigreturn` frame was unreadable or invalid
 /// (128 + 11, the SIGSEGV convention).
@@ -295,7 +313,8 @@ pub const SIGFRAME_STATUS: u64 = 139;
 /// it, so `SYS_SIGRETURN` runs with `rsp` pointing at `regs`. Everything after
 /// `ret` is the saved context in `CpuRegs` order (`r15` first, `rax` last)
 /// followed by the iretq fields; `signo` is the signal being handled and
-/// `old_mask` the set of signals blocked before it.
+/// `old_mask` the blocked set before the handler was entered (`sigreturn`
+/// restores it, so a forged value is only a `sigprocmask`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SigFrame {

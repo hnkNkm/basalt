@@ -246,9 +246,12 @@ struct SigState {
     /// is "ignore" (`post_signal` drops those) except after a later
     /// `sigaction` changed it (cleared there).
     pending: u32,
-    /// Signals whose handler is running (blocked until `sigreturn`); the only
-    /// blocking there is, and never contains SIGKILL.
-    active: u32,
+    /// The blocked set (signal mask): a pending signal in it is not
+    /// deliverable and does not wake a blocked process. Extended by
+    /// `setup_handler` with the signal whose handler runs and restored from
+    /// `SigFrame::old_mask` by `sigreturn`; `SYS_SIGPROCMASK` reads and edits
+    /// it. Never contains SIGKILL.
+    blocked: u32,
     /// `SIG_DFL` (0), `SIG_IGN` (1) or a user handler address, per signal.
     handler: [u64; NSIG],
     /// User address of the handler's return trampoline, per signal.
@@ -259,14 +262,16 @@ impl SigState {
     const fn new() -> Self {
         SigState {
             pending: 0,
-            active: 0,
+            blocked: 0,
             handler: [SIG_DFL; NSIG],
             restorer: [0; NSIG],
         }
     }
 
     /// `exec`: handlers point into the old image, so they revert to the
-    /// default; "ignore" and pending signals are kept (as in POSIX).
+    /// default; the blocked set and pending signals are kept (POSIX: the mask
+    /// and the pending set survive `execve`; a signal whose handler was
+    /// running stays blocked, exactly as its mask says).
     fn on_exec(&mut self) {
         for i in 0..NSIG {
             if self.handler[i] > SIG_IGN {
@@ -274,7 +279,6 @@ impl SigState {
             }
             self.restorer[i] = 0;
         }
-        self.active = 0;
     }
 
     /// Posting `sig` does nothing: it is ignored explicitly, or by default
@@ -1383,7 +1387,9 @@ struct Loaded {
 /// `argv` on its stack (`rdi = argc`, `rsi = argv`), parent pid `ppid`
 /// (0 = none) and current directory `cwd`. `inherit` is the parent's std fds
 /// 0/1/2 (cloned by reference by `spawn`); `None` (kernel `run`) installs
-/// fresh stdin/stdout/stderr.
+/// fresh stdin/stdout/stderr. The signal state is fresh (`SigState::new()`:
+/// empty blocked mask, default dispositions), so a `spawn` child does NOT
+/// inherit the parent's `sigprocmask` mask; `fork` does copy it.
 /// Callable from the shell (before the scheduler starts) and from
 /// the `spawn` syscall (ring 0, IF=0, the parent's CR3 active): everything is
 /// built through the physmap and the new PML4, never by switching CR3, and
@@ -1572,9 +1578,9 @@ unsafe fn init_user_frame(frame: *mut InterruptFrame, entry: u64, user_rsp: u64,
 /// PCB switches to the new PML4 and per-image state (heap window, break,
 /// stack_low, VMAs) is reset, CR3 is loaded, the OLD tables are destroyed
 /// (refcount-aware: frames shared with a forked relative are only released)
-/// and the frame is rewritten. pid, ppid, cwd, foreground membership, pending
-/// signals and "ignore" dispositions live in the slot and are deliberately
-/// kept (handlers revert to the default). The fd table is kept too, EXCEPT
+/// and the frame is rewritten. pid, ppid, cwd, foreground membership, the
+/// blocked signal mask, pending signals and "ignore" dispositions live in the
+/// slot and are deliberately kept (caught handlers revert to the default). The fd table is kept too, EXCEPT
 /// that the syscall layer calls `close_on_exec` right after this returns true:
 /// every slot flagged `FD_CLOEXEC` is closed then, with no table borrow live
 /// (a failed exec never reaches it, so it leaves every descriptor alone).
@@ -1782,7 +1788,7 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
         (*cframe).regs.rax = 0;
     }
     let fds = pcb().fds.clone_all();
-    // Handlers and the blocked set are inherited, pending signals are not.
+    // Handlers and the blocked mask are inherited; pending signals are not.
     let mut sig = pcb().sig;
     sig.pending = 0;
     let pid = {
@@ -2165,9 +2171,10 @@ pub fn fault_status(vector: u32) -> u64 {
 }
 
 /// Post signal `sig` to slot `i` (live): it is dropped when its disposition
-/// ignores it, otherwise marked pending and, when the slot is Blocked and the
-/// signal is not blocked by a running handler (SIGKILL always), made Runnable
-/// so the scheduler reaches it: the signal itself is acted on by
+/// ignores it (blocked or not), otherwise marked pending. Only a signal the
+/// target does NOT block (and SIGKILL, which can never be blocked) makes a
+/// Blocked slot Runnable, so the scheduler reaches it: a blocked signal stays
+/// pending until `sigprocmask` unblocks it. The signal itself is acted on by
 /// `deliver_signals` when the slot is about to resume (a restartable wait
 /// then re-executes after the handler, `sleep` returns early). Only flips
 /// fields: safe from IRQ context (no allocation, no locks). Returns false
@@ -2193,7 +2200,7 @@ fn post_signal(s: &mut Sched, i: usize, sig: u64) -> bool {
                 .store(true, Ordering::Relaxed);
         }
     }
-    if matches!(p.state, State::Blocked(_)) && (sig == SIGKILL || p.sig.active & bit == 0) {
+    if matches!(p.state, State::Blocked(_)) && (sig == SIGKILL || p.sig.blocked & bit == 0) {
         p.state = State::Runnable;
     }
     true
@@ -2323,6 +2330,20 @@ pub fn sigaction(sig: u64, handler: u64, restorer: u64) -> bool {
     true
 }
 
+/// `SYS_SIGPROCMASK`: apply `how` (`SIG_BLOCK`/`SIG_UNBLOCK`/`SIG_SETMASK`) to
+/// the caller's blocked mask with the by-value `set` (bit n = signal n).
+/// Returns the PREVIOUS mask. `None`, with nothing changed, for an unknown
+/// `how` or a bit naming no supported signal (strict: a typo must not be
+/// silently ignored); a SIGKILL bit is dropped instead (POSIX: it can never be
+/// blocked). Unblocking a pending signal delivers it at this syscall's exit
+/// tail (`deliver_signals`), before user code resumes.
+pub fn sigprocmask(how: u64, set: u64) -> Option<u32> {
+    let st = &mut pcb().sig;
+    let prev = st.blocked;
+    st.blocked = kcore::sig::apply(how, prev, set, SIG_MASK)?;
+    Some(prev)
+}
+
 /// Bytes below the user `rsp` that are left alone when a handler frame is
 /// built (the SysV red zone).
 const RED_ZONE: u64 = 128;
@@ -2365,16 +2386,17 @@ unsafe fn ensure_stack_pages(a: u64, len: u64) -> Result<(), &'static str> {
 /// the registered restorer, the saved registers and iretq fields, the signal
 /// and the previously blocked set) 128 bytes below the user `rsp`, with its
 /// `ret` slot at 8 mod 16, then point the frame at the handler (`rdi` =
-/// signo, `rsi = rdx = 0`, RFLAGS 0x202 so DF is clear) and block `sig` until
-/// `sigreturn`. The copy is `copy_to_user`: write-validated, breaking
-/// copy-on-write. Nothing is changed when it fails.
+/// signo, `rsi = rdx = 0`, RFLAGS 0x202 so DF is clear) and add `sig` to the
+/// blocked set until `sigreturn` restores `old_mask`. The copy is
+/// `copy_to_user`: write-validated, breaking copy-on-write. Nothing is
+/// changed when it fails.
 unsafe fn setup_handler(frame: *mut InterruptFrame, sig: u64) -> Result<(), &'static str> {
-    let (handler, restorer, old_active) = {
+    let (handler, restorer, old_blocked) = {
         let st = &pcb().sig;
         (
             st.handler[sig as usize],
             st.restorer[sig as usize],
-            st.active,
+            st.blocked,
         )
     };
     let f = &mut *frame;
@@ -2400,7 +2422,7 @@ unsafe fn setup_handler(frame: *mut InterruptFrame, sig: u64) -> Result<(), &'st
         rsp: f.rsp,
         ss: f.ss,
         signo: sig,
-        old_mask: old_active as u64,
+        old_mask: old_blocked as u64,
         reserved: 0,
     };
     let bytes = core::slice::from_raw_parts(&sf as *const SigFrame as *const u8, SIGFRAME_SIZE);
@@ -2411,7 +2433,7 @@ unsafe fn setup_handler(frame: *mut InterruptFrame, sig: u64) -> Result<(), &'st
     f.regs.rdi = sig;
     f.regs.rsi = 0;
     f.regs.rdx = 0;
-    pcb().sig.active |= 1u32 << sig;
+    pcb().sig.blocked |= 1u32 << sig;
     Ok(())
 }
 
@@ -2433,10 +2455,11 @@ const SIGRET_RFLAGS_KEEP: u64 =
 /// `USER_DATA_SEL|3`), `rip` and `rsp` below `USER_TOP` and a supported signal
 /// number; RFLAGS is masked (`SIGRET_RFLAGS_KEEP`, IF forced). Then `frame`
 /// (the syscall frame, so every register including `rax` is replaced) gets
-/// the saved context and the blocked set becomes the saved one. False = the
-/// frame was refused and NOTHING changed: the caller kills the process with
-/// `SIGFRAME_STATUS`. Pure field and copy work on the kernel stack, same
-/// context as any syscall.
+/// the saved context and the blocked set becomes `old_mask` (masked to
+/// supported signals, SIGKILL removed): a forged `old_mask` is therefore only
+/// a `sigprocmask`, which is harmless. False = the frame was refused and
+/// NOTHING changed: the caller kills the process with `SIGFRAME_STATUS`.
+/// Pure field and copy work on the kernel stack, same context as any syscall.
 pub fn sigreturn(frame: *mut InterruptFrame) -> bool {
     const WORDS: usize = SIGFRAME_SIZE / 8 - 1; // everything after `ret`
     let mut raw = [0u8; WORDS * 8];
@@ -2476,7 +2499,7 @@ pub fn sigreturn(frame: *mut InterruptFrame) -> bool {
         f.rsp = user_rsp;
         f.ss = ss;
     }
-    pcb().sig.active = (old_mask as u32) & SIG_MASK & !(1u32 << SIGKILL);
+    pcb().sig.blocked = (old_mask as u32) & SIG_MASK & !(1u32 << SIGKILL);
     true
 }
 
@@ -2539,7 +2562,7 @@ pub fn deliver_signals(mut frame: *mut InterruptFrame) -> *mut InterruptFrame {
             frame = terminate_current(FAULT_STATUS_BASE + SIGKILL);
             continue;
         }
-        let ready = st.pending & !st.active;
+        let ready = st.pending & !st.blocked;
         if ready == 0 {
             return frame;
         }
@@ -2745,13 +2768,13 @@ fn reap_dead() {
 /// point, so whatever the caller left in `rax`/`rip` is what runs on wakeup.
 /// Runs with IF=0 at syscall exit, so no ring-0 state is live in the slot.
 /// Mirrors the selection part of `deliver_signals`: a signal is deliverable
-/// when it is pending and not blocked by a running handler. Ignored signals
-/// never become pending (`post_signal` drops them; changing a disposition to
-/// ignore drops a pending instance). This helper must NOT act on the signal:
-/// delivery stays at the single tail safe point.
+/// when it is pending and not in the blocked mask (`pending & !blocked`).
+/// Ignored signals never become pending (`post_signal` drops them; changing a
+/// disposition to ignore drops a pending instance). This helper must NOT act
+/// on the signal: delivery stays at the single tail safe point.
 fn has_deliverable(s: &Sched, i: usize) -> bool {
     let st = &s.slots[i].sig;
-    st.pending & !st.active & SIG_MASK != 0
+    st.pending & !st.blocked & SIG_MASK != 0
 }
 
 pub fn block_current(frame: *mut InterruptFrame, wait: Wait) -> *mut InterruptFrame {

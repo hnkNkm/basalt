@@ -22,13 +22,14 @@ pub use common::{
     SockAddr, Stat, CWD_MAX, FD_CLOEXEC, F_GETFD, F_SETFD, KIND_DIR, KIND_FILE, MMAP_BASE,
     MMAP_END, MMAP_MAX_BYTES, MSG_DONTWAIT, NSIG, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC,
     O_WRONLY, PROT_EXEC, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGCHLD,
-    SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGTERM, SIGUSR1, SIG_DFL, SIG_IGN,
-    SOCK_DGRAM, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, SYS_BIND, SYS_BRK, SYS_CHDIR,
-    SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD,
-    SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP,
-    SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO, SYS_SETFG, SYS_SIGACTION,
-    SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME,
-    SYS_WAIT, SYS_WRITE, SYS_YIELD, UDP_MAX_PAYLOAD, WNOHANG,
+    SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGTERM, SIGUSR1, SIG_BLOCK, SIG_DFL, SIG_IGN,
+    SIG_SETMASK, SIG_UNBLOCK, SOCK_DGRAM, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, SYS_BIND,
+    SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK,
+    SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
+    SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO,
+    SYS_SETFG, SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN,
+    SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD, UDP_MAX_PAYLOAD,
+    WNOHANG,
 };
 
 use core::ffi::{c_char, CStr};
@@ -292,6 +293,22 @@ pub fn sigaction(sig: u64, handler: extern "C" fn(u64)) -> i64 {
 /// `sigaction` with explicit `SIG_DFL` / `SIG_IGN` / address values.
 pub fn sigaction_raw(sig: u64, handler: u64, restorer: u64) -> i64 {
     unsafe { raw_syscall(SYS_SIGACTION, sig, handler, restorer) as i64 }
+}
+
+/// Bit of `sig` in a signal set (`sigprocmask` sets and `SigFrame::old_mask`).
+pub const fn sig_bit(sig: u64) -> u64 {
+    1 << sig
+}
+
+/// `sigprocmask(how, set)`: change the blocked-signal set (`SIG_BLOCK`,
+/// `SIG_UNBLOCK` or `SIG_SETMASK`; `set` is a by-value bitmask built with
+/// [`sig_bit`]). Returns the PREVIOUS mask, or -1 for an unknown `how` or a
+/// bit naming no supported signal (a SIGKILL bit is dropped: it can never be
+/// blocked). A blocked signal stays pending and does not wake a waiting
+/// process; unblocking a pending signal delivers it before this call returns
+/// to the caller (at its syscall exit).
+pub fn sigprocmask(how: u64, set: u64) -> i64 {
+    unsafe { raw_syscall(SYS_SIGPROCMASK, how, set, 0) as i64 }
 }
 
 /// Index of the CPU the caller runs on right now (0 = boot processor).

@@ -1,8 +1,8 @@
 //! Pure, host-testable kernel logic.
 //!
 //! This crate is `no_std` (with `alloc`) and depends only on `common`: paths,
-//! VMAs, the user-ELF trust boundary, network checksum/byte helpers and FAT
-//! name/BPB logic. It is compiled into the kernel and can be tested on the
+//! VMAs, the user-ELF trust boundary, network checksum/byte helpers, FAT
+//! name/BPB logic and signal-mask arithmetic. It is compiled into the kernel and can be tested on the
 //! host with `scripts/unit.sh`; nothing here touches hardware, locks or the
 //! scheduler.
 
@@ -14,6 +14,7 @@ pub mod elf;
 pub mod fat;
 pub mod net;
 pub mod path;
+pub mod sig;
 pub mod vma;
 
 #[cfg(test)]

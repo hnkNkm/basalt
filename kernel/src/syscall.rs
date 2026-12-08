@@ -22,8 +22,8 @@ use common::{
     SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK,
     SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
     SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO,
-    SYS_SETFG, SYS_SIGACTION, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_TIME,
-    SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD, UDP_MAX_PAYLOAD,
+    SYS_SETFG, SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN,
+    SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD, UDP_MAX_PAYLOAD,
 };
 use kcore::path::{self, Cwd};
 
@@ -163,6 +163,12 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
                 0
             } else {
                 SYSCALL_ERR
+            }
+        }
+        SYS_SIGPROCMASK => {
+            regs.rax = match process::sigprocmask(regs.rdi, regs.rsi) {
+                Some(prev) => prev as u64,
+                None => SYSCALL_ERR,
             }
         }
         SYS_GETCPU => {
