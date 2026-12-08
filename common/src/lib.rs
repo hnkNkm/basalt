@@ -29,7 +29,8 @@ pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
 // return value in rax. Errors are `u64::MAX` (-1); `SYS_READ` returns 0 at
 // EOF. Kernel and user programs share these values so the ABI cannot drift.
 
-/// Terminate the process; `rdi` = exit code.
+/// Terminate the process; `rdi` = exit code (62-bit: the kernel masks
+/// the top two bits, which are reserved for the `wait` stop/continue tags).
 pub const SYS_EXIT: u64 = 0;
 /// `write(fd, buf, len)`; `rdi` = fd, `rsi` = user buffer, `rdx` = length.
 pub const SYS_WRITE: u64 = 1;
@@ -85,6 +86,9 @@ pub const SPAWN_PGID_NEW_FG: u64 = u64::MAX - 1;
 /// the stop/continue tags are `STOP_TAG`/`CONT_TAG` (`1 << 63` / `1 << 62`):
 /// a tagged value is never an exit code from this kernel. `WNOHANG` returns 0
 /// instead of blocking when matching children exist but none has exited.
+/// Exit codes are 62-bit (the kernel masks `STOP_TAG`/`CONT_TAG` off the
+/// value passed to `SYS_EXIT`), so a tagged status only ever comes from a
+/// stop/continue report.
 /// `u64::MAX` when there is no matching child or the status pointer is
 /// invalid. A signal that interrupts the blocked wait runs its handler and
 /// the wait restarts.

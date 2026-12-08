@@ -21,7 +21,10 @@
 pub fn find<'p>(mounts: &[&str], path: &'p str) -> Option<(usize, &'p str)> {
     // Tolerate one trailing slash (paths from resolve_path have none; `/` and
     // the empty string stay as they are).
-    let path = path.strip_suffix('/').filter(|p| !p.is_empty()).unwrap_or(path);
+    let path = path
+        .strip_suffix('/')
+        .filter(|p| !p.is_empty())
+        .unwrap_or(path);
     let mut best: Option<(usize, usize)> = None; // (index, mount length)
     let mut i = 0;
     while i < mounts.len() {

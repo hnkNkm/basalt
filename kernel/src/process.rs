@@ -2377,10 +2377,22 @@ fn parent_slot(s: &Sched, i: usize) -> Option<usize> {
         .position(|q| q.pid == ppid && q.state.is_alive())
 }
 
-/// Does process group `pgid` have at least one member? Zombie slots count:
-/// a shell adds a pipeline's later stages after the first may have exited.
+/// Does process group `pgid` have a member that can still join it? A live
+/// member or a Zombie counts: a shell adds a pipeline's later stages after the
+/// first stage may already have exited (its unreaped Zombie keeps the group
+/// joinable until the shell reaps it after the whole line).
 fn pgrp_exists(s: &Sched, pgid: u64) -> bool {
-    pgid != 0 && s.slots.iter().any(|p| p.pgid == pgid)
+    pgid != 0
+        && s.slots
+            .iter()
+            .any(|p| p.pgid == pgid && (p.state.is_alive() || p.state == State::Zombie))
+}
+
+/// Does group `pgid` still have someone who can run or be stopped? Dead,
+/// reaped and Zombie slots do not count: the console tty must not be handed to
+/// a group with nobody left to read it (a Zombie cannot be continued).
+fn pgrp_has_alive(s: &Sched, pgid: u64) -> bool {
+    pgid != 0 && s.slots.iter().any(|p| p.pgid == pgid && p.state.is_alive())
 }
 
 /// The console tty's foreground process group (0 = none).
@@ -2394,7 +2406,7 @@ pub fn tty_getpgrp() -> u64 {
 /// unknown non-zero group.
 pub fn tty_setpgrp(pgid: u64, job_control: bool) -> bool {
     let s = sched();
-    if pgid != 0 && !pgrp_exists(s, pgid) {
+    if pgid != 0 && !pgrp_has_alive(s, pgid) {
         return false;
     }
     s.fg_pgrp = pgid;
@@ -2943,6 +2955,10 @@ pub fn terminate_current(code: u64) -> *mut InterruptFrame {
     // `sched()`).
     let fds = core::mem::replace(&mut sched().slots[cur].fds, FdTable::new());
     drop(fds);
+    // Exit codes are 62-bit: the top two bits encode `wait` stop/continue
+    // events and must never be confused with a real exit, whatever value a
+    // program passes to SYS_EXIT.
+    let code = code & !(STOP_TAG | CONT_TAG);
     {
         let s = sched();
         let pid = s.slots[cur].pid;
@@ -3273,6 +3289,32 @@ fn schedule(cur: usize) -> *mut InterruptFrame {
         return activate(next);
     }
     let s = sched();
+    // No Runnable slot. If anything is still Stopped, its SIGCONT would have
+    // to come from a live process (the keyboard cannot send SIGCONT); with no
+    // live slot at all nobody can ever continue it, so the batch would idle
+    // forever. SIGKILL every Stopped slot: A1 makes each Runnable and it
+    // terminates itself on its own stack (status 137). A stopped slot whose
+    // parent is alive never reaches this branch: that parent is Runnable or
+    // Blocked, so `any(is_live)` is true. Documented divergence: no SIGHUP.
+    let mut stopped = false;
+    for p in s.slots.iter() {
+        if p.state == State::Stopped {
+            stopped = true;
+        }
+    }
+    if stopped && !s.slots.iter().any(|p| p.state.is_live()) {
+        let mut any = false;
+        for i in 0..MAX_PROCS {
+            if s.slots[i].state == State::Stopped {
+                any |= post_signal(s, i, SIGKILL);
+            }
+        }
+        if any {
+            if let Some(next) = pick_next(sched(), cur) {
+                return activate(next);
+            }
+        }
+    }
     if !s.slots.iter().any(|p| p.state.is_alive()) {
         s.batch_done = true;
         if crate::percpu::is_bsp() {

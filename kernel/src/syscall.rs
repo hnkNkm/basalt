@@ -322,6 +322,11 @@ fn sys_tcsetpgrp(fd: u64, pgid: u64) -> TcResult {
     if !console_stdin(fd) {
         return TcResult::Failed;
     }
+    // pgid 0 means "no foreground group" to the kernel internals, but a user
+    // must not create that state: it would deny the shell its next stdin read.
+    if pgid == 0 {
+        return TcResult::Failed;
+    }
     if !process::tty_access_allowed() {
         return TcResult::Restart;
     }
