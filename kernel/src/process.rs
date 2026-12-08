@@ -490,6 +490,18 @@ pub fn fds() -> &'static mut FdTable {
     &mut pcb().fds
 }
 
+/// Close every descriptor flagged `FD_CLOEXEC` (`exec`, after the new image
+/// is committed). The references are taken out of the table first and dropped
+/// outside any borrow: a last-reference drop can commit a FAT file or wake a
+/// blocked pipe peer. Syscall context with IF=0, like `close`/`dup2`
+/// (invariant 12).
+pub fn close_on_exec() {
+    let refs = pcb().fds.take_cloexec();
+    for f in refs.into_iter().flatten() {
+        let _ = crate::fd::release(f);
+    }
+}
+
 /// `SYS_BRK`: move the page-aligned heap break inside the fixed window.
 /// `addr == 0` queries. No page is mapped here; first touches fault and are
 /// resolved by `try_demand_page`, so an untouched break costs no frames.
@@ -1507,10 +1519,12 @@ unsafe fn write_user_args(pml4: u64, argv: &[&[u8]]) -> Result<u64, &'static str
 /// `SYS_SPAWN` back end: start `path` as a child of the calling process with
 /// `argv` (already copied and limit-checked by the syscall layer). The child
 /// inherits the parent's fds 0, 1 and 2 BY REFERENCE (the same open-file
-/// objects, so a pipe or redirected file is shared); fds 3 and above are not
-/// inherited. Returns the child's pid, or `None` on any failure (nothing is
-/// left allocated; the parent's other processes are untouched). The child is
-/// Runnable; the caller keeps running.
+/// objects, so a pipe or redirected file is shared), EXCEPT that a slot
+/// flagged `FD_CLOEXEC` is not installed (the child gets it empty, the state
+/// an exec would leave); fds 3 and above are not inherited at all. Returns the
+/// child's pid, or `None` on any failure (nothing is left allocated; the
+/// parent's other processes are untouched). The child is Runnable; the caller
+/// keeps running.
 pub fn spawn(path: &str, argv: &[&[u8]]) -> Option<u64> {
     let (ppid, std, cwd) = {
         let p = pcb();
@@ -1558,10 +1572,12 @@ unsafe fn init_user_frame(frame: *mut InterruptFrame, entry: u64, user_rsp: u64,
 /// PCB switches to the new PML4 and per-image state (heap window, break,
 /// stack_low, VMAs) is reset, CR3 is loaded, the OLD tables are destroyed
 /// (refcount-aware: frames shared with a forked relative are only released)
-/// and the frame is rewritten. pid, ppid, fds, cwd, foreground membership,
-/// pending signals and "ignore" dispositions live in the slot and are
-/// deliberately kept (handlers revert to the default; no
-/// close-on-exec yet).
+/// and the frame is rewritten. pid, ppid, cwd, foreground membership, pending
+/// signals and "ignore" dispositions live in the slot and are deliberately
+/// kept (handlers revert to the default). The fd table is kept too, EXCEPT
+/// that the syscall layer calls `close_on_exec` right after this returns true:
+/// every slot flagged `FD_CLOEXEC` is closed then, with no table borrow live
+/// (a failed exec never reaches it, so it leaves every descriptor alone).
 ///
 /// Why freeing the old address space here is safe (AGENTS.md invariants 3, 6,
 /// 11-15): invariant 3 asks that neither the freed CR3 is active nor the freed

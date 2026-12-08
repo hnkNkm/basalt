@@ -53,7 +53,10 @@ pub const SYS_GETPID: u64 = 8;
 /// `argc` pointers to NUL-terminated strings, `rdx` = argc (<= 16, each string
 /// <= 256 bytes incl. NUL, <= 4096 bytes in total). Returns the child's pid or
 /// `u64::MAX`. The child starts Runnable with `_start(argc, argv)` in
-/// `rdi`/`rsi`; the caller keeps running.
+/// `rdi`/`rsi`; the caller keeps running. The child inherits descriptors 0/1/2
+/// BY REFERENCE, except that a flagged (`FD_CLOEXEC`) one among them is NOT
+/// installed (the child gets that slot empty, POSIX's post-exec state); fds 3
+/// and above are never inherited.
 pub const SYS_SPAWN: u64 = 9;
 /// `wait(pid, status, flags)`; `rdi` = child pid or 0 for any child, `rsi` =
 /// user pointer for the 8-byte exit status or 0, `rdx` = flags (0 or
@@ -113,18 +116,20 @@ pub const SYS_MKDIR: u64 = 19;
 /// Returns 0 or `u64::MAX`.
 pub const SYS_RMDIR: u64 = 20;
 /// `dup(oldfd)`: another descriptor (the lowest free one, 0 included) for the
-/// same open file (shared position, pipe end or write buffer). Returns it or
-/// `u64::MAX`.
+/// same open file (shared position, pipe end or write buffer). The new
+/// descriptor's `FD_CLOEXEC` flag is clear. Returns it or `u64::MAX`.
 pub const SYS_DUP: u64 = 21;
 /// `dup2(oldfd, newfd)`: make `newfd` refer to `oldfd`'s open file, closing
-/// `newfd` first. `oldfd == newfd` does nothing and returns `newfd`; a bad
-/// descriptor (`oldfd` not open, `newfd` out of range) returns `u64::MAX`.
+/// `newfd` first. `newfd`'s `FD_CLOEXEC` flag is clear afterwards. `oldfd ==
+/// newfd` does nothing (the flag is kept, POSIX-style) and returns `newfd`; a
+/// bad descriptor (`oldfd` not open, `newfd` out of range) returns `u64::MAX`.
 pub const SYS_DUP2: u64 = 22;
-/// `pipe(fds)`: `rdi` = user pointer to `[u64; 2]`; stores the read and the
-/// write descriptor and returns 0, or `u64::MAX` (bad pointer, no free
-/// descriptors). A 4 KiB ring: `read` blocks while empty with writers left and
-/// returns 0 at EOF; `write` stores what fits (a partial count), blocks when
-/// nothing fits, and fails when no reader is left.
+/// `pipe(fds, flags)`: `rdi` = user pointer to `[u64; 2]`, `rsi` = flags: 0
+/// or `O_CLOEXEC` (applied to BOTH ends); any other bit is -1. Stores the
+/// read and the write descriptor and returns 0, or `u64::MAX` (bad pointer,
+/// bad flags, no free descriptors). A 4 KiB ring: `read` blocks while empty
+/// with writers left and returns 0 at EOF; `write` stores what fits (a
+/// partial count), blocks when nothing fits, and fails when no reader is left.
 pub const SYS_PIPE: u64 = 23;
 
 /// `mmap(hint, len, prot)`: map `len` bytes (rounded up to whole pages) of
@@ -146,17 +151,20 @@ pub const SYS_MPROTECT: u64 = 26;
 /// `fork()`: duplicate the calling process. Returns the child's pid to the
 /// parent, 0 to the child, or `u64::MAX` (no free slot, out of frames). The
 /// child gets a copy-on-write copy of the address space and shares ALL open
-/// descriptors (same numbers, same open-file objects) with the parent.
+/// descriptors (same numbers, same open-file objects, and each slot's
+/// `FD_CLOEXEC` flag is copied) with the parent.
 pub const SYS_FORK: u64 = 27;
 
 /// `exec(path, argv, argc)`: replace the calling process's image with the ELF
 /// at `path` (POSIX `execve`-style; `argv`/`argc` as for `SYS_SPAWN`, same
 /// limits). The new address space is built completely before the old one is
 /// touched, so on ANY failure (bad pointer, missing file, invalid ELF, out of
-/// frames) the result is `u64::MAX` and the caller continues unchanged. On
-/// success it does not return: the process restarts at the new entry as
-/// `_start(argc, argv)` with pid, parent, ALL open descriptors (there is no
-/// close-on-exec), current directory and foreground membership kept.
+/// frames) the result is `u64::MAX`, the caller continues unchanged and every
+/// descriptor stays open. On success it does not return: the process restarts
+/// at the new entry as `_start(argc, argv)` with pid, parent, current
+/// directory and foreground membership kept. Every descriptor whose
+/// `FD_CLOEXEC` flag is set is closed AFTER the new image is committed;
+/// the others (flag clear) stay open.
 pub const SYS_EXEC: u64 = 28;
 /// `chdir(path)`: set the current directory. `path` is resolved against the
 /// current directory (`.`/`..`/duplicate slashes normalized lexically; `..`
@@ -194,11 +202,12 @@ pub const SYS_SIGRETURN: u64 = 32;
 /// `rdi` = 1: the number of CPUs online (indices `0..n`); anything else is -1.
 pub const SYS_GETCPU: u64 = 33;
 
-/// `socket(type)`: `rdi` = `SOCK_DGRAM` (the only type: UDP over IPv4). Returns
-/// a new descriptor (3 and up) that only the socket calls accept (`read`/
-/// `write`/`lseek` fail on it; `close`, `dup`, `dup2` and `fork` work like
-/// for any descriptor and share the one socket). -1 for another type, no free
-/// descriptor or no free socket (8 exist).
+/// `socket(type)`: `rdi` = `SOCK_DGRAM` (the only type: UDP over IPv4),
+/// optionally ORed with `O_CLOEXEC` (which sets `FD_CLOEXEC` on the new
+/// descriptor). Returns a new descriptor (3 and up) that only the socket calls
+/// accept (`read`/`write`/`lseek` fail on it; `close`, `dup`, `dup2` and
+/// `fork` work like for any descriptor and share the one socket). -1 for
+/// another type or extra bit, no free descriptor or no free socket (8 exist).
 pub const SYS_SOCKET: u64 = 34;
 /// `bind(fd, port)`: `rdi` = socket descriptor, `rsi` = port 1..=65535 (host
 /// order). 0, or -1 for a bad/non-socket fd, port 0, a socket that is already
@@ -229,6 +238,21 @@ pub const SYS_SENDTO: u64 = 36;
 /// travel in the `SockAddr`, so a call with `addr` = 0 can only block; pass an
 /// address block (its `ip`/`port` may be ignored on return) to poll.
 pub const SYS_RECVFROM: u64 = 37;
+
+/// `fcntl(fd, cmd, arg)`: descriptor flags. `cmd` = `F_GETFD`: returns the
+/// flags (`FD_CLOEXEC` or 0), ignoring `arg`; `cmd` = `F_SETFD`: sets them
+/// from `arg`, which must be 0 or `FD_CLOEXEC`. Any other command or flag
+/// value, or a bad (closed/out-of-range) fd, is -1. The flag belongs to the
+/// descriptor SLOT, not the shared open file: `dup`/`dup2` clear it on the
+/// new fd, `fork` copies it and `exec` closes the flagged descriptors after
+/// the new image is committed.
+pub const SYS_FCNTL: u64 = 38;
+/// `fcntl` command: get the descriptor flags.
+pub const F_GETFD: u64 = 1;
+/// `fcntl` command: set the descriptor flags (`arg` = 0 or `FD_CLOEXEC`).
+pub const F_SETFD: u64 = 2;
+/// `fcntl`/`FD_CLOEXEC`: close this descriptor on a successful `exec`.
+pub const FD_CLOEXEC: u64 = 1;
 
 /// `socket` type: datagram (UDP).
 pub const SOCK_DGRAM: u64 = 2;
@@ -324,6 +348,12 @@ pub const O_CREAT: u64 = 4;
 pub const O_TRUNC: u64 = 8;
 /// Every `write` goes to the end of the file.
 pub const O_APPEND: u64 = 16;
+/// Set `FD_CLOEXEC` on the new descriptor: `exec` closes it after the new
+/// image is committed. Combinable with `O_RDONLY` and with the `O_WRONLY`
+/// family, and accepted (alone) as the flag argument of `SYS_PIPE`; `socket`
+/// accepts it ORed into the type, like Linux's `SOCK_CLOEXEC`. 1 << 19, the
+/// Linux value, so it never collides with the low open bits.
+pub const O_CLOEXEC: u64 = 1 << 19;
 
 /// `lseek` origins.
 pub const SEEK_SET: u64 = 0;

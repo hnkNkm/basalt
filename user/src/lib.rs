@@ -19,16 +19,16 @@ use core::arch::asm;
 
 pub use common::{
     civil_from_days, civil_from_epoch, days_from_civil, epoch_from_civil, DirEnt, SigFrame,
-    SockAddr, Stat, CWD_MAX, KIND_DIR, KIND_FILE, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES,
-    MSG_DONTWAIT, NSIG, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_EXEC, PROT_READ,
-    PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGCHLD, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT,
-    SIGKILL, SIGTERM, SIGUSR1, SIG_DFL, SIG_IGN, SOCK_DGRAM, STDERR_FILENO, STDIN_FILENO,
-    STDOUT_FILENO, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT,
-    SYS_FORK, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR,
-    SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR,
-    SYS_SENDTO, SYS_SETFG, SYS_SIGACTION, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN,
-    SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD, UDP_MAX_PAYLOAD,
-    WNOHANG,
+    SockAddr, Stat, CWD_MAX, FD_CLOEXEC, F_GETFD, F_SETFD, KIND_DIR, KIND_FILE, MMAP_BASE,
+    MMAP_END, MMAP_MAX_BYTES, MSG_DONTWAIT, NSIG, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC,
+    O_WRONLY, PROT_EXEC, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGCHLD,
+    SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGTERM, SIGUSR1, SIG_DFL, SIG_IGN,
+    SOCK_DGRAM, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, SYS_BIND, SYS_BRK, SYS_CHDIR,
+    SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD,
+    SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP,
+    SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO, SYS_SETFG, SYS_SIGACTION,
+    SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME,
+    SYS_WAIT, SYS_WRITE, SYS_YIELD, UDP_MAX_PAYLOAD, WNOHANG,
 };
 
 use core::ffi::{c_char, CStr};
@@ -94,6 +94,8 @@ pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
 }
 
 /// `open(path, flags)` for a NUL-terminated path. Returns a fd or -1.
+/// `flags` are `O_RDONLY` or the `O_WRONLY` family, optionally with
+/// `O_CLOEXEC` (the new descriptor is closed by `exec`).
 ///
 /// Takes `&CStr` (`c"demo.txt"`), which is already NUL-terminated, so no
 /// path buffer has to be built.
@@ -104,6 +106,23 @@ pub fn open_cstr(path: &core::ffi::CStr, flags: u64) -> i64 {
 /// `close(fd)`; 0 on success, -1 on error.
 pub fn close(fd: u64) -> i64 {
     unsafe { raw_syscall(SYS_CLOSE, fd, 0, 0) as i64 }
+}
+
+/// `fcntl(fd, F_GETFD)`: the descriptor flags (`FD_CLOEXEC` or 0), or -1.
+pub fn fcntl_getfd(fd: u64) -> i64 {
+    unsafe { raw_syscall(SYS_FCNTL, fd, F_GETFD, 0) as i64 }
+}
+
+/// `fcntl(fd, F_SETFD, flags)`: set the descriptor flags (`flags` must be 0
+/// or `FD_CLOEXEC`); 0 or -1.
+pub fn fcntl_setfd(fd: u64, flags: u64) -> i64 {
+    unsafe { raw_syscall(SYS_FCNTL, fd, F_SETFD, flags) as i64 }
+}
+
+/// Set or clear `FD_CLOEXEC` on `fd`: `exec` closes a flagged descriptor after
+/// the new image is committed. 0 or -1.
+pub fn set_cloexec(fd: u64, on: bool) -> i64 {
+    fcntl_setfd(fd, if on { FD_CLOEXEC } else { 0 })
 }
 
 /// `lseek(fd, offset, whence)`; returns the new offset or -1.
@@ -171,9 +190,10 @@ pub fn spawn(path: &CStr, argv: &[&CStr]) -> i64 {
 
 /// `exec(path, argv)`: replace this process's image with `path` (see
 /// `SYS_EXEC`). Returns only on failure, as -1 (also for more than
-/// `MAX_ARGC` arguments); the caller is then unchanged. All descriptors stay
-/// open in the new image (there is no close-on-exec), and so does the
-/// current directory.
+/// `MAX_ARGC` arguments); the caller is then unchanged and every descriptor
+/// stays open. On success the descriptors flagged `FD_CLOEXEC` (see
+/// [`set_cloexec`], `open_cstr` with `O_CLOEXEC`, [`pipe_flags`]) are closed
+/// and the others stay open in the new image; the current directory is kept.
 pub fn exec(path: &CStr, argv: &[&CStr]) -> i64 {
     if argv.len() > MAX_ARGC {
         return -1;
@@ -391,10 +411,17 @@ pub fn dup2(old: u64, new: u64) -> i64 {
     unsafe { raw_syscall(SYS_DUP2, old, new, 0) as i64 }
 }
 
-/// `pipe()`: returns `(read_fd, write_fd)`, or `None`.
+/// `pipe()`: returns `(read_fd, write_fd)` with clear `FD_CLOEXEC` flags, or
+/// `None`.
 pub fn pipe() -> Option<(u64, u64)> {
+    pipe_flags(0)
+}
+
+/// `pipe(flags)`: like [`pipe`], with `flags` 0 or `O_CLOEXEC` (both ends get
+/// the flag: `exec` closes them). Any other bit is a -1, so `None`.
+pub fn pipe_flags(flags: u64) -> Option<(u64, u64)> {
     let mut fds = [0u64; 2];
-    let r = unsafe { raw_syscall(SYS_PIPE, fds.as_mut_ptr() as u64, 0, 0) as i64 };
+    let r = unsafe { raw_syscall(SYS_PIPE, fds.as_mut_ptr() as u64, flags, 0) as i64 };
     if r < 0 {
         None
     } else {

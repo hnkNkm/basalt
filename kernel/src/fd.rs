@@ -24,7 +24,14 @@
 //! Standard descriptors 0/1/2 are installed by `process::run` (fresh objects)
 //! or inherited from the parent by `spawn`; fds 3 and above are NOT
 //! inherited (an implicit close-on-spawn), which keeps pipe ends and a shell's
-//! saved descriptors out of children so EOF works. `read(0)` never waits here:
+//! saved descriptors out of children so EOF works. A descriptor may carry the
+//! POSIX `FD_CLOEXEC` flag, which belongs to the SLOT (not the shared open
+//! file): `dup`/`dup2` give the new slot a clear flag, `fork` copies it, and
+//! a successful `exec` closes every flagged slot AFTER the new image is
+//! committed (see `process::close_on_exec`); a failed exec touches nothing.
+//! `spawn` is fork+exec-like: a flagged slot among 0/1/2 is not installed in
+//! the child either (the child gets it empty). `open`/`pipe`/`socket` take the
+//! flag at creation, `fcntl` reads and changes it. `read(0)` never waits here:
 //! when no complete line is queued (`keyboard::input_ready`) it consumes
 //! nothing and reports `Io::Block(Wait::Stdin)`, and the syscall layer blocks
 //! the process and restarts the syscall after the next keyboard IRQ. FAT file
@@ -76,8 +83,8 @@ use crate::process::Wait;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use common::{
-    DirEnt, DIRENT_NAME_MAX, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_TRUNC, SEEK_CUR, SEEK_END,
-    SEEK_SET, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO,
+    DirEnt, DIRENT_NAME_MAX, FD_CLOEXEC, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_TRUNC, SEEK_CUR,
+    SEEK_END, SEEK_SET, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO,
 };
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -205,6 +212,10 @@ pub fn release(f: FileRef) -> Result<(), &'static str> {
 
 pub struct FdTable {
     slots: [Option<FileRef>; MAX_FDS],
+    /// `FD_CLOEXEC` per descriptor SLOT (POSIX: the flag belongs to the
+    /// descriptor, not to the shared open-file object). Meaningful only while
+    /// the slot is occupied; every install path sets it explicitly.
+    cloexec: [bool; MAX_FDS],
 }
 
 impl FdTable {
@@ -213,32 +224,45 @@ impl FdTable {
     pub const fn new() -> Self {
         FdTable {
             slots: [const { None }; MAX_FDS],
+            cloexec: [false; MAX_FDS],
         }
     }
 
     /// Install the standard descriptors (inherited or fresh). Existing
-    /// entries are replaced.
+    /// entries are replaced. Every installed (or emptied) slot starts with a
+    /// clear flag: `spawn` passes `None` for an inherited flagged slot.
     pub fn install_std(&mut self, std: [Option<FileRef>; 3]) {
-        let [i, o, e] = std;
-        self.slots[STDIN_FILENO as usize] = i;
-        self.slots[STDOUT_FILENO as usize] = o;
-        self.slots[STDERR_FILENO as usize] = e;
+        for (i, f) in std.into_iter().enumerate() {
+            self.slots[i] = f;
+            self.cloexec[i] = false;
+        }
     }
 
-    /// References to fds 0/1/2 for a child (`spawn`).
+    /// References to fds 0/1/2 for a child (`spawn`). A flagged slot is NOT
+    /// handed over (`None`): the child gets it empty, exactly as if the
+    /// inherited descriptor had been closed by an exec.
     pub fn clone_std(&self) -> [Option<FileRef>; 3] {
         [
-            self.slots[STDIN_FILENO as usize].clone(),
-            self.slots[STDOUT_FILENO as usize].clone(),
-            self.slots[STDERR_FILENO as usize].clone(),
+            STDIN_FILENO as usize,
+            STDOUT_FILENO as usize,
+            STDERR_FILENO as usize,
         ]
+        .map(|i| {
+            if self.cloexec[i] {
+                None
+            } else {
+                self.slots[i].clone()
+            }
+        })
     }
 
-    /// References to EVERY open descriptor, same numbers (`fork`: the child
-    /// shares all open files with the parent, unlike `spawn`'s fds 0/1/2).
+    /// References to EVERY open descriptor, same numbers and flags (`fork`:
+    /// the child shares all open files with the parent, unlike `spawn`'s fds
+    /// 0/1/2).
     pub fn clone_all(&self) -> FdTable {
         FdTable {
             slots: self.slots.clone(),
+            cloexec: self.cloexec,
         }
     }
 
@@ -255,26 +279,32 @@ impl FdTable {
     /// must `release` it (outside any table borrow).
     pub fn take(&mut self, fd: u64) -> Result<FileRef, &'static str> {
         match self.slots.get_mut(fd as usize) {
-            Some(slot) => slot.take().ok_or("fd: closed descriptor"),
+            Some(slot) => {
+                let f = slot.take().ok_or("fd: closed descriptor")?;
+                self.cloexec[fd as usize] = false;
+                Ok(f)
+            }
             None => Err("fd: bad descriptor"),
         }
     }
 
-    /// `dup`: another fd (the lowest free one) for the same open file.
+    /// `dup`: another fd (the lowest free one) for the same open file; the
+    /// new descriptor's flag is clear.
     pub fn dup(&mut self, old: u64) -> Result<u64, &'static str> {
         let f = self.get(old)?;
         for i in 0..MAX_FDS {
             if self.slots[i].is_none() {
                 self.slots[i] = Some(f);
+                self.cloexec[i] = false;
                 return Ok(i as u64);
             }
         }
         Err("fd: no free descriptor")
     }
 
-    /// `dup2`: make `new` refer to `old`'s open file. Returns `new` and the
-    /// reference `new` held before (the caller must `release` it). `old ==
-    /// new` changes nothing.
+    /// `dup2`: make `new` refer to `old`'s open file and clear `new`'s flag.
+    /// Returns `new` and the reference `new` held before (the caller must
+    /// `release` it). `old == new` changes nothing (POSIX: the flag stays).
     pub fn dup2(&mut self, old: u64, new: u64) -> Result<(u64, Option<FileRef>), &'static str> {
         let f = self.get(old)?;
         if new as usize >= MAX_FDS {
@@ -284,27 +314,31 @@ impl FdTable {
             return Ok((new, None));
         }
         let displaced = self.slots[new as usize].replace(f);
+        self.cloexec[new as usize] = false;
         Ok((new, displaced))
     }
 
     /// Put `f` into the first free file descriptor (3 and up).
-    fn install(&mut self, f: FileRef) -> Result<u64, &'static str> {
+    fn install(&mut self, f: FileRef, cloexec: bool) -> Result<u64, &'static str> {
         for i in FIRST_FILE_FD..MAX_FDS {
             if self.slots[i].is_none() {
                 self.slots[i] = Some(f);
+                self.cloexec[i] = cloexec;
                 return Ok(i as u64);
             }
         }
         Err("fd: no free descriptor")
     }
 
-    /// Put a new open file into the first free descriptor (3 and up); on
-    /// failure it is handed back so the caller drops it outside the borrow.
-    pub fn install_new(&mut self, f: FileRef) -> Result<u64, FileRef> {
+    /// Put a new open file into the first free descriptor (3 and up) with
+    /// `cloexec` applied; on failure it is handed back so the caller drops it
+    /// outside the borrow.
+    pub fn install_new(&mut self, f: FileRef, cloexec: bool) -> Result<u64, FileRef> {
         let slot = (FIRST_FILE_FD..MAX_FDS).find(|&i| self.slots[i].is_none());
         match slot {
             Some(i) => {
                 self.slots[i] = Some(f);
+                self.cloexec[i] = cloexec;
                 Ok(i as u64)
             }
             None => Err(f),
@@ -312,7 +346,8 @@ impl FdTable {
     }
 
     /// Install both ends of a pipe in the two lowest free descriptors (any
-    /// number, 0 included); nothing is installed unless both fit.
+    /// number, 0 included), with `cloexec` set on both; nothing is installed
+    /// unless both fit.
     ///
     /// On failure the ends are handed back so the caller drops them outside
     /// the table borrow (dropping a pipe end wakes processes).
@@ -320,6 +355,7 @@ impl FdTable {
         &mut self,
         r: FileRef,
         w: FileRef,
+        cloexec: bool,
     ) -> Result<(u64, u64), (FileRef, FileRef)> {
         let mut free = (0..MAX_FDS).filter(|&i| self.slots[i].is_none());
         let (Some(a), Some(b)) = (free.next(), free.next()) else {
@@ -327,13 +363,60 @@ impl FdTable {
         };
         self.slots[a] = Some(r);
         self.slots[b] = Some(w);
+        self.cloexec[a] = cloexec;
+        self.cloexec[b] = cloexec;
         Ok((a as u64, b as u64))
+    }
+
+    /// `fd`'s descriptor flags (`FD_CLOEXEC` or 0), or an error for a closed
+    /// or out-of-range descriptor (`fcntl` `F_GETFD`).
+    pub fn get_flags(&self, fd: u64) -> Result<u64, &'static str> {
+        match self.slots.get(fd as usize) {
+            Some(Some(_)) => Ok(if self.cloexec[fd as usize] {
+                FD_CLOEXEC
+            } else {
+                0
+            }),
+            Some(None) => Err("fd: closed descriptor"),
+            None => Err("fd: bad descriptor"),
+        }
+    }
+
+    /// Set `fd`'s descriptor flags (`fcntl` `F_SETFD`). `flags` must be 0 or
+    /// `FD_CLOEXEC`; a closed/out-of-range descriptor or any other bit is an
+    /// error and changes nothing.
+    pub fn set_flags(&mut self, fd: u64, flags: u64) -> Result<(), &'static str> {
+        if flags & !FD_CLOEXEC != 0 {
+            return Err("fd: bad descriptor flags");
+        }
+        match self.slots.get(fd as usize) {
+            Some(Some(_)) => {
+                self.cloexec[fd as usize] = flags & FD_CLOEXEC != 0;
+                Ok(())
+            }
+            Some(None) => Err("fd: closed descriptor"),
+            None => Err("fd: bad descriptor"),
+        }
+    }
+
+    /// Remove every close-on-exec descriptor and hand the references to the
+    /// caller, who must `release` them outside any table borrow (`exec`).
+    /// Returns them by value, so no allocation is needed.
+    pub fn take_cloexec(&mut self) -> [Option<FileRef>; MAX_FDS] {
+        let mut taken: [Option<FileRef>; MAX_FDS] = [const { None }; MAX_FDS];
+        for i in 0..MAX_FDS {
+            if self.cloexec[i] {
+                taken[i] = self.slots[i].take();
+                self.cloexec[i] = false;
+            }
+        }
+        taken
     }
 
     /// Open a FAT file or directory read-only and return its descriptor. A
     /// file is opened for streaming reads (`fat::open_file`); a directory
     /// becomes a `FileKind::Dir` snapshot of `fat::list` without `.`/`..`.
-    pub fn open_path(&mut self, path: &str) -> Result<u64, &'static str> {
+    pub fn open_path(&mut self, path: &str, cloexec: bool) -> Result<u64, &'static str> {
         if !self.slots[FIRST_FILE_FD..].iter().any(|s| s.is_none()) {
             return Err("fd: no free descriptor");
         }
@@ -364,25 +447,33 @@ impl FdTable {
                 FileKind::Dir { entries, pos: 0 }
             }
         };
-        self.install(new_ref(kind))
+        self.install(new_ref(kind), cloexec)
     }
 
     /// Open a regular FAT file for writing (`O_WRONLY` plus the `O_CREAT` /
-    /// `O_TRUNC` / `O_APPEND` bits of `flags`). A missing file is created on
-    /// disk right away (so errors surface here).
-    pub fn open_write(&mut self, path: &str, flags: u64) -> Result<u64, &'static str> {
+    /// `O_TRUNC` / `O_APPEND` bits of `flags`, `cloexec` from `O_CLOEXEC`).
+    /// A missing file is created on disk right away (so errors surface here).
+    pub fn open_write(
+        &mut self,
+        path: &str,
+        flags: u64,
+        cloexec: bool,
+    ) -> Result<u64, &'static str> {
         if !self.slots[FIRST_FILE_FD..].iter().any(|s| s.is_none()) {
             return Err("fd: no free descriptor");
         }
         let id = crate::fat::open_file(path, flags & O_CREAT != 0, flags & O_TRUNC != 0)?;
-        self.install(new_ref(FileKind::File {
-            id,
-            cur: crate::fat::Cursor::new(),
-            pos: 0,
-            readable: false,
-            writable: true,
-            append: flags & O_APPEND != 0,
-        }))
+        self.install(
+            new_ref(FileKind::File {
+                id,
+                cur: crate::fat::Cursor::new(),
+                pos: 0,
+                readable: false,
+                writable: true,
+                append: flags & O_APPEND != 0,
+            }),
+            cloexec,
+        )
     }
 }
 

@@ -17,13 +17,13 @@ use crate::process::{self, Wait, WaitResult};
 use alloc::string::String;
 use alloc::vec::Vec;
 use common::{
-    DirEnt, SockAddr, Stat, CWD_MAX, KIND_DIR, KIND_FILE, MSG_DONTWAIT, O_APPEND, O_CREAT,
-    O_RDONLY, O_TRUNC, O_WRONLY, SIGFRAME_STATUS, SOCK_DGRAM, SYS_BIND, SYS_BRK, SYS_CHDIR,
-    SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FORK, SYS_GETCPU, SYS_GETCWD,
-    SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP,
-    SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO, SYS_SETFG, SYS_SIGACTION,
-    SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME,
-    SYS_WAIT, SYS_WRITE, SYS_YIELD, UDP_MAX_PAYLOAD,
+    DirEnt, SockAddr, Stat, CWD_MAX, F_GETFD, F_SETFD, KIND_DIR, KIND_FILE, MSG_DONTWAIT, O_APPEND,
+    O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGFRAME_STATUS, SOCK_DGRAM, SYS_BIND,
+    SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK,
+    SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
+    SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO,
+    SYS_SETFG, SYS_SIGACTION, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_TIME,
+    SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD, UDP_MAX_PAYLOAD,
 };
 use kcore::path::{self, Cwd};
 
@@ -191,7 +191,8 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         SYS_GETCWD => regs.rax = sys_getcwd(regs.rdi, regs.rsi),
         SYS_DUP => regs.rax = sys_dup(regs.rdi),
         SYS_DUP2 => regs.rax = sys_dup2(regs.rdi, regs.rsi),
-        SYS_PIPE => regs.rax = sys_pipe(regs.rdi),
+        SYS_PIPE => regs.rax = sys_pipe(regs.rdi, regs.rsi),
+        SYS_FCNTL => regs.rax = sys_fcntl(regs.rdi, regs.rsi, regs.rdx),
         SYS_MMAP => regs.rax = process::mmap(regs.rdi, regs.rsi, regs.rdx).unwrap_or(SYSCALL_ERR),
         SYS_MUNMAP => {
             regs.rax = match process::munmap(regs.rdi, regs.rsi) {
@@ -275,7 +276,9 @@ fn sys_spawn(path_ptr: u64, argv_ptr: u64, argc: u64) -> u64 {
 /// `exec(path, argv, argc)`: same argument handling and limits as `spawn`;
 /// `process::exec` replaces the image or fails with the caller untouched. On
 /// success the frame was rewritten for the new image (rax = 0, unused: exec
-/// does not return), on failure rax = -1.
+/// does not return) and every close-on-exec descriptor is closed NOW, after
+/// the new image is committed (a failed exec closes nothing); on failure
+/// rax = -1.
 fn sys_exec(frame: *mut InterruptFrame) {
     let (path_ptr, argv_ptr, argc) = unsafe {
         let r = &(*frame).regs;
@@ -288,7 +291,11 @@ fn sys_exec(frame: *mut InterruptFrame) {
         process::exec(frame, &path, &refs).then_some(())
     })()
     .is_some();
-    if !ok {
+    if ok {
+        // Syscall context with no fd-table borrow live; the last-reference
+        // drops may commit a FAT file or wake pipe peers (invariant 12).
+        process::close_on_exec();
+    } else {
         unsafe { (*frame).regs.rax = SYSCALL_ERR };
     }
 }
@@ -444,9 +451,12 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysIo {
 /// read-only streaming FAT file or a directory snapshot for `getdents`
 /// (`O_RDONLY` alone), or a writable file (`O_WRONLY` plus any of `O_CREAT`,
 /// `O_TRUNC`, `O_APPEND`). Exactly one of `O_RDONLY`/`O_WRONLY` is required;
-/// every other bit pattern is rejected.
+/// every other bit pattern is rejected. `O_CLOEXEC` is accepted with either
+/// and sets the new descriptor's flag.
 fn sys_open(ptr: u64, flags: u64) -> u64 {
     const WRITE_BITS: u64 = O_CREAT | O_TRUNC | O_APPEND;
+    let cloexec = flags & O_CLOEXEC != 0;
+    let flags = flags & !O_CLOEXEC;
     let writable = match flags & (O_RDONLY | O_WRONLY) {
         O_RDONLY if flags == O_RDONLY => false,
         O_WRONLY if flags & !(O_WRONLY | WRITE_BITS) == 0 => true,
@@ -457,9 +467,9 @@ fn sys_open(ptr: u64, flags: u64) -> u64 {
     };
     let path = path.as_str();
     let r = if writable {
-        process::fds().open_write(path, flags)
+        process::fds().open_write(path, flags, cloexec)
     } else {
-        process::fds().open_path(path)
+        process::fds().open_path(path, cloexec)
     };
     match r {
         Ok(fd) => fd,
@@ -520,17 +530,34 @@ fn sys_dup2(old: u64, new: u64) -> u64 {
     }
 }
 
-/// `pipe(fds)`: create a pipe and store its read and write descriptors (two
-/// u64) at the user pointer. The pointer is validated before anything is
-/// created; two free descriptors are needed.
-fn sys_pipe(ptr: u64) -> u64 {
-    if process::validate_user_range(ptr, 16, true).is_err() {
+/// `fcntl(fd, cmd, arg)`: descriptor flags. `F_GETFD` returns them
+/// (`FD_CLOEXEC` or 0) and ignores `arg`; `F_SETFD` sets them from `arg`,
+/// which must be 0 or `FD_CLOEXEC`. An unknown command, an unknown flag bit or
+/// a bad descriptor is -1 and changes nothing.
+fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> u64 {
+    match cmd {
+        F_GETFD => process::fds().get_flags(fd).unwrap_or(SYSCALL_ERR),
+        F_SETFD => match process::fds().set_flags(fd, arg) {
+            Ok(()) => 0,
+            Err(_) => SYSCALL_ERR,
+        },
+        _ => SYSCALL_ERR,
+    }
+}
+
+/// `pipe(fds, flags)`: create a pipe and store its read and write descriptors
+/// (two u64) at the user pointer. The pointer is validated before anything is
+/// created; two free descriptors are needed. `flags` is 0 or `O_CLOEXEC`
+/// (both ends flagged); any other bit is rejected before anything exists.
+fn sys_pipe(ptr: u64, flags: u64) -> u64 {
+    let cloexec = flags & O_CLOEXEC != 0;
+    if flags & !O_CLOEXEC != 0 || process::validate_user_range(ptr, 16, true).is_err() {
         return SYSCALL_ERR;
     }
     let Ok((r, w)) = fd::new_pipe() else {
         return SYSCALL_ERR;
     };
-    let installed = process::fds().install_pipe(r, w);
+    let installed = process::fds().install_pipe(r, w, cloexec);
     let (rfd, wfd) = match installed {
         Ok(p) => p,
         Err(ends) => {
@@ -553,16 +580,18 @@ fn sys_pipe(ptr: u64) -> u64 {
     0
 }
 
-/// `socket(type)`: a new UDP socket descriptor.
+/// `socket(type)`: a new UDP socket descriptor. `type` is `SOCK_DGRAM`,
+/// optionally ORed with `O_CLOEXEC` (sets the new descriptor's flag).
 fn sys_socket(kind: u64) -> u64 {
-    if kind != SOCK_DGRAM {
+    let cloexec = kind & O_CLOEXEC != 0;
+    if kind & !O_CLOEXEC != SOCK_DGRAM {
         return SYSCALL_ERR;
     }
     let Some(sock) = crate::net::socket() else {
         return SYSCALL_ERR;
     };
     let file = fd::new_udp(sock);
-    let installed = process::fds().install_new(file);
+    let installed = process::fds().install_new(file, cloexec);
     match installed {
         Ok(n) => n,
         Err(file) => {
