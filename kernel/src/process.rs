@@ -2670,6 +2670,19 @@ fn reap_dead() {
 pub fn block_current(frame: *mut InterruptFrame, wait: Wait) -> *mut InterruptFrame {
     let cur = sched().current;
     assert!(cur < MAX_PROCS, "process: block without a current process");
+    // A signal posted while this process was Runnable (e.g. SIGKILL after
+    // `spawn` but before the child first ran) must be delivered BEFORE it can
+    // block. Otherwise the syscall would park the slot and the signal would
+    // sit pending until an unrelated wakeup (the killt/sleep race: the child
+    // sleeps 100 s while the killer waits, with every CPU idle).
+    let active_before = sched().slots[cur].sig.active;
+    let resumed = deliver_signals(frame);
+    let p = &sched().slots[cur];
+    if p.state != State::Running || p.sig.active != active_before {
+        // A handler was installed (resume it) or the process was terminated.
+        return resumed;
+    }
+    // Nothing deliverable (or only an ignored signal): block as usual.
     {
         let p = &mut sched().slots[cur];
         p.frame_rsp = frame as u64;
