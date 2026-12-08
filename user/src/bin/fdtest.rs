@@ -10,8 +10,11 @@
 //! last writer closed, a write with no reader, `dup2` closing its target), and
 //! streaming I/O (no 1 MiB cap: 1 MiB + 1 byte; reads at sector/cluster
 //! boundaries, in the middle and after seeking back; in-place overwrites and
-//! appends across clusters; two descriptors on one file; unlink while open).
-//! Leaves no file behind.
+//! appends across clusters; two descriptors on one file; unlink while open),
+//! per-descriptor `FD_CLOEXEC` (297-315: the `open`/`pipe`/`socket` flags,
+//! `fcntl` `F_GETFD`/`F_SETFD`, `dup`/`dup2` clearing, `fork` copying; the
+//! exec/spawn behaviour lives in `exect cloexec`) and a zero-length `read`
+//! on a closed fd (316: -1, not 0). Leaves no file behind.
 //! Prints `fdtest: ok`, or `fdtest: FAIL <n>` naming the first failed check,
 //! then exits.
 #![no_std]
@@ -999,6 +1002,12 @@ pub extern "C" fn _start() -> ! {
         unsafe { raw_syscall(SYS_SOCKET, SOCK_DGRAM | 32, 0, 0) } == ERR,
         315,
     );
+
+    // A zero-length `read` still validates the descriptor: a closed one is -1
+    // (as `write` reports), never a silent 0.
+    let zf = open_cstr(c"demo.txt", O_RDONLY);
+    check(zf >= 3 && close(zf as u64) == 0, 316);
+    check(read(zf as u64, &mut buf[..0]) == -1, 316);
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)

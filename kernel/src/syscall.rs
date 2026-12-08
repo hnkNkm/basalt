@@ -420,6 +420,11 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysIo {
 /// no writer left. Requests are capped at 4096 bytes per call (documented in
 /// the README); the user loops for more.
 fn sys_read(fd: u64, ptr: u64, len: u64) -> SysIo {
+    // The descriptor is checked BEFORE the length: a zero-length read on a
+    // closed or bad fd is -1 (as a zero-length `write` is), not a silent 0.
+    let Ok(file) = process::fds().get(fd) else {
+        return SysIo::Done(SYSCALL_ERR);
+    };
     let len = core::cmp::min(len, MAX_READ_LEN);
     if len == 0 {
         return SysIo::Done(0);
@@ -427,9 +432,6 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysIo {
     if process::validate_user_range(ptr, len, true).is_err() {
         return SysIo::Done(SYSCALL_ERR);
     }
-    let Ok(file) = process::fds().get(fd) else {
-        return SysIo::Done(SYSCALL_ERR);
-    };
 
     let mut buf = [0u8; MAX_READ_LEN as usize];
     let dst = &mut buf[..len as usize];

@@ -1596,7 +1596,10 @@ unsafe fn init_user_frame(frame: *mut InterruptFrame, entry: u64, user_rsp: u64,
 /// frames), the same context as `spawn` (11a, 13). Nothing
 /// after the switch dereferences a user pointer: path and argv were copied
 /// into kernel memory by the syscall layer, and `frame` is on the kernel
-/// stack. Open files (12) are not touched.
+/// stack. This function does not touch the fd table; `syscall::sys_exec`
+/// calls `close_on_exec` only after it returns true, with the same syscall
+/// context and no borrow live (invariant 12), and a failed exec never
+/// reaches that point.
 pub fn exec(frame: *mut InterruptFrame, path: &str, argv: &[&[u8]]) -> bool {
     let Some(mut file) = ElfFile::open(path) else {
         return false;
