@@ -2,27 +2,33 @@
 //!
 //!  1. `setpgid(0, 0)` moves the caller to its own group and `getpgid(0)`/
 //!     `getpgid(self)` name it; 2. an unknown pid/group is -1 for both;
-//!  3. `tcsetpgrp` only accepts fd 0 and an existing group; `tcgetpgrp` on
-//!     another fd is -1; the caller is the foreground group and can set
-//!     itself again;
+//!  3. `tcsetpgrp` only accepts fd 0 and a group with an ALIVE member;
+//!     `tcsetpgrp(0, 0)` is -1; `tcgetpgrp` on another fd is -1; the caller
+//!     is the foreground group and can set itself again;
 //!  4. a forked child moved into its own group by the parent can be stopped
 //!     (`WUNTRACED` reports `STOP_TAG | SIGSTOP` exactly once), continued
 //!     (`WCONTINUED` reports `CONT_TAG`), probed and killed as a group (137);
 //!     a stopped child killed with SIGKILL still terminates and is reaped with
-//!     137 (the A1 path: state flip first, the target kills itself);
+//!     137 (the A1 path: state flip first, the target kills itself); a
+//!     reaped group can no longer be foregrounded or joined;
 //!  5. `spawn` `r10`: `SPAWN_PGID_NEW` gives the child its own group,
 //!     `SPAWN_PGID_INHERIT` (0) its parent's, and an unknown group is -1 with
 //!     no slot consumed; `SPAWN_PGID_NEW_FG` makes the child the console
 //!     foreground, and a caller that ignores SIGTTOU can take it back even
-//!     though it is not the foreground group.
+//!     though it is not the foreground group;
+//!  6. an exit code with the wait tag bits set is masked: `exit(1<<63 | 7)`
+//!     is reaped as status 7 and is not mistaken for a stop report.
 //!
 //! Mode `reader`: print `jobt: reader ready`, read one line from the console
 //! and print `jobt: line <line>`. Run in the background it first stops on
 //! SIGTTIN (it is not the foreground group); `fg` continues the restarted
 //! read. Mode `tty`: call `tcsetpgrp(0, getpid())` with the default SIGTTOU
 //! action (a background job stops there; `fg` continues and the restarted call
-//! succeeds). Mode `orphan`: stop a child, print `jobt: orphan stopped` and
-//! exit without reaping/killing it (the kernel's A3 rule kills it).
+//! succeeds). Mode `ttylate`: the same after a 500 ms delay, so a foreground
+//! command is already waiting when the background stop arrives (the shell must
+//! print the deferred `[N] stopped` notice at its next prompt). Mode `orphan`: stop a child, print `jobt: orphan stopped` and
+//! exit without reaping/killing it (the kernel's A3 rule kills it). Mode
+//! `ttylate`: `tty` after 500 ms, so a foreground wait consumes the stop.
 //!
 //! Prints `jobt: ok`, or `jobt: FAIL <n>` and exits 1.
 
@@ -103,9 +109,10 @@ fn orphan() -> ! {
 
 /// `tcsetpgrp(0, getpid())` with the default SIGTTOU action: a background job
 /// stops at the call; `fg` continues it and the restarted call succeeds.
-fn tty_check() -> ! {
+fn tty_check(delay_ms: u64) -> ! {
     let me = getpid() as u64;
     Line::new().str("jobt: tty ready\n").flush();
+    sleep_ms(delay_ms);
     if tcsetpgrp(STDIN_FILENO, me) != 0 {
         fail(91);
     }
@@ -125,7 +132,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         reader();
     }
     if mode == b"tty" {
-        tty_check();
+        tty_check(0);
+    }
+    if mode == b"ttylate" {
+        tty_check(500);
     }
     if mode == b"orphan" {
         orphan();
@@ -143,6 +153,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     check(tcsetpgrp(0, me) == 0, 3);
     check(tcsetpgrp(1, me) == -1 && tcgetpgrp(1) == -1, 3);
     check(tcsetpgrp(0, me + 10_000) == -1, 3);
+    check(tcsetpgrp(0, 0) == -1, 3);
 
     // (4) A child in its own group: stop report once, continue report, kill.
     let kid = fork();
@@ -166,6 +177,9 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     check(kill_group(kid, SIGKILL) == 0, 4);
     check(wait(kid, Some(&mut st)) == kid as i64 && st == 137, 4);
     check(kill_group(kid, 0) == -1, 4);
+    // The reaped group is gone: no tty hand-over and no spawn join.
+    check(tcsetpgrp(0, kid) == -1, 4);
+    check(spawn_flags(c"/sleep.elf", &[c"/sleep.elf"], kid) == -1, 4);
 
     // (4b) SIGKILL of a STOPPED child: made Runnable, kills itself, 137.
     let stopped = fork();
@@ -228,6 +242,19 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     check(tcgetpgrp(0) == me as i64, 9);
     check(kill(fg, SIGKILL) == 0, 9);
     check(wait(fg, Some(&mut cst)) == fg as i64 && cst == 137, 9);
+
+    // (6) Exit codes are 62-bit: the wait tag bits are masked at exit, so a
+    // program cannot forge a stop report.
+    let tagged = fork();
+    if tagged == 0 {
+        exit((1u64 << 63) | 7);
+    }
+    check(tagged > 0, 10);
+    cst = 0;
+    check(
+        wait(tagged as u64, Some(&mut cst)) == tagged && cst == 7 && !wifstopped(cst),
+        10,
+    );
 
     Line::new().str("jobt: ok\n").flush();
     exit(0)

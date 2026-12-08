@@ -594,6 +594,11 @@ sh_interrupt() {
 # sh_ctrl_c_session: Ctrl-C and kill coverage inside sh (used by the warm-up
 # and the measured session, so the measured one allocates nothing new).
 sh_ctrl_c_session() {
+    # A failed exec must restore the shell's ignored terminal dispositions:
+    # otherwise the `ech` + Ctrl-C check below would kill the shell instead of
+    # cancelling the line. kernel.elf exists but is not a user ELF.
+    sh_cmd "exec kernel.elf" || return 1
+    wait_log_count '^sh: exec: kernel\.elf: not found$' 1 "a failing exec" "$PROMPT_TIMEOUT" || return 1
     # A CPU hog that makes no syscalls, and a sleeper blocked in the kernel.
     sh_interrupt "busy" '^busy: start$' || return 1
     sh_interrupt "sleep 100000" || return 1
@@ -717,25 +722,30 @@ sh_jobs_session() {
 sh_jobctl_session() {
     sh_cmd "jobt" || return 1
 
-    # A background tcsetpgrp: SIGTTOU stops the job; fg continues it.
+    # A background tcsetpgrp: SIGTTOU stops the job; fg continues it. The job
+    # stops 500 ms after it starts, while `sleep 1500` is already waiting, so
+    # the foreground `wait` consumes the stop event: the shell must keep the
+    # notice unprinted and emit it at the next prompt (reap_jobs).
     tty_before=$(log_count 'jobt: tty ready$')
-    send_keys "jobt tty &"
-    wait_log_count 'jobt: tty ready$' $((tty_before + 1)) "background jobt tty to start" "$PROMPT_TIMEOUT" || return 1
     stop_before=$(log_count '\] stopped jobt$')
-    sh_cmd "echo ttyp" || return 1
-    wait_log_count '\] stopped jobt$' $((stop_before + 1)) "jobt tty to stop on SIGTTOU" "$SPIN_TIMEOUT" || return 1
+    send_keys "jobt ttylate &"
+    wait_log_count 'jobt: tty ready$' $((tty_before + 1)) "background jobt ttylate to start" "$PROMPT_TIMEOUT" || return 1
+    sh_cmd "sleep 1500" "$SPIN_TIMEOUT" || return 1
+    wait_log_count '\] stopped jobt$' $((stop_before + 1)) "jobt ttylate to stop on SIGTTOU during sleep" "$SPIN_TIMEOUT" || return 1
     sh_cmd "jobs" || return 1
     wait_log_count '^\[[0-9]*\] [0-9]* stopped jobt$' 1 "jobs to list the stopped tty job" "$PROMPT_TIMEOUT" || return 1
     ok_before=$(log_count 'jobt: tty ok$')
+    fg_before=$(log_count '^fg: jobt$')
     sh_cmd "fg" || return 1
+    wait_log_count '^fg: jobt$' $((fg_before + 1)) "fg to announce the tty job" "$PROMPT_TIMEOUT" || return 1
     wait_log_count 'jobt: tty ok$' $((ok_before + 1)) "fg to continue the restarted tcsetpgrp" "$PROMPT_TIMEOUT" || return 1
 
     # A background console reader stops on SIGTTIN; the foreground reader
     # gets the line, and fg resumes the restarted read.
     rdy_before=$(log_count 'jobt: reader ready$')
+    stop_before=$(log_count '\] stopped jobt$')
     send_keys "jobt reader &"
     wait_log_count 'jobt: reader ready$' $((rdy_before + 1)) "background jobt reader to start" "$PROMPT_TIMEOUT" || return 1
-    stop_before=$(log_count '\] stopped jobt$')
     sh_cmd "echo ttyr" || return 1
     wait_log_count '\] stopped jobt$' $((stop_before + 1)) "background jobt reader to stop on SIGTTIN" "$SPIN_TIMEOUT" || return 1
     sh_cmd "jobs" || return 1
@@ -743,8 +753,10 @@ sh_jobctl_session() {
     sh_cmd_input "jobt reader" "fg-line" || return 1
     wait_log_count 'jobt: line fg-line$' $((line_before + 1)) "the foreground reader's line" "$PROMPT_TIMEOUT" || return 1
     line_before=$(log_count 'jobt: line back-line$')
+    fg_before=$(log_count '^fg: jobt$')
     before=$(sh_prompt_count)
     send_keys "fg"
+    wait_log_count '^fg: jobt$' $((fg_before + 1)) "fg to announce the reader" "$PROMPT_TIMEOUT" || return 1
     send_keys "back-line"
     wait_sh_prompt $((before + 1)) "fg of the stopped background reader" "$SPIN_TIMEOUT" || return 1
     wait_log_count 'jobt: line back-line$' $((line_before + 1)) "the continued reader's line" "$PROMPT_TIMEOUT" || return 1
@@ -762,9 +774,10 @@ sh_jobctl_session() {
     sh_cmd "jobs" || return 1
     wait_log_count '^\[[0-9]*\] [0-9]* running busy$' 1 "bg to resume busy in the background" "$PROMPT_TIMEOUT" || return 1
     exit_before=$(log_count '^sh: busy: exited with status 130$')
+    fg_before=$(log_count '^fg: busy$')
     before=$(sh_prompt_count)
     send_keys "fg"
-    sleep 0.5
+    wait_log_count '^fg: busy$' $((fg_before + 1)) "fg to hand the tty to busy" "$PROMPT_TIMEOUT" || return 1
     send_ctrl_c
     wait_sh_prompt $((before + 1)) "fg busy + Ctrl-C" "$SPIN_TIMEOUT" || return 1
     wait_log_count '^sh: busy: exited with status 130$' $((exit_before + 1)) "fg'd busy to die of Ctrl-C" "$PROMPT_TIMEOUT" || return 1
@@ -773,6 +786,7 @@ sh_jobctl_session() {
     # alive (A3): jobt exits without killing it; the kernel does.
     sh_cmd "jobt orphan" || return 1
     wait_log_count '^jobt: orphan stopped$' 1 "jobt orphan to report the stopped child" "$PROMPT_TIMEOUT" || return 1
+
 }
 
 # sh_big_warmup: the >1 MiB paths once in the warm-up session (copy, append,
@@ -915,8 +929,10 @@ drive_shard() {
         # Warm up spawn/wait (loads args.elf, panic.elf and sleep.elf from
         # inside a process; the orphaned sleep child outlives spawnt).
         run_cmd "run spawnt.elf" "$SPIN_TIMEOUT" || return 1
-        # Process-group/tty/stop syscalls (new ELF snapshot).
+        # Process-group/tty/stop syscalls (new ELF snapshot) and the
+        # self-stopping batch (deadlock breaker).
         run_cmd "run jobt.elf" "$SPIN_TIMEOUT" || return 1
+        run_cmd "run selfstop.elf" "$SPIN_TIMEOUT" || return 1
     fi
 
     if [ "$SHARD" = sh ] || [ "$SHARD" = fs ] || [ "$SHARD" = net ]; then
@@ -1014,6 +1030,10 @@ drive_shard() {
     # Process groups, tty foreground, stop/continue: every forked/spawned
     # helper and the (A3-killed) orphan must return their frames.
     run_cmd "run jobt.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "meminfo" || return 1
+    # A batch whose only process SIGSTOPs itself: nobody can continue it, so
+    # the scheduler SIGKILLs it (A1) and `run` reports 137.
+    run_cmd "run selfstop.elf" "$SPIN_TIMEOUT" || return 1
     run_cmd "meminfo" || return 1
 
     # Blocking stdin must not starve other processes: echo blocks on read(0)
@@ -1846,6 +1866,11 @@ if ! awk '/^> run jobt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match
     status=1
 fi
 
+if ! awk '/^> run selfstop\.elf$/{st=1; next} st==1 && /^selfstop: stopping$/{st=2; next} st==2 && /^run: .selfstop\.elf. exited with status 137$/{st=3; next} st==3 && /^> /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - a run batch stopped by its only process did not get SIGKILLed (status 137)"
+    status=1
+fi
+
 fi
 if [ "$SHARD" = sh ]; then
 # CPU hardening: the boot line (QEMU `-cpu max` provides all three), then the
@@ -1877,7 +1902,7 @@ if [ "$SHARD" = sh ]; then
 # at the loop in drive_shell), all ok. The only other legitimate "not found"
 # lines in the session are the write session's `ls sub` after `rmdir sub` and
 # `ls my-long-note.txt` after `rm my-long-note.txt`.
-if ! awk "$SHS"' ins && /^spawntest: ok$/{n++} ins && /spawntest: FAIL/{bad=1} ins && /not found/ && !/nosuch/ && !/^ls: sub: not found$/ && !/^ls: my-long-note\.txt: not found$/{bad=1} END{exit (n==7 && !bad)?0:1}' "$LOG"; then
+if ! awk "$SHS"' ins && /^spawntest: ok$/{n++} ins && /spawntest: FAIL/{bad=1} ins && /not found/ && !/nosuch/ && !/^ls: sub: not found$/ && !/^ls: my-long-note\.txt: not found$/ && !/^sh: exec: kernel\.elf: not found$/{bad=1} END{exit (n==7 && !bad)?0:1}' "$LOG"; then
     echo "test: FAIL - sh: seven spawnt runs in one session did not all print 'spawntest: ok' (Dead slots not reaped?) or a program other than 'nosuch' was 'not found'"
     status=1
 fi
@@ -1940,21 +1965,21 @@ fi
 
 # A background tcsetpgrp stops on SIGTTOU (jobs shows it stopped); fg
 # continues the job, whose restarted tcsetpgrp now succeeds.
-if ! awk "$SHS"' ins && /^\$ jobt tty &$/{st=1; next} ins && st==1 && /jobt: tty ready$/{st=2; next} ins && st==2 && /\] stopped jobt$/{st=3; next} ins && st==3 && /^\[[0-9]*\] [0-9]* stopped jobt$/{st=4; next} ins && st==4 && /^\$ fg$/{st=5; next} ins && st==5 && /jobt: tty ok$/{ok=1} END{exit ok?0:1}' "$LOG"; then
-    echo "test: FAIL - sh: a background tcsetpgrp did not stop on SIGTTOU and succeed after fg"
+if ! awk "$SHS"' ins && /^\$ jobt ttylate &$/{st=1; next} ins && st==1 && /jobt: tty ready$/{st=2; next} ins && st==2 && /\] stopped jobt$/{st=3; next} ins && st==3 && /^\[[0-9]*\] [0-9]* stopped jobt$/{st=4; next} ins && st==4 && /^\$ fg$/{st=5; next} ins && st==5 && /^fg: jobt$/{st=6; next} ins && st==6 && /jobt: tty ok$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: a background tcsetpgrp did not stop on SIGTTOU (notice printed after a foreground wait) and succeed after fg"
     status=1
 fi
 
 # A background console reader stops on SIGTTIN, so the foreground reader gets
 # its line; fg resumes the restarted read and it gets the next line.
-if ! awk "$SHS"' ins && /^\$ jobt reader &$/{st=1; next} ins && st==1 && /jobt: reader ready$/{st=2; next} ins && st==2 && /\] stopped jobt$/{st=3; next} ins && st==3 && /^\[[0-9]*\] [0-9]* stopped jobt$/{st=4; next} ins && st==4 && /^\$ jobt reader$/{st=5; next} ins && st==5 && /jobt: line fg-line$/{st=6; next} ins && st==6 && /^\$ fg$/{st=7; next} ins && st==7 && /jobt: line back-line$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+if ! awk "$SHS"' ins && /^\$ jobt reader &$/{st=1; next} ins && st==1 && /jobt: reader ready$/{st=2; next} ins && st==2 && /\] stopped jobt$/{st=3; next} ins && st==3 && /^\[[0-9]*\] [0-9]* stopped jobt$/{st=4; next} ins && st==4 && /^\$ jobt reader$/{st=5; next} ins && st==5 && /jobt: line fg-line$/{st=6; next} ins && st==6 && /^\$ fg$/{st=7; next} ins && st==7 && /^fg: jobt$/{st=8; next} ins && st==8 && /jobt: line back-line$/{ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - sh: a background reader stole (or lost) console input (SIGTTIN/fg restart)"
     status=1
 fi
 
 # Ctrl-Z stops the foreground CPU hog, jobs shows stopped, bg resumes it in
 # the background, fg brings it back and Ctrl-C ends it with 130.
-if ! awk "$SHS"' ins && /^\$ busy ctrlz$/{st=1; next} ins && st==1 && /^busy: start$/{st=2; next} ins && st==2 && /\] stopped busy$/{st=3; next} ins && st==3 && /^\[[0-9]*\] [0-9]* stopped busy$/{st=4; next} ins && st==4 && /^\$ bg$/{st=5; next} ins && st==5 && /^\[[0-9]*\] [0-9]* running busy$/{st=6; next} ins && st==6 && /^\$ fg$/{st=7; next} ins && st==7 && /^sh: busy: exited with status 130$/{st=8; next} ins && st==8 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+if ! awk "$SHS"' ins && /^\$ busy ctrlz$/{st=1; next} ins && st==1 && /^busy: start$/{st=2; next} ins && st==2 && /\] stopped busy$/{st=3; next} ins && st==3 && /^\[[0-9]*\] [0-9]* stopped busy$/{st=4; next} ins && st==4 && /^\$ bg$/{st=5; next} ins && st==5 && /^\[[0-9]*\] [0-9]* running busy$/{st=6; next} ins && st==6 && /^\$ fg$/{st=7; next} ins && st==7 && /^fg: busy$/{st=8; next} ins && st==8 && /^sh: busy: exited with status 130$/{st=9; next} ins && st==9 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - sh: Ctrl-Z/bg/fg + Ctrl-C did not stop, resume and finish busy with 130"
     status=1
 fi
@@ -1963,6 +1988,14 @@ fi
 # session and the frame checks prove nothing stays stopped.
 if ! awk "$SHS"' ins && /^\$ jobt orphan$/{st=1; next} ins && st==1 && /^jobt: orphan stopped$/{st=2; next} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - sh: 'jobt orphan' did not report its stopped child and return to the prompt"
+    status=1
+fi
+
+# A failed exec (kernel.elf is not a user ELF) must restore the shell's
+# ignored terminal dispositions: the following `ech` + Ctrl-C still cancels
+# the line instead of killing sh.
+if ! awk "$SHS"' ins && /^\$ exec kernel\.elf$/{st=1; next} ins && st==1 && /^sh: exec: kernel\.elf: not found$/{st=2; next} ins && st==2 && /^\$ ech\^C$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: a failed exec did not leave the shell able to ignore Ctrl-C (ech^C missing)"
     status=1
 fi
 

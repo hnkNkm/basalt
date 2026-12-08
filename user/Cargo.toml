@@ -159,6 +159,10 @@ name = "jobt"
 path = "src/bin/jobt.rs"
 
 [[bin]]
+name = "selfstop"
+path = "src/bin/selfstop.rs"
+
+[[bin]]
 name = "smpt"
 path = "src/bin/smpt.rs"
 
