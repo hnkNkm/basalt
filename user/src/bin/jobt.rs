@@ -11,12 +11,16 @@
 //!     a stopped child killed with SIGKILL still terminates and is reaped with
 //!     137 (the A1 path: state flip first, the target kills itself); a
 //!     reaped group can no longer be foregrounded or joined;
-//!  5. `spawn` `r10`: `SPAWN_PGID_NEW` gives the child its own group,
-//!     `SPAWN_PGID_INHERIT` (0) its parent's, and an unknown group is -1 with
-//!     no slot consumed; `SPAWN_PGID_NEW_FG` makes the child the console
-//!     foreground, and a caller that ignores SIGTTOU can take it back even
-//!     though it is not the foreground group;
-//!  6. an exit code with the wait tag bits set is masked: `exit(1<<63 | 7)`
+//!  5. a stopped child killed with SIGKILL terminates and is reaped with 137
+//!     (the A1 path: state flip first, the target kills itself);
+//!  6. `spawn` `SPAWN_PGID_NEW` gives the child its own group;
+//!  7. `SPAWN_PGID_INHERIT` (0) keeps the parent's group;
+//!  8. an unknown group is -1 with no slot consumed, and `wait_nohang(0)`
+//!     with no children is -1;
+//!  9. `SPAWN_PGID_NEW_FG` makes the child the console foreground, and a
+//!     caller that ignores SIGTTOU can take it back though it is not the
+//!     foreground group;
+//! 10. an exit code with the wait tag bits set is masked: `exit(1<<63 | 7)`
 //!     is reaped as status 7 and is not mistaken for a stop report.
 //!
 //! Mode `reader`: print `jobt: reader ready`, read one line from the console
@@ -24,11 +28,11 @@
 //! SIGTTIN (it is not the foreground group); `fg` continues the restarted
 //! read. Mode `tty`: call `tcsetpgrp(0, getpid())` with the default SIGTTOU
 //! action (a background job stops there; `fg` continues and the restarted call
-//! succeeds). Mode `ttylate`: the same after a 500 ms delay, so a foreground
-//! command is already waiting when the background stop arrives (the shell must
-//! print the deferred `[N] stopped` notice at its next prompt). Mode `orphan`: stop a child, print `jobt: orphan stopped` and
-//! exit without reaping/killing it (the kernel's A3 rule kills it). Mode
-//! `ttylate`: `tty` after 500 ms, so a foreground wait consumes the stop.
+//! succeeds). Mode `ttylate`: `tty` after 500 ms, so a foreground wait already
+//! waits when the background stop arrives and the shell must print the
+//! deferred `[N] stopped` notice at its next prompt. Mode `orphan`: stop a
+//! child, print `jobt: orphan stopped` and exit without reaping/killing it
+//! (the kernel's A3 rule kills it).
 //!
 //! Prints `jobt: ok`, or `jobt: FAIL <n>` and exits 1.
 
