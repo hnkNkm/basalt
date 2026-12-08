@@ -48,7 +48,7 @@
 
 use core::ffi::{c_char, CStr};
 use ulib::{
-    chdir, close, dup, dup2, exec, exit, getcwd, getpid, kill, open_cstr, pipe, puts, read,
+    arg, chdir, close, dup, dup2, exec, exit, getcwd, getpid, kill, open_cstr, pipe, puts, read,
     set_foreground, spawn, stat, wait, wait_nohang, write, write_all, Line, Stat, CWD_MAX,
     KIND_FILE, MAX_ARGC, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGKILL, STDIN_FILENO,
     STDOUT_FILENO,
@@ -909,21 +909,139 @@ fn run_line(
     }
 }
 
+/// Bytes read from the script file per syscall. The script fd is at least 3,
+/// so spawned children (which inherit only 0-2) keep the console as stdin.
+const SCRIPT_CHUNK: usize = 1024;
+
+/// A script opened by `sh <file>`. Lines are read through a chunk buffer (one
+/// `read` per KiB, not one per byte), CR/LF is stripped, and only complete,
+/// non-blank, non-comment lines are returned; the caller prints the `$ line`
+/// transcript exactly as the interactive loop would.
+struct ScriptReader<'a> {
+    fd: u64,
+    path: &'a CStr,
+    buf: [u8; SCRIPT_CHUNK],
+    pos: usize,
+    len: usize,
+    eof: bool,
+}
+
+impl<'a> ScriptReader<'a> {
+    fn byte(&mut self) -> Option<u8> {
+        if self.pos == self.len {
+            if self.eof {
+                return None;
+            }
+            let n = read(self.fd, &mut self.buf);
+            if n <= 0 {
+                self.eof = true;
+                return None;
+            }
+            self.pos = 0;
+            self.len = n as usize;
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        Some(b)
+    }
+
+    /// Next raw line (without CR/LF); `None` at EOF.
+    fn line(&mut self, out: &mut [u8; LINE_BUF]) -> Option<usize> {
+        let mut n = 0;
+        let mut any = false;
+        while let Some(b) = self.byte() {
+            any = true;
+            if b == b'\n' {
+                return Some(n);
+            }
+            if b == b'\r' {
+                continue;
+            }
+            if n < MAX_LINE {
+                out[n] = b;
+                n += 1;
+            }
+        }
+        if any { Some(n) } else { None }
+    }
+
+    /// Next line to execute: blank lines and `#` comments are skipped without
+    /// being echoed. A visible line is printed as `$ ` + line + newline.
+    fn next_visible_line(&mut self, out: &mut [u8; LINE_BUF]) -> Option<usize> {
+        loop {
+            let n = self.line(out)?;
+            let mut first = 0;
+            while first < n && matches!(out[first], b' ' | b'\t') {
+                first += 1;
+            }
+            if first == n || out[first] == b'#' {
+                continue;
+            }
+            write_all(STDOUT_FILENO, b"$ ");
+            write_all(STDOUT_FILENO, &out[..n]);
+            write_all(STDOUT_FILENO, b"\n");
+            return Some(n);
+        }
+    }
+}
+
+fn script_done(path: &CStr) {
+    write_all(STDOUT_FILENO, b"sh: script ");
+    write_all(STDOUT_FILENO, path.to_bytes());
+    write_all(STDOUT_FILENO, b" done\n");
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn _start(_argc: usize, _argv: *const *const c_char) -> ! {
+pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     let mut buf = [0u8; LINE_BUF];
     let mut exp = [0u8; EXP_BUF];
     let mut starts = [0usize; MAX_TOK];
     let mut ends = [0usize; MAX_TOK];
-    puts("sh: type 'help' for commands, 'exit' for the kernel shell\n");
+    let script_path = if argc >= 2 {
+        Some(unsafe { arg(argv, 1) })
+    } else {
+        None
+    };
+    let mut script = script_path.map(|path| {
+        let fd = open_cstr(path, O_RDONLY);
+        if fd < 0 {
+            report(path.to_bytes(), "cannot open\n");
+            exit(1);
+        }
+        ScriptReader {
+            fd: fd as u64,
+            path,
+            buf: [0; SCRIPT_CHUNK],
+            pos: 0,
+            len: 0,
+            eof: false,
+        }
+    });
+    if script.is_none() {
+        puts("sh: type 'help' for commands, 'exit' for the kernel shell\n");
+    }
     loop {
         set_foreground(0);
         reap_jobs();
-        puts("$ ");
-        let len = match read_line(&mut buf) {
-            Input::Line(len) => len,
-            Input::Interrupted => continue,
-            Input::Eof => exit(1),
+        let len = match script.as_mut() {
+            Some(sc) => match sc.next_visible_line(&mut buf) {
+                Some(n) => n,
+                None => {
+                    // EOF ends the script with status 0. `exit` is a builtin
+                    // and terminates before this point, so it prints no done
+                    // marker.
+                    script_done(sc.path);
+                    exit(0)
+                }
+            },
+            None => {
+                puts("$ ");
+                match read_line(&mut buf) {
+                    Input::Line(len) => len,
+                    Input::Interrupted => continue,
+                    Input::Eof => exit(1),
+                }
+            }
         };
         // A trailing `&` (after optional spaces) marks a background command.
         let mut len = len;
