@@ -296,8 +296,15 @@ pub fn sigaction_raw(sig: u64, handler: u64, restorer: u64) -> i64 {
 }
 
 /// Bit of `sig` in a signal set (`sigprocmask` sets and `SigFrame::old_mask`).
+/// `sig >= 64` returns `u64::MAX`: it contains bits the kernel does not
+/// support, so `sigprocmask` rejects the set with -1 instead of the shift
+/// wrapping onto a real signal.
 pub const fn sig_bit(sig: u64) -> u64 {
-    1 << sig
+    if sig >= 64 {
+        u64::MAX
+    } else {
+        1 << sig
+    }
 }
 
 /// `sigprocmask(how, set)`: change the blocked-signal set (`SIG_BLOCK`,

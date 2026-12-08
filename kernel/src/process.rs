@@ -2506,8 +2506,9 @@ pub fn sigreturn(frame: *mut InterruptFrame) -> bool {
 /// The single delivery point for signals, called at the very end of
 /// `handle_interrupt` with the frame the stub is about to resume. If that
 /// frame belongs to the Running slot and is a ring-3 frame, act on its
-/// pending signals: SIGKILL first (never blocked), then the lowest pending
-/// signal that no running handler blocks. Ignored (the disposition changed
+/// pending signals: SIGKILL first (never blocked), then the lowest
+/// deliverable one (`pending & !blocked`; `blocked` is the user-controlled
+/// mask, extended while a handler runs). Ignored (the disposition changed
 /// after posting): dropped. Default action: terminate with `128 + signo`
 /// (SIGCHLD defaults to ignore). Handler: `setup_handler` and resume in the
 /// handler (one handler per return to ring 3; further signals wait for the

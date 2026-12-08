@@ -19,24 +19,26 @@
 //! 11. a forged frame with a kernel `cs` -> 139; 12. a `sigreturn` whose
 //!     `rsp` is unmapped -> 139; 13. a valid forged frame is accepted (the
 //!     child jumps to a function and exits 0);
-//! 14. a blocked SIGUSR1 stays pending (`kill(self)` runs no handler, and the
-//!     sleep after it is not cut short); `SIG_UNBLOCK` delivers it before the
-//!     call returns; 15. `SIG_SETMASK` returns the old mask and `SIG_BLOCK`
+//! 14. a blocked SIGUSR1 stays pending (`kill(self)` runs no handler, and a
+//!     timed 150 ms sleep is not cut short); `SIG_UNBLOCK` delivers it before
+//!     the call returns; 15. `SIG_SETMASK` returns the old mask and `SIG_BLOCK`
 //!     with an empty set queries; 16. SIGKILL is dropped from every applied
 //!     set and a child that blocks every supported signal still dies of
 //!     SIGKILL (137); 17. a child that blocks SIGTERM survives `kill(TERM)`
 //!     (still alive, not reaped) and dies 143 only when it unblocks; 18. a
-//!     blocked SIGUSR1 does not wake a child blocked in `read` (the handler
-//!     runs only after it unblocks, never inside the read) and reads keep
-//!     working; 19. a bad `how` or an unsupported set bit is -1 and changes
+//!     blocked SIGUSR1 does not wake a child: a timed sleep with the signal
+//!     pending and blocked is not cut short, the handler runs only after the
+//!     child unblocks (never inside the read) and reads keep working; 19. a bad `how` or an unsupported set bit is -1 and changes
 //!     nothing; 20. `fork` copies the mask (pending is cleared); 21. `exec`
 //!     keeps the mask (the new image queries it); 22. a signal posted inside
-//!     its own handler stays pending until `sigreturn` and never nests.
+//!     its own handler stays pending until `sigreturn` and never nests;
+//! 23. a `spawn` child starts with an EMPTY mask even when the parent has a
+//!     signal blocked (the helper reports its mask from the new process).
 //!
 //! Prints `sigt: in handler` once and `sig: ok`, or `sig: FAIL <n>` (exit 1).
 //! The same binary is its own helper: `sigt.elf exit0`, `read`, `badrip`,
 //! `badcs`, `badsp`, `okjmp`, `blockall`, `blockterm`, `blockread` and
-//! `mask <mask>`. `sigt int` installs a SIGINT handler, prints
+//! `mask <mask>`, `mask0`. `sigt int` installs a SIGINT handler, prints
 //! `sigt: waiting`, sleeps, and on Ctrl-C prints `sigt: caught SIGINT` and
 //! exits 0 (the handler survives the default action 130).
 
@@ -48,9 +50,9 @@ use core::ffi::{c_char, CStr};
 use core::sync::atomic::{AtomicU64, Ordering};
 use ulib::{
     arg, close, dup, dup2, exec, exit, fork, getpid, kill, pipe, puts, read, sig_bit, sig_default,
-    sig_ignore, sigaction, sigaction_raw, sigprocmask, sleep_ms, spawn, wait, wait_nohang, write,
-    Line, SigFrame, SIGCHLD, SIGINT, SIGKILL, SIGTERM, SIGUSR1, SIG_BLOCK, SIG_SETMASK,
-    SIG_UNBLOCK, STDIN_FILENO, STDOUT_FILENO, SYS_SIGRETURN,
+    sig_ignore, sigaction, sigaction_raw, sigprocmask, sleep_ms, spawn, uptime_ms, wait,
+    wait_nohang, write, Line, SigFrame, SIGCHLD, SIGINT, SIGKILL, SIGTERM, SIGUSR1, SIG_BLOCK,
+    SIG_SETMASK, SIG_UNBLOCK, STDIN_FILENO, STDOUT_FILENO, SYS_SIGRETURN,
 };
 
 const KERNEL_PTR: u64 = 0xffff_ffff_8010_0000;
@@ -292,6 +294,15 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                 check(sigaction(SIGUSR1, on_usr1_early) == 0, 18);
                 check(sigprocmask(SIG_BLOCK, sig_bit(SIGUSR1)) == 0, 18);
                 check(write(STDOUT_FILENO, b"r") == 1, 18);
+                // Time a sleep with the signal blocked and about to be
+                // pending: a wake without delivery would shorten it, which the
+                // read-restart path alone would hide.
+                IN_SLEEP.store(1, Ordering::SeqCst);
+                let t0 = uptime_ms();
+                sleep_ms(150);
+                let t1 = uptime_ms();
+                IN_SLEEP.store(0, Ordering::SeqCst);
+                check(t1.wrapping_sub(t0) >= 150, 18);
                 let mut b = [0u8; 1];
                 IN_READ.store(1, Ordering::SeqCst);
                 let n1 = read(STDIN_FILENO, &mut b);
@@ -306,6 +317,11 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                     && b[0] == b'y'
                     && EARLY.load(Ordering::SeqCst) == 0;
                 exit(if ok { 0 } else { 1 });
+            }
+            b"mask0" => {
+                // Helper for check 23: a fresh `spawn` child must see no
+                // blocked signals.
+                exit(if sigprocmask(SIG_BLOCK, 0) == 0 { 0 } else { 1 });
             }
             b"mask" => {
                 // Helper for check 21: report the mask the new image sees.
@@ -419,10 +435,15 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     check(kill(getpid() as u64, SIGUSR1) == 0, 14);
     check(USR1_RUNS.load(Ordering::SeqCst) == 0, 14);
     IN_SLEEP.store(1, Ordering::SeqCst);
+    let t0 = uptime_ms();
     sleep_ms(150);
+    let t1 = uptime_ms();
     IN_SLEEP.store(0, Ordering::SeqCst);
+    // A wrong wake is invisible to the handler flags (delivery still respects
+    // the mask), so the time proves the blocked signal did not end the sleep.
+    check(t1.wrapping_sub(t0) >= 150, 14);
     check(USR1_RUNS.load(Ordering::SeqCst) == 0, 14);
-    check(sigprocmask(SIG_BLOCK, 0) == usr1 as i64, 14); // still pending
+    check(sigprocmask(SIG_BLOCK, 0) == usr1 as i64, 14); // the mask still has USR1
     check(USR1_RUNS.load(Ordering::SeqCst) == 0, 14);
     check(sigprocmask(SIG_UNBLOCK, usr1) == usr1 as i64, 14);
     check(USR1_RUNS.load(Ordering::SeqCst) == 1, 14);
@@ -484,9 +505,11 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     close(ir);
     check(kid > 0, 18);
     check(read(rr, &mut b) == 1 && b[0] == b'r', 18);
-    sleep_ms(100); // the child is blocked in `read` now
+    // The child is in its timed 150 ms sleep now: post while it sleeps, then
+    // write once the sleep is over and the read is blocked.
+    sleep_ms(50);
     check(kill(kid as u64, SIGUSR1) == 0, 18);
-    sleep_ms(100); // ... and must neither run the handler nor wake it
+    sleep_ms(100); // a wake here would have shortened the sleep; it did not
     check(kill(kid as u64, 0) == 0, 18);
     check(write(iw, b"x") == 1, 18);
     sleep_ms(100); // read returns; the child unblocks and the handler runs
@@ -532,6 +555,12 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     check(kill(getpid() as u64, SIGUSR1) == 0, 22);
     check(USR1_RUNS.load(Ordering::SeqCst) == 2, 22);
     check(MAXD.load(Ordering::SeqCst) == 1, 22);
+
+    // 23: `spawn` starts the child with an empty mask, unlike `fork` (20).
+    check(sigprocmask(SIG_SETMASK, usr1) == 0, 23);
+    let kid = helper(c"mask0");
+    check(kid > 0 && status_of(kid) == 0, 23);
+    check(sigprocmask(SIG_SETMASK, 0) == usr1 as i64, 23);
 
     puts("sig: ok\n");
     exit(0)
