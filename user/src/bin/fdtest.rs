@@ -19,12 +19,13 @@
 
 use core::arch::asm;
 use ulib::{
-    chdir, close, dup, dup2, exit, fork, getdents, getpid, kill, lseek, mkdir, mmap, munmap,
-    open_cstr, pipe, raw_syscall, read, rmdir, sigaction_raw, stat, unlink, wait, wait_nohang,
-    write, DirEnt, Stat, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
-    PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGUSR1, STDIN_FILENO,
-    STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_GETCWD, SYS_GETDENTS, SYS_MKDIR, SYS_OPEN, SYS_PIPE,
-    SYS_READ, SYS_RMDIR, SYS_SIGRETURN, SYS_STAT, SYS_UNLINK, SYS_WAIT, SYS_WRITE,
+    chdir, close, dup, dup2, exit, fcntl_getfd, fcntl_setfd, fork, getdents, getpid, kill, lseek,
+    mkdir, mmap, munmap, open_cstr, pipe, pipe_flags, raw_syscall, read, rmdir, sigaction_raw,
+    stat, unlink, wait, wait_nohang, write, DirEnt, Stat, FD_CLOEXEC, F_SETFD, KIND_DIR, KIND_FILE,
+    O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, SEEK_CUR,
+    SEEK_END, SEEK_SET, SIGKILL, SIGUSR1, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR,
+    SYS_EXEC, SYS_FCNTL, SYS_GETCWD, SYS_GETDENTS, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ,
+    SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_UNLINK, SYS_WAIT, SYS_WRITE,
 };
 
 /// A kernel-text pointer and an address no user mapping covers.
@@ -912,6 +913,92 @@ pub extern "C" fn _start() -> ! {
     check(wait(kid as u64, Some(&mut kst)) == kid && kst == 137, 294);
     check(kill(kid as u64, 0) == -1, 295);
     check(kill(0, 0) == -1, 296);
+
+    // Close-on-exec: `FD_CLOEXEC` belongs to the descriptor SLOT (not the
+    // shared open file). `open`/`pipe`/`socket` set it at creation, `fcntl`
+    // reads and changes it, `dup`/`dup2` clear it on the new fd and `fork`
+    // copies it. What `exec` and `spawn` do with it is `exect cloexec`.
+    let cf = open_cstr(c"demo.txt", O_RDONLY | O_CLOEXEC);
+    check(cf >= 3 && fcntl_getfd(cf as u64) == FD_CLOEXEC as i64, 297);
+    check(
+        fcntl_setfd(cf as u64, 0) == 0 && fcntl_getfd(cf as u64) == 0,
+        298,
+    );
+    check(
+        fcntl_setfd(cf as u64, FD_CLOEXEC) == 0 && fcntl_getfd(cf as u64) == FD_CLOEXEC as i64,
+        299,
+    );
+    check(read(cf as u64, &mut buf) == 4, 300); // the flag does not affect I/O
+    let dfd = dup(cf as u64);
+    check(
+        dfd >= 3 && fcntl_getfd(dfd as u64) == 0 && fcntl_getfd(cf as u64) == FD_CLOEXEC as i64,
+        301,
+    );
+    let cw = open_cstr(c"fdt.co", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC);
+    check(cw >= 3 && fcntl_getfd(cw as u64) == FD_CLOEXEC as i64, 302);
+    check(write(cw as u64, b"x") == 1 && close(cw as u64) == 0, 303);
+    check(unlink(c"fdt.co") == 0, 303);
+    check(
+        dup2(dfd as u64, cf as u64) == cf && fcntl_getfd(cf as u64) == 0,
+        304,
+    );
+    check(close(cf as u64) == 0 && close(dfd as u64) == 0, 305);
+    check(fcntl_getfd(99) == -1 && fcntl_setfd(99, 0) == -1, 306);
+    let nf = open_cstr(c"demo.txt", O_RDONLY);
+    check(nf >= 3 && fcntl_setfd(nf as u64, FD_CLOEXEC) == 0, 306);
+    check(
+        unsafe { raw_syscall(SYS_FCNTL, nf as u64, 99, 0) } == ERR,
+        307,
+    );
+    check(
+        unsafe { raw_syscall(SYS_FCNTL, nf as u64, F_SETFD, 2) } == ERR
+            && fcntl_getfd(nf as u64) == FD_CLOEXEC as i64,
+        308,
+    );
+    check(close(nf as u64) == 0, 308);
+
+    // `pipe` flags: both ends flagged; an unknown flag bit is rejected before
+    // any descriptor exists.
+    let (cr, cwp) = pipe_flags(O_CLOEXEC).unwrap_or((0, 0));
+    check(
+        cr >= 3
+            && cwp >= 3
+            && fcntl_getfd(cr) == FD_CLOEXEC as i64
+            && fcntl_getfd(cwp) == FD_CLOEXEC as i64,
+        309,
+    );
+    check(close(cr) == 0 && close(cwp) == 0, 310);
+    let mut junk = [0u64; 2];
+    check(
+        unsafe { raw_syscall(SYS_PIPE, junk.as_mut_ptr() as u64, 1, 0) } == ERR,
+        311,
+    );
+
+    // `fork` copies each slot's flag; the parent's slot is unchanged.
+    let ff = open_cstr(c"demo.txt", O_RDONLY | O_CLOEXEC);
+    check(ff >= 3, 312);
+    let fk = fork();
+    check(fk >= 0, 312);
+    if fk == 0 {
+        exit(if fcntl_getfd(ff as u64) == FD_CLOEXEC as i64 {
+            0
+        } else {
+            1
+        });
+    }
+    let mut fst = 0u64;
+    check(wait(fk as u64, Some(&mut fst)) == fk && fst == 0, 313);
+    check(close(ff as u64) == 0, 313);
+
+    // `socket` takes the flag as a type bit (like Linux `SOCK_CLOEXEC`) and
+    // still rejects an unknown type bit.
+    let sk = unsafe { raw_syscall(SYS_SOCKET, SOCK_DGRAM | O_CLOEXEC, 0, 0) } as i64;
+    check(sk >= 3 && fcntl_getfd(sk as u64) == FD_CLOEXEC as i64, 314);
+    check(close(sk as u64) == 0, 314);
+    check(
+        unsafe { raw_syscall(SYS_SOCKET, SOCK_DGRAM | 32, 0, 0) } == ERR,
+        315,
+    );
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)

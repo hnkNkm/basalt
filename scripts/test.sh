@@ -1929,6 +1929,13 @@ sh_expect 3 "pwd" '^/$'
 sh_expect 1 "cat d1/f.txt" '^hi$'
 sh_expect 1 "cd nosuch" '^sh: cd: nosuch: not found$'
 sh_expect 1 "exect" '^args: pid=[0-9]+ argc=3$' '^args\.elf$' '^p$' '^q$' '^exec: ok$'
+# Close-on-exec across exec and spawn: the warm-up pass (run 1) and the
+# measured pass (`sh_expect` scopes to run 2) must both print the ok line.
+if ! awk '/^> run sh\.elf$/{runs++; ins=(runs==1); next} /^> /{ins=0} ins && /^\$ exect cloexec$/{st=1; next} ins && st==1 && /^exec: cloexec ok$/{st=2; next} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: the warm-up 'exect cloexec' did not print 'exec: cloexec ok'"
+    status=1
+fi
+sh_expect 1 "exect cloexec" '^exec: cloexec ok$'
 if grep -q "exec: FAIL" "$LOG"; then
     echo "test: FAIL - exect reported a failing check"
     status=1
