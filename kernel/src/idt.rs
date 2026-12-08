@@ -252,7 +252,7 @@ unsafe fn stub_addr(v: usize) -> u64 {
         255 => isr255,
         _ => panic!("idt: no stub for vector {}", v),
     };
-    f as u64
+    f as *const () as u64
 }
 
 /// Vectors that may be taken while kernel code holds a live `&mut` into the

@@ -36,8 +36,11 @@ use core::ffi::{c_char, CStr};
 /// Most arguments `spawn` accepts (the kernel enforces the same limit).
 pub const MAX_ARGC: usize = 16;
 
-/// Raw `int 0x80` call. `unsafe`: the kernel may read or write memory behind
-/// the pointer arguments; callers must uphold each syscall's buffer contract.
+/// Raw `int 0x80` call.
+///
+/// # Safety
+/// The kernel may read or write memory behind the pointer arguments; callers
+/// must uphold each syscall's buffer contract.
 #[inline(always)]
 pub unsafe fn raw_syscall(num: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
     let ret: u64;
@@ -53,6 +56,10 @@ pub unsafe fn raw_syscall(num: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
 }
 
 /// `raw_syscall` with a fourth argument in `r10` (`sendto`/`recvfrom`).
+///
+/// # Safety
+/// Same contract as [`raw_syscall`]: all pointer arguments must be valid for
+/// the syscall's access mode.
 #[inline(always)]
 pub unsafe fn raw_syscall4(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u64 {
     let ret: u64;
@@ -449,7 +456,7 @@ pub fn getdents(fd: u64, entries: &mut [DirEnt]) -> i64 {
             SYS_GETDENTS,
             fd,
             entries.as_mut_ptr() as u64,
-            (entries.len() * core::mem::size_of::<DirEnt>()) as u64,
+            core::mem::size_of_val(entries) as u64,
         ) as i64
     };
     if r > 0 {
@@ -514,6 +521,12 @@ pub unsafe fn arg<'a>(argv: *const *const c_char, i: usize) -> &'a CStr {
 pub struct Line {
     buf: [u8; 320],
     len: usize,
+}
+
+impl Default for Line {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Line {

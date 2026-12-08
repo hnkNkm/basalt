@@ -409,7 +409,7 @@ impl OpenFile {
                 let bytes = unsafe {
                     core::slice::from_raw_parts(
                         ents.as_ptr() as *const u8,
-                        ents.len() * core::mem::size_of::<DirEnt>(),
+                        core::mem::size_of_val(ents),
                     )
                 };
                 if !deliver(bytes) {

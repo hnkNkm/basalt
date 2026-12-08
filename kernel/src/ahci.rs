@@ -561,7 +561,7 @@ fn issue_cmd(port: u32, cmd: u8, lba: u64, count: u16, buf_phys: u64, dir: Dir) 
         core::ptr::write_volatile(hdr.add(3), 0);
 
         // Command table: 64-byte CFIS, then PRDT (16 bytes per entry).
-        let table = alias(ct) as *mut u8;
+        let table = alias(ct);
         table.write_bytes(0, 128);
         table.add(0).write_volatile(0x27); // H2D FIS type
         table.add(1).write_volatile(0x80); // C bit: update command register

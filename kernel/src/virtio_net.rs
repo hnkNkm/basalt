@@ -132,6 +132,7 @@ pub fn stats() -> Option<NicStats> {
 
 static mut NIC: Option<Nic> = None;
 
+#[allow(clippy::deref_addrof)] // static-mut accessor uses &raw, never a plain reference
 fn nic() -> Option<&'static mut Nic> {
     crate::bkl::assert_held();
     // SAFETY: BKL held; one accessor at a time (callers do not nest it).
@@ -255,6 +256,7 @@ pub fn init() -> Option<Result<[u8; 6], &'static str>> {
     Some(init_device(d))
 }
 
+#[allow(clippy::deref_addrof)] // static-mut accessor uses &raw, never a plain reference
 fn init_device(d: &pci::Device) -> Result<[u8; 6], &'static str> {
     // Vendor capabilities: where the structures live.
     let (mut common, mut notify_c, mut devcfg) = (None, None, None);

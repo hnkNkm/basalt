@@ -1808,8 +1808,7 @@ pub fn current_pid() -> u64 {
 unsafe fn map_slot_kstack(slot: usize) -> Result<[u64; KERNEL_STACK_PAGES as usize], &'static str> {
     let top = stack_top(slot);
     let mut frames = [0u64; KERNEL_STACK_PAGES as usize];
-    let mut mapped = 0usize;
-    for i in 0..KERNEL_STACK_PAGES as usize {
+    for (mapped, i) in (0..KERNEL_STACK_PAGES as usize).enumerate() {
         let Some(phys) = alloc_frame() else {
             unmap_stack_pages(top, &frames, mapped);
             return Err("out of frames");
@@ -1823,7 +1822,6 @@ unsafe fn map_slot_kstack(slot: usize) -> Result<[u64; KERNEL_STACK_PAGES as usi
             return Err(e);
         }
         frames[i] = phys;
-        mapped += 1;
     }
     Ok(frames)
 }
@@ -1951,7 +1949,7 @@ unsafe fn build_user_as(
         } else {
             PRESENT | USER | NX
         };
-        let pages = (seg.memsz + 0xfff) / 0x1000;
+        let pages = seg.memsz.div_ceil(0x1000);
         for i in 0..pages {
             let Some(phys) = alloc_frame() else {
                 return Err("out of frames");
@@ -2428,7 +2426,7 @@ pub fn sigreturn(frame: *mut InterruptFrame) -> bool {
         return false;
     }
     let mut w = [0u64; WORDS];
-    for (i, c) in raw.chunks_exact(8).enumerate() {
+    for (i, c) in raw.as_chunks::<8>().0.iter().enumerate() {
         let mut b = [0u8; 8];
         b.copy_from_slice(c);
         w[i] = u64::from_le_bytes(b);

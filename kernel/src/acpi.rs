@@ -163,7 +163,7 @@ pub fn parse(bi: &BootInfo) -> Result<Madt, &'static str> {
                 }
             }
             Ok(_) => {}
-            Err(e) if e == "table checksum" => {
+            Err("table checksum") => {
                 // Only the MADT's own checksum failure is fatal: probe the
                 // signature without trusting the rest of the table.
                 if let Some(h) = phys_bytes(limit, addr, 4) {

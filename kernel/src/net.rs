@@ -179,6 +179,7 @@ static mut NET: Net = Net {
     },
 };
 
+#[allow(clippy::deref_addrof)] // static-mut accessor uses &raw, never a plain reference
 fn net() -> &'static mut Net {
     crate::bkl::assert_held();
     // SAFETY: BKL held; callers keep the reference short and never nest it.

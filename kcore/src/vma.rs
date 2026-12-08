@@ -40,6 +40,12 @@ pub struct VmaTable {
 /// Scratch size: a split adds at most two entries to a full table.
 const SCRATCH: usize = MAX_VMAS + 3;
 
+impl Default for VmaTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl VmaTable {
     pub const fn new() -> Self {
         VmaTable {

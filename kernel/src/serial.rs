@@ -7,7 +7,7 @@ const COM1: u16 = 0x3f8;
 pub fn init() {
     Port(COM1 + 1).outb(0x00); // disable UART interrupts
     Port(COM1 + 3).outb(0x80); // DLAB on
-    Port(COM1 + 0).outb(0x01); // 115200 baud
+    Port(COM1).outb(0x01); // 115200 baud
     Port(COM1 + 1).outb(0x00);
     Port(COM1 + 3).outb(0x03); // 8N1, DLAB off
     Port(COM1 + 2).outb(0x07); // FIFO enable + clear, 1-byte RX trigger

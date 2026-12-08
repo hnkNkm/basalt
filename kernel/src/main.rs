@@ -4,6 +4,8 @@
 
 #![no_std]
 #![no_main]
+#![allow(clippy::needless_range_loop)] // hardware table walks index parallel arrays explicitly
+#![allow(clippy::not_unsafe_ptr_arg_deref)] // a kernel entry point takes the BootInfo raw pointer
 
 extern crate alloc;
 

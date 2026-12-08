@@ -41,7 +41,7 @@ pub fn is_lfn_entry(e: &RawEntry) -> bool {
 fn lfn_checksum(short: &[u8]) -> u8 {
     let mut sum = 0u8;
     for &c in &short[..11] {
-        sum = ((sum >> 1) | (sum << 7)).wrapping_add(c);
+        sum = sum.rotate_right(1).wrapping_add(c);
     }
     sum
 }
@@ -176,7 +176,7 @@ fn pack_short(base: &[u8], ext: &[u8]) -> [u8; 11] {
 /// four hex digits of a hash of the long name and `~N` (the hash is salted
 /// until a free alias turns up).
 fn make_alias(name: &str, slots: &[Slot]) -> Result<[u8; 11], &'static str> {
-    let trimmed = name.trim_start_matches(|c| c == '.' || c == ' ');
+    let trimmed = name.trim_start_matches(['.', ' ']);
     let (base_src, ext_src) = match trimmed.rfind('.') {
         Some(p) => (&trimmed[..p], &trimmed[p + 1..]),
         None => (trimmed, ""),
@@ -238,7 +238,7 @@ fn make_alias(name: &str, slots: &[Slot]) -> Result<[u8; 11], &'static str> {
 fn build_lfn(name: &str, short: &[u8; 11]) -> Vec<RawEntry> {
     let sum = lfn_checksum(short);
     let units: Vec<u16> = name.encode_utf16().collect();
-    let n = (units.len() + 12) / 13;
+    let n = units.len().div_ceil(13);
     let mut out = Vec::with_capacity(n);
     for ord in (1..=n).rev() {
         let mut e = [0u8; 32];
@@ -340,7 +340,7 @@ pub fn parse_bpb(bs: &[u8; 512], base: u64) -> Result<Geometry, &'static str> {
     let root_sectors = if fat32 {
         0
     } else {
-        (root_entries * 32 + bps - 1) / bps
+        (root_entries * 32).div_ceil(bps)
     };
     let fat_start = base.checked_add(reserved).ok_or("FAT start overflow")?;
     let root_start = fat_start

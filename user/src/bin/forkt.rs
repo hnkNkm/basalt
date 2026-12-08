@@ -212,7 +212,7 @@ pub extern "C" fn _start() -> ! {
         }
         kids += 1;
     }
-    check(kids >= 1 && kids < 64, 15);
+    check((1..64).contains(&kids), 15);
     let mut k = 0;
     while k < kids {
         let mut st = u64::MAX;

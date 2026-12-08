@@ -89,6 +89,7 @@ static mut DEVICES: [Device; MAX_DEVICES] = [EMPTY; MAX_DEVICES];
 static mut COUNT: usize = 0;
 
 /// Everything `scan` found.
+#[allow(clippy::deref_addrof)] // static-mut accessor uses &raw, never a plain reference
 pub fn devices() -> &'static [Device] {
     crate::bkl::assert_held();
     // SAFETY: written only by `scan` at boot, BKL held.
@@ -116,6 +117,7 @@ impl Device {
 }
 
 /// Enumerate bus 0.
+#[allow(clippy::deref_addrof)] // static-mut accessor uses &raw, never a plain reference
 pub fn scan() {
     crate::bkl::assert_held();
     let mut count = 0usize;
@@ -212,7 +214,7 @@ static NEXT_PAGE: AtomicU64 = AtomicU64::new(0);
 /// (the kernel CR3 is active); mappings are permanent.
 pub fn map_mmio(phys: u64, len: u64) -> Result<u64, &'static str> {
     let first = phys & !0xfff;
-    let pages = ((phys & 0xfff) + len + 0xfff) / 0x1000;
+    let pages = ((phys & 0xfff) + len).div_ceil(0x1000);
     let start = NEXT_PAGE.load(Ordering::Relaxed);
     if start + pages > MMIO_PAGES {
         return Err("pci: mmio window full");

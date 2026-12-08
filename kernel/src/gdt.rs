@@ -44,6 +44,7 @@ struct TssCell(UnsafeCell<TaskStateSegment>);
 // transitions. Every access goes through a raw pointer.
 unsafe impl Sync for TssCell {}
 
+#[allow(clippy::declare_interior_mutable_const)] // per-CPU template copy, never a shared instance
 const TSS_INIT: TssCell = TssCell(UnsafeCell::new(TaskStateSegment {
     _reserved0: 0,
     rsp0: 0,

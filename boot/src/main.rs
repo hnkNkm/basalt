@@ -216,8 +216,8 @@ fn efi_main() -> Status {
 
     // Frame bitmap: one bit per 4 KiB frame below max_ram.
     let total_frames = max_ram / PAGE_SIZE;
-    let bitmap_bytes = (total_frames + 7) / 8;
-    let bitmap_pages = (bitmap_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    let bitmap_bytes = total_frames.div_ceil(8);
+    let bitmap_pages = bitmap_bytes.div_ceil(PAGE_SIZE);
     let bitmap_addr = boot::allocate_pages(
         AllocateType::AnyPages,
         MemoryType::LOADER_DATA,
@@ -270,7 +270,7 @@ fn efi_main() -> Status {
         if seg.flags & 1 == 0 {
             flags |= page::NX;
         }
-        let pages = (seg.memsz + PAGE_SIZE - 1) / PAGE_SIZE;
+        let pages = seg.memsz.div_ceil(PAGE_SIZE);
         for i in 0..pages {
             let virt = seg.vaddr + i * PAGE_SIZE;
             page::map_4k(&tables, virt, kernel_phys + (virt - min_v), flags);
@@ -346,9 +346,9 @@ fn efi_main() -> Status {
     let mut rsdp: u64 = 0;
     system::with_config_table(|entries| {
         for e in entries {
-            if e.guid == uefi::table::cfg::ConfigTableEntry::ACPI2_GUID {
-                rsdp = e.address as u64;
-            } else if e.guid == uefi::table::cfg::ConfigTableEntry::ACPI_GUID && rsdp == 0 {
+            if e.guid == uefi::table::cfg::ConfigTableEntry::ACPI2_GUID
+                || (e.guid == uefi::table::cfg::ConfigTableEntry::ACPI_GUID && rsdp == 0)
+            {
                 rsdp = e.address as u64;
             }
         }

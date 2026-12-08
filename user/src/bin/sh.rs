@@ -125,12 +125,10 @@ fn read_line(buf: &mut [u8; LINE_BUF]) -> Input {
                     write(STDOUT_FILENO, b"\x08 \x08");
                 }
             }
-            0x20..=0x7e => {
-                if len < MAX_LINE {
-                    buf[len] = b;
-                    len += 1;
-                    write(STDOUT_FILENO, &one);
-                }
+            0x20..=0x7e if len < MAX_LINE => {
+                buf[len] = b;
+                len += 1;
+                write(STDOUT_FILENO, &one);
             }
             _ => {}
         }
@@ -566,6 +564,7 @@ fn add_status(l: &mut Line, s: u64) -> &mut Line {
 /// plain static is the allocation-free home for it.
 static mut JOBS: [Job; MAX_JOBS] = [NO_JOB; MAX_JOBS];
 
+#[allow(clippy::deref_addrof)] // static-mut accessor uses &raw, never a plain reference
 fn jobs() -> &'static mut [Job; MAX_JOBS] {
     // SAFETY: one thread, and no reference is kept across a call.
     unsafe { &mut *(&raw mut JOBS) }
@@ -1023,6 +1022,7 @@ fn script_done(path: &CStr) {
     write_all(STDOUT_FILENO, b" done\n");
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     let mut buf = [0u8; LINE_BUF];

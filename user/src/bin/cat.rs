@@ -55,6 +55,7 @@ fn cat_one(file: &CStr) -> bool {
     ok
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if argc < 2 {

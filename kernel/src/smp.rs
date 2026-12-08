@@ -221,7 +221,7 @@ fn pick_page(bi: &BootInfo) -> Option<u64> {
             continue;
         }
         let page = (end - PAGE_SIZE) & !(PAGE_SIZE - 1);
-        if page >= start && best.map_or(true, |b| page > b) {
+        if page >= start && best.is_none_or(|b| page > b) {
             best = Some(page);
         }
     }

@@ -769,7 +769,7 @@ pub extern "C" fn _start() -> ! {
     check(lseek(sr, N - 8, SEEK_SET) == (N - 8) as i64, 241);
     let n = read(sr, &mut page[..20]);
     check(n == 20, 242);
-    let patched = |o: u64| o >= N - 3 && o < N;
+    let patched = |o: u64| (N - 3..N).contains(&o);
     check(matches(&page[..20], N - 8, patched), 243);
     check(lseek(sr, N + 4990, SEEK_SET) == (N + 4990) as i64, 244);
     check(
@@ -886,8 +886,8 @@ pub extern "C" fn _start() -> ! {
     check(unlink(c"fdt.two") == 0, 283);
     let (pr, pw) = pipe().unwrap_or((0, 0));
     check(pr >= 3 && pw >= 3, 284);
-    check(write(pw as u64, mb) == 4096, 285);
-    check(close(pr as u64) == 0 && close(pw as u64) == 0, 286);
+    check(write(pw, mb) == 4096, 285);
+    check(close(pr) == 0 && close(pw) == 0, 286);
     check(
         unsafe { raw_syscall(SYS_WRITE, STDOUT_FILENO, mbuf as u64, TWO_MIB as u64) } == ERR,
         287,

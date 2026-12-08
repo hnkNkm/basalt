@@ -8,6 +8,7 @@
 use core::ffi::c_char;
 use ulib::{arg, exit, puts, sleep_ms};
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     let mut ms = 300u64;

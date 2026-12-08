@@ -10,6 +10,7 @@ use ulib::{
     O_RDONLY, O_TRUNC, O_WRONLY,
 };
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if argc != 3 {

@@ -323,8 +323,8 @@ fn valid_cluster(c: u32) -> bool {
 
 /// Append the 32-byte slots of `raw` (sectors starting at `lba0`) to `out`.
 fn push_slots(out: &mut Vec<Slot>, raw: &[u8], lba0: u64) {
-    for (si, sec) in raw.chunks_exact(512).enumerate() {
-        for (k, e) in sec.chunks_exact(32).enumerate() {
+    for (si, sec) in raw.as_chunks::<512>().0.iter().enumerate() {
+        for (k, e) in sec.as_chunks::<32>().0.iter().enumerate() {
             let mut r = [0u8; 32];
             r.copy_from_slice(e);
             out.push(Slot {
@@ -877,7 +877,7 @@ fn resolve(path: &str) -> Result<Target, &'static str> {
         .filter(|c| !c.is_empty() && *c != ".")
         .collect();
     let (name, rest) = comps.split_last().ok_or("fat: empty path")?;
-    if comps.iter().any(|c| *c == "..") {
+    if comps.contains(&"..") {
         return Err("fat: bad path");
     }
     let parent = open_dir(&rest.join("/")).ok_or("fat: no such directory")?;
@@ -1247,7 +1247,7 @@ fn validate_chain(first: u32, size: u32) -> Result<(), &'static str> {
         return Ok(());
     }
     let cb = cbytes() as u64;
-    let need = (size as u64 + cb - 1) / cb;
+    let need = (size as u64).div_ceil(cb);
     if !valid_cluster(first) {
         return Err("fat: file has no cluster chain");
     }
@@ -1390,7 +1390,7 @@ pub fn read_at(
         let sec_off = in_cl % 512;
         let goal = (want - done).min(cap_bytes - sec_off);
         let (rc, tail, pending, n) = build_run(w, in_cl, goal, false)?;
-        let ns = (sec_off + n + 511) / 512;
+        let ns = (sec_off + n).div_ceil(512);
         if !read_into(cluster_lba(w.cl) + (in_cl / 512) as u64, ns, b) {
             return Err("fat: data read failed");
         }
@@ -1466,13 +1466,13 @@ pub fn write_at(id: FileId, cur: &mut Cursor, off: u64, src: &[u8]) -> Result<()
             let goal = (src.len() - done).min(cap_bytes - sec_off);
             let (rc, tail, pending, n) = build_run(w, in_cl, goal, true)?;
             let lba = cluster_lba(w.cl) + (in_cl / 512) as u64;
-            let ns = (sec_off + n + 511) / 512;
+            let ns = (sec_off + n).div_ceil(512);
             // Boundary sectors that are only partly covered keep their old
             // bytes when those are part of the file (offset < old size),
             // else they are zero-padded.
             let start_file = p - sec_off as u64;
             let first_partial = sec_off != 0;
-            let last_partial = (sec_off + n) % 512 != 0;
+            let last_partial = !(sec_off + n).is_multiple_of(512);
             let fill = |k: usize, file_off: u64| -> Result<(), &'static str> {
                 unsafe {
                     if file_off < old_size {

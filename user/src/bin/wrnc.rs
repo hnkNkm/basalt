@@ -9,6 +9,7 @@
 use core::ffi::c_char;
 use ulib::{arg, exit, open_cstr, report, write, O_CREAT, O_TRUNC, O_WRONLY};
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     let (file, text) = if argc >= 3 {

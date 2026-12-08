@@ -167,7 +167,7 @@ pub fn parse(
             return Err("segment overlaps the mmap window");
         }
 
-        let pages = (ph.memsz + PAGE_SIZE - 1) / PAGE_SIZE;
+        let pages = ph.memsz.div_ceil(PAGE_SIZE);
         total_pages = total_pages.checked_add(pages).ok_or("image too large")?;
         if total_pages > MAX_IMAGE_PAGES {
             return Err("image too large");
