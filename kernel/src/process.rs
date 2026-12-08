@@ -2667,22 +2667,28 @@ fn reap_dead() {
 /// stub's saved frame on this slot's kernel stack) becomes the slot's resume
 /// point, so whatever the caller left in `rax`/`rip` is what runs on wakeup.
 /// Runs with IF=0 at syscall exit, so no ring-0 state is live in the slot.
+/// Mirrors the selection part of `deliver_signals`: a signal is deliverable
+/// when it is pending and not blocked by a running handler. Ignored signals
+/// never become pending (`post_signal` drops them; changing a disposition to
+/// ignore drops a pending instance). This helper must NOT act on the signal:
+/// delivery stays at the single tail safe point.
+fn has_deliverable(s: &Sched, i: usize) -> bool {
+    let st = &s.slots[i].sig;
+    st.pending & !st.active & SIG_MASK != 0
+}
+
 pub fn block_current(frame: *mut InterruptFrame, wait: Wait) -> *mut InterruptFrame {
     let cur = sched().current;
     assert!(cur < MAX_PROCS, "process: block without a current process");
-    // A signal posted while this process was Runnable (e.g. SIGKILL after
-    // `spawn` but before the child first ran) must be delivered BEFORE it can
-    // block. Otherwise the syscall would park the slot and the signal would
-    // sit pending until an unrelated wakeup (the killt/sleep race: the child
-    // sleeps 100 s while the killer waits, with every CPU idle).
-    let active_before = sched().slots[cur].sig.active;
-    let resumed = deliver_signals(frame);
-    let p = &sched().slots[cur];
-    if p.state != State::Running || p.sig.active != active_before {
-        // A handler was installed (resume it) or the process was terminated.
-        return resumed;
+    // A signal posted while this process was Runnable/Running (e.g. SIGKILL
+    // right after `spawn`) must not be slept through: the killt/sleep race
+    // left the child in `sleep` and the killer in `wait` with every CPU idle.
+    // Do not block when a signal is deliverable: keep the slot Running and
+    // return its syscall frame unchanged. The tail `deliver_signals` then runs
+    // the handler/default action exactly once (single delivery point).
+    if has_deliverable(sched(), cur) {
+        return frame;
     }
-    // Nothing deliverable (or only an ignored signal): block as usual.
     {
         let p = &mut sched().slots[cur];
         p.frame_rsp = frame as u64;
