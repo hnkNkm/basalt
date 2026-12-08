@@ -1,9 +1,9 @@
 //! Framebuffer text console: 8x8 glyphs, cursor, scrolling, colors.
 
 use common::BootInfo;
+use font8x8::unicode::UnicodeFonts;
 use font8x8::BASIC_FONTS;
 use spin::Mutex;
-use font8x8::unicode::UnicodeFonts;
 
 const FG: (u8, u8, u8) = (220, 220, 220);
 const BG: (u8, u8, u8) = (8, 8, 12);
@@ -14,7 +14,6 @@ static CONSOLE: Mutex<Option<Console>> = Mutex::new(None);
 pub struct Console {
     base: *mut u32,
     stride_px: u64,
-    width: u64,
     height: u64,
     cols: u64,
     rows: u64,
@@ -24,7 +23,6 @@ pub struct Console {
     cur_x: u64,
     cur_y: u64,
 }
-
 
 // The raw framebuffer pointer is valid for the whole run (all CPUs map it).
 unsafe impl Send for Console {}
@@ -36,7 +34,6 @@ pub fn init(bi: &BootInfo) {
     let c = Console {
         base: bi.fb_addr as *mut u32,
         stride_px: bi.fb_stride_px,
-        width: bi.fb_width,
         height: bi.fb_height,
         cols: bi.fb_width / 8,
         rows: bi.fb_height / 8,

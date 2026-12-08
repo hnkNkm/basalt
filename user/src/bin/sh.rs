@@ -41,6 +41,12 @@
 //! jobs share the terminal with the shell and with each other: there is no
 //! SIGTTIN, so a background reader of stdin competes with the shell for keys.
 //!
+//! Script mode (`sh <file>`) runs a file through a 1 KiB reader on an fd >= 3.
+//! Ctrl-C during a script interrupts only the current foreground child (the
+//! shell calls `setfg(0)` at every line and `setfg(stage)` around a child), so
+//! the script continues with the next line; a background job started by the
+//! script outlives it at EOF, exactly as with an interactive shell.
+//!
 //! No allocator: every buffer is a fixed array on the stack.
 
 #![no_std]
@@ -48,7 +54,7 @@
 
 use core::ffi::{c_char, CStr};
 use ulib::{
-    chdir, close, dup, dup2, exec, exit, getcwd, getpid, kill, open_cstr, pipe, puts, read,
+    arg, chdir, close, dup, dup2, exec, exit, getcwd, getpid, kill, open_cstr, pipe, puts, read,
     set_foreground, spawn, stat, wait, wait_nohang, write, write_all, Line, Stat, CWD_MAX,
     KIND_FILE, MAX_ARGC, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGKILL, STDIN_FILENO,
     STDOUT_FILENO,
@@ -119,12 +125,10 @@ fn read_line(buf: &mut [u8; LINE_BUF]) -> Input {
                     write(STDOUT_FILENO, b"\x08 \x08");
                 }
             }
-            0x20..=0x7e => {
-                if len < MAX_LINE {
-                    buf[len] = b;
-                    len += 1;
-                    write(STDOUT_FILENO, &one);
-                }
+            0x20..=0x7e if len < MAX_LINE => {
+                buf[len] = b;
+                len += 1;
+                write(STDOUT_FILENO, &one);
             }
             _ => {}
         }
@@ -560,6 +564,7 @@ fn add_status(l: &mut Line, s: u64) -> &mut Line {
 /// plain static is the allocation-free home for it.
 static mut JOBS: [Job; MAX_JOBS] = [NO_JOB; MAX_JOBS];
 
+#[allow(clippy::deref_addrof)] // static-mut accessor uses &raw, never a plain reference
 fn jobs() -> &'static mut [Job; MAX_JOBS] {
     // SAFETY: one thread, and no reference is kept across a call.
     unsafe { &mut *(&raw mut JOBS) }
@@ -657,7 +662,11 @@ fn add_job(pids: &[u64], name: &[u8]) -> Option<usize> {
                 j.pids[k] = pids[k];
                 k += 1;
             }
-            let n = if name.len() < NAME_MAX { name.len() } else { NAME_MAX };
+            let n = if name.len() < NAME_MAX {
+                name.len()
+            } else {
+                NAME_MAX
+            };
             j.name[..n].copy_from_slice(&name[..n]);
             j.name_len = n;
             return Some(i);
@@ -787,7 +796,10 @@ fn run_line(
     s = 0;
     while s < p.stages {
         if is_builtin(argv[s][0].to_bytes()) && p.stages > 1 {
-            report(argv[s][0].to_bytes(), "builtin cannot be used in a pipeline\n");
+            report(
+                argv[s][0].to_bytes(),
+                "builtin cannot be used in a pipeline\n",
+            );
             return;
         }
         s += 1;
@@ -909,21 +921,159 @@ fn run_line(
     }
 }
 
+/// Bytes read from the script file per syscall. The script fd is at least 3,
+/// so spawned children (which inherit only 0-2) keep the console as stdin.
+const SCRIPT_CHUNK: usize = 1024;
+
+/// A script opened by `sh <file>`. Lines are read through a chunk buffer (one
+/// `read` per KiB, not one per byte), CR/LF is stripped, and only complete,
+/// non-blank, non-comment lines are returned; the caller prints the `$ line`
+/// transcript exactly as the interactive loop would.
+struct ScriptReader<'a> {
+    fd: u64,
+    path: &'a CStr,
+    buf: [u8; SCRIPT_CHUNK],
+    pos: usize,
+    len: usize,
+    eof: bool,
+}
+
+impl<'a> ScriptReader<'a> {
+    fn byte(&mut self) -> Option<u8> {
+        if self.pos == self.len {
+            if self.eof {
+                return None;
+            }
+            let n = read(self.fd, &mut self.buf);
+            if n <= 0 {
+                self.eof = true;
+                return None;
+            }
+            self.pos = 0;
+            self.len = n as usize;
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        Some(b)
+    }
+
+    /// Next raw line (without CR/LF); `None` at EOF. The second value says
+    /// the line did not fit in `MAX_LINE`: the caller reports it and skips the
+    /// line instead of executing a silently truncated command.
+    fn line(&mut self, out: &mut [u8; LINE_BUF]) -> Option<(usize, bool)> {
+        let mut n = 0;
+        let mut any = false;
+        let mut truncated = false;
+        while let Some(b) = self.byte() {
+            any = true;
+            if b == b'\n' {
+                return Some((n, truncated));
+            }
+            if b == b'\r' {
+                continue;
+            }
+            if n < MAX_LINE {
+                out[n] = b;
+                n += 1;
+            } else {
+                truncated = true;
+            }
+        }
+        if any {
+            Some((n, truncated))
+        } else {
+            None
+        }
+    }
+
+    fn line_too_long(&self) {
+        write_all(STDOUT_FILENO, b"sh: ");
+        write_all(STDOUT_FILENO, self.path.to_bytes());
+        write_all(STDOUT_FILENO, b": line too long\n");
+    }
+
+    /// Next line to execute: blank lines and `#` comments are skipped without
+    /// being echoed. A visible line is printed as `$ ` + line + newline.
+    fn next_visible_line(&mut self, out: &mut [u8; LINE_BUF]) -> Option<usize> {
+        loop {
+            let (n, too_long) = self.line(out)?;
+            if too_long {
+                self.line_too_long();
+                continue;
+            }
+            let mut first = 0;
+            while first < n && matches!(out[first], b' ' | b'\t') {
+                first += 1;
+            }
+            if first == n || out[first] == b'#' {
+                continue;
+            }
+            write_all(STDOUT_FILENO, b"$ ");
+            write_all(STDOUT_FILENO, &out[..n]);
+            write_all(STDOUT_FILENO, b"\n");
+            return Some(n);
+        }
+    }
+}
+
+fn script_done(path: &CStr) {
+    write_all(STDOUT_FILENO, b"sh: script ");
+    write_all(STDOUT_FILENO, path.to_bytes());
+    write_all(STDOUT_FILENO, b" done\n");
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
-pub extern "C" fn _start(_argc: usize, _argv: *const *const c_char) -> ! {
+pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     let mut buf = [0u8; LINE_BUF];
     let mut exp = [0u8; EXP_BUF];
     let mut starts = [0usize; MAX_TOK];
     let mut ends = [0usize; MAX_TOK];
-    puts("sh: type 'help' for commands, 'exit' for the kernel shell\n");
+    let script_path = if argc >= 2 {
+        Some(unsafe { arg(argv, 1) })
+    } else {
+        None
+    };
+    let mut script = script_path.map(|path| {
+        let fd = open_cstr(path, O_RDONLY);
+        if fd < 0 {
+            report(path.to_bytes(), "cannot open\n");
+            exit(1);
+        }
+        ScriptReader {
+            fd: fd as u64,
+            path,
+            buf: [0; SCRIPT_CHUNK],
+            pos: 0,
+            len: 0,
+            eof: false,
+        }
+    });
+    if script.is_none() {
+        puts("sh: type 'help' for commands, 'exit' for the kernel shell\n");
+    }
     loop {
         set_foreground(0);
         reap_jobs();
-        puts("$ ");
-        let len = match read_line(&mut buf) {
-            Input::Line(len) => len,
-            Input::Interrupted => continue,
-            Input::Eof => exit(1),
+        let len = match script.as_mut() {
+            Some(sc) => match sc.next_visible_line(&mut buf) {
+                Some(n) => n,
+                None => {
+                    // EOF ends the script with status 0. `exit` is a builtin
+                    // and terminates before this point, so it prints no done
+                    // marker.
+                    script_done(sc.path);
+                    exit(0)
+                }
+            },
+            None => {
+                puts("$ ");
+                match read_line(&mut buf) {
+                    Input::Line(len) => len,
+                    Input::Interrupted => continue,
+                    Input::Eof => exit(1),
+                }
+            }
         };
         // A trailing `&` (after optional spaces) marks a background command.
         let mut len = len;

@@ -73,7 +73,11 @@ impl Vals {
     fn new() -> Vals {
         let page = mmap(PAGE, RW);
         check(page > 0, 100);
-        let mut v = Vals { stack: 2000, heap: Vec::with_capacity(8), page: page as u64 };
+        let mut v = Vals {
+            stack: 2000,
+            heap: Vec::with_capacity(8),
+            page: page as u64,
+        };
         v.heap.extend_from_slice(&[1, 3000, 5, 6]);
         set_sv(1000);
         wr(v.page, 4000);
@@ -208,7 +212,7 @@ pub extern "C" fn _start() -> ! {
         }
         kids += 1;
     }
-    check(kids >= 1 && kids < 64, 15);
+    check((1..64).contains(&kids), 15);
     let mut k = 0;
     while k < kids {
         let mut st = u64::MAX;

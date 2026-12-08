@@ -19,14 +19,13 @@
 
 use core::arch::asm;
 use ulib::{
-    close, dup, dup2, exit, fork, getdents, getpid, kill, lseek, mkdir, mmap, munmap, open_cstr,
-    pipe, raw_syscall, read, rmdir, sigaction_raw, stat, unlink, wait, wait_nohang, write, DirEnt,
-    Stat, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_READ,
-    PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGUSR1, STDIN_FILENO, STDOUT_FILENO,
-    SYS_CHDIR, SYS_EXEC, SYS_GETCWD, SYS_GETDENTS, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ,
-    SYS_RMDIR, SYS_SIGRETURN, SYS_STAT, SYS_UNLINK, SYS_WAIT, SYS_WRITE, chdir,
+    chdir, close, dup, dup2, exit, fork, getdents, getpid, kill, lseek, mkdir, mmap, munmap,
+    open_cstr, pipe, raw_syscall, read, rmdir, sigaction_raw, stat, unlink, wait, wait_nohang,
+    write, DirEnt, Stat, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
+    PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGUSR1, STDIN_FILENO,
+    STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_GETCWD, SYS_GETDENTS, SYS_MKDIR, SYS_OPEN, SYS_PIPE,
+    SYS_READ, SYS_RMDIR, SYS_SIGRETURN, SYS_STAT, SYS_UNLINK, SYS_WAIT, SYS_WRITE,
 };
-
 
 /// A kernel-text pointer and an address no user mapping covers.
 const KERNEL_PTR: u64 = 0xffff_ffff_8010_0000;
@@ -216,10 +215,19 @@ pub extern "C" fn _start() -> ! {
     let root = root as u64;
     // Bad destinations are rejected and consume nothing.
     let ent = core::mem::size_of::<DirEnt>() as u64;
-    check(unsafe { raw_syscall(SYS_GETDENTS, root, KERNEL_PTR, ent) } == ERR, 19);
-    check(unsafe { raw_syscall(SYS_GETDENTS, root, UNMAPPED_PTR, ent) } == ERR, 20);
+    check(
+        unsafe { raw_syscall(SYS_GETDENTS, root, KERNEL_PTR, ent) } == ERR,
+        19,
+    );
+    check(
+        unsafe { raw_syscall(SYS_GETDENTS, root, UNMAPPED_PTR, ent) } == ERR,
+        20,
+    );
     // A length below one record is an error, not "end of directory".
-    check(unsafe { raw_syscall(SYS_GETDENTS, root, ents.as_mut_ptr() as u64, ent - 1) } == ERR, 21);
+    check(
+        unsafe { raw_syscall(SYS_GETDENTS, root, ents.as_mut_ptr() as u64, ent - 1) } == ERR,
+        21,
+    );
     check(drain(root, ents) >= 2, 22); // all entries were still there
     check(getdents(root, ents) == 0, 23); // and the end stays the end
     check(read(root, &mut buf) == -1, 24);
@@ -248,11 +256,23 @@ pub extern "C" fn _start() -> ! {
     check(stat(c"efi", &mut st) == 0 && st.kind == KIND_DIR as u64, 39);
     check(stat(c"no-such-file", &mut st) == -1, 40);
     let out = &mut st as *mut Stat as u64;
-    check(unsafe { raw_syscall(SYS_STAT, KERNEL_PTR, out, 0) } == ERR, 41);
-    check(unsafe { raw_syscall(SYS_STAT, UNMAPPED_PTR, out, 0) } == ERR, 42);
+    check(
+        unsafe { raw_syscall(SYS_STAT, KERNEL_PTR, out, 0) } == ERR,
+        41,
+    );
+    check(
+        unsafe { raw_syscall(SYS_STAT, UNMAPPED_PTR, out, 0) } == ERR,
+        42,
+    );
     let path = c"demo.txt".as_ptr() as u64;
-    check(unsafe { raw_syscall(SYS_STAT, path, KERNEL_PTR, 0) } == ERR, 43);
-    check(unsafe { raw_syscall(SYS_STAT, path, UNMAPPED_PTR, 0) } == ERR, 44);
+    check(
+        unsafe { raw_syscall(SYS_STAT, path, KERNEL_PTR, 0) } == ERR,
+        43,
+    );
+    check(
+        unsafe { raw_syscall(SYS_STAT, path, UNMAPPED_PTR, 0) } == ERR,
+        44,
+    );
 
     // Writable descriptors: invalid flag combinations and open errors.
     check(open_cstr(c"demo.txt", O_RDONLY | O_WRONLY) == -1, 45);
@@ -275,10 +295,19 @@ pub extern "C" fn _start() -> ! {
     check(write(w, b"X") == 1, 57);
     check(lseek(w, 0, SEEK_END) == 6, 58);
     check(lseek(w, 7, SEEK_SET) == -1, 59); // past the end of the buffer
-    check(unsafe { raw_syscall(SYS_WRITE, w, KERNEL_PTR, 4) } == ERR, 60);
-    check(unsafe { raw_syscall(SYS_WRITE, w, UNMAPPED_PTR, 4) } == ERR, 61);
+    check(
+        unsafe { raw_syscall(SYS_WRITE, w, KERNEL_PTR, 4) } == ERR,
+        60,
+    );
+    check(
+        unsafe { raw_syscall(SYS_WRITE, w, UNMAPPED_PTR, 4) } == ERR,
+        61,
+    );
     check(close(w) == 0, 62);
-    check(stat(c"fdt.tmp", &mut st) == 0 && st.size == 6 && st.kind == KIND_FILE as u64, 63);
+    check(
+        stat(c"fdt.tmp", &mut st) == 0 && st.size == 6 && st.kind == KIND_FILE as u64,
+        63,
+    );
     let mut big = [0u8; 8];
     let r = open_cstr(c"fdt.tmp", O_RDONLY);
     check(r >= 3, 64);
@@ -315,16 +344,37 @@ pub extern "C" fn _start() -> ! {
     check(mkdir(c"efi") == -1, 85); // exists
     check(mkdir(c"nodir/x") == -1, 86);
     check(mkdir(c"bad?dir") == -1, 87); // forbidden character
-    check(unsafe { raw_syscall(SYS_UNLINK, KERNEL_PTR, 0, 0) } == ERR, 88);
-    check(unsafe { raw_syscall(SYS_UNLINK, UNMAPPED_PTR, 0, 0) } == ERR, 89);
-    check(unsafe { raw_syscall(SYS_MKDIR, KERNEL_PTR, 0, 0) } == ERR, 90);
-    check(unsafe { raw_syscall(SYS_MKDIR, UNMAPPED_PTR, 0, 0) } == ERR, 91);
-    check(unsafe { raw_syscall(SYS_RMDIR, KERNEL_PTR, 0, 0) } == ERR, 92);
-    check(unsafe { raw_syscall(SYS_RMDIR, UNMAPPED_PTR, 0, 0) } == ERR, 93);
+    check(
+        unsafe { raw_syscall(SYS_UNLINK, KERNEL_PTR, 0, 0) } == ERR,
+        88,
+    );
+    check(
+        unsafe { raw_syscall(SYS_UNLINK, UNMAPPED_PTR, 0, 0) } == ERR,
+        89,
+    );
+    check(
+        unsafe { raw_syscall(SYS_MKDIR, KERNEL_PTR, 0, 0) } == ERR,
+        90,
+    );
+    check(
+        unsafe { raw_syscall(SYS_MKDIR, UNMAPPED_PTR, 0, 0) } == ERR,
+        91,
+    );
+    check(
+        unsafe { raw_syscall(SYS_RMDIR, KERNEL_PTR, 0, 0) } == ERR,
+        92,
+    );
+    check(
+        unsafe { raw_syscall(SYS_RMDIR, UNMAPPED_PTR, 0, 0) } == ERR,
+        93,
+    );
 
     // mkdir -> file inside -> rmdir refused while non-empty -> cleanup.
     check(mkdir(c"fdtd") == 0, 94);
-    check(stat(c"fdtd", &mut st) == 0 && st.kind == KIND_DIR as u64, 95);
+    check(
+        stat(c"fdtd", &mut st) == 0 && st.kind == KIND_DIR as u64,
+        95,
+    );
     let f = open_cstr(c"fdtd/f.tmp", O_WRONLY | O_CREAT | O_TRUNC);
     check(f >= 3, 96);
     check(write(f as u64, b"1") == 1 && close(f as u64) == 0, 97);
@@ -348,12 +398,21 @@ pub extern "C" fn _start() -> ! {
     check(write(big as u64, b"x") == 1, 105);
     check(lseek(big as u64, 0, SEEK_END) == (1 << 20) + 1, 106);
     check(close(big as u64) == 0, 107);
-    check(stat(c"fdt.tmp", &mut st) == 0 && st.size == (1 << 20) + 1, 108);
+    check(
+        stat(c"fdt.tmp", &mut st) == 0 && st.size == (1 << 20) + 1,
+        108,
+    );
     let r = open_cstr(c"fdt.tmp", O_RDONLY);
     check(r >= 3, 109);
-    check(lseek(r as u64, (1 << 20) - 1, SEEK_SET) == (1 << 20) - 1, 110);
+    check(
+        lseek(r as u64, (1 << 20) - 1, SEEK_SET) == (1 << 20) - 1,
+        110,
+    );
     let mut last = [0u8; 4];
-    check(read(r as u64, &mut last) == 2 && last[0] == 0x5a && last[1] == b'x', 111);
+    check(
+        read(r as u64, &mut last) == 2 && last[0] == 0x5a && last[1] == b'x',
+        111,
+    );
     check(close(r as u64) == 0, 112);
     check(unlink(c"fdt.tmp") == 0, 113);
 
@@ -391,7 +450,10 @@ pub extern "C" fn _start() -> ! {
     let lf = open_cstr(c"My Long.File Name.TXT", O_WRONLY | O_CREAT | O_TRUNC);
     check(lf >= 3, 120);
     check(write(lf as u64, b"L1") == 2 && close(lf as u64) == 0, 121);
-    check(stat(c"my long.file name.txt", &mut st) == 0 && st.size == 2, 122);
+    check(
+        stat(c"my long.file name.txt", &mut st) == 0 && st.size == 2,
+        122,
+    );
     check(stat(c"MYLONG~1.TXT", &mut st) == 0 && st.size == 2, 123);
     check(listed(b"My Long.File Name.TXT"), 124);
     check(!listed(b"MYLONG~1.TXT"), 125); // the alias is not listed
@@ -402,7 +464,10 @@ pub extern "C" fn _start() -> ! {
 
     // A long directory name with a file inside.
     check(mkdir(c"A Long Directory") == 0, 130);
-    check(stat(c"a long directory", &mut st) == 0 && st.kind == KIND_DIR as u64, 131);
+    check(
+        stat(c"a long directory", &mut st) == 0 && st.kind == KIND_DIR as u64,
+        131,
+    );
     let inner = open_cstr(c"a long directory/inner file.txt", O_WRONLY | O_CREAT);
     check(inner >= 3 && close(inner as u64) == 0, 132);
     check(rmdir(c"A Long Directory") == -1, 133); // not empty
@@ -425,7 +490,10 @@ pub extern "C" fn _start() -> ! {
     check(open_cstr(c"a:b.txt", O_WRONLY | O_CREAT) == -1, 140);
     check(open_cstr(c"trailing dot.", O_WRONLY | O_CREAT) == -1, 141);
     check(open_cstr(c"pipe|name.txt", O_WRONLY | O_CREAT) == -1, 142);
-    check(open_cstr(c"ctrl\x01name.txt", O_WRONLY | O_CREAT) == -1, 143);
+    check(
+        open_cstr(c"ctrl\x01name.txt", O_WRONLY | O_CREAT) == -1,
+        143,
+    );
 
     // Alias uniqueness: twelve names with the same basis `COLLIS`; the
     // first nine take `~1`..`~9`, the rest the hash fallback. All must exist
@@ -460,8 +528,14 @@ pub extern "C" fn _start() -> ! {
     check(dup2(STDOUT_FILENO, STDOUT_FILENO) == 1, 155); // no-op
 
     // pipe: hostile pointers first, then a round trip within this process.
-    check(unsafe { raw_syscall(SYS_PIPE, KERNEL_PTR, 0, 0) } == ERR, 156);
-    check(unsafe { raw_syscall(SYS_PIPE, UNMAPPED_PTR, 0, 0) } == ERR, 157);
+    check(
+        unsafe { raw_syscall(SYS_PIPE, KERNEL_PTR, 0, 0) } == ERR,
+        156,
+    );
+    check(
+        unsafe { raw_syscall(SYS_PIPE, UNMAPPED_PTR, 0, 0) } == ERR,
+        157,
+    );
     let Some((pr, pw)) = pipe() else { fail(158) };
     check(pr >= 3 && pw >= 3 && pr != pw, 159);
     check(write(pw, b"abc") == 3, 160);
@@ -515,37 +589,73 @@ pub extern "C" fn _start() -> ! {
     // The kernel must not write through read-only user pages: this program's
     // own text (PRESENT|USER, not writable) as the destination of `read`,
     // `stat` and `pipe` is refused, and the text is intact afterwards.
-    let text = _start as usize as u64;
+    let text = _start as *const () as usize as u64;
     let before = unsafe { core::ptr::read_volatile(text as *const u32) };
     let fr = open_cstr(c"demo.txt", O_RDONLY);
     check(fr >= 3, 194);
-    check(unsafe { raw_syscall(SYS_READ, fr as u64, text, 4) } == ERR, 195);
-    check(unsafe { raw_syscall(SYS_STAT, c"demo.txt".as_ptr() as u64, text, 0) } == ERR, 196);
+    check(
+        unsafe { raw_syscall(SYS_READ, fr as u64, text, 4) } == ERR,
+        195,
+    );
+    check(
+        unsafe { raw_syscall(SYS_STAT, c"demo.txt".as_ptr() as u64, text, 0) } == ERR,
+        196,
+    );
     check(unsafe { raw_syscall(SYS_PIPE, text, 0, 0) } == ERR, 197);
     check(read(fr as u64, &mut buf) == 4, 198); // the fd was not consumed by the refusal
-    check(unsafe { core::ptr::read_volatile(text as *const u32) } == before, 199);
+    check(
+        unsafe { core::ptr::read_volatile(text as *const u32) } == before,
+        199,
+    );
     check(close(fr as u64) == 0, 200);
 
     // exec / chdir / getcwd: kernel and unmapped pointers are rejected, the
     // kernel never writes `getcwd` output into read-only text, and a bad
     // argv pointer fails with a valid path (nothing is exec'd: we are still
     // here). Relative paths resolve against `/`; `..` stops there.
-    check(unsafe { raw_syscall(SYS_EXEC, KERNEL_PTR, 0, 0) } == ERR, 201);
-    check(unsafe { raw_syscall(SYS_EXEC, UNMAPPED_PTR, 0, 0) } == ERR, 202);
-    check(unsafe { raw_syscall(SYS_CHDIR, KERNEL_PTR, 0, 0) } == ERR, 203);
-    check(unsafe { raw_syscall(SYS_CHDIR, UNMAPPED_PTR, 0, 0) } == ERR, 204);
-    check(unsafe { raw_syscall(SYS_GETCWD, KERNEL_PTR, 64, 0) } == ERR, 205);
-    check(unsafe { raw_syscall(SYS_GETCWD, UNMAPPED_PTR, 64, 0) } == ERR, 206);
+    check(
+        unsafe { raw_syscall(SYS_EXEC, KERNEL_PTR, 0, 0) } == ERR,
+        201,
+    );
+    check(
+        unsafe { raw_syscall(SYS_EXEC, UNMAPPED_PTR, 0, 0) } == ERR,
+        202,
+    );
+    check(
+        unsafe { raw_syscall(SYS_CHDIR, KERNEL_PTR, 0, 0) } == ERR,
+        203,
+    );
+    check(
+        unsafe { raw_syscall(SYS_CHDIR, UNMAPPED_PTR, 0, 0) } == ERR,
+        204,
+    );
+    check(
+        unsafe { raw_syscall(SYS_GETCWD, KERNEL_PTR, 64, 0) } == ERR,
+        205,
+    );
+    check(
+        unsafe { raw_syscall(SYS_GETCWD, UNMAPPED_PTR, 64, 0) } == ERR,
+        206,
+    );
     check(unsafe { raw_syscall(SYS_GETCWD, text, 64, 0) } == ERR, 207);
-    check(unsafe { core::ptr::read_volatile(text as *const u32) } == before, 208);
+    check(
+        unsafe { core::ptr::read_volatile(text as *const u32) } == before,
+        208,
+    );
     check(
         unsafe { raw_syscall(SYS_EXEC, c"hello.elf".as_ptr() as u64, KERNEL_PTR, 1) } == ERR,
         209,
     );
-    check(stat(c"../demo.txt", &mut st) == 0 && st.kind == KIND_FILE as u64, 210);
+    check(
+        stat(c"../demo.txt", &mut st) == 0 && st.kind == KIND_FILE as u64,
+        210,
+    );
     check(stat(c"efi/../demo.txt", &mut st) == 0 && st.size == 73, 211);
     check(chdir(c"demo.txt") == -1 && chdir(c"nosuch") == -1, 212);
-    check(chdir(c"efi/boot/../..") == 0 && stat(c"demo.txt", &mut st) == 0, 213);
+    check(
+        chdir(c"efi/boot/../..") == 0 && stat(c"demo.txt", &mut st) == 0,
+        213,
+    );
 
     // Streaming I/O. A 100 000-byte file is written in 777-byte chunks (the
     // chunk edges fall inside sectors and clusters) and read back in
@@ -578,8 +688,24 @@ pub extern "C" fn _start() -> ! {
     }
     check(o == N && read(sr, &mut rb) == 0, 221);
     let spots = [
-        0u64, 1, 507, 508, 511, 512, 513, 1020, 1023, 1024, 1025, 2047, 2048, 4091, 4095, 4096,
-        50_001, N - 10,
+        0u64,
+        1,
+        507,
+        508,
+        511,
+        512,
+        513,
+        1020,
+        1023,
+        1024,
+        1025,
+        2047,
+        2048,
+        4091,
+        4095,
+        4096,
+        50_001,
+        N - 10,
     ];
     let mut s = 0;
     while s < spots.len() {
@@ -592,7 +718,10 @@ pub extern "C" fn _start() -> ! {
     }
     let mut page = [0u8; 4096];
     check(lseek(sr, 1000, SEEK_SET) == 1000, 224);
-    check(read(sr, &mut page) == 4096 && matches(&page, 1000, |_| false), 225);
+    check(
+        read(sr, &mut page) == 4096 && matches(&page, 1000, |_| false),
+        225,
+    );
     check(close(sr) == 0, 226);
 
     // Overwrite in place: three runs across sector/cluster boundaries and the
@@ -600,9 +729,18 @@ pub extern "C" fn _start() -> ! {
     let ow = open_cstr(c"fdt.str", O_WRONLY);
     check(ow >= 3, 227);
     let ow = ow as u64;
-    check(lseek(ow, 1020, SEEK_SET) == 1020 && write(ow, &[0xee; 20]) == 20, 228);
-    check(lseek(ow, 4090, SEEK_SET) == 4090 && write(ow, &[0xee; 12]) == 12, 229);
-    check(lseek(ow, N - 3, SEEK_SET) == (N - 3) as i64 && write(ow, &[0xee; 3]) == 3, 230);
+    check(
+        lseek(ow, 1020, SEEK_SET) == 1020 && write(ow, &[0xee; 20]) == 20,
+        228,
+    );
+    check(
+        lseek(ow, 4090, SEEK_SET) == 4090 && write(ow, &[0xee; 12]) == 12,
+        229,
+    );
+    check(
+        lseek(ow, N - 3, SEEK_SET) == (N - 3) as i64 && write(ow, &[0xee; 3]) == 3,
+        230,
+    );
     check(close(ow) == 0, 231);
     let patched = |o: u64| (1020..1040).contains(&o) || (4090..4102).contains(&o) || o >= N - 3;
     check(stat(c"fdt.str", &mut st) == 0 && st.size == N, 232);
@@ -631,10 +769,13 @@ pub extern "C" fn _start() -> ! {
     check(lseek(sr, N - 8, SEEK_SET) == (N - 8) as i64, 241);
     let n = read(sr, &mut page[..20]);
     check(n == 20, 242);
-    let patched = |o: u64| o >= N - 3 && o < N;
+    let patched = |o: u64| (N - 3..N).contains(&o);
     check(matches(&page[..20], N - 8, patched), 243);
     check(lseek(sr, N + 4990, SEEK_SET) == (N + 4990) as i64, 244);
-    check(read(sr, &mut page) == 10 && matches(&page[..10], N + 4990, |_| false), 245);
+    check(
+        read(sr, &mut page) == 10 && matches(&page[..10], N + 4990, |_| false),
+        245,
+    );
     check(read(sr, &mut page) == 0, 246);
     check(close(sr) == 0, 247);
 
@@ -648,7 +789,10 @@ pub extern "C" fn _start() -> ! {
     check(tr >= 3, 249);
     check(read(tr as u64, &mut rb) == 0, 250);
     check(write(tw as u64, b"0123456789") == 10, 251);
-    check(read(tr as u64, &mut rb) == 10 && rb[..10] == *b"0123456789", 252);
+    check(
+        read(tr as u64, &mut rb) == 10 && rb[..10] == *b"0123456789",
+        252,
+    );
     check(stat(c"fdt.str", &mut st) == 0 && st.size == N + 5000, 253);
     check(close(tw as u64) == 0, 254);
     check(stat(c"fdt.str", &mut st) == 0 && st.size == 10, 255);
@@ -657,7 +801,10 @@ pub extern "C" fn _start() -> ! {
     check(lseek(tr as u64, 0, SEEK_SET) == 0, 256);
     check(unlink(c"fdt.str") == 0, 257);
     check(stat(c"fdt.str", &mut st) == -1, 258);
-    check(read(tr as u64, &mut rb) == 10 && rb[..10] == *b"0123456789", 259);
+    check(
+        read(tr as u64, &mut rb) == 10 && rb[..10] == *b"0123456789",
+        259,
+    );
     check(close(tr as u64) == 0, 260);
     check(open_cstr(c"fdt.str", O_RDONLY) == -1, 261);
 
@@ -691,7 +838,10 @@ pub extern "C" fn _start() -> ! {
                 )
             }
         }
-        check(wait(child as u64, Some(&mut sst)) == child && sst == 139, 271);
+        check(
+            wait(child as u64, Some(&mut sst)) == child && sst == 139,
+            271,
+        );
         s += 1;
     }
 
@@ -714,14 +864,20 @@ pub extern "C" fn _start() -> ! {
     check(write(wf as u64, mb) == TWO_MIB as i64, 274);
     check(lseek(wf as u64, 0, SEEK_END) == TWO_MIB as i64, 275);
     check(close(wf as u64) == 0, 276);
-    check(stat(c"fdt.two", &mut st) == 0 && st.size == TWO_MIB as u64, 277);
+    check(
+        stat(c"fdt.two", &mut st) == 0 && st.size == TWO_MIB as u64,
+        277,
+    );
     let rf = open_cstr(c"fdt.two", O_RDONLY);
     check(rf >= 3, 278);
     let offs = [0usize, (1 << 20) + 13, TWO_MIB - 4096];
     let mut oi = 0;
     while oi < offs.len() {
         let mut spot = [0u8; 4096];
-        check(lseek(rf as u64, offs[oi] as u64, SEEK_SET) == offs[oi] as i64, 279);
+        check(
+            lseek(rf as u64, offs[oi] as u64, SEEK_SET) == offs[oi] as i64,
+            279,
+        );
         check(read(rf as u64, &mut spot) == 4096, 280);
         check(spot[..] == mb[offs[oi]..offs[oi] + 4096], 281);
         oi += 1;
@@ -730,9 +886,12 @@ pub extern "C" fn _start() -> ! {
     check(unlink(c"fdt.two") == 0, 283);
     let (pr, pw) = pipe().unwrap_or((0, 0));
     check(pr >= 3 && pw >= 3, 284);
-    check(write(pw as u64, mb) == 4096, 285);
-    check(close(pr as u64) == 0 && close(pw as u64) == 0, 286);
-    check(unsafe { raw_syscall(SYS_WRITE, STDOUT_FILENO, mbuf as u64, TWO_MIB as u64) } == ERR, 287);
+    check(write(pw, mb) == 4096, 285);
+    check(close(pr) == 0 && close(pw) == 0, 286);
+    check(
+        unsafe { raw_syscall(SYS_WRITE, STDOUT_FILENO, mbuf as u64, TWO_MIB as u64) } == ERR,
+        287,
+    );
     check(munmap(mbuf as u64, TWO_MIB as u64) == 0, 288);
 
     // `kill(pid, 0)` is the existence probe: it posts nothing. A sleeping

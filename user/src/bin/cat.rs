@@ -8,7 +8,8 @@
 
 use core::ffi::{c_char, CStr};
 use ulib::{
-    arg, close, exit, open_cstr, read, stat, write, write_all, Stat, KIND_DIR, O_RDONLY, STDOUT_FILENO,
+    arg, close, exit, open_cstr, read, stat, write, write_all, Stat, KIND_DIR, O_RDONLY,
+    STDOUT_FILENO,
 };
 
 fn error(file: &CStr, msg: &[u8]) {
@@ -54,6 +55,7 @@ fn cat_one(file: &CStr) -> bool {
     ok
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if argc < 2 {

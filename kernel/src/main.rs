@@ -4,44 +4,43 @@
 
 #![no_std]
 #![no_main]
+#![allow(clippy::needless_range_loop)] // hardware table walks index parallel arrays explicitly
 
 extern crate alloc;
 
 mod acpi;
 mod ahci;
 mod apic;
+mod backtrace;
 mod bkl;
-mod elf;
 mod console;
 mod cpu;
 mod exceptions;
+mod fat;
 mod fd;
 mod frames;
-mod fat;
 mod gdt;
 mod heap;
 mod idt;
 mod ioapic;
 mod irq;
 mod keyboard;
+mod memfuncs;
 mod net;
 mod paging;
-mod percpu;
-mod path;
 mod pci;
+mod percpu;
 mod pic;
 mod pit;
 mod port;
-mod process;
-mod memfuncs;
 mod print;
+mod process;
 mod rtc;
 mod serial;
 mod shell;
 mod smp;
 mod syscall;
 mod timer;
-mod vma;
 mod virtio_net;
 
 use common::BootInfo;
@@ -49,6 +48,7 @@ use common::BootInfo;
 #[global_allocator]
 static ALLOC: heap::KernelAlloc = heap::KernelAlloc;
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI: BootInfo pointer is validated here
 #[unsafe(no_mangle)]
 pub extern "sysv64" fn _start(bi: *const BootInfo) -> ! {
     if bi.is_null() {
@@ -97,6 +97,12 @@ fn kernel_main(bi: &BootInfo) -> ! {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     irq::disable_interrupts();
+    let rbp: u64;
+    let rsp: u64;
+    unsafe {
+        core::arch::asm!("mov {}, rbp", out(reg) rbp, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));
+    }
     serial::write_str("\nKERNEL PANIC: ");
     if let Some(loc) = info.location() {
         serial::write_str(loc.file());
@@ -106,6 +112,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     }
     let _ = core::fmt::write(&mut SerialSink, format_args!("{}", info.message()));
     serial::write_str("\n");
+    backtrace::kernel(None, rbp, rsp);
     console::try_write_str("\nKERNEL PANIC - see serial output; halting.\n");
     irq::halt_forever()
 }

@@ -89,26 +89,35 @@ static mut DEVICES: [Device; MAX_DEVICES] = [EMPTY; MAX_DEVICES];
 static mut COUNT: usize = 0;
 
 /// Everything `scan` found.
+#[allow(clippy::deref_addrof)] // static-mut accessor uses &raw, never a plain reference
 pub fn devices() -> &'static [Device] {
     crate::bkl::assert_held();
     // SAFETY: written only by `scan` at boot, BKL held.
-    unsafe { core::slice::from_raw_parts((&raw const DEVICES).cast::<Device>(), *(&raw const COUNT)) }
+    unsafe {
+        core::slice::from_raw_parts((&raw const DEVICES).cast::<Device>(), *(&raw const COUNT))
+    }
 }
 
 /// First device with this vendor/device id.
 pub fn find(vendor: u16, device: u16) -> Option<&'static Device> {
-    devices().iter().find(|d| d.vendor == vendor && d.device == device)
+    devices()
+        .iter()
+        .find(|d| d.vendor == vendor && d.device == device)
 }
 
 impl Device {
     /// Config offset of the `n`-th capability with id `id` (vendor-specific
     /// = 0x09 can occur several times).
     pub fn cap_offsets(&self, id: u8) -> impl Iterator<Item = u8> + '_ {
-        self.caps[..self.ncaps].iter().filter(move |c| c.0 == id).map(|c| c.1)
+        self.caps[..self.ncaps]
+            .iter()
+            .filter(move |c| c.0 == id)
+            .map(|c| c.1)
     }
 }
 
 /// Enumerate bus 0.
+#[allow(clippy::deref_addrof)] // static-mut accessor uses &raw, never a plain reference
 pub fn scan() {
     crate::bkl::assert_held();
     let mut count = 0usize;
@@ -140,7 +149,10 @@ pub fn scan() {
                 while i < 6 {
                     let v = read(0, dev, fun, 0x10 + 4 * i as u8);
                     if v & 1 != 0 {
-                        d.bars[i] = Bar { kind: 1, addr: (v & !3) as u64 };
+                        d.bars[i] = Bar {
+                            kind: 1,
+                            addr: (v & !3) as u64,
+                        };
                     } else if v != 0 && v & 6 == 4 && i < 5 {
                         let hi = read(0, dev, fun, 0x10 + 4 * (i as u8 + 1));
                         d.bars[i] = Bar {
@@ -149,7 +161,10 @@ pub fn scan() {
                         };
                         i += 1; // the upper half is not a BAR of its own
                     } else if v != 0 {
-                        d.bars[i] = Bar { kind: 2, addr: (v & !0xf) as u64 };
+                        d.bars[i] = Bar {
+                            kind: 2,
+                            addr: (v & !0xf) as u64,
+                        };
                     }
                     i += 1;
                 }
@@ -179,7 +194,13 @@ pub fn scan() {
 /// drivers poll or use MSI). The status half of the dword is RW1C: written 0.
 pub fn enable_device(d: &Device) {
     let cmd = read(d.bus, d.dev, d.fun, 0x04) & 0xffff;
-    write(d.bus, d.dev, d.fun, 0x04, cmd | (1 << 1) | (1 << 2) | (1 << 10));
+    write(
+        d.bus,
+        d.dev,
+        d.fun,
+        0x04,
+        cmd | (1 << 1) | (1 << 2) | (1 << 10),
+    );
 }
 
 /// Kernel virtual window for PCI memory BARs (above the I/O APIC pages).
@@ -193,7 +214,7 @@ static NEXT_PAGE: AtomicU64 = AtomicU64::new(0);
 /// (the kernel CR3 is active); mappings are permanent.
 pub fn map_mmio(phys: u64, len: u64) -> Result<u64, &'static str> {
     let first = phys & !0xfff;
-    let pages = ((phys & 0xfff) + len + 0xfff) / 0x1000;
+    let pages = ((phys & 0xfff) + len).div_ceil(0x1000);
     let start = NEXT_PAGE.load(Ordering::Relaxed);
     if start + pages > MMIO_PAGES {
         return Err("pci: mmio window full");

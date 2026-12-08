@@ -36,7 +36,11 @@ const KERNEL_PTR: u64 = 0xffff_ffff_8010_0000;
 const ERR: u64 = u64::MAX;
 
 fn fail(n: u32) -> ! {
-    Line::new().str("exec: FAIL ").num(n as u64).str("\n").flush();
+    Line::new()
+        .str("exec: FAIL ")
+        .num(n as u64)
+        .str("\n")
+        .flush();
     exit(1)
 }
 
@@ -76,6 +80,7 @@ fn fork_exec(path: &CStr, argv: &[&CStr]) -> u64 {
     status_of(pid)
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if argc >= 2 {
@@ -103,7 +108,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     // 4, 5: fd 1 (a pipe) survives exec, and so does the pid.
     let Some((r, w)) = pipe() else { fail(4) };
     let saved = dup(STDOUT_FILENO);
-    check(saved >= 0 && dup2(w, STDOUT_FILENO) == STDOUT_FILENO as i64, 4);
+    check(
+        saved >= 0 && dup2(w, STDOUT_FILENO) == STDOUT_FILENO as i64,
+        4,
+    );
     let pid = spawn(c"/exect.elf", &[c"exect.elf", c"exec1"]);
     // Restore our stdout and drop our write end first: the child holds the
     // only one, so the read below ends with EOF when it exits.

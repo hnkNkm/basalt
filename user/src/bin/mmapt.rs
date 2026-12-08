@@ -87,6 +87,7 @@ fn is_zero(lo: u64, hi: u64) -> bool {
     true
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if argc > 1 {
@@ -132,7 +133,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     let r = mmap(MIB, RW);
     check(r > 0, 1);
     let base = r as u64;
-    check(base & 0xfff == 0 && base >= MMAP_BASE && base + MIB <= MMAP_END, 2);
+    check(
+        base & 0xfff == 0 && base >= MMAP_BASE && base + MIB <= MMAP_END,
+        2,
+    );
     check(is_zero(base, base + MIB), 3);
     fill(base, base + MIB);
     check(verify(base, base + MIB), 4);

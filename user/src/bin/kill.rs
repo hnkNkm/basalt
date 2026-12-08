@@ -48,6 +48,7 @@ fn parse_sig(a: &[u8]) -> Option<u64> {
     }
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if argc != 2 && argc != 3 {

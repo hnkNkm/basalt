@@ -13,24 +13,20 @@ mod serial;
 
 use core::arch::asm;
 use core::mem::size_of;
-use uefi::boot::{
-    self, open_protocol_exclusive, AllocateType, MemoryType,
-};
+use uefi::boot::{self, open_protocol_exclusive, AllocateType, MemoryType};
+use uefi::mem::memory_map::MemoryMap;
 use uefi::prelude::*;
 use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
 use uefi::proto::loaded_image::LoadedImage;
-use uefi::proto::media::file::{
-    File, FileAttribute, FileMode, FileInfo, FileType,
-};
-use uefi::mem::memory_map::MemoryMap;
+use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, FileType};
 
 use common::{
-    BootInfo, MemEntry, BOOTINFO_VIRT, BOOT_STACK_TOP, MEMTYPE_BOOT_SERVICES_CODE,
-    MEMTYPE_BOOT_SERVICES_DATA, MEMTYPE_CONVENTIONAL, memtype_is_free_ram, PAGE_SIZE,
+    memtype_is_free_ram, BootInfo, MemEntry, BOOTINFO_VIRT, BOOT_STACK_SIZE, BOOT_STACK_TOP,
+    MEMTYPE_BOOT_SERVICES_CODE, MEMTYPE_BOOT_SERVICES_DATA, MEMTYPE_CONVENTIONAL, PAGE_SIZE,
     PHYSMAP_BASE,
 };
 
-const BOOT_STACK_PAGES: u64 = 64; // 256 KiB
+const BOOT_STACK_PAGES: u64 = BOOT_STACK_SIZE / PAGE_SIZE; // 256 KiB
 const BOOTINFO_PAGES: u64 = 16; // 64 KiB (struct + compacted memory map)
 
 /// MSR + control-register bits needed before the final page tables are used.
@@ -84,8 +80,8 @@ fn efi_main() -> Status {
     // ---------------------------------------------------------------- GOP
     let gop_handle = boot::get_handle_for_protocol::<GraphicsOutput>()
         .expect("boot: no GOP (no framebuffer available)");
-    let mut gop = open_protocol_exclusive::<GraphicsOutput>(gop_handle)
-        .expect("boot: cannot open GOP");
+    let mut gop =
+        open_protocol_exclusive::<GraphicsOutput>(gop_handle).expect("boot: cannot open GOP");
     let mut info = gop.current_mode_info();
     if info.pixel_format() == PixelFormat::BltOnly {
         // Pick the first mode that allows direct framebuffer access.
@@ -112,19 +108,35 @@ fn efi_main() -> Status {
         PixelFormat::Bgr => (16, 8, 0),
         PixelFormat::Bitmask => {
             let m = info.pixel_bitmask().expect("boot: Bitmask without masks");
-            (m.red.trailing_zeros(), m.green.trailing_zeros(), m.blue.trailing_zeros())
+            (
+                m.red.trailing_zeros(),
+                m.green.trailing_zeros(),
+                m.blue.trailing_zeros(),
+            )
         }
         PixelFormat::BltOnly => panic!("boot: unreachable"),
     };
-    boot_print!("boot: GOP {}x{} fmt shifts r{}g{}b{} fb={:#x} size={:#x}\n",
-        fb_width, fb_height, rs, gs, bs, fb_addr, fb_size);
+    boot_print!(
+        "boot: GOP {}x{} fmt shifts r{}g{}b{} fb={:#x} size={:#x}\n",
+        fb_width,
+        fb_height,
+        rs,
+        gs,
+        bs,
+        fb_addr,
+        fb_size
+    );
 
     // --------------------------------------------------------- kernel ELF
     let mut sfs = boot::get_image_file_system(boot::image_handle())
         .expect("boot: no filesystem on the boot device");
     let mut volume = sfs.open_volume().expect("boot: cannot open ESP volume");
     let handle = volume
-        .open(cstr16!("\\kernel.elf"), FileMode::Read, FileAttribute::READ_ONLY)
+        .open(
+            cstr16!("\\kernel.elf"),
+            FileMode::Read,
+            FileAttribute::READ_ONLY,
+        )
         .expect("boot: \\kernel.elf not found on ESP");
     let mut kernel_file = match handle.into_type().expect("boot: file type") {
         FileType::Regular(r) => r,
@@ -144,10 +156,19 @@ fn efi_main() -> Status {
     let min_v = image.min_vaddr();
     let max_v = image.max_vaddr();
     let span_pages = (max_v - min_v) / PAGE_SIZE;
-    let kernel_phys = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, span_pages as usize)
-        .expect("boot: cannot allocate kernel image")
-        .as_ptr() as u64;
-    boot_print!("boot: kernel vbase {:#x} phys {:#x} pages {}\n", min_v, kernel_phys, span_pages);
+    let kernel_phys = boot::allocate_pages(
+        AllocateType::AnyPages,
+        MemoryType::LOADER_DATA,
+        span_pages as usize,
+    )
+    .expect("boot: cannot allocate kernel image")
+    .as_ptr() as u64;
+    boot_print!(
+        "boot: kernel vbase {:#x} phys {:#x} pages {}\n",
+        min_v,
+        kernel_phys,
+        span_pages
+    );
 
     // Copy segments through the firmware's identity map. Explicitly zero the
     // BSS (memsz > filesz) tail even though UEFI allocations are zeroed.
@@ -185,31 +206,48 @@ fn efi_main() -> Status {
             }
         }
     }
-    boot_print!("boot: max ram {:#x}, conventional {} pages, boot-services {} pages, {} regions\n",
-        max_ram, ram_pages, bs_pages, map_entries);
+    boot_print!(
+        "boot: max ram {:#x}, conventional {} pages, boot-services {} pages, {} regions\n",
+        max_ram,
+        ram_pages,
+        bs_pages,
+        map_entries
+    );
 
     // Frame bitmap: one bit per 4 KiB frame below max_ram.
     let total_frames = max_ram / PAGE_SIZE;
-    let bitmap_bytes = (total_frames + 7) / 8;
-    let bitmap_pages = (bitmap_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
-    let bitmap_addr = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, bitmap_pages as usize)
-        .expect("boot: cannot allocate frame bitmap")
-        .as_ptr() as u64;
+    let bitmap_bytes = total_frames.div_ceil(8);
+    let bitmap_pages = bitmap_bytes.div_ceil(PAGE_SIZE);
+    let bitmap_addr = boot::allocate_pages(
+        AllocateType::AnyPages,
+        MemoryType::LOADER_DATA,
+        bitmap_pages as usize,
+    )
+    .expect("boot: cannot allocate frame bitmap")
+    .as_ptr() as u64;
     unsafe {
         core::ptr::write_bytes(bitmap_addr as *mut u8, 0xff, bitmap_bytes as usize);
     }
 
     // Boot info + memory map staging area.
     let bi_pages = BOOTINFO_PAGES;
-    let bi_phys = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, bi_pages as usize)
-        .expect("boot: cannot allocate boot info")
-        .as_ptr() as u64;
+    let bi_phys = boot::allocate_pages(
+        AllocateType::AnyPages,
+        MemoryType::LOADER_DATA,
+        bi_pages as usize,
+    )
+    .expect("boot: cannot allocate boot info")
+    .as_ptr() as u64;
     unsafe { core::ptr::write_bytes(bi_phys as *mut u8, 0, (bi_pages * PAGE_SIZE) as usize) };
 
     // Boot stack (with a one-page guard hole below it, left unmapped).
-    let stack_phys = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, BOOT_STACK_PAGES as usize)
-        .expect("boot: cannot allocate boot stack")
-        .as_ptr() as u64;
+    let stack_phys = boot::allocate_pages(
+        AllocateType::AnyPages,
+        MemoryType::LOADER_DATA,
+        BOOT_STACK_PAGES as usize,
+    )
+    .expect("boot: cannot allocate boot stack")
+    .as_ptr() as u64;
 
     // ------------------------------------------------------------ tables
     let tables = page::new_tables();
@@ -232,7 +270,7 @@ fn efi_main() -> Status {
         if seg.flags & 1 == 0 {
             flags |= page::NX;
         }
-        let pages = (seg.memsz + PAGE_SIZE - 1) / PAGE_SIZE;
+        let pages = seg.memsz.div_ceil(PAGE_SIZE);
         for i in 0..pages {
             let virt = seg.vaddr + i * PAGE_SIZE;
             page::map_4k(&tables, virt, kernel_phys + (virt - min_v), flags);
@@ -297,16 +335,20 @@ fn efi_main() -> Status {
         page::map_2m(&tables, off, off, page::PRESENT | page::WRITABLE);
         off += 0x20_0000;
     }
-    boot_print!("boot: loader image mapped {:#x}..{:#x}\n", img_base, img_end);
+    boot_print!(
+        "boot: loader image mapped {:#x}..{:#x}\n",
+        img_base,
+        img_end
+    );
 
     // --------------------------------------------------------- boot info
     // RSDP from the EFI configuration table.
     let mut rsdp: u64 = 0;
     system::with_config_table(|entries| {
         for e in entries {
-            if e.guid == uefi::table::cfg::ConfigTableEntry::ACPI2_GUID {
-                rsdp = e.address as u64;
-            } else if e.guid == uefi::table::cfg::ConfigTableEntry::ACPI_GUID && rsdp == 0 {
+            if e.guid == uefi::table::cfg::ConfigTableEntry::ACPI2_GUID
+                || (e.guid == uefi::table::cfg::ConfigTableEntry::ACPI_GUID && rsdp == 0)
+            {
                 rsdp = e.address as u64;
             }
         }
@@ -381,7 +423,10 @@ fn align_up(v: u64, a: u64) -> u64 {
 }
 
 /// Read `size` bytes from `file` into a growable buffer.
-fn alloc_vec_read(file: &mut uefi::proto::media::file::RegularFile, size: usize) -> alloc::vec::Vec<u8> {
+fn alloc_vec_read(
+    file: &mut uefi::proto::media::file::RegularFile,
+    size: usize,
+) -> alloc::vec::Vec<u8> {
     let mut v = alloc::vec::Vec::with_capacity(size);
 
     let mut chunk = [0u8; 16384];

@@ -2,11 +2,12 @@
 //! EOI routing, per-source counters, plus idle helpers.
 //!
 //! Two modes, one dispatch path. The default is the APIC mode: the local APIC
-//! timer (vector 32) and the I/O APIC (ISA IRQ1 -> vector 33), found through
-//! the ACPI MADT, with the 8259 remapped to 32..47 and fully masked. If the
-//! CPU has no local APIC or the RSDP/MADT cannot be used, the PIC + PIT path
-//! stays: the same vectors 32/33, with the PIC unmasking IRQ0/IRQ1. Handlers
-//! never care which one is active; they acknowledge through `eoi`.
+//! timer (vector 32), the I/O APIC (ISA IRQ1 -> vector 33) and COM1 RX
+//! (ISA IRQ4 -> vector 36), found through the ACPI MADT, with the 8259
+//! remapped to 32..47 and fully masked. If the CPU has no local APIC or the
+//! RSDP/MADT cannot be used, the PIC + PIT path stays: the same vectors,
+//! with the PIC unmasking IRQ0/IRQ1/IRQ4. Handlers never care which one is
+//! active; they acknowledge through `eoi`.
 
 use common::BootInfo;
 use core::arch::asm;
@@ -16,6 +17,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub const VEC_TIMER: u32 = 32;
 /// Keyboard interrupt (PIC IRQ1 in the fallback, I/O APIC route otherwise).
 pub const VEC_KEYBOARD: u32 = 33;
+/// COM1 receive interrupt (PIC IRQ4 in the fallback, I/O APIC route otherwise).
+pub const VEC_SERIAL: u32 = 36;
 /// Reserved for the AHCI MSI (APIC mode only; the dispatch arm EOIs the LAPIC).
 pub const VEC_AHCI: u32 = 0x40;
 /// Watchdog tick used only while an AHCI command is awaited (see `ahci.rs`):
@@ -39,6 +42,7 @@ static APIC_MODE: AtomicBool = AtomicBool::new(false);
 /// IRQ context, read from the shell.
 pub static TIMER_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static KEYBOARD_COUNT: AtomicU64 = AtomicU64::new(0);
+pub static SERIAL_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static AHCI_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static SPURIOUS_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static UNKNOWN_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -81,6 +85,9 @@ pub fn eoi(vector: u32) {
 pub fn init(bi: &BootInfo) {
     crate::pic::init();
     crate::pit::init();
+    // RX is on before the first `sti`; IRQ4 is masked in the PIC if the APIC
+    // path is committed and unmasked if setup instead falls back to the PIC.
+    crate::serial::enable_rx();
     crate::serial::write_str("[os] irq: pic remapped to 32..47, pit 100 Hz\n");
     unsafe {
         asm!("sti", options(nomem, nostack, preserves_flags));
@@ -113,9 +120,10 @@ fn switch_to_apic(bi: &BootInfo) -> Result<(), &'static str> {
         let per_tick = crate::apic::calibrate()?;
         let chips = crate::ioapic::init(&madt)?;
         let route = chips.route_isa(&madt, 1, VEC_KEYBOARD, crate::apic::id())?;
-        Ok::<_, &'static str>((per_tick, chips, route))
+        let serial = chips.route_isa(&madt, 4, VEC_SERIAL, crate::apic::id())?;
+        Ok::<_, &'static str>((per_tick, chips, route, serial))
     })();
-    let (per_tick, chips, route) = match prepared {
+    let (per_tick, chips, route, serial) = match prepared {
         Ok(p) => p,
         Err(e) => {
             crate::apic::disable();
@@ -129,10 +137,14 @@ fn switch_to_apic(bi: &BootInfo) -> Result<(), &'static str> {
     }
     crate::apic::start_timer(per_tick);
     chips.unmask(&route);
+    chips.unmask(&serial);
     crate::pic::mask_all();
     // A scancode already latched in the 8042 holds its output line high, so
-    // the IOAPIC would never see the edge of the next key: empty it.
+    // the IOAPIC would never see the edge of the next key: empty it. A byte
+    // already latched in the UART has the same problem: drain it into stdin
+    // without waiting for an edge.
     crate::keyboard::drain_controller();
+    crate::serial::drain_rx();
     APIC_MODE.store(true, Ordering::Relaxed);
     crate::smp::set_madt(&madt);
     crate::print!(
@@ -151,6 +163,17 @@ fn switch_to_apic(bi: &BootInfo) -> Result<(), &'static str> {
         if route.level { "level" } else { "edge" },
         if route.active_low { "active low" } else { "active high" }
     );
+    crate::print!(
+        "[os] ioapic: irq4 -> gsi {} (pin {} of ioapic id {}) vector {}, fixed, physical dest {}, {}, {}\n",
+        serial.gsi,
+        serial.pin,
+        serial.ioapic_id,
+        serial.vector,
+        crate::apic::id(),
+        if serial.level { "level" } else { "edge" },
+        if serial.active_low { "active low" } else { "active high" }
+    );
+    crate::print!("[os] serial: rx irq4 -> vector {}\n", serial.vector);
     unsafe {
         asm!("sti", options(nomem, nostack, preserves_flags));
     }

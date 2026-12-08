@@ -33,7 +33,7 @@ const COM1: u16 = 0x3f8;
 pub fn init() {
     outb(COM1 + 1, 0x00); // disable UART interrupts
     outb(COM1 + 3, 0x80); // DLAB on
-    outb(COM1 + 0, 0x01); // divisor low (115200 baud)
+    outb(COM1, 0x01); // divisor low (115200 baud)
     outb(COM1 + 1, 0x00); // divisor high
     outb(COM1 + 3, 0x03); // 8N1, DLAB off
     outb(COM1 + 2, 0xc7); // FIFO enabled, cleared, 14-byte threshold

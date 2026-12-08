@@ -36,7 +36,7 @@ fn count(fd: u64) -> Counts {
             if b == b'\n' {
                 c.lines += 1;
             }
-            if b == b' ' || (b >= 9 && b <= 13) {
+            if b == b' ' || (9..=13).contains(&b) {
                 in_word = false;
             } else if !in_word {
                 in_word = true;
@@ -51,13 +51,18 @@ fn count(fd: u64) -> Counts {
 
 fn print(c: Counts, name: Option<&CStr>) {
     let mut line = Line::new();
-    line.num(c.lines).str(" ").num(c.words).str(" ").num(c.bytes);
+    line.num(c.lines)
+        .str(" ")
+        .num(c.words)
+        .str(" ")
+        .num(c.bytes);
     if let Some(n) = name {
         line.str(" ").bytes(n.to_bytes());
     }
     line.str("\n").flush();
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if argc < 2 {

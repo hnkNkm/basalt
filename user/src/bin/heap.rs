@@ -37,9 +37,7 @@ pub extern "C" fn _start() -> ! {
         // resolved by demand paging.
         core::ptr::write_volatile(page0, 0x5a);
         core::ptr::write_volatile(page1, 0xa5);
-        if core::ptr::read_volatile(page0) != 0x5a
-            || core::ptr::read_volatile(page1) != 0xa5
-        {
+        if core::ptr::read_volatile(page0) != 0x5a || core::ptr::read_volatile(page1) != 0xa5 {
             fail();
         }
     }

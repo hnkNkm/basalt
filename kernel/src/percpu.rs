@@ -202,6 +202,16 @@ pub fn df_top(i: usize) -> u64 {
     CPU_WINDOW_BASE + i as u64 * CPU_WINDOW_STRIDE + 0x4_0000
 }
 
+/// Virtual range of CPU `i`'s idle stack.
+pub fn idle_stack_range(i: usize) -> (u64, u64) {
+    (idle_top(i) - IDLE_PAGES * PAGE_SIZE, idle_top(i))
+}
+
+/// Virtual range of CPU `i`'s #DF IST stack.
+pub fn df_stack_range(i: usize) -> (u64, u64) {
+    (df_top(i) - DF_PAGES * PAGE_SIZE, df_top(i))
+}
+
 fn map_stack(top: u64, pages: u64) -> Result<(), &'static str> {
     for p in 0..pages {
         let phys = crate::frames::alloc_frame().ok_or("out of frames")?;
@@ -230,8 +240,8 @@ pub fn setup_stacks(i: usize) -> Result<u64, &'static str> {
         (*frame).rip = idle_loop as *const () as usize as u64;
         (*frame).cs = crate::gdt::KERNEL_CODE_SEL as u64;
         (*frame).rflags = 0x202; // IF=1, reserved bit 1
-        // After the iretq the CPU stands on the frame's own address: later
-        // interrupts push below it and never touch it.
+                                 // After the iretq the CPU stands on the frame's own address: later
+                                 // interrupts push below it and never touch it.
         (*frame).rsp = f;
         (*frame).ss = crate::gdt::KERNEL_DATA_SEL as u64;
     }

@@ -5,6 +5,7 @@
 #![no_std]
 #![no_main]
 
+#[allow(clippy::zero_ptr, clippy::empty_loop)] // deliberate null fault, then halt
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     // Address 0 is never mapped in the user space (only segments, the user

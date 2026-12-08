@@ -18,16 +18,17 @@ pub extern crate alloc;
 use core::arch::asm;
 
 pub use common::{
-    civil_from_days, civil_from_epoch, days_from_civil, epoch_from_civil, DirEnt, Stat, KIND_DIR,
-    KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
-    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, SYS_BRK, SYS_CLOSE, SYS_EXIT, SYS_GETDENTS,
-    SYS_DUP, SYS_DUP2, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ,
-    SYS_RMDIR, SYS_SETFG, SYS_SLEEP, SYS_SPAWN, SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
-    SYS_YIELD, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, PROT_EXEC, PROT_READ, PROT_WRITE, SYS_MMAP,
-    SYS_MPROTECT, SYS_MUNMAP, SYS_FORK, SYS_EXEC, SYS_CHDIR, SYS_GETCWD, CWD_MAX, SYS_SIGACTION,
-    SYS_SIGRETURN, SYS_GETCPU, SIGCHLD, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGTERM, SIGUSR1,
-    SIG_DFL, SIG_IGN, SigFrame, WNOHANG, NSIG, SockAddr, SOCK_DGRAM, MSG_DONTWAIT,
-    UDP_MAX_PAYLOAD, SYS_SOCKET, SYS_BIND, SYS_SENDTO, SYS_RECVFROM,
+    civil_from_days, civil_from_epoch, days_from_civil, epoch_from_civil, DirEnt, SigFrame,
+    SockAddr, Stat, CWD_MAX, KIND_DIR, KIND_FILE, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES,
+    MSG_DONTWAIT, NSIG, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_EXEC, PROT_READ,
+    PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGCHLD, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT,
+    SIGKILL, SIGTERM, SIGUSR1, SIG_DFL, SIG_IGN, SOCK_DGRAM, STDERR_FILENO, STDIN_FILENO,
+    STDOUT_FILENO, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT,
+    SYS_FORK, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR,
+    SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR,
+    SYS_SENDTO, SYS_SETFG, SYS_SIGACTION, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN,
+    SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD, UDP_MAX_PAYLOAD,
+    WNOHANG,
 };
 
 use core::ffi::{c_char, CStr};
@@ -35,8 +36,11 @@ use core::ffi::{c_char, CStr};
 /// Most arguments `spawn` accepts (the kernel enforces the same limit).
 pub const MAX_ARGC: usize = 16;
 
-/// Raw `int 0x80` call. `unsafe`: the kernel may read or write memory behind
-/// the pointer arguments; callers must uphold each syscall's buffer contract.
+/// Raw `int 0x80` call.
+///
+/// # Safety
+/// The kernel may read or write memory behind the pointer arguments; callers
+/// must uphold each syscall's buffer contract.
 #[inline(always)]
 pub unsafe fn raw_syscall(num: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
     let ret: u64;
@@ -52,6 +56,10 @@ pub unsafe fn raw_syscall(num: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
 }
 
 /// `raw_syscall` with a fourth argument in `r10` (`sendto`/`recvfrom`).
+///
+/// # Safety
+/// Same contract as [`raw_syscall`]: all pointer arguments must be valid for
+/// the syscall's access mode.
 #[inline(always)]
 pub unsafe fn raw_syscall4(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u64 {
     let ret: u64;
@@ -254,7 +262,11 @@ extern "C" {
 /// blocked `read`/`wait`/pipe write restarts after the handler, `sleep_ms`
 /// returns early.
 pub fn sigaction(sig: u64, handler: extern "C" fn(u64)) -> i64 {
-    sigaction_raw(sig, handler as usize as u64, __ulib_sigreturn as usize as u64)
+    sigaction_raw(
+        sig,
+        handler as usize as u64,
+        __ulib_sigreturn as *const () as usize as u64,
+    )
 }
 
 /// `sigaction` with explicit `SIG_DFL` / `SIG_IGN` / address values.
@@ -286,8 +298,13 @@ pub fn bind(fd: u64, port: u16) -> i64 {
 /// ephemeral port.
 pub fn sendto(fd: u64, buf: &[u8], to: &SockAddr) -> i64 {
     unsafe {
-        raw_syscall4(SYS_SENDTO, fd, buf.as_ptr() as u64, buf.len() as u64, to as *const SockAddr as u64)
-            as i64
+        raw_syscall4(
+            SYS_SENDTO,
+            fd,
+            buf.as_ptr() as u64,
+            buf.len() as u64,
+            to as *const SockAddr as u64,
+        ) as i64
     }
 }
 
@@ -296,8 +313,13 @@ pub fn sendto(fd: u64, buf: &[u8], to: &SockAddr) -> i64 {
 /// and returns the bytes copied (truncating), or -1.
 pub fn recvfrom(fd: u64, buf: &mut [u8], addr: &mut SockAddr) -> i64 {
     unsafe {
-        raw_syscall4(SYS_RECVFROM, fd, buf.as_mut_ptr() as u64, buf.len() as u64, addr as *mut SockAddr as u64)
-            as i64
+        raw_syscall4(
+            SYS_RECVFROM,
+            fd,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            addr as *mut SockAddr as u64,
+        ) as i64
     }
 }
 
@@ -434,7 +456,7 @@ pub fn getdents(fd: u64, entries: &mut [DirEnt]) -> i64 {
             SYS_GETDENTS,
             fd,
             entries.as_mut_ptr() as u64,
-            (entries.len() * core::mem::size_of::<DirEnt>()) as u64,
+            core::mem::size_of_val(entries) as u64,
         ) as i64
     };
     if r > 0 {
@@ -499,6 +521,12 @@ pub unsafe fn arg<'a>(argv: *const *const c_char, i: usize) -> &'a CStr {
 pub struct Line {
     buf: [u8; 320],
     len: usize,
+}
+
+impl Default for Line {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Line {

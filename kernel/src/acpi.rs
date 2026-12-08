@@ -58,7 +58,16 @@ fn le32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 fn le64(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]])
+    u64::from_le_bytes([
+        b[o],
+        b[o + 1],
+        b[o + 2],
+        b[o + 3],
+        b[o + 4],
+        b[o + 5],
+        b[o + 6],
+        b[o + 7],
+    ])
 }
 
 fn checksum_ok(b: &[u8]) -> bool {
@@ -139,7 +148,11 @@ pub fn parse(bi: &BootInfo) -> Result<Madt, &'static str> {
     let mut madt: Option<&'static [u8]> = None;
     let mut off = SDT_HEADER;
     while off + stride <= root.len() {
-        let addr = if wide { le64(root, off) } else { le32(root, off) as u64 };
+        let addr = if wide {
+            le64(root, off)
+        } else {
+            le32(root, off) as u64
+        };
         off += stride;
         // Each table's checksum is verified; a broken table that is not the
         // MADT is simply skipped (it is none of our business).
@@ -150,7 +163,7 @@ pub fn parse(bi: &BootInfo) -> Result<Madt, &'static str> {
                 }
             }
             Ok(_) => {}
-            Err(e) if e == "table checksum" => {
+            Err("table checksum") => {
                 // Only the MADT's own checksum failure is fatal: probe the
                 // signature without trusting the rest of the table.
                 if let Some(h) = phys_bytes(limit, addr, 4) {
@@ -172,9 +185,17 @@ fn parse_madt(t: &[u8]) -> Result<Madt, &'static str> {
     }
     let mut m = Madt {
         lapic_addr: le32(t, SDT_HEADER) as u64,
-        ioapics: [IoApicInfo { id: 0, addr: 0, gsi_base: 0 }; MAX_IOAPICS],
+        ioapics: [IoApicInfo {
+            id: 0,
+            addr: 0,
+            gsi_base: 0,
+        }; MAX_IOAPICS],
         ioapic_count: 0,
-        overrides: [Override { source: 0, gsi: 0, flags: 0 }; MAX_OVERRIDES],
+        overrides: [Override {
+            source: 0,
+            gsi: 0,
+            flags: 0,
+        }; MAX_OVERRIDES],
         override_count: 0,
         cpus: [0; MAX_CPUS],
         cpu_count: 0,
@@ -255,7 +276,11 @@ impl Madt {
 }
 
 pub fn log(m: &Madt) {
-    crate::print!("[os] acpi: madt lapic {:#x}, {} ioapic", m.lapic_addr, m.ioapic_count);
+    crate::print!(
+        "[os] acpi: madt lapic {:#x}, {} ioapic",
+        m.lapic_addr,
+        m.ioapic_count
+    );
     for io in &m.ioapics[..m.ioapic_count] {
         crate::print!(" (id {} {:#x} gsi base {})", io.id, io.addr, io.gsi_base);
     }

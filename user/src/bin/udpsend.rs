@@ -15,6 +15,7 @@ fn fail(msg: &str) -> ! {
     exit(1)
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if argc < 4 {
@@ -37,6 +38,14 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if n < 0 {
         fail("send failed");
     }
-    Line::new().str("udpsend: ").num(n as u64).str(" bytes to ").ip(ip).str(":").num(port as u64).str("\n").flush();
+    Line::new()
+        .str("udpsend: ")
+        .num(n as u64)
+        .str(" bytes to ")
+        .ip(ip)
+        .str(":")
+        .num(port as u64)
+        .str("\n")
+        .flush();
     exit(0)
 }

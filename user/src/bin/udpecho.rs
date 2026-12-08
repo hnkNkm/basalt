@@ -8,7 +8,9 @@
 #![no_main]
 
 use core::ffi::c_char;
-use ulib::{arg, bind, exit, parse_num, puts, recvfrom, sendto, socket, Line, SockAddr, UDP_MAX_PAYLOAD};
+use ulib::{
+    arg, bind, exit, parse_num, puts, recvfrom, sendto, socket, Line, SockAddr, UDP_MAX_PAYLOAD,
+};
 
 fn fail(msg: &str) -> ! {
     puts("udpecho: ");
@@ -17,6 +19,7 @@ fn fail(msg: &str) -> ! {
     exit(1)
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     let mut port = 7u64;
@@ -41,7 +44,11 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if bind(fd, port as u16) != 0 {
         fail("bind failed");
     }
-    Line::new().str("udpecho: listening on ").num(port).str("\n").flush();
+    Line::new()
+        .str("udpecho: listening on ")
+        .num(port)
+        .str("\n")
+        .flush();
     let mut buf = [0u8; UDP_MAX_PAYLOAD];
     let mut served = 0u64;
     loop {

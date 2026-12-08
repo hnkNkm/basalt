@@ -31,6 +31,7 @@ fn check(cond: bool, n: u64) {
     }
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if argc > 1 {
@@ -75,7 +76,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     while align <= 4096 {
         let layout = Layout::from_size_align(100, align).unwrap();
         let p = unsafe { alloc(layout) };
-        check(!p.is_null() && p as usize % align == 0, 4);
+        check(!p.is_null() && (p as usize).is_multiple_of(align), 4);
         unsafe {
             for i in 0..100 {
                 p.add(i).write(i as u8);

@@ -1,6 +1,7 @@
 #!/bin/sh
-# Headless end-to-end test: boot in QEMU (no display), type commands through
-# the monitor's sendkey, then assert on the serial log.
+# Headless end-to-end test: boot in QEMU (no display), send commands over COM1,
+# then assert on the serial log. PS/2 sendkey is used only for the keyboard-path
+# proofs (Ctrl-C, line cancel, blocked stdin, Backspace).
 #
 # Determinism rules:
 # - serial.log is deleted before boot, so a stale log can never pass.
@@ -13,13 +14,194 @@ cd "$(dirname "$0")/.."
 SMP=${SMP:-4}
 
 # NIC of the guest: NET=1 (default) attaches a virtio-net device behind QEMU's
-# user-mode network, forwarding host UDP port NET_P1 to the guest's port 7 and
-# letting the guest reach a host listener on NET_P2 via 10.0.2.2.
-# `NET=0 scripts/test.sh` runs with no NIC at all (`-nic none`): the kernel
-# must boot as before and only the local socket checks apply.
+# user-mode network. Every shard gets its own free host ports; the `net`
+# shard uses them, the others only prove the NIC still attaches.
 NET=${NET:-1}
+# Empty = QEMU default (TCG); ACCEL=kvm is an opt-in Linux test.
+ACCEL=${ACCEL:-}
+if [ -n "$ACCEL" ]; then
+    ACCELARGS="-accel $ACCEL"
+else
+    ACCELARGS=
+fi
+OVMF_CODE=${OVMF_CODE:?OVMF_CODE not set - run inside 'nix develop'}
+OVMF_VARS=${OVMF_VARS:?OVMF_VARS not set - run inside 'nix develop'}
+SHARD_TIMEOUT=${SHARD_TIMEOUT:-240}
+JOBS=${JOBS:-0}
+parent_pids=
+
+# ---------------------------------------------------------------------------
+# Shard runner: each shard is this same script in P5_SHARD mode, with its own
+# image copy, VARS, FIFOs, serial log and QEMU. The parent builds once,
+# prepares the per-shard media, runs `boot` alone (its sleep-3000/uptime check
+# is the only host-clock coupled assertion), then runs the rest with at most
+# JOBS at a time (0 = all at once).
+# ---------------------------------------------------------------------------
+if [ -z "${P5_SHARD:-}" ]; then
+    SHARD_LIST=${SHARDS:-}
+    if [ $# -gt 0 ]; then
+        SHARD_LIST="$*"
+    fi
+    if [ -z "$SHARD_LIST" ]; then
+        SHARD_LIST="boot kern sh fs net"
+    fi
+    shard_count=0
+    for s in $SHARD_LIST; do
+        case $s in
+            boot|kern|sh|fs|net) ;;
+            *) echo "test: FAIL - unknown shard '$s' (boot kern sh fs net)" >&2; exit 1 ;;
+        esac
+        shard_count=$((shard_count + 1))
+    done
+    if [ "$shard_count" -eq 0 ]; then
+        echo "test: FAIL - no shards selected" >&2
+        exit 1
+    fi
+    if [ "$JOBS" -lt 0 ] 2>/dev/null; then
+        echo "test: FAIL - JOBS must be >= 0" >&2
+        exit 1
+    fi
+
+    run_t0=$(date +%s)
+    scripts/unit.sh || { echo "test: FAIL - host unit tests failed" >&2; exit 1; }
+    unit_seconds=$(( $(date +%s) - run_t0 ))
+    build_t0=$(date +%s)
+    scripts/build.sh
+    build_seconds=$(( $(date +%s) - build_t0 ))
+    : > serial.log
+    if [ "$NET" = 1 ]; then
+        python3 scripts/udp_host.py ports $((2 * shard_count)) > build/shard-ports.txt
+    fi
+    i=0
+    for s in $SHARD_LIST; do
+        D=build/shard-$s
+        mkdir -p "$D"
+        cp build/os.img "$D/os.img"
+        cp "$OVMF_VARS" "$D/VARS.fd"
+        chmod u+w "$D/VARS.fd"
+        i=$((i + 1))
+        if [ "$NET" = 1 ]; then
+            p1=$(cut -d' ' -f $((2 * i - 1)) build/shard-ports.txt)
+            p2=$(cut -d' ' -f $((2 * i)) build/shard-ports.txt)
+            printf '%s %s\n' "$p1" "$p2" > "$D/ports"
+        fi
+        rm -f "$D/status" "$D/seconds" "$D/pass"
+    done
+
+    run_shard() {
+        s=$1
+        t0=$(date +%s)
+        if env SMP="$SMP" NET="$NET" ACCEL="$ACCEL" OVMF_CODE="$OVMF_CODE" OVMF_VARS="$OVMF_VARS" \
+            SHARD_TIMEOUT="$SHARD_TIMEOUT" P5_SHARD="$s" P5_SKIP_BUILD=1 \
+            "$0" > "build/shard-$s/driver.log" 2>&1; then
+            st=0
+        else
+            st=$?
+        fi
+        t1=$(date +%s)
+        printf '%s\n' "$st" > "build/shard-$s/status"
+        printf '%s\n' "$((t1 - t0))" > "build/shard-$s/seconds"
+        return 0
+    }
+
+    # boot first and alone: its sleep 3000/uptime check is the only one
+    # coupled to the host clock. Everything else runs in parallel (JOBS).
+    remaining=
+    for s in $SHARD_LIST; do
+        if [ "$s" = boot ]; then
+            run_shard "$s"
+        else
+            remaining="$remaining $s"
+        fi
+    done
+    # Remaining shards in batches of JOBS (0 = all at once).
+    if [ "$JOBS" -eq 0 ]; then
+        batches=$shard_count
+    else
+        batches=$JOBS
+    fi
+    n=0
+    for s in $remaining; do
+        run_shard "$s" &
+        parent_pids="$parent_pids $!"
+        n=$((n + 1))
+        if [ "$n" -ge "$batches" ]; then
+            wait || true
+            n=0
+        fi
+    done
+    wait || true
+
+    printf 'test: unit %ss; build %ss; shards:' "$unit_seconds" "$build_seconds" >&2
+    for s in $SHARD_LIST; do
+        printf ' %s=%ss' "$s" "$(cat "build/shard-$s/seconds" 2>/dev/null || echo '?')" >&2
+    done
+    printf '\n' >&2
+
+    failed=0
+    for s in $SHARD_LIST; do
+        D=build/shard-$s
+        st=$(cat "$D/status" 2>/dev/null || echo 1)
+        if [ "$st" -eq 0 ] && [ ! -f "$D/pass" ]; then
+            st=1
+        fi
+        frames=$(grep '^frames:' "$D/serial.log" 2>/dev/null | sed -n 's/.* free \([0-9]*\),.*/\1/p' | sort -u | tr '\n' ' ')
+        if [ "$st" -eq 0 ]; then
+            echo "test: shard $s OK ($(cat "$D/seconds")s; frames: ${frames:-none})"
+        else
+            failed=1
+            echo "test: FAIL - shard $s failed after $(cat "$D/seconds" 2>/dev/null || echo '?')s" >&2
+            echo "---- shard $s driver ----" >&2
+            cat "$D/driver.log" 2>/dev/null || true
+            echo "---- shard $s serial.log ----" >&2
+            cat "$D/serial.log" 2>/dev/null || true
+            echo "---- shard $s qemu.log ----" >&2
+            cat "$D/qemu.log" 2>/dev/null || true
+        fi
+        {
+            echo "===== shard $s ($(cat "$D/seconds" 2>/dev/null || echo '?')s; status $st) ====="
+            cat "$D/serial.log" 2>/dev/null || true
+        } >> serial.log
+    done
+    trap - EXIT INT TERM
+    if [ "$failed" -ne 0 ]; then
+        exit 1
+    fi
+    printf 'test: total %ss\n' "$(( $(date +%s) - run_t0 ))"
+    echo "test: OK (shards: $SHARD_LIST; boot + kernel shell/runs/leaks + user sh core/Ctrl-C/signals/jobs/SMP + FAT write/read/cwd/exec/big files with host-side mtools verification + networking: virtio-net, ARP/IPv4/UDP, sockets, host echo and receive)"
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Child: one shard. The parent has already built and populated build/shard-$S.
+# ---------------------------------------------------------------------------
+SHARD=${P5_SHARD}
+D=build/shard-$SHARD
+LOG=$D/serial.log
+QEMU_LOG=$D/qemu.log
+MONITOR=$D/monitor.fifo
+SERIAL_IN=$D/serial.in
+SERIAL_OUT=$D/serial.out
+IMG=$D/os.img
+VARS=$D/VARS.fd
+BOOT_TIMEOUT=120   # seconds to reach the kernel banner + shell prompt
+PROMPT_TIMEOUT=30  # seconds for one command to return to the prompt
+SPIN_TIMEOUT=120  # seconds for the two-process round-robin run under TCG
+KEY_DELAY=0.1      # seconds between emulated PS/2 key presses
+POLL=0.02          # seconds between log polls
+TOTAL_TIMEOUT=$SHARD_TIMEOUT
+
+if [ "${P5_SKIP_BUILD:-0}" != 1 ]; then
+    scripts/unit.sh
+    scripts/build.sh
+    mkdir -p "$D"
+    cp build/os.img "$IMG"
+    cp "$OVMF_VARS" "$VARS"
+    chmod u+w "$VARS"
+fi
+[ -f "$IMG" ] || { echo "test: FAIL - shard $SHARD image missing (run through scripts/test.sh)" >&2; exit 1; }
 if [ "$NET" = 1 ]; then
-    set -- $(python3 scripts/udp_host.py ports 2)
+    set -- $(cat "$D/ports")
     NET_P1=$1
     NET_P2=$2
     NETARGS="-netdev user,id=n0,hostfwd=udp:127.0.0.1:$NET_P1-:7 -device virtio-net-pci,netdev=n0,disable-legacy=on"
@@ -27,38 +209,47 @@ else
     NETARGS="-nic none"
 fi
 
-OVMF_CODE=${OVMF_CODE:?OVMF_CODE not set - run inside 'nix develop'}
-OVMF_VARS=${OVMF_VARS:?OVMF_VARS not set - run inside 'nix develop'}
-scripts/build.sh
-if [ ! -f build/VARS.fd ]; then
-    cp "$OVMF_VARS" build/VARS.fd
-    chmod u+w build/VARS.fd
-fi
-
-LOG=serial.log
-QEMU_LOG=build/qemu.log
-MONITOR=build/monitor.fifo
-BOOT_TIMEOUT=180   # seconds to reach the kernel banner + shell prompt
-PROMPT_TIMEOUT=30  # seconds for one command to return to the prompt
-SPIN_TIMEOUT=120  # seconds for the two-process round-robin run under TCG
-KEY_DELAY=0.1      # seconds between emulated key presses
-TOTAL_TIMEOUT=600  # hard cap for the whole QEMU run
-
-rm -f "$LOG" "$QEMU_LOG" "$MONITOR"
-mkfifo "$MONITOR"
-trap 'rm -f "$MONITOR"' EXIT INT TERM
+rm -f "$LOG" "$QEMU_LOG" "$MONITOR" "$SERIAL_IN" "$SERIAL_OUT"
+mkfifo "$MONITOR" "$SERIAL_IN" "$SERIAL_OUT"
+qemu_pid=
+serial_pid=
+listener=
+cleanup_shard() {
+    trap - EXIT INT TERM
+    [ -n "$qemu_pid" ] && kill "$qemu_pid" 2>/dev/null || true
+    [ -n "$serial_pid" ] && kill "$serial_pid" 2>/dev/null || true
+    [ -n "$listener" ] && kill "$listener" 2>/dev/null || true
+    exec 3>&- 2>/dev/null || true
+    exec 4>&- 2>/dev/null || true
+    exec 5>&- 2>/dev/null || true
+    rm -f "$MONITOR" "$SERIAL_IN" "$SERIAL_OUT"
+}
+trap 'cleanup_shard; exit 1' INT TERM
+trap 'cleanup_shard' EXIT
 
 # Open the monitor FIFO read-write: the open never blocks (QEMU may have
 # already died), and QEMU sees EOF only when fd 3 is closed.
 exec 3<>"$MONITOR"
+# Serial RX/TX: QEMU opens both FIFOs O_RDWR itself, so this never blocks.
+# The reader is started BEFORE QEMU so the guest can never fill the FIFO and
+# stall on a serial write; it appends every byte as it arrives. Open the read
+# side ourselves first, so `cat` can never block in open() if QEMU fails to
+# start; close it after cat is running so EOF still works when QEMU exits.
+exec 4<>"$SERIAL_IN"
+exec 5<>"$SERIAL_OUT"
+: > "$LOG"
+cat "$SERIAL_OUT" > "$LOG" &
+serial_pid=$!
+exec 5>&-
 
 timeout "$TOTAL_TIMEOUT" qemu-system-x86_64 \
-    -machine q35 -cpu max -smp "$SMP" -m 512M $NETARGS \
+    -machine q35 -cpu max -smp "$SMP" -m 512M $NETARGS $ACCELARGS \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
-    -drive if=pflash,format=raw,file=build/VARS.fd \
-    -drive format=raw,file=build/os.img \
+    -drive if=pflash,format=raw,file="$VARS" \
+    -drive format=raw,file="$IMG" \
     -display none \
-    -serial "file:$LOG" \
+    -chardev pipe,id=serial0,path="$D/serial" \
+    -serial chardev:serial0 \
     -monitor stdio <"$MONITOR" >"$QEMU_LOG" 2>&1 &
 qemu_pid=$!
 
@@ -105,7 +296,7 @@ wait_log_count() {
             echo "test: FAIL - timed out after ${limit}s waiting for $label" >&2
             return 1
         fi
-        sleep 0.1
+        sleep "$POLL"
     done
 }
 
@@ -130,8 +321,14 @@ key_for() {
     esac
 }
 
+# type_serial LINE: write one complete line to COM1. Command helpers wait for
+# the previous prompt before sending, so at most one line is ever in the ring.
+type_serial() {
+    printf '%s\n' "$1" >&4
+}
+
 # send_text TEXT: type TEXT through the emulated PS/2 keyboard without Enter.
-# Keys need a little spacing so the IRQ-driven ring never overflows on TCG.
+# Used only for the assertions that must prove the PS/2 path still works.
 send_text() {
     rest=$1
     while [ -n "$rest" ]; do
@@ -142,11 +339,9 @@ send_text() {
     done
 }
 
-# Type a command, then press Enter.
+# Type a command over COM1, then press Enter (part of the line).
 send_keys() {
-    send_text "$1"
-    printf 'sendkey ret\n' >&3
-    sleep "$KEY_DELAY"
+    type_serial "$1"
 }
 
 # send_ctrl_c: Ctrl-C through the monitor (the keyboard driver sees Ctrl down,
@@ -154,6 +349,12 @@ send_keys() {
 send_ctrl_c() {
     printf 'sendkey ctrl-c\n' >&3
     sleep "$KEY_DELAY"
+}
+
+# send_serial_ctrl_c: ETX over COM1 (the serial receive path must take the
+# same on_interrupt_key route).
+send_serial_ctrl_c() {
+    printf '\003' >&4
 }
 
 # wait_prompt WANT LABEL [TIMEOUT]: bounded wait until at least WANT prompts.
@@ -171,7 +372,7 @@ wait_prompt() {
             echo "test: FAIL - timed out after ${limit}s waiting for prompt after '$label'" >&2
             return 1
         fi
-        sleep 0.1
+        sleep "$POLL"
     done
 }
 
@@ -180,6 +381,15 @@ run_cmd() {
     before=$(prompt_count)
     send_keys "$1"
     wait_prompt $((before + 1)) "$1" "${2:-$PROMPT_TIMEOUT}"
+}
+
+# crash_trigger CMD PATTERN: the last command of a shard. It halts the CPU, so
+# wait for the explicit fault/panic line and at least two backtrace frames
+# instead of a prompt.
+crash_trigger() {
+    send_keys "$1"
+    wait_for_log "$2" "$1" "$PROMPT_TIMEOUT" || return 1
+    wait_for_log '^  bt #1 ' "$1 backtrace" "$PROMPT_TIMEOUT"
 }
 
 # run_interactive CMD READY_PATTERN INPUT [READY_TIMEOUT]: type CMD, wait until
@@ -219,7 +429,7 @@ wait_sh_prompt() {
             echo "test: FAIL - timed out after ${limit}s waiting for sh prompt after '$label'" >&2
             return 1
         fi
-        sleep 0.1
+        sleep "$POLL"
     done
 }
 
@@ -256,6 +466,95 @@ sh_cmd_orphan() {
     before_orphan=$(log_count "$2")
     sh_cmd "$1" "${3:-$PROMPT_TIMEOUT}" || return 1
     wait_log_count "$2" $((before_orphan + 1)) "orphan output '$2' after '$1'" "$PROMPT_TIMEOUT"
+}
+
+# send_keys_ps2 TEXT: type TEXT and Enter through the emulated PS/2 keyboard.
+send_keys_ps2() {
+    send_text "$1"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+}
+
+# sh_cmd_input_ps2 LINE INPUT: the PS/2 variant of sh_cmd_input, used where
+# the PS/2 path itself is under test (a blocked stdin reader). Both lines are
+# typed back to back, exactly like the serial helper: sh has not returned to
+# the prompt while the child runs, and the child reads the queued input.
+sh_cmd_input_ps2() {
+    before=$(sh_prompt_count)
+    send_keys_ps2 "$1"
+    send_keys_ps2 "$2"
+    wait_sh_prompt $((before + 1)) "'$1' input (PS/2)"
+}
+
+# wait_prompt_after_last_done LABEL [TIMEOUT]: the script child prints a `$ `
+# for the line that hit EOF just before its done marker; the parent's `$ ` is
+# the first prompt after the marker.
+wait_prompt_after_last_done() {
+    label=$1
+    limit=${2:-$SPIN_TIMEOUT}
+    deadline=$(( $(date +%s) + limit ))
+    while :; do
+        n=$(grep -n '^sh: script .* done$' "$LOG" 2>/dev/null | tail -1 | cut -d: -f1)
+        if [ -n "$n" ] && awk -v n="$n" 'NR > n && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+            return 0
+        fi
+        if ! qemu_alive; then
+            echo "test: FAIL - QEMU exited while waiting for the prompt after script $label" >&2
+            return 1
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            echo "test: FAIL - timed out after ${limit}s waiting for the prompt after script $label" >&2
+            return 1
+        fi
+        sleep "$POLL"
+    done
+}
+
+# sh_script_start FILE: type `sh FILE` at the parent sh prompt. The caller
+# may inject console input while the script runs, then call sh_script_finish.
+SH_SCRIPT_DONE0=0
+sh_script_start() {
+    SH_SCRIPT_DONE0=$(log_count '^sh: script .* done$')
+    type_serial "sh $1"
+}
+
+# sh_script_finish FILE [TIMEOUT]: wait for the done marker and the parent
+# prompt. The child's own prompts are ignored.
+sh_script_finish() {
+    want=$((SH_SCRIPT_DONE0 + 1))
+    wait_log_count '^sh: script .* done$' "$want" "script $1 to finish" "${2:-$SPIN_TIMEOUT}" || return 1
+    wait_prompt_after_last_done "$1" "${2:-$SPIN_TIMEOUT}"
+}
+
+# sh_script FILE [TIMEOUT]: run a complete guest script and wait for the
+# parent sh prompt.
+sh_script() {
+    sh_script_start "$1"
+    sh_script_finish "$1" "${2:-$SPIN_TIMEOUT}"
+}
+
+# sh_stdin_script_check: the script reader is on an fd >= 3, so `echo.elf`
+# inside a script must read the console. The host waits for the command line,
+# types a line, and checks that the script continues afterwards.
+sh_stdin_script_check() {
+    sh_script_start tests/stdin.sh
+    wait_log_count '^stdin-probe$' 1 "the stdin probe script to start" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^\$ echo\.elf$' 1 "echo.elf inside the stdin probe script" "$PROMPT_TIMEOUT" || return 1
+    type_serial "zz"
+    wait_log_count '^zz$' 1 "echo.elf to echo the console line" "$PROMPT_TIMEOUT" || return 1
+    sh_script_finish tests/stdin.sh
+}
+
+# sh_ps2_echo_session: typing, echo and Backspace through the PS/2 keyboard.
+# `ecx` + Backspace + `ho ps2ok` must execute `echo ps2ok`.
+sh_ps2_echo_session() {
+    before=$(sh_prompt_count)
+    send_text "ecx"
+    printf 'sendkey backspace\n' >&3
+    sleep "$KEY_DELAY"
+    send_text "ho ps2ok"
+    printf 'sendkey ret\n' >&3
+    wait_sh_prompt $((before + 1)) "PS/2 echo/backspace"
 }
 
 # sh_exit: type `exit` (status 0), wait for the kernel prompt.
@@ -300,66 +599,14 @@ sh_ctrl_c_session() {
     send_ctrl_c
     wait_sh_prompt $((before + 1)) "ech + Ctrl-C" || return 1
     sh_cmd "echo ok" || return 1
-    sh_cmd "killt" || return 1
-    sh_cmd "kill 9999" || return 1
 }
 
-# sh_cpuhard_session: SMAP/UMIP user checks (run in the warm-up and the
-# measured session). `cpuhard` sets RFLAGS.AC and makes a syscall; `cpuhard
-# umip` runs sgdt in ring 3, which UMIP turns into #GP (process killed).
-sh_cpuhard_session() {
-    sh_cmd "cpuhard" || return 1
-    sh_cmd "cpuhard umip" || return 1
-}
-
-# sh_mmap_session: anonymous mmap/munmap/mprotect from the user shell (the
-# warm-up and the measured session): the full check program, then the two
-# programs the kernel must kill (touch an unmapped hole, write a read-only
-# page).
-sh_mmap_session() {
-    sh_cmd "mmapt" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "mmapt hole" || return 1
-    sh_cmd "mmapt ro" || return 1
-}
-
-# sh_fork_session: fork + copy-on-write from the user shell (warm-up and
-# measured session): forkt forks, shares/breaks CoW pages, exhausts the slot
-# table with forks and reaps every child.
-sh_fork_session() {
-    sh_cmd "forkt" "$SPIN_TIMEOUT" || return 1
-}
-
-# sh_write_warmup: the write-path programs once, in the warm-up session, so
-# the large `cp` and the directory snapshots have grown the
-# kernel heap before the measured session's baseline.
+# sh_write_warmup: run the measured write script once and clean up after it,
+# so every ELF/path/directory snapshot and the big pipe have grown the kernel
+# heap before the measured session's baseline.
 sh_write_warmup() {
-    sh_cmd "wr note.txt hello disk" || return 1
-    sh_cmd "wr -a note.txt more" || return 1
-    sh_cmd "cp note.txt copy.txt" || return 1
-    sh_cmd "mkdir sub" || return 1
-    sh_cmd "wr sub/a.txt x" || return 1
-    sh_cmd "rm sub/a.txt" || return 1
-    sh_cmd "rmdir sub" || return 1
-    sh_cmd "rm copy.txt" || return 1
-    sh_cmd "wrnc leak.txt gone" || return 1
-    sh_cmd "rm leak.txt" || return 1
-    # Long names (LFN create/delete paths, long directory names).
-    sh_cmd "wr my-long-note.txt hi" || return 1
-    sh_cmd "mkdir long-dir-name" || return 1
-    sh_cmd "wr long-dir-name/inner-file.txt y" || return 1
-    sh_cmd "rm long-dir-name/inner-file.txt" || return 1
-    sh_cmd "rmdir long-dir-name" || return 1
-    sh_cmd "rm my-long-note.txt" || return 1
-    sh_cmd "cat long-file-name.txt" || return 1
-    # Redirection and pipes (program snapshots, pipe buffers, the pipe-full
-    # writer blocking of a big `cat`, the abort path).
-    sh_cmd "echo hello pipe > p.txt" || return 1
-    sh_cmd "cat p.txt | wc" || return 1
-    sh_cmd "cat demo.txt | grep ll | wc" || return 1
-    sh_cmd "cat kernel.elf | wc" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "pipet" 40 || return 1
-    sh_cmd "nosuch | wc" || return 1
-    sh_cmd "cp kernel.elf k2.elf" "$SPIN_TIMEOUT" || return 1
+    sh_script tests/write.sh || return 1
+    sh_script tests/wcln.sh || return 1
 }
 
 # sh_write_session: the measured write session. Ends with NOTE.TXT (two
@@ -367,91 +614,17 @@ sh_write_warmup() {
 # and no COPY.TXT / SUB / LEAK.TXT; the host-side checks after QEMU exits
 # verify exactly that state on the disk image.
 sh_write_session() {
-    sh_cmd "wr note.txt hello disk" || return 1
-    sh_cmd "cat note.txt" || return 1
-    sh_cmd "wr -a note.txt more" || return 1
-    sh_cmd "cat note.txt" || return 1
-    sh_cmd "ls note.txt" || return 1
-    sh_cmd "cp note.txt copy.txt" || return 1
-    sh_cmd "cat copy.txt" || return 1
-    sh_cmd "mkdir sub" || return 1
-    sh_cmd "wr sub/a.txt x" || return 1
-    sh_cmd "ls sub" || return 1
-    sh_cmd "rmdir sub" || return 1
-    sh_cmd "rm sub/a.txt" || return 1
-    sh_cmd "rmdir sub" || return 1
-    sh_cmd "ls sub" || return 1
-    sh_cmd "rm copy.txt" || return 1
-    sh_cmd "rm nosuch" || return 1
-    # Data written but never closed must still reach the disk when the
-    # process is torn down.
-    sh_cmd "wrnc leak.txt gone" || return 1
-    sh_cmd "cat leak.txt" || return 1
-    sh_cmd "rm leak.txt" || return 1
-    sh_cmd "cp kernel.elf k2.elf" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "ls kernel.elf" || return 1
-    sh_cmd "ls k2.elf" || return 1
-    # Long file names. build.sh put demo.txt on the image as
-    # `long-file-name.txt` (mtools writes the LFN entries); create and remove
-    # long names and a long directory; `kept-long-name.txt` and `long-dir-name`
-    # (with `inner-file.txt`) stay for the host-side checks.
-    sh_cmd "cat long-file-name.txt" || return 1
-    sh_cmd "wr my-long-note.txt hi" || return 1
-    sh_cmd "cat my-long-note.txt" || return 1
-    sh_cmd "ls my-long-note.txt" || return 1
-    sh_cmd "mkdir long-dir-name" || return 1
-    sh_cmd "wr long-dir-name/inner-file.txt y" || return 1
-    sh_cmd "ls long-dir-name" || return 1
-    sh_cmd "rm my-long-note.txt" || return 1
-    sh_cmd "ls my-long-note.txt" || return 1
-    sh_cmd "wr kept-long-name.txt kept" || return 1
-    sh_cmd "ls kept-long-name.txt" || return 1
-    # fd inheritance, redirection and pipelines. `p.txt` stays (two lines)
-    # for the host-side checks.
-    sh_cmd "echo hello pipe > p.txt" || return 1
-    sh_cmd "cat p.txt" || return 1
-    sh_cmd "echo more >> p.txt" || return 1
-    sh_cmd "cat p.txt" || return 1
-    sh_cmd "cat p.txt | wc" || return 1
-    sh_cmd "cat demo.txt | grep line" || return 1
-    sh_cmd "wc < demo.txt" || return 1
-    sh_cmd "cat demo.txt | grep ll | wc" || return 1
-    # ~160 KB through a 4 KiB pipe: the writer blocks on a full pipe, the
-    # reader on an empty one, then EOF.
-    sh_cmd "cat kernel.elf | wc" "$SPIN_TIMEOUT" || return 1
-    # Hardening regression: the parent reads a child's pipe output to EOF
-    # BEFORE it waits, so the exited child's write end must be closed at exit,
-    # not at reap. Without it, pipet blocks until the timeout.
-    sh_cmd "pipet" 40 || return 1
-    # Ctrl-C kills every stage (busy's output goes into the pipe, so there is
-    # no marker: sh_interrupt waits 1 s), nothing may leak.
-    sh_interrupt "busy | wc" || return 1
-    sh_cmd "nosuch | wc" || return 1
-    sh_cmd "echo after pipes" || return 1
+    sh_script tests/write.sh
 }
 
 # sh_cwd_session [cleanup]: current directory, relative paths and `exec` from
 # the user shell. `d1` and `d1/f.txt` are created; with `cleanup` (the
-# warm-up) they are removed again, without it (the measured session) they stay
-# for the host-side checks. `exect` runs the exec/chdir/getcwd checks.
+# warm-up) a guest script removes them again, without it (the measured
+# session) they stay for the host-side checks.
 sh_cwd_session() {
-    sh_cmd "pwd" || return 1
-    sh_cmd "mkdir d1" || return 1
-    sh_cmd "cd d1" || return 1
-    sh_cmd "pwd" || return 1
-    sh_cmd "wr f.txt hi" || return 1
-    sh_cmd "cat f.txt" || return 1
-    sh_cmd "ls" || return 1
-    # PATH-style lookup: hello.elf lives in /, the cwd is /d1.
-    sh_cmd "hello" || return 1
-    sh_cmd "cd .." || return 1
-    sh_cmd "pwd" || return 1
-    sh_cmd "cat d1/f.txt" || return 1
-    sh_cmd "cd nosuch" || return 1
-    sh_cmd "exect" "$SPIN_TIMEOUT" || return 1
+    sh_script tests/cwd.sh || return 1
     if [ "${1:-}" = cleanup ]; then
-        sh_cmd "rm d1/f.txt" || return 1
-        sh_cmd "rmdir d1" || return 1
+        sh_script tests/dcln.sh || return 1
     fi
 }
 
@@ -461,12 +634,6 @@ sh_cwd_session() {
 sh_sig_session() {
     sh_cmd "sigt" "$SPIN_TIMEOUT" || return 1
     sh_interrupt "sigt int" '^sigt: waiting$' || return 1
-}
-
-# sh_smp_session: `smpt` spawns 4 spinning children that report which CPUs
-# they ran on (`smp: cpus seen N of M`, `smp: ok`).
-sh_smp_session() {
-    sh_cmd "smpt" "$SPIN_TIMEOUT" || return 1
 }
 
 # sh_net_session: `nett` (UDP sockets, loopback delivery; needs no NIC). With
@@ -499,13 +666,14 @@ sh_net_session() {
             echo "test: FAIL - host udp listener did not start" >&2
             return 1
         fi
-        sleep 0.1
+        sleep "$POLL"
     done
     sh_cmd "udpsend 10.0.2.2 $NET_P2 hello-basalt" || return 1
     if ! wait "$listener"; then
         echo "test: FAIL - host udp recv: $(cat build/udp_recv.out)" >&2
         return 1
     fi
+    listener=
     NET_RECV_OK=1
 }
 
@@ -535,22 +703,14 @@ sh_jobs_session() {
 # sh_big_warmup: the >1 MiB paths once in the warm-up session (copy, append,
 # read through a pipe, delete), on a scratch copy so BIG.BIN stays pristine.
 sh_big_warmup() {
-    sh_cmd "cp big.bin w1.bin" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "wr -a w1.bin x" || return 1
-    sh_cmd "cat w1.bin | wc" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "rm w1.bin" || return 1
+    sh_script tests/bigw.sh
 }
 
 # sh_big_session: the measured >1 MiB session. BIG.BIN is 3145728 bytes (build.sh);
 # BIG2.BIN stays as an exact copy and BIG.BIN gets "tail\n" appended, both for
 # the host-side checks.
 sh_big_session() {
-    sh_cmd "ls big.bin" || return 1
-    sh_cmd "cat big.bin | wc" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "cp big.bin big2.bin" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "ls big2.bin" || return 1
-    sh_cmd "wr -a big.bin tail" || return 1
-    sh_cmd "ls big.bin" || return 1
+    sh_script tests/big.sh
 }
 
 # sh_exec_hello: `exec hello` replaces sh with hello.elf (same pid, same
@@ -563,7 +723,30 @@ sh_exec_hello() {
     wait_prompt $((before + 1)) "exec hello (sh)"
 }
 
-drive_shell() {
+# kernel_line_cancel: PS/2 `ech` + Ctrl-C must discard the partial kernel
+# line and leave the shell usable. Run by every shard (proves IRQ1).
+kernel_line_cancel() {
+    before=$(prompt_count)
+    echo_before=$(log_count '^> ech$')
+    send_text "ech"
+    wait_log_count '^> ech$' $((echo_before + 1)) "the partial kernel line 'ech'" "$PROMPT_TIMEOUT" || return 1
+    send_ctrl_c
+    wait_prompt $((before + 1)) "ech + Ctrl-C (kernel)" || return 1
+    run_cmd "echo cancelled" || return 1
+}
+
+# kernel_serial_ctrlc: Ctrl-C delivered as ETX on COM1 must take the same
+# on_interrupt_key path as the PS/2 key and kill the foreground `run`.
+kernel_serial_ctrlc() {
+    before=$(prompt_count)
+    busy_before=$(log_count '^busy: start$')
+    send_keys "run busy.elf"
+    wait_log_count '^busy: start$' $((busy_before + 1)) "run busy.elf to start" "$PROMPT_TIMEOUT" || return 1
+    send_serial_ctrl_c
+    wait_prompt $((before + 1)) "run busy.elf + serial Ctrl-C" || return 1
+}
+
+drive_shard() {
     # Boot order: kernel banner -> init line -> sh greeting -> sh's first `$ `
     # (the auto-started user shell) -> a short session -> `exit` -> the
     # kernel's ready banner and first `> `; only then is the kernel shell's
@@ -573,13 +756,15 @@ drive_shell() {
     wait_for_log "^sh: type 'help'" "the sh greeting" "$BOOT_TIMEOUT" || return 1
     wait_sh_prompt 1 "boot (auto-started sh)" "$BOOT_TIMEOUT" || return 1
     sh_cmd "echo booted" || return 1
-    # Heap bound for big files: the kernel heap never shrinks and logs one
-    # `[os] heap: grow` line per 4 KiB page, so the lines added while a 3 MiB
-    # file is copied (read + write path) and removed are the heap growth.
-    HEAP_G0=$(log_count 'heap: grow ')
-    sh_cmd "cp big.bin heapchk.bin" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "rm heapchk.bin" || return 1
-    HEAP_G1=$(log_count 'heap: grow ')
+    if [ "$SHARD" = fs ]; then
+        # Heap bound for big files: the kernel heap never shrinks and logs one
+        # `[os] heap: grow` line per 4 KiB page, so the lines added while a
+        # 3 MiB file is copied (read + write path) and removed are the growth.
+        HEAP_G0=$(log_count 'heap: grow ')
+        sh_cmd "cp big.bin heapchk.bin" "$SPIN_TIMEOUT" || return 1
+        sh_cmd "rm heapchk.bin" || return 1
+        HEAP_G1=$(log_count 'heap: grow ')
+    fi
     send_keys "exit"
     wait_for_log "ready. Type" "the shell ready banner" "$BOOT_TIMEOUT" || return 1
     wait_for_log "^> " "the initial shell prompt" "$BOOT_TIMEOUT" || return 1
@@ -605,13 +790,18 @@ drive_shell() {
     run_cmd "cat big.bin" || return 1
 
     # Timer calibration against real time: guest uptime across a 3 s kernel
-    # `sleep` must advance like the host clock (see the assertions at the end).
-    # Typing time is inside both windows, so it cancels out.
-    run_cmd "uptime" || return 1
-    TIME_H1=$(now_ms)
-    run_cmd "sleep 3000" || return 1
-    run_cmd "uptime" || return 1
-    TIME_H2=$(now_ms)
+    # `sleep` must advance like the host clock. This is the only host-clock
+    # coupled check, so only the exclusive boot shard runs it.
+    if [ "$SHARD" = boot ]; then
+        run_cmd "uptime" || return 1
+        TIME_H1=$(now_ms)
+        run_cmd "sleep 3000" || return 1
+        run_cmd "uptime" || return 1
+        TIME_H2=$(now_ms)
+    fi
+    # Prove both input producers: a PS/2 line cancel and a serial Ctrl-C.
+    kernel_line_cancel || return 1
+    kernel_serial_ctrlc || return 1
     run_cmd "irqs" || return 1
 
     run_cmd "run hello.elf" || return 1
@@ -621,61 +811,76 @@ drive_shell() {
     # physmap window and an unmapped user address.
     run_cmd "run probe.elf" || return 1
 
-    # One-time heap warm-up: the first run of each larger ELF grows the kernel
-    # heap (a retained frame, not a teardown leak). Warm up before the first
-    # meminfo so the counts below isolate run/exit teardown.
-    run_interactive "run echo.elf" "run: loaded .echo\.elf." "warmup" || return 1
-    run_cmd "run heap.elf" || return 1
-    run_cmd "run fdtest.elf" || return 1
-    # panic.elf is warmed up here for the same reason (new ELF snapshot).
-    run_cmd "run panic.elf" || return 1
-    # mmapt.elf: new ELF snapshot (same reason).
-    run_cmd "run mmapt.elf" "$SPIN_TIMEOUT" || return 1
-    run_cmd "run forkt.elf" "$SPIN_TIMEOUT" || return 1
-    # The first two-process run grows the heap for both ELF snapshots; do it
-    # before the baseline meminfo.
-    run_cmd "run spin_a.elf spin_b.elf" "$SPIN_TIMEOUT" || return 1
-    # Warm up the new ELFs and the blocking paths (echo blocked on stdin while
-    # spin_b runs; sleep alone idles the CPU; sleep next to a busy process).
-    run_interactive "run echo.elf spin_b.elf" "^spin B done$" "ok2" "$SPIN_TIMEOUT" || return 1
-    run_cmd "run sleep.elf" || return 1
-    run_cmd "run sleep.elf spin_a.elf" "$SPIN_TIMEOUT" || return 1
-    # Warm up spawn/wait (loads args.elf, panic.elf and sleep.elf from inside a
-    # process; the orphaned sleep child outlives spawnt).
-    run_cmd "run spawnt.elf" "$SPIN_TIMEOUT" || return 1
-    # Warm up the user shell (sh.elf's own ELF snapshot, spawn from a shell
-    # with an orphan outliving its parent, the exit-status path). This session
-    # ends with `exit 3` so the kernel's `run:` status line covers the batch
-    # status of a process whose children were reaped lazily.
-    sh_start || return 1
-    sh_cmd "echo hi" || return 1
-    sh_cmd "ls" || return 1
-    sh_cmd "cat demo.txt" || return 1
-    sh_cmd "malloct" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "date" || return 1
-    sh_cmd "uptime" || return 1
-    sh_cmd "yieldt" "$SPIN_TIMEOUT" || return 1
-    sh_cpuhard_session || return 1
-    sh_mmap_session || return 1
-    sh_fork_session || return 1
-    sh_ctrl_c_session || return 1
-    sh_write_warmup || return 1
-    sh_cwd_session cleanup || return 1
-    sh_sig_session || return 1
-    sh_smp_session || return 1
-    sh_net_session || return 1
-    sh_jobs_session || return 1
-    sh_big_warmup || return 1
-    sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
-    before=$(prompt_count)
-    send_keys "exit 3"
-    wait_prompt $((before + 1)) "exit 3 (sh)" || return 1
+    # Teardown flush on the boot stack: `run wrnc.elf` writes WRNC.TXT and
+    # exits without close; the batch-end cleanup must flush it. Run before the
+    # baseline so the first ELF snapshot is warm.
+    run_cmd "run wrnc.elf" || return 1
+    run_cmd "cat wrnc.txt" || return 1
+
+    if [ "$SHARD" = kern ]; then
+        # One-time heap warm-up: the first run of each larger ELF grows the
+        # kernel heap (a retained frame, not a teardown leak). Warm up before
+        # the first meminfo so the counts below isolate run/exit teardown.
+        run_interactive "run echo.elf" "run: loaded .echo\.elf." "warmup" || return 1
+        run_cmd "run heap.elf" || return 1
+        run_cmd "run fdtest.elf" || return 1
+        # panic.elf is warmed up here for the same reason (new ELF snapshot).
+        run_cmd "run panic.elf" || return 1
+        # mmapt.elf: new ELF snapshot (same reason).
+        run_cmd "run mmapt.elf" "$SPIN_TIMEOUT" || return 1
+        run_cmd "run forkt.elf" "$SPIN_TIMEOUT" || return 1
+        # The first two-process run grows the heap for both ELF snapshots; do
+        # it before the baseline meminfo.
+        run_cmd "run spin_a.elf spin_b.elf" "$SPIN_TIMEOUT" || return 1
+        # Warm up the new ELFs and the blocking paths (echo blocked on stdin
+        # while spin_b runs; sleep alone idles the CPU; sleep next to busy).
+        run_interactive "run echo.elf spin_b.elf" "^spin B done$" "ok2" "$SPIN_TIMEOUT" || return 1
+        run_cmd "run sleep.elf" || return 1
+        run_cmd "run sleep.elf spin_a.elf" "$SPIN_TIMEOUT" || return 1
+        # Warm up spawn/wait (loads args.elf, panic.elf and sleep.elf from
+        # inside a process; the orphaned sleep child outlives spawnt).
+        run_cmd "run spawnt.elf" "$SPIN_TIMEOUT" || return 1
+    fi
+
+    if [ "$SHARD" = sh ] || [ "$SHARD" = fs ] || [ "$SHARD" = net ]; then
+        # Warm-up user-shell session. It runs the measured scripts (so every
+        # ELF/path/directory snapshot and the large paths are warm) and ends
+        # with `exit 3` so the kernel's status line covers the batch exit.
+        sh_start || return 1
+        case $SHARD in
+            sh)
+                sh_script tests/kill.sh || return 1
+                sh_script tests/core.sh || return 1
+                sh_cmd_input "echo.elf" "zz" || return 1
+                sh_script tests/ext.sh || return 1
+                sh_ctrl_c_session || return 1
+                sh_interrupt "busy | wc" || return 1
+                sh_sig_session || return 1
+                sh_jobs_session || return 1
+                sh_stdin_script_check || return 1
+                sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
+                ;;
+            fs)
+                sh_write_warmup || return 1
+                sh_interrupt "busy | wc" || return 1
+                sh_cwd_session cleanup || return 1
+                sh_big_warmup || return 1
+                ;;
+            net)
+                sh_net_session || return 1
+                ;;
+        esac
+        before=$(prompt_count)
+        send_keys "exit 3"
+        wait_prompt $((before + 1)) "exit 3 (sh)" || return 1
+    fi
 
     run_cmd "meminfo" || return 1
 
-    # Interactive stdin: `run echo.elf` blocks in the kernel until a line is
-    # typed; the program echoes the line and exits.
-    run_interactive "run echo.elf" "run: loaded .echo\.elf." "hello" || return 1
+    if [ "$SHARD" = kern ]; then
+        # Interactive stdin: `run echo.elf` blocks in the kernel until a line
+        # is typed; the program echoes the line and exits.
+        run_interactive "run echo.elf" "run: loaded .echo\.elf." "hello" || return 1
     run_cmd "meminfo" || return 1
 
     # Demand paging (brk + first-touch faults): free frames must return after
@@ -735,110 +940,117 @@ drive_shell() {
     # the orphan's too) must come back.
     run_cmd "run spawnt.elf" "$SPIN_TIMEOUT" || return 1
     run_cmd "meminfo" || return 1
+    fi
 
-    # User-space shell (measured session, between meminfo pairs): builtins,
-    # external programs (`<word>.elf`) with argv and exit statuses, a missing
-    # program, a panicking one, a stdin reader (the child owns stdin while sh
-    # waits), ls/cat as external programs, then spawnt repeatedly in one
-    # session (see the slot arithmetic at the loop).
-    sh_start || return 1
-    sh_cmd "echo hi" || return 1
-    sh_cmd "pid" || return 1
-    sh_cmd "help" || return 1
-    sh_cmd "hello" || return 1
-    sh_cmd "args x y" || return 1
-    sh_cmd "nosuch" || return 1
-    sh_cmd "panic" || return 1
-    sh_cmd_input "echo.elf" "zz" || return 1
-    sh_cmd "ls" || return 1
-    sh_cmd "ls efi/boot" || return 1
-    sh_cmd "ls demo.txt" || return 1
-    sh_cmd "ls nosuch" || return 1
-    sh_cmd "cat demo.txt" || return 1
-    sh_cmd "cat nosuch" || return 1
-    # User heap allocator (brk-backed `alloc`) and its out-of-memory path.
-    sh_cmd "malloct" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "malloct oom" || return 1
-    # Time and yield syscalls: wall clock, uptime before/after `sleep 50`, and
-    # two processes alternating through `yield`.
-    sh_cmd "date" || return 1
-    sh_cmd "uptime" || return 1
-    sh_cmd "sleep 50" || return 1
-    sh_cmd "uptime" || return 1
-    sh_cmd "yieldt" "$SPIN_TIMEOUT" || return 1
-    # CPU hardening: RFLAGS.AC cleared on kernel entry, UMIP #GP.
-    sh_cpuhard_session || return 1
-    # Anonymous mmap: see sh_mmap_session.
-    sh_mmap_session || return 1
-    # fork + copy-on-write: see sh_fork_session.
-    sh_fork_session || return 1
-    # Ctrl-C and kill: see sh_ctrl_c_session.
-    sh_ctrl_c_session || return 1
-    sh_write_session || return 1
-    sh_cwd_session || return 1
-    sh_sig_session || return 1
-    sh_smp_session || return 1
-    sh_net_session || return 1
-    sh_jobs_session || return 1
-    sh_big_session || return 1
-    # Dead-slot reaping proof. 8 slots - 1 (sh) = 7 usable. spawnt itself
-    # needs 1 and, at its peak, one live child (args, panic, then the sleep
-    # orphan) = 2 free slots. Every run leaves one orphaned sleep.elf that
-    # ends up Dead; without reaping that slot leaks (sh reaps spawnt, the
-    # orphan has no parent). Run n starts with n-1 leaked slots, so it needs
-    # 7 - (n-1) >= 2, i.e. n <= 6: run 7 is the first that fails (its child
-    # spawn gets no slot -> `spawntest: FAIL`). With reaping all 7 pass.
-    i=0
-    while [ "$i" -lt 7 ]; do
-        sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
-        i=$((i + 1))
-    done
-    sh_exec_hello || return 1
-    run_cmd "meminfo" || return 1
-    # Interrupt counters after the whole sh session incl. the FAT write path.
-    run_cmd "irqs" || return 1
+    if [ "$SHARD" = sh ]; then
+        # User-space shell core: builtins, external programs, argv/status,
+        # stdin, mmap/fork/cpuhard, Ctrl-C, signals, jobs and smpt. The bulk
+        # is a guest script; host-driven parts inject Ctrl-C or console stdin.
+        sh_start || return 1
+        sh_script tests/kill.sh || return 1
+        sh_script tests/core.sh || return 1
+        sh_cmd_input_ps2 "echo.elf" "zz" || return 1
+        sh_script tests/ext.sh || return 1
+        sh_ctrl_c_session || return 1
+        sh_interrupt "busy | wc" || return 1
+        sh_ps2_echo_session || return 1
+        sh_sig_session || return 1
+        sh_jobs_session || return 1
+        # Dead-slot reaping proof. 8 slots - 1 (sh) = 7 usable. spawnt itself
+        # needs 1 and, at its peak, one live child (args, panic, then the
+        # sleep orphan) = 2 free slots. Every run leaves one orphaned sleep
+        # that ends up Dead; run n starts with n-1 leaked slots, so run 7 is
+        # the first that fails unless Dead slots are reaped.
+        i=0
+        while [ "$i" -lt 7 ]; do
+            sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
+            i=$((i + 1))
+        done
+        sh_exec_hello || return 1
+        run_cmd "meminfo" || return 1
+    elif [ "$SHARD" = fs ]; then
+        # FAT write/unlink/mkdir/rmdir, long names, pipes/redirection,
+        # current directory, exec and the >1 MiB paths. Everything the
+        # host-side mtools/fsck checks expect is produced here.
+        sh_start || return 1
+        sh_write_session || return 1
+        sh_interrupt "busy | wc" || return 1
+        sh_cwd_session || return 1
+        sh_big_session || return 1
+        sh_exec_hello || return 1
+        run_cmd "meminfo" || return 1
+        # Second `irqs`: AHCI MSI completion count after the FAT-heavy sh
+        # session (the first counter line is from the common baseline).
+        run_cmd "irqs" || return 1
+    elif [ "$SHARD" = net ]; then
+        sh_start || return 1
+        sh_net_session || return 1
+        sh_exit
+        run_cmd "meminfo" || return 1
+    fi
 
-    # Kernel shell: Ctrl-C cancels a typed line (`^C`), and interrupts the
-    # foreground `run` process (status 130). Every frame must come back.
-    before=$(prompt_count)
-    echo_before=$(log_count '^> ech$')
-    send_text "ech"
-    wait_log_count '^> ech$' $((echo_before + 1)) "the partial kernel line 'ech'" "$PROMPT_TIMEOUT" || return 1
-    send_ctrl_c
-    wait_prompt $((before + 1)) "ech + Ctrl-C (kernel)" || return 1
-    run_cmd "echo cancelled" || return 1
-    before=$(prompt_count)
-    busy_before=$(log_count '^busy: start$')
-    send_keys "run busy.elf"
-    wait_log_count '^busy: start$' $((busy_before + 1)) "run busy.elf to start" "$PROMPT_TIMEOUT" || return 1
-    send_ctrl_c
-    wait_prompt $((before + 1)) "run busy.elf + Ctrl-C" || return 1
-    run_cmd "meminfo" || return 1
+    if [ "$SHARD" = kern ]; then
+        # Kernel-shell Ctrl-C: `ech` was cancelled in the common section; here
+        # the PS/2 key must interrupt a foreground `run busy.elf`.
+        before=$(prompt_count)
+        busy_before=$(log_count '^busy: start$')
+        send_keys "run busy.elf"
+        wait_log_count '^busy: start$' $((busy_before + 1)) "run busy.elf to start" "$PROMPT_TIMEOUT" || return 1
+        send_ctrl_c
+        wait_prompt $((before + 1)) "run busy.elf + Ctrl-C" || return 1
+        run_cmd "meminfo" || return 1
 
-    # Teardown flush on the boot stack: `run wrnc.elf` writes WRNC.TXT and
-    # exits without close; the batch-end cleanup must flush it.
-    run_cmd "run wrnc.elf" || return 1
-    run_cmd "cat wrnc.txt" || return 1
-    run_cmd "meminfo" || return 1
+        # Ring-3 crash: null-pointer page fault must kill only the process
+        # and leave the shell alive (next command must work).
+        run_cmd "run crash.elf" || return 1
+        run_cmd "echo alive" || return 1
+    fi
 
-    # Ring-3 crash: null-pointer page fault must kill only the process and
-    # leave the shell alive (next command must work).
-    run_cmd "run crash.elf" || return 1
-    run_cmd "echo alive" || return 1
+    # Every non-kern shard still needs at least three frames lines: the
+    # baseline, the post-session meminfo above, and this warmed-up pair.
+    if [ "$SHARD" != kern ]; then
+        run_cmd "run hello.elf" || return 1
+        run_cmd "meminfo" || return 1
+    fi
+    if [ "$SHARD" = boot ]; then
+        run_cmd "run hello.elf" || return 1
+        run_cmd "meminfo" || return 1
+    fi
+
+    # Deliberate end-of-shard diagnostics. The machine halts, so these are
+    # the last commands; check_common allows exactly these after their marker.
+    if [ "$SHARD" = boot ]; then
+        crash_trigger "crash panic" "KERNEL PANIC" || return 1
+    elif [ "$SHARD" = kern ]; then
+        crash_trigger "crash fault" "^EXCEPTION 14 " || return 1
+    fi
 
     printf 'quit\n' >&3
 }
 
 controller_status=0
-if drive_shell; then :; else controller_status=1; fi
+if drive_shard; then :; else controller_status=1; fi
 if [ "$controller_status" -ne 0 ]; then
     # Do not leave a stuck QEMU behind; the monitor is still responsive.
     printf 'quit\n' >&3 2>/dev/null || true
 fi
 exec 3>&-
+exec 4>&-
 
 qemu_status=0
 if wait "$qemu_pid"; then :; else qemu_status=$?; fi
+# QEMU closed the write end of serial.out: give the reader a bounded drain
+# (2 s) and kill it if a failed QEMU never opened the FIFO.
+if [ -n "$serial_pid" ]; then
+    tries=0
+    while [ "$tries" -lt 100 ] && kill -0 "$serial_pid" 2>/dev/null; do
+        sleep 0.02
+        tries=$((tries + 1))
+    done
+    kill "$serial_pid" 2>/dev/null || true
+    wait "$serial_pid" 2>/dev/null || true
+    serial_pid=
+fi
 
 if [ "$qemu_status" -eq 124 ]; then
     echo "test: FAIL - QEMU did not finish within ${TOTAL_TIMEOUT}s (timeout)"
@@ -871,7 +1083,137 @@ if [ "$controller_status" -ne 0 ]; then
     exit 1
 fi
 
+sh_expect() {
+    occ=$1
+    cmd=$2
+    shift 2
+    if ! SH_PATS=$(printf '%s\n' "$@") SH_CMD=$cmd SH_OCC=$occ SH_NP=$# awk '
+        BEGIN { np = ENVIRON["SH_NP"] + 0; occ = ENVIRON["SH_OCC"] + 0; cmd = "$ " ENVIRON["SH_CMD"]; split(ENVIRON["SH_PATS"], P, "\n") }
+        /^> run sh\.elf$/ { runs++; ins = (runs == 2); next }
+        /^> / { ins = 0 }
+        ins && $0 == cmd { if (++seen == occ) { st = 1; idx = 0 } else if (st == 1) { st = 0 } ; next }
+        ins && st == 1 {
+            if (idx < np) { if ($0 ~ P[idx + 1]) idx++; else st = 0 }
+            else { if ($0 ~ /^sh: script .* done$/) next; if ($0 ~ /^\$ /) ok = 1; st = 0 }
+        }
+        END { exit ok ? 0 : 1 }' "$LOG"; then
+        echo "test: FAIL - sh: occurrence $occ of '$cmd' did not print the expected lines ($*) followed by a prompt"
+        status=1
+    fi
+}
+
 status=0
+
+# Global invariants every shard must satisfy (A2). The feature checks below
+# may add to these, never weaken them.
+check_common() {
+    if ! grep -q "\[os\] kernel" "$LOG"; then
+        echo "test: FAIL - kernel banner missing from $LOG"
+        status=1
+    fi
+    if ! awk '/^> crash (panic|fault)$/ { allow=1; next } /EXCEPTION|KERNEL PANIC/ { if (!allow) bad=1 } END { exit bad ? 1 : 0 }' "$LOG"; then
+        echo "test: FAIL - kernel took an exception or panic (see $LOG)"
+        status=1
+    fi
+    faults=$(grep -c '^process: fault' "$LOG" || true)
+    case $SHARD in
+        boot|fs|net) want_faults=0 ;;
+        sh) want_faults=6 ;;   # cpuhard umip + mmapt hole/ro in warm and measured
+        kern) want_faults=1 ;; # crash.elf
+    esac
+    if [ "${faults:-0}" -ne "$want_faults" ]; then
+        echo "test: FAIL - $faults 'process: fault' line(s), expected $want_faults for shard $SHARD"
+        status=1
+    fi
+    if [ "$(log_count 'ready\. Type')" -ne 1 ]; then
+        echo "test: FAIL - the kernel ready banner was not printed exactly once"
+        status=1
+    fi
+    if ! awk '/^\[os\] kernel 0\.1\.0 up/{st=1; next} st==1 && /^\[os\] init: starting sh\.elf$/{st=2; next} st==2 && /^sh: type .help. for commands/{st=3; next} st==3 && /^\$ /{st=4} st==4 && /^\$ echo booted$/{st=5; next} st==5 && /^booted$/{st=6; next} st==6 && /^\$ exit$/{st=7; next} st==7 && /ready\. Type/{st=8; next} st==8 && /^> /{st=9} END{exit (st==9)?0:1}' "$LOG"; then
+        echo "test: FAIL - boot order was not banner -> init -> sh greeting -> '\$ ' -> echo booted -> exit -> kernel ready -> '> '"
+        status=1
+    fi
+    if [ "$SMP" -gt 1 ]; then
+        if ! grep -q "^\[os\] smp: $SMP cpus online$" "$LOG"; then
+            echo "test: FAIL - boot log lacks '[os] smp: $SMP cpus online'"
+            status=1
+        fi
+        if grep -q "^\[os\] smp: .*did not start\|^\[os\] smp: .*skipped" "$LOG"; then
+            echo "test: FAIL - an application processor did not start"
+            status=1
+        fi
+    else
+        if grep -q "^\[os\] smp:" "$LOG"; then
+            echo "test: FAIL - SMP=1 must not print an smp: boot line"
+            status=1
+        fi
+    fi
+    if ! grep -q '^\[os\] cpu: smep on, smap on, umip on$' "$LOG"; then
+        echo "test: FAIL - boot log lacks '[os] cpu: smep on, smap on, umip on'"
+        status=1
+    fi
+    if ! grep -Eq '^\[os\] acpi: madt lapic 0x[0-9a-f]+, [1-9][0-9]* ioapic' "$LOG"; then
+        echo "test: FAIL - boot log lacks the '[os] acpi: madt lapic ... ioapic' line"
+        status=1
+    fi
+    if ! grep -Eq '^\[os\] ioapic: id [0-9]+ at 0x[0-9a-f]+, gsi [0-9]+\.\.[0-9]+, all entries masked$' "$LOG"; then
+        echo "test: FAIL - boot log lacks the '[os] ioapic: ... all entries masked' line"
+        status=1
+    fi
+    if ! grep -Eq '^\[os\] apic: lapic id [0-9]+, timer 100 Hz \([0-9]+ counts/tick\)$' "$LOG"; then
+        echo "test: FAIL - boot log lacks '[os] apic: lapic id N, timer 100 Hz (C counts/tick)'"
+        status=1
+    fi
+    if ! sed -n 's/^\[os\] apic: lapic id [0-9]*, timer 100 Hz (\([0-9]*\) counts\/tick)$/\1/p' "$LOG" | awk '{c=$1+0} END{exit (c >= 400000 && c <= 900000)?0:1}'; then
+        echo "test: FAIL - LAPIC timer calibration is outside the sane band (400000..900000 counts/tick)"
+        status=1
+    fi
+    if ! grep -Eq '^\[os\] ioapic: irq1 -> gsi [0-9]+ \(pin [0-9]+ of ioapic id [0-9]+\) vector 33, fixed, physical dest [0-9]+,' "$LOG"; then
+        echo "test: FAIL - boot log lacks the IOAPIC keyboard route (irq1 -> vector 33)"
+        status=1
+    fi
+    if ! grep -Eq '^\[os\] serial: rx irq4 -> vector 36$' "$LOG"; then
+        echo "test: FAIL - boot log lacks the COM1 receive route ('[os] serial: rx irq4 -> vector 36')"
+        status=1
+    fi
+    if ! grep -q '^\[os\] irq: apic mode, pic masked' "$LOG" || grep -q 'pic/pit fallback' "$LOG"; then
+        echo "test: FAIL - the kernel did not switch to the APIC interrupt path (or fell back to the PIC/PIT)"
+        status=1
+    fi
+    if grep -q 'unexpected vector' "$LOG"; then
+        echo "test: FAIL - an interrupt arrived on a vector with no handler"
+        status=1
+    fi
+    if ! grep -q '^\[os\] ahci: msi vector 0x40$' "$LOG"; then
+        echo "test: FAIL - boot log lacks '[os] ahci: msi vector 0x40'"
+        status=1
+    fi
+    if grep -q 'ahci: msi not arriving' "$LOG"; then
+        echo "test: FAIL - the AHCI MSI stopped arriving (fell back to polling)"
+        status=1
+    fi
+    if grep -q "flush at teardown failed\|^\[os\] ahci: cmd" "$LOG"; then
+        echo "test: FAIL - an AHCI command or a teardown flush failed (see $LOG)"
+        status=1
+    fi
+    if [ "$NET" = 1 ]; then
+        if ! grep -q '^\[os\] net: virtio-net [0-9a-f:]* ip 10\.0\.2\.15$' "$LOG"; then
+            echo "test: FAIL - boot log lacks '[os] net: virtio-net <mac> ip 10.0.2.15'"
+            status=1
+        fi
+    else
+        if grep -q '^\[os\] net:' "$LOG"; then
+            echo "test: FAIL - NET=0 must not print a net: boot line"
+            status=1
+        fi
+    fi
+    if ! awk '/^frames:.* free [0-9]+,/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); if (n==0) first=v; else if (v != first) bad=1; n++} END{exit (n>=3 && !bad)?0:1}' "$LOG"; then
+        echo "test: FAIL - free frame count did not return after run/exit (frame leak)"
+        status=1
+    fi
+    return 0
+}
+check_common
 
 if ! grep -q "\[os\] kernel" "$LOG"; then
     echo "test: FAIL - kernel banner missing from $LOG"
@@ -938,8 +1280,8 @@ if ! awk '/^> cat \/demo.txt$/{c=NR} /hello from the ESP/{if (c && NR > c) ok=1}
     status=1
 fi
 
-if grep -q "EXCEPTION" "$LOG"; then
-    echo "test: FAIL - kernel took an exception (see $LOG)"
+if ! awk '/^> crash (panic|fault)$/ { allow=1; next } /EXCEPTION|KERNEL PANIC/ { if (!allow) bad=1 } END { exit bad ? 1 : 0 }' "$LOG"; then
+    echo "test: FAIL - kernel took an exception or panic (see $LOG)"
     status=1
 fi
 
@@ -963,6 +1305,7 @@ if grep -q "probe: LEAK" "$LOG"; then
     status=1
 fi
 
+if [ "$SHARD" = kern ]; then
 if ! awk '/^> run echo\.elf$/{cmd=NR; loaded=0} /^run: loaded .echo\.elf./{if (cmd) loaded=NR} /^hello$/{if (loaded && NR > loaded) echoed=NR} /^> /{if (echoed && NR > echoed) prompt=1} END{exit (cmd && loaded && echoed && prompt)?0:1}' "$LOG"; then
     echo "test: FAIL - echo.elf did not print 'hello' and return to the prompt in order"
     status=1
@@ -1079,6 +1422,7 @@ if grep -q "spawntest: FAIL" "$LOG"; then
     status=1
 fi
 
+fi
 # Boot order: banner -> init line -> sh greeting -> `$ ` -> the auto-started
 # session's `echo booted` -> `exit` -> the kernel's ready banner -> `> `.
 if ! awk '/^\[os\] kernel 0\.1\.0 up/{st=1; next} st==1 && /^\[os\] init: starting sh\.elf$/{st=2; next} st==2 && /^sh: type .help. for commands/{st=3; next} st==3 && /^\$ /{st=4} st==4 && /^\$ echo booted$/{st=5; next} st==5 && /^booted$/{st=6; next} st==6 && /^\$ exit$/{st=7; next} st==7 && /ready\. Type/{st=8; next} st==8 && /^> /{st=9} END{exit (st==9)?0:1}' "$LOG"; then
@@ -1099,6 +1443,47 @@ fi
 # start because sh echoes its own Enter.
 SHS='/^> run sh\.elf$/{runs++; ins=(runs==2); next} /^> /{ins=0}'
 
+# Guest scripts: the child sh's transcript is `$ line` like the interactive
+# one, and the done marker appears at EOF. `tests/write.sh` runs in both the
+# warm-up and the measured session, so one marker exists per session.
+if [ "$SHARD" = fs ]; then
+if ! grep -q '^sh: script tests/write.sh done$' "$LOG"; then
+    echo "test: FAIL - sh: the guest write script did not print its done marker"
+    status=1
+fi
+
+fi
+if [ "$SHARD" = sh ]; then
+# The script file is on fd >= 3, so a stdin reader inside a script must read
+# the console: the host types `zz` at `$ echo.elf` and the next script line
+# must still run. If the script's fd leaked into fd 0, echo.elf would consume
+# the rest of the script instead.
+if ! awk '/^\$ echo stdin-probe$/{st=1; next}
+          st==1 && /^stdin-probe$/{st=2; next}
+          st==2 && /^\$ echo\.elf$/{st=3; next}
+          st==3 && /^zz$/{st=4; next}
+          st==4 && /^\$ echo after-stdin$/{st=5; next}
+          st==5 && /^after-stdin$/{st=6; next}
+          st==6 && /^sh: script tests\/stdin\.sh done$/{ok=1}
+          END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: a stdin reader in a script did not read the console (script content leaked into fd 0?)"
+    status=1
+fi
+
+# PS/2 echo and Backspace: `ecx` + Backspace + `ho ps2ok` must execute
+# `echo ps2ok`; the raw transcript contains the erase sequence, and the
+# command's output proves the line is exactly right.
+if ! grep -Fq "$(printf 'ecx\b \bho ps2ok')" "$LOG"; then
+    echo "test: FAIL - sh: PS/2 Backspace did not erase the typed 'X' in the echoed line"
+    status=1
+fi
+if ! awk "$SHS"' ins && /^ps2ok$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: PS/2 typing/Backspace did not execute 'echo ps2ok'"
+    status=1
+fi
+
+fi
+if [ "$SHARD" = sh ]; then
 if ! awk "$SHS"' ins && /^\$ echo hi$/{c=NR} ins && c && NR>c && /^hi$/{ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - sh: 'echo hi' did not print 'hi'"
     status=1
@@ -1214,6 +1599,7 @@ if grep -q "yield: FAIL" "$LOG"; then
     status=1
 fi
 
+fi
 # Interrupt controllers: ACPI MADT -> local APIC timer (calibrated) + IOAPIC
 # keyboard route, PIC masked; never the PIC/PIT fallback under QEMU q35.
 if ! grep -Eq '^\[os\] acpi: madt lapic 0x[0-9a-f]+, [1-9][0-9]* ioapic' "$LOG"; then
@@ -1244,6 +1630,11 @@ if ! grep -Eq '^\[os\] ioapic: irq1 -> gsi [0-9]+ \(pin [0-9]+ of ioapic id [0-9
     status=1
 fi
 
+if ! grep -Eq '^\[os\] serial: rx irq4 -> vector 36$' "$LOG"; then
+    echo "test: FAIL - boot log lacks the COM1 receive route ('[os] serial: rx irq4 -> vector 36')"
+    status=1
+fi
+
 if ! grep -q '^\[os\] irq: apic mode, pic masked' "$LOG" || grep -q 'pic/pit fallback' "$LOG"; then
     echo "test: FAIL - the kernel did not switch to the APIC interrupt path (or fell back to the PIC/PIT)"
     status=1
@@ -1254,10 +1645,14 @@ if grep -q 'unexpected vector' "$LOG"; then
     status=1
 fi
 
-# `irqs` (kernel shell): timer and keyboard interrupts were really delivered
-# through the APIC path, and nothing landed on an unhandled vector.
-if ! awk '/^> irqs$/{c=NR} c && NR > c && /^irqs: timer [0-9]+, keyboard [0-9]+, ahci [0-9]+, spurious [0-9]+, unknown [0-9]+$/{if ($3+0 > 0 && $5+0 > 0 && $11+0 == 0) ok=1} END{exit ok?0:1}' "$LOG"; then
+# `irqs` (kernel shell): timer, keyboard and serial interrupts were really
+# delivered through the APIC path, and nothing landed on an unhandled vector.
+if ! awk '/^> irqs$/{c=NR} c && NR > c && /^irqs: timer [0-9]+, keyboard [0-9]+, serial [0-9]+, ahci [0-9]+, spurious [0-9]+, unknown [0-9]+$/{if ($3+0 > 0 && $5+0 > 0 && $13+0 == 0) ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - 'irqs' did not show timer > 0, keyboard > 0 and unknown 0"
+    status=1
+fi
+if ! awk '/^> irqs$/{c=NR} c && NR > c && /^irqs: timer [0-9]+, keyboard [0-9]+, serial [0-9]+, ahci [0-9]+, spurious [0-9]+, unknown [0-9]+$/{if ($7+0 > 0) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - 'irqs' did not show serial > 0 (COM1 RX interrupts)"
     status=1
 fi
 
@@ -1278,21 +1673,26 @@ if grep -q 'ahci: msi not arriving' "$LOG"; then
     status=1
 fi
 
-if ! awk '/^> irqs$/{n++; next} n==2 && /^irqs: timer [0-9]+, keyboard [0-9]+, ahci [0-9]+, spurious/{if ($7+0 > 1000) ok=1} END{exit ok?0:1}' "$LOG"; then
+if [ "$SHARD" = fs ]; then
+if ! awk '/^> irqs$/{n++; next} n==2 && /^irqs: timer [0-9]+, keyboard [0-9]+, serial [0-9]+, ahci [0-9]+, spurious/{if ($9+0 > 1000) ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - 'irqs' after the FAT write session did not show ahci > 1000"
     status=1
 fi
 
+fi
 # Timer rate against the host clock: guest uptime across `uptime; sleep 3000;
 # uptime` (typed keys included) must track the host's wall-clock delta between
 # the same two prompts within 15% + 0.5 s. A mis-calibrated LAPIC timer
 # (e.g. 2x fast) fails; the slack covers 0.1 s prompt polling at both ends and
 # TCG scheduling jitter.
+if [ "$SHARD" = boot ]; then
 if ! awk -v h1="$TIME_H1" -v h2="$TIME_H2" '/^> sleep 3000$/{armed=1; next} /^up [0-9]+\.[0-9][0-9] s$/{if (!armed) prev=$2+0; else if (!t2) t2=$2+0} END{dt=t2-prev; dh=(h2-h1)/1000; exit (armed && t2 && dt >= 3.0 && dt >= dh*0.85-0.5 && dt <= dh*1.15+0.5)?0:1}' "$LOG"; then
     echo "test: FAIL - guest uptime across 'sleep 3000' ($TIME_H1 -> $TIME_H2 host ms) does not track the host clock (timer rate)"
     status=1
 fi
 
+fi
+if [ "$SHARD" = sh ]; then
 # Anonymous mmap (measured sh session): the full check, a touch inside an
 # unmapped hole (not-present fault outside every area: err=0x6) and a write to
 # a read-only page (protection fault: err=0x7), both killed with status 142.
@@ -1316,6 +1716,8 @@ if grep -q "mmap: FAIL\|probe: mmap FAIL\|probe: path FAIL" "$LOG"; then
     status=1
 fi
 
+fi
+if [ "$SHARD" = kern ]; then
 # The measured kernel-shell `run mmapt.elf` (second one): it prints `mmap: ok`
 # and the free-frame count after it equals the one before it.
 if ! awk '/^> run mmapt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^mmap: ok$/{if (runs==2) done=1} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
@@ -1323,6 +1725,8 @@ if ! awk '/^> run mmapt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{matc
     status=1
 fi
 
+fi
+if [ "$SHARD" = sh ]; then
 # fork + copy-on-write (measured sh session): the whole forkt check, and the
 # kernel-shell run of forkt.elf between two meminfos frees every frame.
 if ! awk "$SHS"' ins && /^\$ forkt$/{st=1; next} ins && st==1 && /^fork: ok$/{st=2; next} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
@@ -1335,11 +1739,15 @@ if grep -q "fork: FAIL" "$LOG"; then
     status=1
 fi
 
+fi
+if [ "$SHARD" = kern ]; then
 if ! awk '/^> run forkt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^fork: ok$/{if (runs==2) done=1} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
     echo "test: FAIL - free frame count changed around the measured run forkt.elf (shared frame leaked or double-freed?)"
     status=1
 fi
 
+fi
+if [ "$SHARD" = sh ]; then
 # CPU hardening: the boot line (QEMU `-cpu max` provides all three), then the
 # measured session's `cpuhard` (AC set across a syscall) and `cpuhard umip`
 # (sgdt in ring 3: #GP, vector 13, killed with status 128 + 13).
@@ -1363,6 +1771,8 @@ if grep -q "cpuhard: .*FAIL" "$LOG"; then
     status=1
 fi
 
+fi
+if [ "$SHARD" = sh ]; then
 # Dead-slot reaping: seven spawnt runs in one sh session (see the arithmetic
 # at the loop in drive_shell), all ok. The only other legitimate "not found"
 # lines in the session are the write session's `ls sub` after `rmdir sub` and
@@ -1421,38 +1831,24 @@ if ! awk "$SHS"' ins && /^\$ kill 9999$/{st=1; next} ins && st==1 && /^kill: 999
     status=1
 fi
 
+fi
 if ! awk '/^> ech\^C$/{st=1; next} st==1 && /^> echo cancelled$/{st=2; next} st==2 && /^cancelled$/{st=3; next} st==3 && /^> /{ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - kernel shell: Ctrl-C did not print '^C' and cancel the typed line"
     status=1
 fi
 
+if [ "$SHARD" = kern ]; then
 if ! awk '/^> run busy\.elf$/{st=1; next} st==1 && /^run: loaded .busy\.elf./{st=2; next} st==2 && /^busy: start$/{st=3; next} st==3 && /^run: .busy\.elf. exited with status 130$/{st=4; next} st==4 && /^> /{ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - kernel shell: Ctrl-C did not end 'run busy.elf' with 'exited with status 130' and a prompt"
     status=1
 fi
 
+fi
+if [ "$SHARD" = fs ]; then
 # --- Write path (measured sh session): sh_expect OCC CMD PATTERN...: the OCC-th
 # prompt line `$ CMD` of the measured session is followed by exactly one line per
 # PATTERN (anchored regexes), then the next prompt line. Patterns travel through
 # the environment so awk does not mangle their backslashes.
-sh_expect() {
-    occ=$1
-    cmd=$2
-    shift 2
-    if ! SH_PATS=$(printf '%s\n' "$@") SH_CMD=$cmd SH_OCC=$occ SH_NP=$# awk '
-        BEGIN { np = ENVIRON["SH_NP"] + 0; occ = ENVIRON["SH_OCC"] + 0; cmd = "$ " ENVIRON["SH_CMD"]; split(ENVIRON["SH_PATS"], P, "\n") }
-        /^> run sh\.elf$/ { runs++; ins = (runs == 2); next }
-        /^> / { ins = 0 }
-        ins && $0 == cmd { if (++seen == occ) { st = 1; idx = 0 } else if (st == 1) { st = 0 } ; next }
-        ins && st == 1 {
-            if (idx < np) { if ($0 ~ P[idx + 1]) idx++; else st = 0 }
-            else { if ($0 ~ /^\$ /) ok = 1; st = 0 }
-        }
-        END { exit ok ? 0 : 1 }' "$LOG"; then
-        echo "test: FAIL - sh: occurrence $occ of '$cmd' did not print the expected lines ($*) followed by a prompt"
-        status=1
-    fi
-}
 
 sh_expect 1 "wr note.txt hello disk"
 sh_expect 1 "cat note.txt" '^hello disk$'
@@ -1527,7 +1923,7 @@ sh_expect 2 "pwd" '^/d1$'
 sh_expect 1 "wr f.txt hi"
 sh_expect 1 "cat f.txt" '^hi$'
 sh_expect 2 "ls" '^F\.TXT +3$'
-sh_expect 2 "hello" '^hello from user mode$'
+sh_expect 1 "hello" '^hello from user mode$'
 sh_expect 1 "cd .."
 sh_expect 3 "pwd" '^/$'
 sh_expect 1 "cat d1/f.txt" '^hi$'
@@ -1546,6 +1942,7 @@ if ! awk '/^> run sh\.elf$/{runs++; ins=(runs==2); next} ins && /^(\$ )?exec hel
     status=1
 fi
 
+fi
 # SMP: the boot marker follows SMP (none with one CPU), no AP is skipped, and
 # `smpt` saw at least min(2, SMP) distinct CPUs in the measured session.
 if [ "$SMP" -gt 1 ]; then
@@ -1563,12 +1960,15 @@ else
         status=1
     fi
 fi
+if [ "$SHARD" = sh ]; then
 sh_expect 1 "smpt" "^smp: cpus seen [0-9]+ of $SMP\$" '^smp: ok$'
 if grep -q "smp: FAIL" "$LOG"; then
     echo "test: FAIL - smpt reported a failing check"
     status=1
 fi
 
+fi
+if [ "$SHARD" = net ]; then
 # Networking. The boot marker exists only when QEMU gave the guest a NIC
 # (NET=1); with `-nic none` there is no `net:` line at all and the kernel boots
 # as before. `nett` (local sockets) runs in both modes; with a NIC the guest's
@@ -1607,7 +2007,9 @@ if [ "$NET" = 1 ]; then
     cat build/udp_echo.out build/udp_recv.out
 fi
 
+fi
 # Signals and background jobs (measured session).
+if [ "$SHARD" = sh ]; then
 if grep -q "sig: FAIL\|sigt: FAIL" "$LOG"; then
     echo "test: FAIL - sigt reported a failing check"
     status=1
@@ -1639,6 +2041,8 @@ if [ "${FG_MS:-0}" -lt 1000 ]; then
     status=1
 fi
 
+fi
+if [ "$SHARD" = fs ]; then
 # Files over 1 MiB (measured session): BIG.BIN is exactly 3145728 bytes, a pipe
 # carries all of it, the copy has the same size, and `wr -a` appends to a file
 # over 1 MiB (5 more bytes). The kernel shell's `cat` no longer cuts at 1 MiB.
@@ -1674,6 +2078,7 @@ if ! awk "$SHS"' ins && /^\$ ls kernel\.elf$/{k=1; next} ins && k && /^KERNEL\.E
     status=1
 fi
 
+fi
 if ! grep -q "^\[os\] fat: bounce buffer 256 sectors$" "$LOG"; then
     echo "test: FAIL - the FAT bounce buffer is not 256 sectors (32 consecutive frames): the 256-sector DMA path is not exercised"
     status=1
@@ -1690,11 +2095,12 @@ if ! awk '/^> run wrnc\.elf$/{st=1; next} st==1 && /^run: loaded .wrnc\.elf./{st
     status=1
 fi
 
+if [ "$SHARD" = fs ]; then
 # --- Host-side verification of build/os.img after QEMU exited (mtools from
 # the devShell). Everything the guest wrote must be visible to an independent
 # FAT implementation, and both FAT copies must agree.
-IMG=build/os.img
-HOSTDIR=build/hostchk
+IMG=$D/os.img
+HOSTDIR=$D/hostchk
 mkdir -p "$HOSTDIR"
 
 printf 'hello disk\nmore\n' > "$HOSTDIR/note.exp"
@@ -1819,10 +2225,51 @@ else
     echo "host: fsck.fat not available (dosfstools not in this devShell); skipped"
 fi
 
+fi
+
+# Deliberate crash diagnostics: the trigger must have produced a real
+# backtrace, and offline symbolization must map it back to the shell.
+if [ "$SHARD" = boot ] || [ "$SHARD" = kern ]; then
+    if [ "$SHARD" = boot ]; then
+        crash_marker="KERNEL PANIC"
+        crash_cmd="crash panic"
+    else
+        crash_marker="^EXCEPTION 14 "
+        crash_cmd="crash fault"
+    fi
+    if ! grep -q "$crash_marker" "$LOG" || ! grep -q "^> $crash_cmd$" "$LOG"; then
+        echo "test: FAIL - shard $SHARD did not run '$crash_cmd' and log '$crash_marker'"
+        status=1
+    fi
+    if [ "$(grep -c '^  bt #' "$LOG" || true)" -lt 2 ]; then
+        echo "test: FAIL - shard $SHARD crash did not emit at least 2 'bt #' lines"
+        status=1
+    fi
+    if ! scripts/symbolize.sh "$LOG" build/kernel.debug.elf > "$D/symbolized.log"; then
+        echo "test: FAIL - shard $SHARD symbolization failed"
+        status=1
+    else
+        if ! grep -q '^  bt #.*-> .*shell::' "$D/symbolized.log"; then
+            echo "test: FAIL - shard $SHARD backtrace did not symbolize to a shell function"
+            status=1
+        fi
+        # If addr2line gave a file:line, the adjusted return address must land
+        # in shell.rs at the crash built-in's call site.
+        if grep -q '^  bt #[0-9].* -> .*([^)]*:[0-9]' "$D/symbolized.log"; then
+            if ! grep -q '^  bt #[0-9].* -> .*shell::exec.*kernel/src/shell\.rs:[0-9]' "$D/symbolized.log"; then
+                echo "test: FAIL - shard $SHARD shell::exec frame did not resolve to kernel/src/shell.rs"
+                status=1
+            fi
+        fi
+    fi
+fi
+
 if [ "$status" -ne 0 ]; then
     echo "---- $LOG ----"
     cat "$LOG"
     exit 1
 fi
 
-echo "test: OK (boot + echo + clear + uptime + help/version + negative paths + probe + stdin/echo + heap/fdtest + scheduler + leak + crash recovery + panic exit status + blocking stdin/sleep/idle + interrupt controllers + CPU hardening + anonymous mmap + fork and copy-on-write + files over 1 MiB + spawn/wait/argv verified + user-space shell and dead-slot reaping + Ctrl-C and kill + FAT write/unlink/mkdir/rmdir with host-side mtools verification + long file names + fd inheritance, dup/dup2, pipes, redirection and pipelines + exec, current directory and PATH-style lookup + signals and background jobs + SMP bring-up and smpt + networking: virtio-net, ARP/IPv4/UDP, sockets, host echo and receive)"
+echo "test: shard $SHARD OK"
+: > "$D/pass"
+exit 0

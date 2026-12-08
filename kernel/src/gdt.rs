@@ -5,8 +5,8 @@
 //! GDT is built from the same template, so a selector means the same thing on
 //! every CPU (`sigreturn` and the iretq frames validate against 0x1b/0x23).
 
-use core::arch::asm;
 use crate::percpu::MAX_CPUS;
+use core::arch::asm;
 use core::cell::UnsafeCell;
 
 const KERNEL_CODE: u64 = 0x00af_9a00_0000_ffff;
@@ -28,14 +28,14 @@ pub const TSS_SEL: u16 = 0x28;
 /// hardware layout (RSP0 at byte 4).
 #[repr(C, packed)]
 pub struct TaskStateSegment {
-    _reserved0: u32,       // 0
-    pub rsp0: u64,         // 4
-    pub rsp1: u64,         // 12
-    pub rsp2: u64,         // 20
-    _reserved1: u64,       // 28
-    pub ist: [u64; 7],     // 36..92 (ist[0] = IST1: #DF stack; others unused)
-    _reserved2: [u8; 10],  // 92..102
-    pub iopb: u16,         // 102
+    _reserved0: u32,      // 0
+    pub rsp0: u64,        // 4
+    pub rsp1: u64,        // 12
+    pub rsp2: u64,        // 20
+    _reserved1: u64,      // 28
+    pub ist: [u64; 7],    // 36..92 (ist[0] = IST1: #DF stack; others unused)
+    _reserved2: [u8; 10], // 92..102
+    pub iopb: u16,        // 102
 }
 
 struct TssCell(UnsafeCell<TaskStateSegment>);
@@ -44,6 +44,7 @@ struct TssCell(UnsafeCell<TaskStateSegment>);
 // transitions. Every access goes through a raw pointer.
 unsafe impl Sync for TssCell {}
 
+#[allow(clippy::declare_interior_mutable_const)] // per-CPU template copy, never a shared instance
 const TSS_INIT: TssCell = TssCell(UnsafeCell::new(TaskStateSegment {
     _reserved0: 0,
     rsp0: 0,
@@ -116,7 +117,10 @@ pub fn prepare_cpu(i: usize) {
     let tss = TSS[i].0.get();
     let gdt = GDT[i].0.get();
     unsafe {
-        let (low, high) = tss_desc(tss as u64, core::mem::size_of::<TaskStateSegment>() as u64 - 1);
+        let (low, high) = tss_desc(
+            tss as u64,
+            core::mem::size_of::<TaskStateSegment>() as u64 - 1,
+        );
         (*gdt)[5] = low;
         (*gdt)[6] = high;
     }

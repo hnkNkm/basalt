@@ -252,7 +252,7 @@ unsafe fn stub_addr(v: usize) -> u64 {
         255 => isr255,
         _ => panic!("idt: no stub for vector {}", v),
     };
-    f as u64
+    f as *const () as u64
 }
 
 /// Vectors that may be taken while kernel code holds a live `&mut` into the
@@ -293,8 +293,12 @@ fn pure_vector(vector: u32, frame: *mut InterruptFrame) -> u64 {
 }
 
 /// Bitmap of vectors already reported by `log_unknown_once`.
-static UNKNOWN_SEEN: [AtomicU64; 4] =
-    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static UNKNOWN_SEEN: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 
 fn log_unknown_once(vector: u32) {
     let bit = 1u64 << (vector & 63);
@@ -318,12 +322,13 @@ pub struct Resume {
 /// Vectors handled WITHOUT the BKL: they touch only MMIO and atomics (the
 /// AHCI MSI, the AHCI watchdog tick, spurious and unknown vectors; see
 /// `pure_vector`). Everything else (exceptions, syscall, timer, keyboard,
-/// reschedule IPI) is a kernel entry that takes the lock.
+/// serial RX, reschedule IPI) is a kernel entry that takes the lock.
 fn is_pure(vector: u32) -> bool {
     !(vector < 32
         || vector == 0x80
         || vector == crate::irq::VEC_TIMER
         || vector == crate::irq::VEC_KEYBOARD
+        || vector == crate::irq::VEC_SERIAL
         || vector == crate::irq::VEC_RESCHED)
 }
 
@@ -370,7 +375,10 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
         if holds {
             // Nested on the lock holder (an AHCI wait): nothing to do, the
             // holder looks at the scheduler when it is done.
-            return Resume { frame: frame as u64, release: 0 };
+            return Resume {
+                frame: frame as u64,
+                release: 0,
+            };
         }
     }
     let idle_entry = !ring3 && !holds && cpu.idle.load(Ordering::Relaxed);
@@ -381,7 +389,10 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
         && (vector == crate::irq::VEC_RESCHED || (vector == crate::irq::VEC_TIMER && !bsp))
         && !crate::process::work_pending()
     {
-        return Resume { frame: frame as u64, release: 0 };
+        return Resume {
+            frame: frame as u64,
+            release: 0,
+        };
     }
     let took = !holds;
     if took {
@@ -393,7 +404,10 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
             // an idle CPU at its release (`bkl_release`), and this CPU's own
             // next 10 ms tick retries.
             if !crate::bkl::try_lock() {
-                return Resume { frame: frame as u64, release: 0 };
+                return Resume {
+                    frame: frame as u64,
+                    release: 0,
+                };
             }
         } else {
             crate::bkl::lock();
@@ -444,6 +458,13 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
                 crate::irq::eoi(vector);
                 crate::process::on_resched(frame)
             }
+            crate::irq::VEC_SERIAL => {
+                crate::irq::SERIAL_COUNT.fetch_add(1, Ordering::Relaxed);
+                crate::serial::on_irq();
+                crate::process::wake_stdin();
+                crate::irq::eoi(vector);
+                crate::process::on_resched(frame)
+            }
             // The reschedule IPI: its job was to get here (deliver signals,
             // let an idle CPU pick work).
             _ => crate::process::on_resched(frame),
@@ -456,7 +477,6 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
 }
 
 core::arch::global_asm!(
-    ".intel_syntax noprefix",
     // One stub per vector. `has_err=1` vectors already have the CPU-pushed
     // error code on the stack; the others get a synthetic 0 so the register
     // block and the stack frame shape stay identical.

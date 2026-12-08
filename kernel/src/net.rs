@@ -29,6 +29,7 @@
 //! All state is protected by the BKL.
 
 use crate::print;
+use kcore::net::{be16, be32, csum_add, csum_fold, put16, put32, udp_sum};
 
 pub const OUR_IP: u32 = ip4(10, 0, 2, 15);
 pub const GATEWAY: u32 = ip4(10, 0, 2, 2);
@@ -125,7 +126,12 @@ struct Net {
     stats: Stats,
 }
 
-const EMPTY_SLOT: Slot = Slot { len: 0, src_port: 0, src_ip: 0, data: [0; MAX_DGRAM] };
+const EMPTY_SLOT: Slot = Slot {
+    len: 0,
+    src_port: 0,
+    src_ip: 0,
+    data: [0; MAX_DGRAM],
+};
 const EMPTY_SOCKET: Socket = Socket {
     used: false,
     port: 0,
@@ -137,9 +143,20 @@ const EMPTY_SOCKET: Socket = Socket {
 static mut NET: Net = Net {
     mac: [0; 6],
     up: false,
-    arp: [ArpEntry { ip: 0, mac: [0; 6], valid: false }; ARP_ENTRIES],
+    arp: [ArpEntry {
+        ip: 0,
+        mac: [0; 6],
+        valid: false,
+    }; ARP_ENTRIES],
     arp_next: 0,
-    pending: Pending { active: false, hop: 0, len: 0, tries: 0, last: 0, frame: [0; MAX_FRAME] },
+    pending: Pending {
+        active: false,
+        hop: 0,
+        len: 0,
+        tries: 0,
+        last: 0,
+        frame: [0; MAX_FRAME],
+    },
     // Every initializer is zero so the whole table stays in .bss.
     ip_id: 0,
     eph: 0,
@@ -162,6 +179,7 @@ static mut NET: Net = Net {
     },
 };
 
+#[allow(clippy::deref_addrof)] // static-mut accessor uses &raw, never a plain reference
 fn net() -> &'static mut Net {
     crate::bkl::assert_held();
     // SAFETY: BKL held; callers keep the reference short and never nest it.
@@ -193,61 +211,6 @@ pub fn init() {
 }
 
 // ---------------------------------------------------------------------------
-// Checksums and byte helpers
-// ---------------------------------------------------------------------------
-
-fn be16(b: &[u8], o: usize) -> u16 {
-    u16::from_be_bytes([b[o], b[o + 1]])
-}
-
-fn be32(b: &[u8], o: usize) -> u32 {
-    u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
-}
-
-fn put16(b: &mut [u8], o: usize, v: u16) {
-    b[o..o + 2].copy_from_slice(&v.to_be_bytes());
-}
-
-fn put32(b: &mut [u8], o: usize, v: u32) {
-    b[o..o + 4].copy_from_slice(&v.to_be_bytes());
-}
-
-/// Add `data` (big-endian 16-bit words, an odd last byte padded with 0) to a
-/// ones'-complement running sum.
-fn csum_add(mut sum: u32, data: &[u8]) -> u32 {
-    let mut i = 0;
-    while i + 1 < data.len() {
-        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < data.len() {
-        sum += (data[i] as u32) << 8;
-    }
-    sum
-}
-
-fn csum_fold(mut sum: u32) -> u16 {
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    sum as u16
-}
-
-/// UDP checksum over the pseudo header and `udp` (header + payload, with the
-/// checksum field as it stands). A received datagram is valid when the result
-/// is 0xffff; for a sent one the field is zero and the result complemented.
-fn udp_sum(src: u32, dst: u32, udp: &[u8]) -> u16 {
-    let mut s = 0u32;
-    s += src >> 16;
-    s += src & 0xffff;
-    s += dst >> 16;
-    s += dst & 0xffff;
-    s += 17;
-    s += udp.len() as u32;
-    csum_fold(csum_add(s, udp))
-}
-
-// ---------------------------------------------------------------------------
 // ARP
 // ---------------------------------------------------------------------------
 
@@ -260,7 +223,11 @@ fn arp_learn(n: &mut Net, ip: u32, mac: [u8; 6]) {
         e.mac = mac;
     } else {
         let i = n.arp_next;
-        n.arp[i] = ArpEntry { ip, mac, valid: true };
+        n.arp[i] = ArpEntry {
+            ip,
+            mac,
+            valid: true,
+        };
         n.arp_next = (i + 1) % ARP_ENTRIES;
     }
     // A packet waited for exactly this resolution: send it now.
@@ -412,7 +379,11 @@ fn udp_in(n: &mut Net, src: u32, dst: u32, udp: &[u8]) {
 /// Queue a datagram for the socket bound to `dport` and wake its receiver.
 fn deliver(n: &mut Net, src_ip: u32, src_port: u16, dport: u16, data: &[u8]) {
     // Port 0 is "unbound", never a destination.
-    let Some(i) = n.sockets.iter().position(|s| s.used && dport != 0 && s.port == dport) else {
+    let Some(i) = n
+        .sockets
+        .iter()
+        .position(|s| s.used && dport != 0 && s.port == dport)
+    else {
         n.stats.rx_no_socket += 1;
         return;
     };
@@ -441,7 +412,14 @@ fn deliver(n: &mut Net, src_ip: u32, src_port: u16, dport: u16, data: &[u8]) {
 
 /// Build Ethernet + IPv4 + UDP into `f` (destination MAC left zero); the
 /// frame length.
-fn build_udp(n: &mut Net, f: &mut [u8; MAX_FRAME], dst: u32, sport: u16, dport: u16, data: &[u8]) -> usize {
+fn build_udp(
+    n: &mut Net,
+    f: &mut [u8; MAX_FRAME],
+    dst: u32,
+    sport: u16,
+    dport: u16,
+    data: &[u8],
+) -> usize {
     let udp_len = 8 + data.len();
     let total = 20 + udp_len;
     f[6..12].copy_from_slice(&n.mac);

@@ -22,15 +22,12 @@
 //! its stack or CR3 is in use (`destroy_slot`).
 use crate::print;
 
-use alloc::vec::Vec;
-use crate::elf::Image;
 use crate::fd::FdTable;
 use crate::frames::{self, alloc_frame, free_frame};
 use crate::gdt::{USER_CODE_SEL, USER_DATA_SEL};
 use crate::idt::{CpuRegs, InterruptFrame};
-use crate::path::Cwd;
 use crate::paging::{NX, PCD, PRESENT, WRITABLE};
-use crate::vma::VmaTable;
+use alloc::vec::Vec;
 use common::{
     BootInfo, SigFrame, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE, PHYSMAP_BASE,
     PROT_READ, PROT_WRITE, SIGCHLD, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGTERM,
@@ -39,6 +36,9 @@ use common::{
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
+use kcore::elf::Image;
+use kcore::path::Cwd;
+use kcore::vma::VmaTable;
 
 const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
@@ -91,7 +91,7 @@ const KERNEL_STACK_STRIDE: u64 = 0x2_0000;
 /// the single 2 MiB page-table range `0xfffffffffee00000..0xffffffffff000000`
 /// (so no extra page tables), far above the AHCI ABAR (`0xffffffffc0000000`)
 /// and the heap, and below the DF stack (`0xffffffffff0fc000..`).
-const MAX_PROCS: usize = 8;
+pub const MAX_PROCS: usize = 8;
 /// `Sched::current` sentinel: no process owns the CPU (shell context).
 const NO_CURRENT: usize = MAX_PROCS;
 /// `Sched::current` while a CPU idles in the scheduler (`percpu::CUR_IDLE`).
@@ -383,7 +383,10 @@ pub extern "sysv64" fn bkl_release() {
     let (runnable, done) = {
         let s = sched();
         cpu.current.store(s.current, Ordering::Relaxed);
-        (s.slots.iter().any(|p| p.state == State::Runnable), s.batch_done)
+        (
+            s.slots.iter().any(|p| p.state == State::Runnable),
+            s.batch_done,
+        )
     };
     ANY_RUNNABLE.store(runnable, Ordering::Relaxed);
     BATCH_DONE.store(done, Ordering::Relaxed);
@@ -399,7 +402,8 @@ pub extern "sysv64" fn bkl_release() {
         }
         let c = crate::percpu::cpu_at(i);
         let kicked = c.kick.load(Ordering::Relaxed);
-        let idle_wake = !woke_idle && c.idle.load(Ordering::Relaxed) && !c.woken.load(Ordering::Relaxed);
+        let idle_wake =
+            !woke_idle && c.idle.load(Ordering::Relaxed) && !c.woken.load(Ordering::Relaxed);
         if kicked || (done && i == 0) || idle_wake {
             // The IPI may fail (ICR busy): then the obligations stay (the
             // kick flag is only cleared once it was sent) and the next
@@ -427,6 +431,23 @@ fn pcb() -> &'static mut Process {
 /// Top of `slot`'s kernel stack.
 fn stack_top(slot: usize) -> u64 {
     KERNEL_STACK_TOP - slot as u64 * KERNEL_STACK_STRIDE
+}
+
+/// Virtual range of `slot`'s always-mapped kernel stack (when mapped).
+pub fn kernel_stack_range(slot: usize) -> (u64, u64) {
+    let top = stack_top(slot);
+    (top - KERNEL_STACK_PAGES * 0x1000, top)
+}
+
+/// Virtual range of the boot CPU's #DF IST stack.
+pub fn df_stack_range() -> (u64, u64) {
+    (DF_STACK_TOP - DF_STACK_PAGES * 0x1000, DF_STACK_TOP)
+}
+
+/// Virtual range that can hold a user stack (demand-grown pages inside it are
+/// not necessarily present; readers must use `copy_from_user`).
+pub fn user_stack_range() -> (u64, u64) {
+    (USER_STACK_FLOOR, USER_STACK_TOP)
 }
 
 /// Set boot constants and allocate the permanent double-fault IST stack.
@@ -515,7 +536,10 @@ fn fb_avoid() -> (u64, u64) {
     if s.fb_size == 0 {
         return (0, 0);
     }
-    (s.fb_addr & !0x1f_ffff, (s.fb_addr + s.fb_size + 0x1f_ffff) & !0x1f_ffff)
+    (
+        s.fb_addr & !0x1f_ffff,
+        (s.fb_addr + s.fb_size + 0x1f_ffff) & !0x1f_ffff,
+    )
 }
 
 /// `SYS_MMAP`: reserve `len` bytes (rounded up to pages) of anonymous,
@@ -573,7 +597,9 @@ pub fn munmap(addr: u64, len: u64) -> Result<(), &'static str> {
                     // Shared (forked) frames only lose one owner.
                     frames::release(e & PTE_ADDR);
                     unsafe { *pte = 0 };
-                    unsafe { asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags)) };
+                    unsafe {
+                        asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags))
+                    };
                 }
             }
             page += 0x1000;
@@ -586,7 +612,9 @@ pub fn munmap(addr: u64, len: u64) -> Result<(), &'static str> {
         // does not reliably drop for ranges whose leaves were never present.
         // A frame reused as anything else would then be walked as a table, so
         // flush everything (CR3 reload) before this call returns.
-        unsafe { asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack, preserves_flags)) };
+        unsafe {
+            asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack, preserves_flags))
+        };
     }
     Ok(())
 }
@@ -674,7 +702,9 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> Result<(), &'static str> {
                 };
                 if new != e {
                     unsafe { *pte = new };
-                    unsafe { asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags)) };
+                    unsafe {
+                        asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags))
+                    };
                 }
             }
         }
@@ -761,7 +791,12 @@ fn new_user_pml4() -> Option<u64> {
 /// intermediate tables from fresh frames where needed. Returns Err on OOM or
 /// when the leaf is already present; an existing leaf PTE is never
 /// overwritten. `virt` is guaranteed to be in the lower half by the ELF/user
-pub(crate) unsafe fn map_user(root: u64, virt: u64, phys: u64, flags: u64) -> Result<(), &'static str> {
+pub(crate) unsafe fn map_user(
+    root: u64,
+    virt: u64,
+    phys: u64,
+    flags: u64,
+) -> Result<(), &'static str> {
     let p4 = ((virt >> 39) & 0x1ff) as usize;
     let p3 = ((virt >> 30) & 0x1ff) as usize;
     let p2 = ((virt >> 21) & 0x1ff) as usize;
@@ -1094,7 +1129,9 @@ pub fn copy_cstr_from_user(ptr: u64, max: usize) -> Result<Vec<u8>, &'static str
     let cr3 = current_cr3();
     let mut out = Vec::with_capacity(core::cmp::min(max, 64));
     for i in 0..max {
-        let va = ptr.checked_add(i as u64).ok_or("user: string address overflow")?;
+        let va = ptr
+            .checked_add(i as u64)
+            .ok_or("user: string address overflow")?;
         let phys = unsafe { translate_user(cr3, va, false) }.ok_or("user: unmapped user string")?;
         let b = unsafe { *((PHYSMAP_BASE + phys) as *const u8) };
         if b == 0 {
@@ -1139,7 +1176,9 @@ unsafe fn destroy(pml4: u64) {
 fn note_huge_leaf() {
     static SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if !SEEN.swap(true, core::sync::atomic::Ordering::Relaxed) {
-        crate::serial::write_str("[os] process: skipping a user huge leaf that is not the framebuffer\n");
+        crate::serial::write_str(
+            "[os] process: skipping a user huge leaf that is not the framebuffer\n",
+        );
     }
 }
 
@@ -1253,7 +1292,10 @@ pub fn run(paths: &[&str]) {
     for (n, &path) in paths.iter().enumerate() {
         match load(path, &[path.as_bytes()], 0, None, Cwd::root()) {
             Ok(l) => {
-                print!("run: loaded '{}' pid={} entry={:#x}\n", path, l.pid, l.entry);
+                print!(
+                    "run: loaded '{}' pid={} entry={:#x}\n",
+                    path, l.pid, l.entry
+                );
                 sched().batch_pid[n] = l.pid;
             }
             Err(e) => {
@@ -1321,7 +1363,6 @@ impl LoadErr {
 }
 
 struct Loaded {
-    slot: usize,
     pid: u64,
     entry: u64,
 }
@@ -1381,8 +1422,8 @@ fn load(
     };
 
     // Synthetic user iretq frame at the top of the slot's kernel stack.
-    let frame = (stack_top(slot) - core::mem::size_of::<InterruptFrame>() as u64)
-        as *mut InterruptFrame;
+    let frame =
+        (stack_top(slot) - core::mem::size_of::<InterruptFrame>() as u64) as *mut InterruptFrame;
     unsafe { init_user_frame(frame, img.entry, user_rsp, argv.len()) };
 
     let pid = {
@@ -1407,10 +1448,10 @@ fn load(
     p.cwd = cwd;
     // The table was emptied by `destroy_slot`; installing replaces nothing.
     p.fds = FdTable::new();
-    p.fds.install_std(inherit.unwrap_or_else(crate::fd::fresh_std));
+    p.fds
+        .install_std(inherit.unwrap_or_else(crate::fd::fresh_std));
     p.state = State::Runnable;
     Ok(Loaded {
-        slot,
         pid,
         entry: img.entry,
     })
@@ -1627,7 +1668,11 @@ unsafe fn fork_level(src: u64, dst: u64, level: u32) -> Result<(), &'static str>
                 if !frames::share(e & PTE_ADDR) {
                     return Err("fork: frame reference count overflow");
                 }
-                d[i] = if e & WRITABLE != 0 { (e & !WRITABLE) | PTE_COW } else { e };
+                d[i] = if e & WRITABLE != 0 {
+                    (e & !WRITABLE) | PTE_COW
+                } else {
+                    e
+                };
             }
             2 if e & HUGE != 0 => {
                 if e & DEV_NOFREE == 0 {
@@ -1689,7 +1734,15 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     };
     let (ppid, parent_pml4, heap_base, brk, stack_low, vmas, cwd) = {
         let p = pcb();
-        (p.pid, p.pml4, p.heap_base, p.brk, p.stack_low, p.vmas, p.cwd)
+        (
+            p.pid,
+            p.pml4,
+            p.heap_base,
+            p.brk,
+            p.stack_low,
+            p.vmas,
+            p.cwd,
+        )
     };
     let child_pml4 = match unsafe { fork_tables(parent_pml4) } {
         Ok(v) => v,
@@ -1703,8 +1756,8 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
         }
     };
     // The child resumes from a copy of the caller's frame, `fork()` = 0.
-    let cframe = (stack_top(slot) - core::mem::size_of::<InterruptFrame>() as u64)
-        as *mut InterruptFrame;
+    let cframe =
+        (stack_top(slot) - core::mem::size_of::<InterruptFrame>() as u64) as *mut InterruptFrame;
     unsafe {
         core::ptr::copy_nonoverlapping(frame, cframe, 1);
         (*cframe).regs.rax = 0;
@@ -1752,29 +1805,23 @@ pub fn current_pid() -> u64 {
 /// Map `slot`'s 32 KiB kernel stack into the kernel tables. Frames are
 /// zero-filled so no kernel data leaks between runs. On failure the pages
 /// mapped so far are cleared and freed; intermediate page tables stay.
-unsafe fn map_slot_kstack(
-    slot: usize,
-) -> Result<[u64; KERNEL_STACK_PAGES as usize], &'static str> {
+unsafe fn map_slot_kstack(slot: usize) -> Result<[u64; KERNEL_STACK_PAGES as usize], &'static str> {
     let top = stack_top(slot);
     let mut frames = [0u64; KERNEL_STACK_PAGES as usize];
-    let mut mapped = 0usize;
-    for i in 0..KERNEL_STACK_PAGES as usize {
+    for (mapped, i) in (0..KERNEL_STACK_PAGES as usize).enumerate() {
         let Some(phys) = alloc_frame() else {
             unmap_stack_pages(top, &frames, mapped);
             return Err("out of frames");
         };
         ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
-        if let Err(e) = crate::paging::map_page(
-            top - (i as u64 + 1) * 0x1000,
-            phys,
-            PRESENT | WRITABLE | NX,
-        ) {
+        if let Err(e) =
+            crate::paging::map_page(top - (i as u64 + 1) * 0x1000, phys, PRESENT | WRITABLE | NX)
+        {
             free_frame(phys);
             unmap_stack_pages(top, &frames, mapped);
             return Err(e);
         }
         frames[i] = phys;
-        mapped += 1;
     }
     Ok(frames)
 }
@@ -1783,11 +1830,7 @@ unsafe fn map_slot_kstack(
 /// cleared through whichever root is active: PML4[511] is shared by every
 /// address space, so the walk reaches the same kernel page tables. Nothing
 /// may be executing on the stack.
-unsafe fn unmap_stack_pages(
-    top: u64,
-    frames: &[u64; KERNEL_STACK_PAGES as usize],
-    count: usize,
-) {
+unsafe fn unmap_stack_pages(top: u64, frames: &[u64; KERNEL_STACK_PAGES as usize], count: usize) {
     let kcr3 = current_cr3();
     for i in 0..count {
         let va = top - (i as u64 + 1) * 0x1000;
@@ -1870,7 +1913,7 @@ impl ElfFile {
 
     fn parse(&mut self) -> Result<Image, &'static str> {
         let len = crate::fat::size(self.id);
-        crate::elf::parse(len, &mut |off, buf| self.read(off, buf))
+        kcore::elf::parse(len, &mut |off, buf| self.read(off, buf))
     }
 }
 
@@ -1906,7 +1949,7 @@ unsafe fn build_user_as(
         } else {
             PRESENT | USER | NX
         };
-        let pages = (seg.memsz + 0xfff) / 0x1000;
+        let pages = seg.memsz.div_ceil(0x1000);
         for i in 0..pages {
             let Some(phys) = alloc_frame() else {
                 return Err("out of frames");
@@ -2000,7 +2043,9 @@ fn activate(next: usize) -> *mut InterruptFrame {
         crate::gdt::set_rsp0(stack_top(next));
         (s.slots[next].pml4, s.slots[next].frame_rsp)
     };
-    crate::percpu::cpu_at(me).idle.store(false, Ordering::Relaxed);
+    crate::percpu::cpu_at(me)
+        .idle
+        .store(false, Ordering::Relaxed);
     unsafe {
         asm!("mov cr3, {0}", in(reg) pml4, options(nostack));
     }
@@ -2124,7 +2169,9 @@ fn post_signal(s: &mut Sched, i: usize, sig: u64) -> bool {
     if p.state == State::Running && p.on_cpu != NO_CPU {
         let me = crate::percpu::this_index();
         if p.on_cpu as usize != me {
-            crate::percpu::cpu_at(p.on_cpu as usize).kick.store(true, Ordering::Relaxed);
+            crate::percpu::cpu_at(p.on_cpu as usize)
+                .kick
+                .store(true, Ordering::Relaxed);
         }
     }
     if matches!(p.state, State::Blocked(_)) && (sig == SIGKILL || p.sig.active & bit == 0) {
@@ -2148,7 +2195,11 @@ pub fn on_interrupt_key() -> bool {
     // closure over live children, as a bitmask.
     let mut set: u32 = 0;
     for &pid in s.fg.iter().filter(|&&p| p != 0) {
-        if let Some(i) = s.slots.iter().position(|p| p.pid == pid && p.state.is_live()) {
+        if let Some(i) = s
+            .slots
+            .iter()
+            .position(|p| p.pid == pid && p.state.is_live())
+        {
             set |= 1 << i;
         }
     }
@@ -2301,7 +2352,11 @@ unsafe fn ensure_stack_pages(a: u64, len: u64) -> Result<(), &'static str> {
 unsafe fn setup_handler(frame: *mut InterruptFrame, sig: u64) -> Result<(), &'static str> {
     let (handler, restorer, old_active) = {
         let st = &pcb().sig;
-        (st.handler[sig as usize], st.restorer[sig as usize], st.active)
+        (
+            st.handler[sig as usize],
+            st.restorer[sig as usize],
+            st.active,
+        )
     };
     let f = &mut *frame;
     // `rsp` is a user register: never do arithmetic on it unless it is a user
@@ -2312,7 +2367,9 @@ unsafe fn setup_handler(frame: *mut InterruptFrame, sig: u64) -> Result<(), &'st
         return Err("signal: bad user stack pointer");
     }
     let top = f.rsp.checked_sub(RED_ZONE).ok_or("signal: no stack")?;
-    let low = top.checked_sub(SIGFRAME_SIZE as u64).ok_or("signal: no stack")?;
+    let low = top
+        .checked_sub(SIGFRAME_SIZE as u64)
+        .ok_or("signal: no stack")?;
     let a = (low & !0xf).checked_sub(8).ok_or("signal: no stack")?;
     ensure_stack_pages(a, SIGFRAME_SIZE as u64)?;
     let sf = SigFrame {
@@ -2369,14 +2426,15 @@ pub fn sigreturn(frame: *mut InterruptFrame) -> bool {
         return false;
     }
     let mut w = [0u64; WORDS];
-    for (i, c) in raw.chunks_exact(8).enumerate() {
+    for (i, c) in raw.as_chunks::<8>().0.iter().enumerate() {
         let mut b = [0u8; 8];
         b.copy_from_slice(c);
         w[i] = u64::from_le_bytes(b);
     }
     // Indices into the body: 15 registers, then rip cs rflags rsp ss signo
     // old_mask reserved (see `common::SigFrame`).
-    let (rip, cs, rflags, user_rsp, ss, signo, old_mask) = (w[15], w[16], w[17], w[18], w[19], w[20], w[21]);
+    let (rip, cs, rflags, user_rsp, ss, signo, old_mask) =
+        (w[15], w[16], w[17], w[18], w[19], w[20], w[21]);
     if cs != USER_CODE_SEL as u64 | 3
         || ss != USER_DATA_SEL as u64 | 3
         || rip >= USER_TOP
@@ -2667,9 +2725,28 @@ fn reap_dead() {
 /// stub's saved frame on this slot's kernel stack) becomes the slot's resume
 /// point, so whatever the caller left in `rax`/`rip` is what runs on wakeup.
 /// Runs with IF=0 at syscall exit, so no ring-0 state is live in the slot.
+/// Mirrors the selection part of `deliver_signals`: a signal is deliverable
+/// when it is pending and not blocked by a running handler. Ignored signals
+/// never become pending (`post_signal` drops them; changing a disposition to
+/// ignore drops a pending instance). This helper must NOT act on the signal:
+/// delivery stays at the single tail safe point.
+fn has_deliverable(s: &Sched, i: usize) -> bool {
+    let st = &s.slots[i].sig;
+    st.pending & !st.active & SIG_MASK != 0
+}
+
 pub fn block_current(frame: *mut InterruptFrame, wait: Wait) -> *mut InterruptFrame {
     let cur = sched().current;
     assert!(cur < MAX_PROCS, "process: block without a current process");
+    // A signal posted while this process was Runnable/Running (e.g. SIGKILL
+    // right after `spawn`) must not be slept through: the killt/sleep race
+    // left the child in `sleep` and the killer in `wait` with every CPU idle.
+    // Do not block when a signal is deliverable: keep the slot Running and
+    // return its syscall frame unchanged. The tail `deliver_signals` then runs
+    // the handler/default action exactly once (single delivery point).
+    if has_deliverable(sched(), cur) {
+        return frame;
+    }
     {
         let p = &mut sched().slots[cur];
         p.frame_rsp = frame as u64;
@@ -2841,7 +2918,6 @@ unsafe extern "sysv64" fn cleanup_all_dead() {
 }
 
 core::arch::global_asm!(
-    ".intel_syntax noprefix",
     //
     // Save the shell's callee-saved registers and boot-stack rsp, remember
     // the kernel CR3, then enter the first process through its synthetic

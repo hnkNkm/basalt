@@ -68,7 +68,8 @@ fn grow() -> bool {
             return false;
         };
         crate::serial::write_str("[os] heap: frame ok\n");
-        if let Err(e) = paging::map_page(top, phys, paging::PRESENT | paging::WRITABLE | paging::NX) {
+        if let Err(e) = paging::map_page(top, phys, paging::PRESENT | paging::WRITABLE | paging::NX)
+        {
             // The frame never became reachable; do not leak it.
             crate::frames::free_frame(phys);
             crate::serial::write_str("[os] heap: ");
@@ -118,9 +119,8 @@ unsafe fn fit(size: usize, align: usize) -> *mut u8 {
         let b = &mut *cur;
         let start = cur as usize + HDR;
         let usable = b.size - HDR;
-        if usable >= size && start % align == 0 {
-            let taken: usize;
-            if usable >= size + MIN_BLOCK {
+        if usable >= size && start.is_multiple_of(align) {
+            let taken = if usable >= size + MIN_BLOCK {
                 // Split the tail if the remainder can still hold a block.
                 let nb = (cur as usize + HDR + size) as *mut Block;
                 (*nb).size = usable - size;
@@ -132,8 +132,8 @@ unsafe fn fit(size: usize, align: usize) -> *mut u8 {
                 }
                 // Shrink the old header to the handed-out portion so that
                 // dealloc finds the real block size at ptr - HDR.
-                (*b).size = HDR + size;
-                taken = size;
+                b.size = HDR + size;
+                size
             } else {
                 // Consume the whole block; the slack is accounted as used.
                 if prev.is_null() {
@@ -141,13 +141,13 @@ unsafe fn fit(size: usize, align: usize) -> *mut u8 {
                 } else {
                     (*prev).next = b.next;
                 }
-                taken = usable;
-            }
+                usable
+            };
             h.used += taken as u64;
             h.free -= (HDR + taken) as u64;
             return start as *mut u8;
         }
-        if usable >= size && start % align != 0 {
+        if usable >= size && !start.is_multiple_of(align) {
             // Front-split to restore alignment: park the misaligned head of
             // the block as a (smaller) free block and retry.
             let pad = (align - (start % align)) % align;
@@ -155,8 +155,8 @@ unsafe fn fit(size: usize, align: usize) -> *mut u8 {
                 let nb = (cur as usize + pad) as *mut Block;
                 (*nb).size = b.size - pad;
                 (*nb).next = b.next;
-                (*b).size = pad;
-                (*b).next = nb;
+                b.size = pad;
+                b.next = nb;
                 if prev.is_null() {
                     h.head = cur;
                 } else {

@@ -1,9 +1,9 @@
 //! The CUI shell: prompt, line editing, built-in commands.
 
-use alloc::string::String;
 use crate::irq::hlt;
 use crate::keyboard;
 use crate::print;
+use alloc::string::String;
 
 const VERSION: &str = "os 0.1.0 (x86_64, hobby kernel)";
 
@@ -23,7 +23,10 @@ fn start_init() {
             print!("[os] init: starting {}\n", INIT_PATH);
             crate::process::run(&[INIT_PATH]);
         }
-        _ => print!("[os] init: {} not found, using the kernel shell\n", INIT_PATH),
+        _ => print!(
+            "[os] init: {} not found, using the kernel shell\n",
+            INIT_PATH
+        ),
     }
 }
 
@@ -63,6 +66,7 @@ pub fn run() -> ! {
     }
 }
 
+#[inline(never)]
 fn exec(line: &str) {
     let mut parts = line.split_whitespace();
     let cmd = match parts.next() {
@@ -139,6 +143,16 @@ fn exec(line: &str) {
                 }
             }
         },
+        "crash" => match args.first().copied() {
+            Some("panic") => panic!("shell: crash panic"),
+            Some("fault") => unsafe {
+                // Ring 0 cannot otherwise reach an unmapped kernel address:
+                // this is the deliberate exception-path test trigger.
+                let addr = 0xffff_ffff_0000_0000u64;
+                core::arch::asm!("mov rax, [{addr}]", addr = in(reg) addr, out("rax") _, options(nostack));
+            },
+            _ => print!("usage: crash panic|fault\n"),
+        },
         "run" => {
             if args.is_empty() {
                 print!("usage: run <file>\n");
@@ -150,9 +164,10 @@ fn exec(line: &str) {
         "irqs" => {
             use core::sync::atomic::Ordering::Relaxed;
             print!(
-                "irqs: timer {}, keyboard {}, ahci {}, spurious {}, unknown {}\n",
+                "irqs: timer {}, keyboard {}, serial {}, ahci {}, spurious {}, unknown {}\n",
                 crate::irq::TIMER_COUNT.load(Relaxed),
                 crate::irq::KEYBOARD_COUNT.load(Relaxed),
+                crate::irq::SERIAL_COUNT.load(Relaxed),
                 crate::irq::AHCI_COUNT.load(Relaxed),
                 crate::irq::SPURIOUS_COUNT.load(Relaxed),
                 crate::irq::UNKNOWN_COUNT.load(Relaxed)
@@ -180,10 +195,7 @@ fn meminfo() {
         free,
         used
     );
-    print!(
-        "heap:   used {} B, free {} B\n",
-        hused, hfree
-    );
+    print!("heap:   used {} B, free {} B\n", hused, hfree);
 }
 
 /// Binary data: print the total length + the first bytes as hex.

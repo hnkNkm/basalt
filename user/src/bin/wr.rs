@@ -11,6 +11,7 @@ use ulib::{
     arg, close, exit, open_cstr, puts, report, write, O_APPEND, O_CREAT, O_TRUNC, O_WRONLY,
 };
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     let mut first = 1;

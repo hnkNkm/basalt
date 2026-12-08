@@ -8,7 +8,11 @@
 use ulib::{exit, getpid, raw_syscall, spawn, wait, Line, SYS_SPAWN};
 
 fn fail(check: u64) -> ! {
-    Line::new().str("spawntest: FAIL ").num(check).str("\n").flush();
+    Line::new()
+        .str("spawntest: FAIL ")
+        .num(check)
+        .str("\n")
+        .flush();
     exit(1)
 }
 
@@ -19,7 +23,11 @@ pub extern "C" fn _start() -> ! {
     if me <= 0 {
         fail(1);
     }
-    Line::new().str("spawntest: pid=").num(me as u64).str("\n").flush();
+    Line::new()
+        .str("spawntest: pid=")
+        .num(me as u64)
+        .str("\n")
+        .flush();
 
     // (b) spawn args.elf with argv, wait for exactly that pid.
     let argv = [c"args.elf", c"foo", c"bar"];
