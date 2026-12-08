@@ -38,19 +38,30 @@ fi
 LOG=serial.log
 QEMU_LOG=build/qemu.log
 MONITOR=build/monitor.fifo
+SERIAL_IN=build/serial.in
+SERIAL_OUT=build/serial.out
 BOOT_TIMEOUT=180   # seconds to reach the kernel banner + shell prompt
 PROMPT_TIMEOUT=30  # seconds for one command to return to the prompt
 SPIN_TIMEOUT=120  # seconds for the two-process round-robin run under TCG
-KEY_DELAY=0.1      # seconds between emulated key presses
+KEY_DELAY=0.1      # seconds between emulated PS/2 key presses
+POLL=0.02          # seconds between log polls
 TOTAL_TIMEOUT=600  # hard cap for the whole QEMU run
 
-rm -f "$LOG" "$QEMU_LOG" "$MONITOR"
-mkfifo "$MONITOR"
+rm -f "$LOG" "$QEMU_LOG" "$MONITOR" "$SERIAL_IN" "$SERIAL_OUT"
+mkfifo "$MONITOR" "$SERIAL_IN" "$SERIAL_OUT"
 trap 'rm -f "$MONITOR"' EXIT INT TERM
+serial_pid=
 
 # Open the monitor FIFO read-write: the open never blocks (QEMU may have
 # already died), and QEMU sees EOF only when fd 3 is closed.
 exec 3<>"$MONITOR"
+# Serial RX/TX: QEMU opens both FIFOs O_RDWR itself, so this never blocks.
+# The reader is started BEFORE QEMU so the guest can never fill the FIFO and
+# stall on a serial write; it appends every byte as it arrives.
+exec 4<>"$SERIAL_IN"
+: > "$LOG"
+cat "$SERIAL_OUT" > "$LOG" &
+serial_pid=$!
 
 timeout "$TOTAL_TIMEOUT" qemu-system-x86_64 \
     -machine q35 -cpu max -smp "$SMP" -m 512M $NETARGS \
@@ -58,7 +69,8 @@ timeout "$TOTAL_TIMEOUT" qemu-system-x86_64 \
     -drive if=pflash,format=raw,file=build/VARS.fd \
     -drive format=raw,file=build/os.img \
     -display none \
-    -serial "file:$LOG" \
+    -chardev pipe,id=serial0,path=build/serial \
+    -serial chardev:serial0 \
     -monitor stdio <"$MONITOR" >"$QEMU_LOG" 2>&1 &
 qemu_pid=$!
 
@@ -105,7 +117,7 @@ wait_log_count() {
             echo "test: FAIL - timed out after ${limit}s waiting for $label" >&2
             return 1
         fi
-        sleep 0.1
+        sleep "$POLL"
     done
 }
 
@@ -130,8 +142,14 @@ key_for() {
     esac
 }
 
+# type_serial LINE: write one complete line to COM1. Command helpers wait for
+# the previous prompt before sending, so at most one line is ever in the ring.
+type_serial() {
+    printf '%s\n' "$1" >&4
+}
+
 # send_text TEXT: type TEXT through the emulated PS/2 keyboard without Enter.
-# Keys need a little spacing so the IRQ-driven ring never overflows on TCG.
+# Used only for the assertions that must prove the PS/2 path still works.
 send_text() {
     rest=$1
     while [ -n "$rest" ]; do
@@ -142,11 +160,9 @@ send_text() {
     done
 }
 
-# Type a command, then press Enter.
+# Type a command over COM1, then press Enter (part of the line).
 send_keys() {
-    send_text "$1"
-    printf 'sendkey ret\n' >&3
-    sleep "$KEY_DELAY"
+    type_serial "$1"
 }
 
 # send_ctrl_c: Ctrl-C through the monitor (the keyboard driver sees Ctrl down,
@@ -154,6 +170,12 @@ send_keys() {
 send_ctrl_c() {
     printf 'sendkey ctrl-c\n' >&3
     sleep "$KEY_DELAY"
+}
+
+# send_serial_ctrl_c: ETX over COM1 (the serial receive path must take the
+# same on_interrupt_key route).
+send_serial_ctrl_c() {
+    printf '\003' >&4
 }
 
 # wait_prompt WANT LABEL [TIMEOUT]: bounded wait until at least WANT prompts.
@@ -171,7 +193,7 @@ wait_prompt() {
             echo "test: FAIL - timed out after ${limit}s waiting for prompt after '$label'" >&2
             return 1
         fi
-        sleep 0.1
+        sleep "$POLL"
     done
 }
 
@@ -219,7 +241,7 @@ wait_sh_prompt() {
             echo "test: FAIL - timed out after ${limit}s waiting for sh prompt after '$label'" >&2
             return 1
         fi
-        sleep 0.1
+        sleep "$POLL"
     done
 }
 
@@ -499,7 +521,7 @@ sh_net_session() {
             echo "test: FAIL - host udp listener did not start" >&2
             return 1
         fi
-        sleep 0.1
+        sleep "$POLL"
     done
     sh_cmd "udpsend 10.0.2.2 $NET_P2 hello-basalt" || return 1
     if ! wait "$listener"; then
@@ -836,9 +858,14 @@ if [ "$controller_status" -ne 0 ]; then
     printf 'quit\n' >&3 2>/dev/null || true
 fi
 exec 3>&-
+exec 4>&-
 
 qemu_status=0
 if wait "$qemu_pid"; then :; else qemu_status=$?; fi
+# QEMU closed the write end of serial.out: the reader has flushed and exits.
+if [ -n "$serial_pid" ]; then
+    wait "$serial_pid" 2>/dev/null || true
+fi
 
 if [ "$qemu_status" -eq 124 ]; then
     echo "test: FAIL - QEMU did not finish within ${TOTAL_TIMEOUT}s (timeout)"
@@ -1244,6 +1271,11 @@ if ! grep -Eq '^\[os\] ioapic: irq1 -> gsi [0-9]+ \(pin [0-9]+ of ioapic id [0-9
     status=1
 fi
 
+if ! grep -Eq '^\[os\] serial: rx irq4 -> vector 34$' "$LOG"; then
+    echo "test: FAIL - boot log lacks the COM1 receive route ('[os] serial: rx irq4 -> vector 34')"
+    status=1
+fi
+
 if ! grep -q '^\[os\] irq: apic mode, pic masked' "$LOG" || grep -q 'pic/pit fallback' "$LOG"; then
     echo "test: FAIL - the kernel did not switch to the APIC interrupt path (or fell back to the PIC/PIT)"
     status=1
@@ -1254,10 +1286,10 @@ if grep -q 'unexpected vector' "$LOG"; then
     status=1
 fi
 
-# `irqs` (kernel shell): timer and keyboard interrupts were really delivered
-# through the APIC path, and nothing landed on an unhandled vector.
-if ! awk '/^> irqs$/{c=NR} c && NR > c && /^irqs: timer [0-9]+, keyboard [0-9]+, ahci [0-9]+, spurious [0-9]+, unknown [0-9]+$/{if ($3+0 > 0 && $5+0 > 0 && $11+0 == 0) ok=1} END{exit ok?0:1}' "$LOG"; then
-    echo "test: FAIL - 'irqs' did not show timer > 0, keyboard > 0 and unknown 0"
+# `irqs` (kernel shell): timer, keyboard and serial interrupts were really
+# delivered through the APIC path, and nothing landed on an unhandled vector.
+if ! awk '/^> irqs$/{c=NR} c && NR > c && /^irqs: timer [0-9]+, keyboard [0-9]+, serial [0-9]+, ahci [0-9]+, spurious [0-9]+, unknown [0-9]+$/{if ($3+0 > 0 && $5+0 > 0 && $7+0 > 0 && $13+0 == 0) ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - 'irqs' did not show timer > 0, keyboard > 0, serial > 0 and unknown 0"
     status=1
 fi
 
@@ -1278,7 +1310,7 @@ if grep -q 'ahci: msi not arriving' "$LOG"; then
     status=1
 fi
 
-if ! awk '/^> irqs$/{n++; next} n==2 && /^irqs: timer [0-9]+, keyboard [0-9]+, ahci [0-9]+, spurious/{if ($7+0 > 1000) ok=1} END{exit ok?0:1}' "$LOG"; then
+if ! awk '/^> irqs$/{n++; next} n==2 && /^irqs: timer [0-9]+, keyboard [0-9]+, serial [0-9]+, ahci [0-9]+, spurious/{if ($9+0 > 1000) ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - 'irqs' after the FAT write session did not show ahci > 1000"
     status=1
 fi

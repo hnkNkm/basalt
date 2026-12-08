@@ -324,6 +324,7 @@ fn is_pure(vector: u32) -> bool {
         || vector == 0x80
         || vector == crate::irq::VEC_TIMER
         || vector == crate::irq::VEC_KEYBOARD
+        || vector == crate::irq::VEC_SERIAL
         || vector == crate::irq::VEC_RESCHED)
 }
 
