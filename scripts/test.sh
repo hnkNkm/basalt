@@ -20,6 +20,7 @@ OVMF_CODE=${OVMF_CODE:?OVMF_CODE not set - run inside 'nix develop'}
 OVMF_VARS=${OVMF_VARS:?OVMF_VARS not set - run inside 'nix develop'}
 SHARD_TIMEOUT=${SHARD_TIMEOUT:-240}
 JOBS=${JOBS:-0}
+parent_pids=
 
 # ---------------------------------------------------------------------------
 # Shard runner: each shard is this same script in P5_SHARD mode, with its own
@@ -92,12 +93,11 @@ if [ -z "${P5_SHARD:-}" ]; then
         return 0
     }
 
-    # boot and sh first and alone. boot owns the host-clock check; sh owns
-    # killt/kill, which is timing-sensitive under several TCG guests (the
-    # kill/wait path can stall when other guests are booting).
+    # boot first and alone: its sleep 3000/uptime check is the only one
+    # coupled to the host clock. Everything else runs in parallel (JOBS).
     remaining=
     for s in $SHARD_LIST; do
-        if [ "$s" = boot ] || [ "$s" = sh ]; then
+        if [ "$s" = boot ]; then
             run_shard "$s"
         else
             remaining="$remaining $s"
@@ -112,6 +112,7 @@ if [ -z "${P5_SHARD:-}" ]; then
     n=0
     for s in $remaining; do
         run_shard "$s" &
+        parent_pids="$parent_pids $!"
         n=$((n + 1))
         if [ "$n" -ge "$batches" ]; then
             wait || true
@@ -151,11 +152,12 @@ if [ -z "${P5_SHARD:-}" ]; then
             cat "$D/serial.log" 2>/dev/null || true
         } >> serial.log
     done
+    trap - EXIT INT TERM
     if [ "$failed" -ne 0 ]; then
         exit 1
     fi
     printf 'test: total %ss\n' "$(( $(date +%s) - run_t0 ))"
-    echo "test: OK (5 shards: boot + kernel shell/runs/leaks + user sh core/Ctrl-C/signals/jobs/SMP + FAT write/read/cwd/exec/big files with host-side mtools verification + networking: virtio-net, ARP/IPv4/UDP, sockets, host echo and receive)"
+    echo "test: OK (shards: $SHARD_LIST; boot + kernel shell/runs/leaks + user sh core/Ctrl-C/signals/jobs/SMP + FAT write/read/cwd/exec/big files with host-side mtools verification + networking: virtio-net, ARP/IPv4/UDP, sockets, host echo and receive)"
     exit 0
 fi
 
@@ -197,19 +199,36 @@ fi
 
 rm -f "$LOG" "$QEMU_LOG" "$MONITOR" "$SERIAL_IN" "$SERIAL_OUT"
 mkfifo "$MONITOR" "$SERIAL_IN" "$SERIAL_OUT"
-trap 'rm -f "$MONITOR"' EXIT INT TERM
+qemu_pid=
 serial_pid=
+listener=
+cleanup_shard() {
+    trap - EXIT INT TERM
+    [ -n "$qemu_pid" ] && kill "$qemu_pid" 2>/dev/null || true
+    [ -n "$serial_pid" ] && kill "$serial_pid" 2>/dev/null || true
+    [ -n "$listener" ] && kill "$listener" 2>/dev/null || true
+    exec 3>&- 2>/dev/null || true
+    exec 4>&- 2>/dev/null || true
+    exec 5>&- 2>/dev/null || true
+    rm -f "$MONITOR" "$SERIAL_IN" "$SERIAL_OUT"
+}
+trap 'cleanup_shard; exit 1' INT TERM
+trap 'cleanup_shard' EXIT
 
 # Open the monitor FIFO read-write: the open never blocks (QEMU may have
 # already died), and QEMU sees EOF only when fd 3 is closed.
 exec 3<>"$MONITOR"
 # Serial RX/TX: QEMU opens both FIFOs O_RDWR itself, so this never blocks.
 # The reader is started BEFORE QEMU so the guest can never fill the FIFO and
-# stall on a serial write; it appends every byte as it arrives.
+# stall on a serial write; it appends every byte as it arrives. Open the read
+# side ourselves first, so `cat` can never block in open() if QEMU fails to
+# start; close it after cat is running so EOF still works when QEMU exits.
 exec 4<>"$SERIAL_IN"
+exec 5<>"$SERIAL_OUT"
 : > "$LOG"
 cat "$SERIAL_OUT" > "$LOG" &
 serial_pid=$!
+exec 5>&-
 
 timeout "$TOTAL_TIMEOUT" qemu-system-x86_64 \
     -machine q35 -cpu max -smp "$SMP" -m 512M $NETARGS \
@@ -633,6 +652,7 @@ sh_net_session() {
         echo "test: FAIL - host udp recv: $(cat build/udp_recv.out)" >&2
         return 1
     fi
+    listener=
     NET_RECV_OK=1
 }
 
@@ -990,9 +1010,17 @@ exec 4>&-
 
 qemu_status=0
 if wait "$qemu_pid"; then :; else qemu_status=$?; fi
-# QEMU closed the write end of serial.out: the reader has flushed and exits.
+# QEMU closed the write end of serial.out: give the reader a bounded drain
+# (2 s) and kill it if a failed QEMU never opened the FIFO.
 if [ -n "$serial_pid" ]; then
+    tries=0
+    while [ "$tries" -lt 100 ] && kill -0 "$serial_pid" 2>/dev/null; do
+        sleep 0.02
+        tries=$((tries + 1))
+    done
+    kill "$serial_pid" 2>/dev/null || true
     wait "$serial_pid" 2>/dev/null || true
+    serial_pid=
 fi
 
 if [ "$qemu_status" -eq 124 ]; then
