@@ -38,8 +38,31 @@ const IA32_APIC_BASE: u32 = 0x1b;
 const APIC_BASE_ENABLE: u64 = 1 << 11;
 const APIC_BASE_X2APIC: u64 = 1 << 10;
 
-/// Ticks the calibration waits (at `timer::HZ`): 10 ticks = 100 ms.
-const CALIBRATION_TICKS: u64 = 10;
+/// Calibration window: 50 ms of PIT channel 2 (1.193182 MHz), divided by this
+/// many 10 ms ticks. The count remainder is below 1 us.
+const CALIBRATION_PIT_COUNTS: u16 = 59_659;
+const CALIBRATION_TICKS: u32 = 5;
+const CALIBRATION_SAMPLES: u32 = 4;
+
+/// PIT channel 2 one-shot helpers (speaker gate off, no interrupt).
+fn pit2_arm(count: u16) {
+    let gate = crate::port::Port(0x61);
+    let v = gate.inb();
+    gate.outb(v & !0x03); // gate low, speaker off
+    crate::port::Port(0x43).outb(0xb0); // ch2, lob/hib, mode 0, binary
+    crate::port::Port(0x42).outb((count & 0xff) as u8);
+    crate::port::Port(0x42).outb((count >> 8) as u8);
+}
+
+fn pit2_go() {
+    let gate = crate::port::Port(0x61);
+    let v = gate.inb();
+    gate.outb((v & !0x02) | 0x01); // gate high, speaker off
+}
+
+fn pit2_out() -> bool {
+    crate::port::Port(0x61).inb() & 0x20 != 0
+}
 
 /// Iteration cap for one calibration wait (see `spin_until`).
 const CALIBRATION_SPIN_LIMIT: u64 = 400_000_000;
@@ -155,30 +178,49 @@ fn spin_until(done: impl Fn() -> bool) -> bool {
     false
 }
 
-/// Measure LAPIC timer counts per `timer::HZ` tick against the PIT-driven tick
-/// counter. Needs IF=1 and the PIT/PIC path running. `Err` if the PIT does not
-/// tick, or the counter did not move or ran out within the window.
+/// Measure LAPIC timer counts per `timer::HZ` tick against PIT channel 2's
+/// one-shot output. Channel 0's IRQ is not used as the reference: under TCG
+/// with several guests running a delayed/coalesced PIT interrupt inflates the
+/// window (observed up to 3x). Channel 2 counts down in hardware and its OUT
+/// bit is polled, so a descheduled vCPU pauses both clocks together.
 pub fn calibrate() -> Result<u32, &'static str> {
     reg_write(REG_TIMER_DIV, DIV_16);
     // One-shot, masked: it only counts, never interrupts.
     reg_write(REG_LVT_TIMER, LVT_MASKED | crate::irq::VEC_TIMER);
-    // Start on a tick edge so the window is a whole number of ticks.
-    let t0 = crate::timer::ticks();
-    if !spin_until(|| crate::timer::ticks() != t0) {
-        return Err("pit is not ticking");
+    // Host scheduling can delay a sample but never make the virtual clocks
+    // run backwards, so the minimum of several independent windows is the
+    // cleanest estimate of the fixed LAPIC-vs-PIT ratio.
+    let mut best = u32::MAX;
+    let mut valid = 0;
+    let mut sample = 0;
+    while sample < CALIBRATION_SAMPLES {
+        sample += 1;
+        pit2_arm(CALIBRATION_PIT_COUNTS);
+        reg_write(REG_TIMER_INIT, u32::MAX);
+        pit2_go();
+        if !spin_until(pit2_out) {
+            reg_write(REG_TIMER_INIT, 0);
+            continue;
+        }
+        let cur = reg_read(REG_TIMER_CUR);
+        reg_write(REG_TIMER_INIT, 0); // stop
+        if cur == 0 || cur == u32::MAX {
+            continue;
+        }
+        let per_tick = (u32::MAX - cur) / CALIBRATION_TICKS;
+        if per_tick < best {
+            best = per_tick;
+        }
+        valid += 1;
     }
-    let start = crate::timer::ticks();
-    reg_write(REG_TIMER_INIT, u32::MAX);
-    if !spin_until(|| crate::timer::ticks() >= start + CALIBRATION_TICKS) {
-        reg_write(REG_TIMER_INIT, 0);
-        return Err("pit stopped ticking during calibration");
-    }
-    let cur = reg_read(REG_TIMER_CUR);
-    reg_write(REG_TIMER_INIT, 0); // stop
-    if cur == 0 || cur == u32::MAX {
+    // Speaker gate off again.
+    let gate = crate::port::Port(0x61);
+    let v = gate.inb();
+    gate.outb(v & !0x03);
+    if valid == 0 {
         return Err("lapic timer calibration failed");
     }
-    Ok((u32::MAX - cur) / CALIBRATION_TICKS as u32)
+    Ok(best)
 }
 
 /// Start the periodic timer on `VEC_TIMER` with `per_tick` counts per tick and
