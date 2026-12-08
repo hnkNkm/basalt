@@ -495,8 +495,13 @@ fn run_builtin(argv: &[&CStr]) {
             sig_default(SIGTTIN);
             sig_default(SIGTTOU);
             exec(p, &argv[1..]);
+            // `exec` returns only on failure: the shell must keep ignoring
+            // the terminal signals, or the next Ctrl-C would kill it.
+            let _ = sig_ignore(SIGINT);
+            let _ = sig_ignore(SIGTSTP);
+            let _ = sig_ignore(SIGTTIN);
+            let _ = sig_ignore(SIGTTOU);
         }
-        // `exec` returns only on failure.
         report_arg(b"exec", argv[1].to_bytes(), "not found\n");
     } else if cmd == b"jobs" {
         reap_jobs();
@@ -557,6 +562,9 @@ struct Job {
     pgid: u64,
     /// At least one live stage is stopped; `jobs` prints `stopped`.
     stopped: bool,
+    /// The current stop event was already printed (a stop consumed by a
+    /// foreground `wait` is printed by the next `reap_jobs` prompt).
+    stop_printed: bool,
     name: [u8; NAME_MAX],
     name_len: usize,
 }
@@ -569,6 +577,7 @@ const NO_JOB: Job = Job {
     status: 0,
     pgid: 0,
     stopped: false,
+    stop_printed: false,
     name: [0; NAME_MAX],
     name_len: 0,
 };
@@ -641,6 +650,7 @@ fn job_note_stop(pid: u64) -> bool {
             while k < j.n {
                 if j.pids[k] == pid && !j.done[k] {
                     j.stopped = true;
+                    j.stop_printed = false;
                     return true;
                 }
                 k += 1;
@@ -667,11 +677,10 @@ fn reap_jobs() {
                     let r = wait_flags(pid, Some(&mut st), WNOHANG | WUNTRACED);
                     if r == pid as i64 {
                         if wifstopped(st) {
-                            let first = !jobs()[i].stopped;
+                            // The stop notice is emitted after the per-stage
+                            // scan: a foreground `wait` may already have
+                            // consumed this event (stop_printed stays false).
                             jobs()[i].stopped = true;
-                            if first {
-                                print_stopped(i);
-                            }
                         } else if wifcontinued(st) {
                             jobs()[i].stopped = false;
                         } else {
@@ -686,6 +695,9 @@ fn reap_jobs() {
                     }
                 }
                 k += 1;
+            }
+            if jobs()[i].used && jobs()[i].stopped && !jobs()[i].stop_printed {
+                print_stopped(i);
             }
             if jobs()[i].used && !jobs()[i].stopped && job_finished(&jobs()[i]) {
                 let number = i as u64 + 1;
@@ -790,6 +802,7 @@ fn print_stopped(idx: usize) {
         .bytes(&j.name[..j.name_len])
         .str("\n");
     line.flush();
+    jobs()[idx].stop_printed = true;
 }
 
 /// `sh: <cmd>: exited with status N` for a finished job (non-zero only).
@@ -819,6 +832,14 @@ fn run_fg(argv: &[&CStr]) {
     }
     jobs()[idx].stopped = false;
     kill_group(pgid, SIGCONT);
+    // Announce the job after the hand-over (bash does the same): tests and a
+    // person at the console can see exactly when the job owns the tty.
+    let name_len = jobs()[idx].name_len;
+    Line::new()
+        .str("fg: ")
+        .bytes(&jobs()[idx].name[..name_len])
+        .str("\n")
+        .flush();
     loop {
         let mut st = 0u64;
         let r = wait_flags(0, Some(&mut st), WUNTRACED);
@@ -1098,6 +1119,12 @@ fn run_line(
         if let Some(i) = add_job_at(&pids[..spawned], &done, pids[0], argv[0][0].to_bytes()) {
             jobs()[i].stopped = true;
             print_stopped(i);
+        } else {
+            // No table slot: never leave a stopped job unreachable. Kill the
+            // group and reap it; A1 terminates the stopped stages themselves.
+            puts("sh: too many jobs, killing stopped job\n");
+            kill_group(pids[0], SIGKILL);
+            wait_line(&pids[..spawned], spawned, &mut done, &mut status);
         }
         return;
     }
