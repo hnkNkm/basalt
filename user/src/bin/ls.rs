@@ -100,7 +100,11 @@ fn not_found(path: &CStr) -> ! {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
-    let path = if argc >= 2 { unsafe { arg(argv, 1) } } else { c"." };
+    let path = if argc >= 2 {
+        unsafe { arg(argv, 1) }
+    } else {
+        c"."
+    };
 
     let mut st = Stat { size: 0, kind: 0 };
     if stat(path, &mut st) < 0 {

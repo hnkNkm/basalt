@@ -60,7 +60,10 @@ pub fn try_lock() -> bool {
 
 /// Release the lock; the caller holds it.
 pub fn unlock() {
-    SERVING.store(SERVING.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
+    SERVING.store(
+        SERVING.load(Ordering::Relaxed).wrapping_add(1),
+        Ordering::Release,
+    );
 }
 
 /// Somebody holds the lock. Cheap (two loads); used by the accessor asserts

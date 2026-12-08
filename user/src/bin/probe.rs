@@ -17,11 +17,7 @@ static PROBE_LEAK: &str = "probe: LEAK\n";
 pub extern "C" fn _start() -> ! {
     // Kernel text, physmap base, unmapped user address. One byte is enough:
     // a positive return means sys_write accepted a forbidden pointer.
-    let bad = [
-        0xffff_ffff_8010_0000u64,
-        0xffff_8000_0000_0000,
-        0xdead_0000,
-    ];
+    let bad = [0xffff_ffff_8010_0000u64, 0xffff_8000_0000_0000, 0xdead_0000];
     let mut leak = false;
     for &ptr in &bad {
         let ret = unsafe { raw_syscall(SYS_WRITE, STDOUT_FILENO, ptr, 1) };
@@ -41,7 +37,13 @@ pub extern "C" fn _start() -> ! {
         mm_bad |= unsafe { raw_syscall(SYS_MUNMAP, ptr, 4096, 0) } != u64::MAX;
         mm_bad |= unsafe { raw_syscall(SYS_MPROTECT, ptr, 4096, PROT_READ) } != u64::MAX;
     }
-    for &ptr in &[0x40_0000u64, 0x2000_0000, 0x7fff_e000, MMAP_BASE - 4096, MMAP_END] {
+    for &ptr in &[
+        0x40_0000u64,
+        0x2000_0000,
+        0x7fff_e000,
+        MMAP_BASE - 4096,
+        MMAP_END,
+    ] {
         mm_bad |= unsafe { raw_syscall(SYS_MMAP, ptr, 4096, rw) } != u64::MAX;
         mm_bad |= unsafe { raw_syscall(SYS_MUNMAP, ptr, 4096, 0) } != u64::MAX;
         mm_bad |= unsafe { raw_syscall(SYS_MPROTECT, ptr, 4096, PROT_READ) } != u64::MAX;

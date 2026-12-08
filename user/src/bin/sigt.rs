@@ -79,7 +79,11 @@ extern "C" fn jumped() -> ! {
 }
 
 fn fail(n: u32) -> ! {
-    Line::new().str("sig: FAIL ").num(n as u64).str("\n").flush();
+    Line::new()
+        .str("sig: FAIL ")
+        .num(n as u64)
+        .str("\n")
+        .flush();
     exit(1)
 }
 
@@ -155,11 +159,13 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                 check(sigaction(SIGUSR1, on_usr1_quiet) == 0, 21);
                 let mut b = [0u8; 1];
                 let n = read(STDIN_FILENO, &mut b);
-                exit(if n == 1 && b[0] == b'x' && USR1_RUNS.load(Ordering::SeqCst) == 1 {
-                    0
-                } else {
-                    1
-                });
+                exit(
+                    if n == 1 && b[0] == b'x' && USR1_RUNS.load(Ordering::SeqCst) == 1 {
+                        0
+                    } else {
+                        1
+                    },
+                );
             }
             b"badrip" => {
                 let f = forged(KERNEL_PTR, USER_CS, here);
@@ -186,11 +192,17 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     // The handler is not blocked after `sigreturn`: it runs again (a quiet
     // handler this time, so the serial log shows `sigt: in handler` once).
     check(sigaction(SIGUSR1, on_usr1_quiet) == 0, 1);
-    check(kill(getpid() as u64, SIGUSR1) == 0 && USR1_RUNS.load(Ordering::SeqCst) == 2, 1);
+    check(
+        kill(getpid() as u64, SIGUSR1) == 0 && USR1_RUNS.load(Ordering::SeqCst) == 2,
+        1,
+    );
 
     // 2: SIGINT handler.
     check(sigaction(SIGINT, on_int) == 0, 2);
-    check(kill(getpid() as u64, SIGINT) == 0 && INT_RUNS.load(Ordering::SeqCst) == 1, 2);
+    check(
+        kill(getpid() as u64, SIGINT) == 0 && INT_RUNS.load(Ordering::SeqCst) == 1,
+        2,
+    );
 
     // 3: ignored SIGTERM, then the default again.
     check(sig_ignore(SIGTERM) == 0, 3);
@@ -205,7 +217,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     check(status_of(sleeper) == 143, 4);
 
     // 5: SIGKILL cannot be caught or ignored; kill(child, 9) gives 137.
-    check(sigaction(SIGKILL, on_int) == -1 && sig_ignore(SIGKILL) == -1, 5);
+    check(
+        sigaction(SIGKILL, on_int) == -1 && sig_ignore(SIGKILL) == -1,
+        5,
+    );
     let sleeper = spawn(c"/sleep.elf", &[c"sleep.elf", c"100000"]);
     check(sleeper > 0, 5);
     sleep_ms(50);
@@ -216,7 +231,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     // restarts after the handler and completes once the parent writes.
     let Some((r, w)) = pipe() else { fail(6) };
     let saved = dup(STDIN_FILENO);
-    check(saved >= 0 && dup2(r, STDIN_FILENO) == STDIN_FILENO as i64, 6);
+    check(
+        saved >= 0 && dup2(r, STDIN_FILENO) == STDIN_FILENO as i64,
+        6,
+    );
     let reader = helper(c"read");
     dup2(saved as u64, STDIN_FILENO);
     close(saved as u64);

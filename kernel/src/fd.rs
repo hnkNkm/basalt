@@ -128,12 +128,17 @@ pub enum FileKind {
         append: bool,
     },
     /// Directory snapshot; `pos` is the next entry `getdents` returns.
-    Dir { entries: Vec<DirEnt>, pos: usize },
+    Dir {
+        entries: Vec<DirEnt>,
+        pos: usize,
+    },
     PipeRead(Rc<RefCell<Pipe>>),
     PipeWrite(Rc<RefCell<Pipe>>),
     /// UDP socket: index into the kernel socket table (`net`). The socket
     /// closes with the last reference.
-    Udp { sock: usize },
+    Udp {
+        sock: usize,
+    },
 }
 
 /// One open-file description (shared by every fd referring to it).
@@ -232,7 +237,9 @@ impl FdTable {
     /// References to EVERY open descriptor, same numbers (`fork`: the child
     /// shares all open files with the parent, unlike `spawn`'s fds 0/1/2).
     pub fn clone_all(&self) -> FdTable {
-        FdTable { slots: self.slots.clone() }
+        FdTable {
+            slots: self.slots.clone(),
+        }
     }
 
     /// A counted reference to the open file behind `fd`.

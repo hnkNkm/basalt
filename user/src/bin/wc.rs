@@ -51,7 +51,11 @@ fn count(fd: u64) -> Counts {
 
 fn print(c: Counts, name: Option<&CStr>) {
     let mut line = Line::new();
-    line.num(c.lines).str(" ").num(c.words).str(" ").num(c.bytes);
+    line.num(c.lines)
+        .str(" ")
+        .num(c.words)
+        .str(" ")
+        .num(c.bytes);
     if let Some(n) = name {
         line.str(" ").bytes(n.to_bytes());
     }

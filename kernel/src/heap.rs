@@ -68,7 +68,8 @@ fn grow() -> bool {
             return false;
         };
         crate::serial::write_str("[os] heap: frame ok\n");
-        if let Err(e) = paging::map_page(top, phys, paging::PRESENT | paging::WRITABLE | paging::NX) {
+        if let Err(e) = paging::map_page(top, phys, paging::PRESENT | paging::WRITABLE | paging::NX)
+        {
             // The frame never became reachable; do not leak it.
             crate::frames::free_frame(phys);
             crate::serial::write_str("[os] heap: ");

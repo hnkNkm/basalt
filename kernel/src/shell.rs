@@ -1,9 +1,9 @@
 //! The CUI shell: prompt, line editing, built-in commands.
 
-use alloc::string::String;
 use crate::irq::hlt;
 use crate::keyboard;
 use crate::print;
+use alloc::string::String;
 
 const VERSION: &str = "os 0.1.0 (x86_64, hobby kernel)";
 
@@ -23,7 +23,10 @@ fn start_init() {
             print!("[os] init: starting {}\n", INIT_PATH);
             crate::process::run(&[INIT_PATH]);
         }
-        _ => print!("[os] init: {} not found, using the kernel shell\n", INIT_PATH),
+        _ => print!(
+            "[os] init: {} not found, using the kernel shell\n",
+            INIT_PATH
+        ),
     }
 }
 
@@ -192,10 +195,7 @@ fn meminfo() {
         free,
         used
     );
-    print!(
-        "heap:   used {} B, free {} B\n",
-        hused, hfree
-    );
+    print!("heap:   used {} B, free {} B\n", hused, hfree);
 }
 
 /// Binary data: print the total length + the first bytes as hex.

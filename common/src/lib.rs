@@ -424,7 +424,14 @@ pub const fn epoch_from_civil(y: i64, mo: u32, d: u32, h: u32, mi: u32, s: u32) 
 pub const fn civil_from_epoch(t: u64) -> (i64, u32, u32, u32, u32, u32) {
     let (y, mo, d) = civil_from_days((t / 86_400) as i64);
     let r = t % 86_400;
-    (y, mo, d, (r / 3600) as u32, (r % 3600 / 60) as u32, (r % 60) as u32)
+    (
+        y,
+        mo,
+        d,
+        (r / 3600) as u32,
+        (r % 3600 / 60) as u32,
+        (r % 60) as u32,
+    )
 }
 
 // Both directions must agree: known anchors and a round trip over the leap

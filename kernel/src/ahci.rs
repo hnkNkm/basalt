@@ -214,8 +214,7 @@ pub fn init() {
         print!("[os] ahci: IDENTIFY failed\n");
     } else {
         READY.store(true, Ordering::Relaxed);
-        let words =
-            unsafe { core::slice::from_raw_parts(alias(id) as *const u16, 256) };
+        let words = unsafe { core::slice::from_raw_parts(alias(id) as *const u16, 256) };
         let sectors = words[61] as u32 * 65536 + words[60] as u32;
         let mut model = alloc::string::String::new();
         for w in &words[27..47] {
@@ -454,17 +453,21 @@ fn recover(port: u32) -> bool {
     clear_is(port);
     let stuck = prd(port, PX_CI) & 1 != 0 || prd(port, PX_TFD) & 0x88 != 0;
     if !stopped || stuck {
-        print!("[os] ahci: port 0 still busy after stop (CI={:#x} TFD={:#x}), COMRESET\n",
-               prd(port, PX_CI), prd(port, PX_TFD));
+        print!(
+            "[os] ahci: port 0 still busy after stop (CI={:#x} TFD={:#x}), COMRESET\n",
+            prd(port, PX_CI),
+            prd(port, PX_TFD)
+        );
         comreset(port);
-        let back = spin(|| {
-            prd(port, PX_SSTS) & 0xf == 3 && prd(port, PX_TFD) & 0x88 == 0
-        });
+        let back = spin(|| prd(port, PX_SSTS) & 0xf == 3 && prd(port, PX_TFD) & 0x88 == 0);
         pwr(port, PX_SERR, u32::MAX);
         clear_is(port);
         if !back || prd(port, PX_CMD) & (1 << 15) != 0 {
-            print!("[os] ahci: port 0 did not come back (SSTS={:#x} TFD={:#x})\n",
-                   prd(port, PX_SSTS), prd(port, PX_TFD));
+            print!(
+                "[os] ahci: port 0 did not come back (SSTS={:#x} TFD={:#x})\n",
+                prd(port, PX_SSTS),
+                prd(port, PX_TFD)
+            );
             return false;
         }
     }
@@ -567,10 +570,16 @@ fn issue_cmd(port: u32, cmd: u8, lba: u64, count: u16, buf_phys: u64, dir: Dir) 
         table.add(4).write_volatile(lba as u8);
         table.add(5).write_volatile((lba >> 8) as u8);
         table.add(6).write_volatile((lba >> 16) as u8);
-        table.add(7).write_volatile(0xe0 | ((lba >> 24) as u8 & 0x0f)); // LBA28 device reg
-        // ATA sector count: meaningful for the DMA read/write commands only
-        // (8 bits; 256 sectors encode as 0).
-        let fis_count = if matches!(cmd, 0xc8 | 0xca) { count as u8 } else { 0 };
+        table
+            .add(7)
+            .write_volatile(0xe0 | ((lba >> 24) as u8 & 0x0f)); // LBA28 device reg
+                                                                // ATA sector count: meaningful for the DMA read/write commands only
+                                                                // (8 bits; 256 sectors encode as 0).
+        let fis_count = if matches!(cmd, 0xc8 | 0xca) {
+            count as u8
+        } else {
+            0
+        };
         table.add(12).write_volatile(fis_count);
 
         if dir != Dir::None {
@@ -594,7 +603,9 @@ fn issue_cmd(port: u32, cmd: u8, lba: u64, count: u16, buf_phys: u64, dir: Dir) 
     if !ok || prd(port, PX_TFD) & 1 != 0 || is_err {
         print!(
             "[os] ahci: cmd {:#04x} lba {} timeout/error (TFD={:#x})\n",
-            cmd, lba, prd(port, PX_TFD)
+            cmd,
+            lba,
+            prd(port, PX_TFD)
         );
         recover(port);
         return false;

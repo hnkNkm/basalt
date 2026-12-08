@@ -288,7 +288,10 @@ pub fn start(bi: &BootInfo) {
     }
     let ignored = MADT_IGNORED.load(Ordering::Relaxed);
     if ignored != 0 {
-        crate::print!("[os] smp: {} online-capable but not enabled cpu(s) ignored\n", ignored);
+        crate::print!(
+            "[os] smp: {} online-capable but not enabled cpu(s) ignored\n",
+            ignored
+        );
     }
     if n <= 1 {
         return;
@@ -311,7 +314,10 @@ pub fn start(bi: &BootInfo) {
         return;
     };
     let len = unsafe { addr_of(&ap_tramp_end) - addr_of(&ap_tramp_start) } as usize;
-    assert!(len <= PAGE_SIZE as usize, "smp: trampoline larger than a page");
+    assert!(
+        len <= PAGE_SIZE as usize,
+        "smp: trampoline larger than a page"
+    );
     let Some(temp) = build_temp(base) else {
         crate::print!("[os] smp: no frame below 4 GiB for the AP page tables, staying on 1 cpu\n");
         return;
@@ -341,7 +347,12 @@ pub fn start(bi: &BootInfo) {
         // Starting -> Online race below; here only the id IPIs need.
         percpu::set_apic_id(idx, apic_id);
         if let Err(e) = percpu::setup_stacks(idx) {
-            crate::print!("[os] smp: cpu {} (apic id {}) skipped: {}\n", idx, apic_id, e);
+            crate::print!(
+                "[os] smp: cpu {} (apic id {}) skipped: {}\n",
+                idx,
+                apic_id,
+                e
+            );
             all_ok = false;
             break;
         }
@@ -394,7 +405,11 @@ pub fn start(bi: &BootInfo) {
             }
         }
         if !up {
-            crate::print!("[os] smp: cpu {} (apic id {}) did not start\n", idx, apic_id);
+            crate::print!(
+                "[os] smp: cpu {} (apic id {}) did not start\n",
+                idx,
+                apic_id
+            );
             all_ok = false;
             break;
         }
@@ -403,7 +418,7 @@ pub fn start(bi: &BootInfo) {
 
     if all_ok {
         // Every AP is past the trampoline: the identity tables are ours alone. (When
-    // any AP failed they stay allocated: it may still run on them.)
+        // any AP failed they stay allocated: it may still run on them.)
         for &f in &temp.frames {
             crate::frames::free_frame(f);
         }
@@ -439,7 +454,8 @@ extern "sysv64" fn ap_entry() -> ! {
     crate::apic::ap_init();
     cpu.current.store(percpu::CUR_IDLE, Ordering::Relaxed);
     cpu.idle.store(true, Ordering::Relaxed);
-    cpu.kgen.store(percpu::KGEN.load(Ordering::Acquire), Ordering::Relaxed);
+    cpu.kgen
+        .store(percpu::KGEN.load(Ordering::Acquire), Ordering::Relaxed);
     cpu.online.store(true, Ordering::Release);
     unsafe { asm!("sti", options(nomem, nostack)) };
     percpu::idle_loop()

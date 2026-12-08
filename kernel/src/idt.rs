@@ -293,8 +293,12 @@ fn pure_vector(vector: u32, frame: *mut InterruptFrame) -> u64 {
 }
 
 /// Bitmap of vectors already reported by `log_unknown_once`.
-static UNKNOWN_SEEN: [AtomicU64; 4] =
-    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static UNKNOWN_SEEN: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 
 fn log_unknown_once(vector: u32) {
     let bit = 1u64 << (vector & 63);
@@ -371,7 +375,10 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
         if holds {
             // Nested on the lock holder (an AHCI wait): nothing to do, the
             // holder looks at the scheduler when it is done.
-            return Resume { frame: frame as u64, release: 0 };
+            return Resume {
+                frame: frame as u64,
+                release: 0,
+            };
         }
     }
     let idle_entry = !ring3 && !holds && cpu.idle.load(Ordering::Relaxed);
@@ -382,7 +389,10 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
         && (vector == crate::irq::VEC_RESCHED || (vector == crate::irq::VEC_TIMER && !bsp))
         && !crate::process::work_pending()
     {
-        return Resume { frame: frame as u64, release: 0 };
+        return Resume {
+            frame: frame as u64,
+            release: 0,
+        };
     }
     let took = !holds;
     if took {
@@ -394,7 +404,10 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
             // an idle CPU at its release (`bkl_release`), and this CPU's own
             // next 10 ms tick retries.
             if !crate::bkl::try_lock() {
-                return Resume { frame: frame as u64, release: 0 };
+                return Resume {
+                    frame: frame as u64,
+                    release: 0,
+                };
             }
         } else {
             crate::bkl::lock();

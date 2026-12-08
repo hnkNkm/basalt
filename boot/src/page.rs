@@ -18,7 +18,6 @@ pub const PCD: u64 = 1 << 4; // cache-disable (framebuffer)
 pub const HUGE: u64 = 1 << 7; // 2 MiB page
 pub const NX: u64 = 1 << 63;
 
-
 pub struct Tables {
     pub pml4_phys: u64,
 }
@@ -113,12 +112,7 @@ pub fn map_physmap(t: &Tables, max_ram: u64) {
     let span = (max_ram + 0x1f_ffff) & !0x1f_ffff;
     let mut off = 0u64;
     while off < span {
-        map_2m(
-            t,
-            PHYSMAP_BASE + off,
-            off,
-            PRESENT | WRITABLE | NX,
-        );
+        map_2m(t, PHYSMAP_BASE + off, off, PRESENT | WRITABLE | NX);
         off += 0x20_0000;
     }
 }

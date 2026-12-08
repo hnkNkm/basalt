@@ -26,8 +26,8 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use ulib::{
-    bind, close, exit, fork, ip4, kill, raw_syscall, raw_syscall4, read, recvfrom, sendto,
-    pipe, sigaction, sleep_ms, socket, wait, write, Line, SockAddr, MSG_DONTWAIT, SIGINT, SIGUSR1,
+    bind, close, exit, fork, ip4, kill, pipe, raw_syscall, raw_syscall4, read, recvfrom, sendto,
+    sigaction, sleep_ms, socket, wait, write, Line, SockAddr, MSG_DONTWAIT, SIGINT, SIGUSR1,
     SOCK_DGRAM, SYS_RECVFROM, SYS_SENDTO, SYS_SOCKET, UDP_MAX_PAYLOAD,
 };
 
@@ -44,7 +44,11 @@ extern "C" fn on_usr1(_sig: u64) {
 }
 
 fn fail(n: u32) -> ! {
-    Line::new().str("net: FAIL ").num(n as u64).str("\n").flush();
+    Line::new()
+        .str("net: FAIL ")
+        .num(n as u64)
+        .str("\n")
+        .flush();
     exit(1)
 }
 
@@ -66,7 +70,11 @@ fn to(ip: u32, port: u16) -> SockAddr {
 
 /// Non-blocking receive into `buf`: the length and sender, or None.
 fn try_recv(fd: u64, buf: &mut [u8]) -> Option<(usize, SockAddr)> {
-    let mut a = SockAddr { ip: 0, port: 0, flags: NONBLOCK };
+    let mut a = SockAddr {
+        ip: 0,
+        port: 0,
+        flags: NONBLOCK,
+    };
     let n = recvfrom(fd, buf, &mut a);
     if n < 0 {
         None
@@ -89,7 +97,10 @@ pub extern "C" fn _start() -> ! {
     let a = sock();
     let b = sock();
     check(unsafe { raw_syscall(SYS_SOCKET, 1, 0, 0) } as i64 == -1, 1); // SOCK_STREAM
-    check(unsafe { raw_syscall(SYS_SOCKET, SOCK_DGRAM, 0, 0) } as i64 >= 3, 1);
+    check(
+        unsafe { raw_syscall(SYS_SOCKET, SOCK_DGRAM, 0, 0) } as i64 >= 3,
+        1,
+    );
     // (that third socket leaks until exit on purpose: it is slot 3 of 8)
 
     // 2
@@ -108,53 +119,117 @@ pub extern "C" fn _start() -> ! {
 
     // 4
     let dst = to(OUR_IP, 9001);
-    let ok = unsafe { raw_syscall4(SYS_SENDTO, b, buf.as_ptr() as u64, 4, &dst as *const _ as u64) };
+    let ok = unsafe {
+        raw_syscall4(
+            SYS_SENDTO,
+            b,
+            buf.as_ptr() as u64,
+            4,
+            &dst as *const _ as u64,
+        )
+    };
     check(ok == 4, 4); // baseline: this form works
-    check(unsafe { raw_syscall4(SYS_SENDTO, b, KERNEL_PTR, 4, &dst as *const _ as u64) } as i64 == -1, 4);
-    check(unsafe { raw_syscall4(SYS_SENDTO, b, UNMAPPED_PTR, 4, &dst as *const _ as u64) } as i64 == -1, 4);
-    check(unsafe { raw_syscall4(SYS_SENDTO, b, buf.as_ptr() as u64, 4, KERNEL_PTR) } as i64 == -1, 4);
-    check(unsafe { raw_syscall4(SYS_SENDTO, b, buf.as_ptr() as u64, 4, 0) } as i64 == -1, 4);
-    check(unsafe { raw_syscall4(SYS_SENDTO, b, buf.as_ptr() as u64, 1473, &dst as *const _ as u64) } as i64 == -1, 4);
+    check(
+        unsafe { raw_syscall4(SYS_SENDTO, b, KERNEL_PTR, 4, &dst as *const _ as u64) } as i64 == -1,
+        4,
+    );
+    check(
+        unsafe { raw_syscall4(SYS_SENDTO, b, UNMAPPED_PTR, 4, &dst as *const _ as u64) } as i64
+            == -1,
+        4,
+    );
+    check(
+        unsafe { raw_syscall4(SYS_SENDTO, b, buf.as_ptr() as u64, 4, KERNEL_PTR) } as i64 == -1,
+        4,
+    );
+    check(
+        unsafe { raw_syscall4(SYS_SENDTO, b, buf.as_ptr() as u64, 4, 0) } as i64 == -1,
+        4,
+    );
+    check(
+        unsafe {
+            raw_syscall4(
+                SYS_SENDTO,
+                b,
+                buf.as_ptr() as u64,
+                1473,
+                &dst as *const _ as u64,
+            )
+        } as i64
+            == -1,
+        4,
+    );
     check(sendto(b, b"x", &to(OUR_IP, 0)) == -1, 4);
     check(sendto(99, b"x", &dst) == -1, 4);
-    let mut nb = SockAddr { ip: 0, port: 0, flags: NONBLOCK };
+    let mut nb = SockAddr {
+        ip: 0,
+        port: 0,
+        flags: NONBLOCK,
+    };
     let nbp = &mut nb as *mut SockAddr as u64;
-    check(unsafe { raw_syscall4(SYS_RECVFROM, a, KERNEL_PTR, 16, nbp) } as i64 == -1, 4);
-    check(unsafe { raw_syscall4(SYS_RECVFROM, a, UNMAPPED_PTR, 16, nbp) } as i64 == -1, 4);
-    check(unsafe { raw_syscall4(SYS_RECVFROM, a, buf.as_mut_ptr() as u64, 16, KERNEL_PTR) } as i64 == -1, 4);
+    check(
+        unsafe { raw_syscall4(SYS_RECVFROM, a, KERNEL_PTR, 16, nbp) } as i64 == -1,
+        4,
+    );
+    check(
+        unsafe { raw_syscall4(SYS_RECVFROM, a, UNMAPPED_PTR, 16, nbp) } as i64 == -1,
+        4,
+    );
+    check(
+        unsafe { raw_syscall4(SYS_RECVFROM, a, buf.as_mut_ptr() as u64, 16, KERNEL_PTR) } as i64
+            == -1,
+        4,
+    );
     // The 4 bytes sent above were not consumed by the failed receives.
-    let Some((n, _)) = try_recv(a, &mut buf) else { fail(4) };
+    let Some((n, _)) = try_recv(a, &mut buf) else {
+        fail(4)
+    };
     check(n == 4, 4);
     check(try_recv(a, &mut buf).is_none(), 4);
 
     // 5
     check(sendto(b, b"ping", &dst) == 4, 5);
     let mut from = SockAddr::default();
-    check(recvfrom(a, &mut buf, &mut from) == 4 && &buf[..4] == b"ping", 5);
+    check(
+        recvfrom(a, &mut buf, &mut from) == 4 && &buf[..4] == b"ping",
+        5,
+    );
     check(from.ip == OUR_IP && from.port >= 49152, 5);
     let b_port = from.port;
     check(sendto(a, b"pong", &to(from.ip, from.port)) == 4, 5);
     let mut from2 = SockAddr::default();
-    check(recvfrom(b, &mut buf, &mut from2) == 4 && &buf[..4] == b"pong", 5);
+    check(
+        recvfrom(b, &mut buf, &mut from2) == 4 && &buf[..4] == b"pong",
+        5,
+    );
     check(from2.ip == OUR_IP && from2.port == 9001, 5);
     check(sendto(b, b"lo", &to(LOOPBACK, 9001)) == 2, 5);
-    check(recvfrom(a, &mut buf, &mut from) == 2 && &buf[..2] == b"lo" && from.ip == LOOPBACK, 5);
+    check(
+        recvfrom(a, &mut buf, &mut from) == 2 && &buf[..2] == b"lo" && from.ip == LOOPBACK,
+        5,
+    );
 
     // 6
     check(try_recv(a, &mut buf).is_none(), 6);
     check(sendto(b, b"0123456789", &dst) == 10, 6);
-    let Some((n, _)) = try_recv(a, &mut buf[..4]) else { fail(6) };
+    let Some((n, _)) = try_recv(a, &mut buf[..4]) else {
+        fail(6)
+    };
     check(n == 4 && &buf[..4] == b"0123", 6);
     check(try_recv(a, &mut buf).is_none(), 6); // the rest was discarded
     check(sendto(b, b"", &dst) == 0, 6);
-    let Some((n, _)) = try_recv(a, &mut buf) else { fail(6) };
+    let Some((n, _)) = try_recv(a, &mut buf) else {
+        fail(6)
+    };
     check(n == 0, 6);
     for (i, byte) in buf.iter_mut().enumerate() {
         *byte = (i % 251) as u8;
     }
     check(sendto(b, &buf, &dst) == UDP_MAX_PAYLOAD as i64, 6);
     let mut big = [0u8; UDP_MAX_PAYLOAD];
-    let Some((n, _)) = try_recv(a, &mut big) else { fail(6) };
+    let Some((n, _)) = try_recv(a, &mut big) else {
+        fail(6)
+    };
     check(n == UDP_MAX_PAYLOAD && big[..] == buf[..], 6);
 
     // 7
@@ -162,7 +237,9 @@ pub extern "C" fn _start() -> ! {
         check(sendto(b, &[i], &dst) == 1, 7);
     }
     for i in 0..8u8 {
-        let Some((n, _)) = try_recv(a, &mut buf) else { fail(7) };
+        let Some((n, _)) = try_recv(a, &mut buf) else {
+            fail(7)
+        };
         check(n == 1 && buf[0] == i, 7);
     }
     check(try_recv(a, &mut buf).is_none(), 7);
@@ -175,7 +252,9 @@ pub extern "C" fn _start() -> ! {
         exit(if sendto(b, b"kid", &dst) == 3 { 0 } else { 1 });
     }
     check(status_of(pid) == 0, 8);
-    let Some((n, f)) = try_recv(a, &mut buf) else { fail(8) };
+    let Some((n, f)) = try_recv(a, &mut buf) else {
+        fail(8)
+    };
     check(n == 3 && &buf[..3] == b"kid" && f.port == b_port, 8);
     check(close(a) == 0, 8);
     let a2 = sock();
@@ -185,7 +264,9 @@ pub extern "C" fn _start() -> ! {
     let s = sock();
     check(bind(s, 9004) == 0, 9);
     // A pipe tells the parent the handler is installed before it signals.
-    let Some((ready_r, ready_w)) = pipe() else { fail(9) };
+    let Some((ready_r, ready_w)) = pipe() else {
+        fail(9)
+    };
     let pid = fork();
     check(pid >= 0, 9);
     if pid == 0 {
@@ -198,11 +279,13 @@ pub extern "C" fn _start() -> ! {
         let mut data = [0u8; 16];
         let mut who = SockAddr::default();
         let n = recvfrom(s, &mut data, &mut who);
-        exit(if n == 5 && &data[..5] == b"hello" && USR1_RUNS.load(Ordering::SeqCst) == 1 {
-            0
-        } else {
-            1
-        });
+        exit(
+            if n == 5 && &data[..5] == b"hello" && USR1_RUNS.load(Ordering::SeqCst) == 1 {
+                0
+            } else {
+                1
+            },
+        );
     }
     // Our copy of the write end must go, or a dead child would never give EOF.
     check(close(ready_w) == 0, 9);

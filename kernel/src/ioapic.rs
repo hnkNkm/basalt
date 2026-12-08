@@ -66,7 +66,11 @@ pub struct Chips {
 /// Map every I/O APIC and mask all of its redirection entries.
 pub fn init(madt: &Madt) -> Result<Chips, &'static str> {
     let mut chips = Chips {
-        chips: [Chip { va: 0, gsi_base: 0, pins: 0 }; MAX_IOAPICS],
+        chips: [Chip {
+            va: 0,
+            gsi_base: 0,
+            pins: 0,
+        }; MAX_IOAPICS],
         count: 0,
     };
     for (i, io) in madt.ioapics[..madt.ioapic_count].iter().enumerate() {
@@ -76,7 +80,11 @@ pub fn init(madt: &Madt) -> Result<Chips, &'static str> {
             paging::map_page(va, io.addr & !0xfff, PRESENT | WRITABLE | PCD | NX)
                 .map_err(|_| "cannot map the ioapic page")?;
         }
-        let mut c = Chip { va, gsi_base: io.gsi_base, pins: 0 };
+        let mut c = Chip {
+            va,
+            gsi_base: io.gsi_base,
+            pins: 0,
+        };
         c.pins = ((read(&c, IOAPICVER) >> 16) & 0xff) + 1;
         for pin in 0..c.pins {
             write(&c, IOREDTBL + 2 * pin, RED_MASKED);

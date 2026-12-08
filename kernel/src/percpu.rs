@@ -240,8 +240,8 @@ pub fn setup_stacks(i: usize) -> Result<u64, &'static str> {
         (*frame).rip = idle_loop as *const () as usize as u64;
         (*frame).cs = crate::gdt::KERNEL_CODE_SEL as u64;
         (*frame).rflags = 0x202; // IF=1, reserved bit 1
-        // After the iretq the CPU stands on the frame's own address: later
-        // interrupts push below it and never touch it.
+                                 // After the iretq the CPU stands on the frame's own address: later
+                                 // interrupts push below it and never touch it.
         (*frame).rsp = f;
         (*frame).ss = crate::gdt::KERNEL_DATA_SEL as u64;
     }

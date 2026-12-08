@@ -31,7 +31,6 @@ impl Port {
         value
     }
 
-
     #[inline]
     pub fn inl(&self) -> u32 {
         let value: u32;

@@ -21,7 +21,10 @@ pub const ATTR_LFN: u8 = 0x0f;
 /// Number of used slots: the index of the first 0x00 slot (it and everything
 /// after it are free), or all of them in a full directory.
 pub fn live_len(slots: &[Slot]) -> usize {
-    slots.iter().position(|s| s.e[0] == 0x00).unwrap_or(slots.len())
+    slots
+        .iter()
+        .position(|s| s.e[0] == 0x00)
+        .unwrap_or(slots.len())
 }
 
 /// Offsets (within a 32-byte LFN entry) of its 13 UTF-16LE units.
@@ -341,7 +344,11 @@ pub fn parse_bpb(bs: &[u8; 512], base: u64) -> Result<Geometry, &'static str> {
     };
     let fat_start = base.checked_add(reserved).ok_or("FAT start overflow")?;
     let root_start = fat_start
-        .checked_add((nfats as u64).checked_mul(fat_sectors).ok_or("FAT size overflow")?)
+        .checked_add(
+            (nfats as u64)
+                .checked_mul(fat_sectors)
+                .ok_or("FAT size overflow")?,
+        )
         .ok_or("root start overflow")?;
     let data_start = root_start
         .checked_add(root_sectors as u64)
@@ -408,7 +415,10 @@ mod tests {
     fn build_lfn_round_trips_ascii_255_and_non_ascii() {
         for name in ["long-file-name.txt", &"a".repeat(255), "café-日本語"] {
             let (slots, short) = long_slots(name);
-            assert_eq!(long_name_run(&slots, slots.len() - 1), Some((name.to_string(), slots.len() - 1)));
+            assert_eq!(
+                long_name_run(&slots, slots.len() - 1),
+                Some((name.to_string(), slots.len() - 1))
+            );
             assert_eq!(long_name(&slots, slots.len() - 1), Some(name.to_string()));
             assert_eq!(lfn_checksum(&short), slots[0].e[13]);
         }
@@ -439,15 +449,30 @@ mod tests {
         assert_eq!(to_83("foo.txt").unwrap(), *b"FOO     TXT");
         assert_eq!(to_83("A").unwrap(), *b"A          ");
         assert_eq!(to_83("abc123.ext").unwrap(), *b"ABC123  EXT");
-        for bad in ["", ".txt", "toolongname.txt", "a.toolong", "a.", "a..b", "a b.txt", "a/b", "é.txt"] {
+        for bad in [
+            "",
+            ".txt",
+            "toolongname.txt",
+            "a.toolong",
+            "a.",
+            "a..b",
+            "a b.txt",
+            "a/b",
+            "é.txt",
+        ] {
             assert!(to_83(bad).is_none(), "{bad:?} must be rejected");
         }
     }
 
     #[test]
     fn valid_long_name_rejects_every_forbidden_shape() {
-        for c in ['\\', '/', ':', '*', '?', '"', '<', '>', '|', '\u{1}', '\u{7f}'] {
-            assert!(!valid_long_name(&format!("a{c}b")), "{c:?} must be rejected");
+        for c in [
+            '\\', '/', ':', '*', '?', '"', '<', '>', '|', '\u{1}', '\u{7f}',
+        ] {
+            assert!(
+                !valid_long_name(&format!("a{c}b")),
+                "{c:?} must be rejected"
+            );
         }
         assert!(!valid_long_name(" leading"));
         assert!(!valid_long_name("trailing "));
@@ -558,7 +583,10 @@ mod tests {
         for &(off, bytes, _what) in cases {
             let mut b = fat16_bpb();
             b[off..off + bytes.len()].copy_from_slice(bytes);
-            assert!(parse_bpb(&b, 0).is_err(), "offset {off:#x} must be rejected");
+            assert!(
+                parse_bpb(&b, 0).is_err(),
+                "offset {off:#x} must be rejected"
+            );
         }
         // total sectors so small that data_start >= volume end
         let mut b = fat16_bpb();

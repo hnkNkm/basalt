@@ -66,7 +66,6 @@ pub fn write_str(s: &str) {
     }
 }
 
-
 /// Write a u64 as hex, no allocator involved.
 pub fn write_hex(mut v: u64) {
     const HEX: &[u8; 16] = b"0123456789abcdef";

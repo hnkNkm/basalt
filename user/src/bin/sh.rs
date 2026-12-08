@@ -663,7 +663,11 @@ fn add_job(pids: &[u64], name: &[u8]) -> Option<usize> {
                 j.pids[k] = pids[k];
                 k += 1;
             }
-            let n = if name.len() < NAME_MAX { name.len() } else { NAME_MAX };
+            let n = if name.len() < NAME_MAX {
+                name.len()
+            } else {
+                NAME_MAX
+            };
             j.name[..n].copy_from_slice(&name[..n]);
             j.name_len = n;
             return Some(i);
@@ -793,7 +797,10 @@ fn run_line(
     s = 0;
     while s < p.stages {
         if is_builtin(argv[s][0].to_bytes()) && p.stages > 1 {
-            report(argv[s][0].to_bytes(), "builtin cannot be used in a pipeline\n");
+            report(
+                argv[s][0].to_bytes(),
+                "builtin cannot be used in a pipeline\n",
+            );
             return;
         }
         s += 1;
@@ -973,7 +980,11 @@ impl<'a> ScriptReader<'a> {
                 truncated = true;
             }
         }
-        if any { Some((n, truncated)) } else { None }
+        if any {
+            Some((n, truncated))
+        } else {
+            None
+        }
     }
 
     fn line_too_long(&self) {

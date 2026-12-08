@@ -50,7 +50,10 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use common::PHYSMAP_BASE;
-use kcore::fat::{is_lfn_entry, live_len, long_name, parse_bpb, plan_name, long_name_run, RawEntry, Slot, ATTR_LFN};
+use kcore::fat::{
+    is_lfn_entry, live_len, long_name, long_name_run, parse_bpb, plan_name, RawEntry, Slot,
+    ATTR_LFN,
+};
 
 /// Drive layout info.
 struct Fat {
@@ -61,7 +64,7 @@ struct Fat {
     root_start: u64, // LBA of fixed root region (FAT16 only)
     fat_sectors: usize,
     root_sectors: usize,
-    data_start: u64, // LBA of cluster 2
+    data_start: u64,   // LBA of cluster 2
     root_cluster: u32, // FAT32 only
     /// Number of data clusters; valid cluster numbers are `2..clusters + 2`.
     clusters: u32,
@@ -87,7 +90,13 @@ static mut BOUNCE: u64 = 0; // shared DMA bounce buffer (physical, contiguous)
 static mut BOUNCE_SECTORS: usize = 0; // its capacity in sectors
 
 fn fat() -> &'static Fat {
-    unsafe { (&raw const FAT).as_ref().unwrap().as_ref().expect("fat: not mounted") }
+    unsafe {
+        (&raw const FAT)
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .expect("fat: not mounted")
+    }
 }
 
 /// True once fat::init() mounted a filesystem.
@@ -232,7 +241,10 @@ pub fn init() {
     if mbr_entry_ok {
         vol = parse_volume(start);
         if vol.is_some() {
-            print!("[os] fat: MBR partition type {:#04x} at LBA {}\n", ptype, start);
+            print!(
+                "[os] fat: MBR partition type {:#04x} at LBA {}\n",
+                ptype, start
+            );
         }
     }
     if vol.is_none() {
@@ -374,7 +386,11 @@ fn dir_slots(dir_cluster: Option<u32>) -> Option<Vec<Slot>> {
 /// "NAME    EXT" 8.3 display form: "NAME.EXT" (or "NAME", ".", "..").
 fn entry_name(e: &RawEntry) -> String {
     if e[0] == b'.' {
-        return if e[1] == b'.' { "..".into() } else { ".".into() };
+        return if e[1] == b'.' {
+            "..".into()
+        } else {
+            ".".into()
+        };
     }
     let base: String = e[0..8]
         .iter()
@@ -723,7 +739,10 @@ fn rollback() {
         for k in 0..f.nfats {
             let lba = f.fat_start + (k * f.fat_sectors + s) as u64;
             if !ahci::write_lba(lba, 1, b) {
-                print!("[os] fat: rollback could not restore FAT copy {} sector {}\n", k, s);
+                print!(
+                    "[os] fat: rollback could not restore FAT copy {} sector {}\n",
+                    k, s
+                );
                 all = false;
             }
         }
@@ -1416,12 +1435,7 @@ pub fn read_at(
 /// read-modify-write (sectors with no valid old content are zero-padded
 /// instead of read). On an error nothing but already overwritten in-place
 /// data has changed (the FAT is rolled back, the node untouched).
-pub fn write_at(
-    id: FileId,
-    cur: &mut Cursor,
-    off: u64,
-    src: &[u8],
-) -> Result<(), &'static str> {
+pub fn write_at(id: FileId, cur: &mut Cursor, off: u64, src: &[u8]) -> Result<(), &'static str> {
     if src.is_empty() {
         return Ok(());
     }
@@ -1530,7 +1544,10 @@ fn read_entry(lba: u64, off: usize) -> Result<RawEntry, &'static str> {
         return Err("fat: directory read failed");
     }
     let mut e = [0u8; 32];
-    unsafe { e.as_mut_ptr().copy_from_nonoverlapping(alias(b).add(off), 32) };
+    unsafe {
+        e.as_mut_ptr()
+            .copy_from_nonoverlapping(alias(b).add(off), 32)
+    };
     Ok(e)
 }
 

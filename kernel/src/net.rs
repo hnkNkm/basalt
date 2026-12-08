@@ -126,7 +126,12 @@ struct Net {
     stats: Stats,
 }
 
-const EMPTY_SLOT: Slot = Slot { len: 0, src_port: 0, src_ip: 0, data: [0; MAX_DGRAM] };
+const EMPTY_SLOT: Slot = Slot {
+    len: 0,
+    src_port: 0,
+    src_ip: 0,
+    data: [0; MAX_DGRAM],
+};
 const EMPTY_SOCKET: Socket = Socket {
     used: false,
     port: 0,
@@ -138,9 +143,20 @@ const EMPTY_SOCKET: Socket = Socket {
 static mut NET: Net = Net {
     mac: [0; 6],
     up: false,
-    arp: [ArpEntry { ip: 0, mac: [0; 6], valid: false }; ARP_ENTRIES],
+    arp: [ArpEntry {
+        ip: 0,
+        mac: [0; 6],
+        valid: false,
+    }; ARP_ENTRIES],
     arp_next: 0,
-    pending: Pending { active: false, hop: 0, len: 0, tries: 0, last: 0, frame: [0; MAX_FRAME] },
+    pending: Pending {
+        active: false,
+        hop: 0,
+        len: 0,
+        tries: 0,
+        last: 0,
+        frame: [0; MAX_FRAME],
+    },
     // Every initializer is zero so the whole table stays in .bss.
     ip_id: 0,
     eph: 0,
@@ -206,7 +222,11 @@ fn arp_learn(n: &mut Net, ip: u32, mac: [u8; 6]) {
         e.mac = mac;
     } else {
         let i = n.arp_next;
-        n.arp[i] = ArpEntry { ip, mac, valid: true };
+        n.arp[i] = ArpEntry {
+            ip,
+            mac,
+            valid: true,
+        };
         n.arp_next = (i + 1) % ARP_ENTRIES;
     }
     // A packet waited for exactly this resolution: send it now.
@@ -358,7 +378,11 @@ fn udp_in(n: &mut Net, src: u32, dst: u32, udp: &[u8]) {
 /// Queue a datagram for the socket bound to `dport` and wake its receiver.
 fn deliver(n: &mut Net, src_ip: u32, src_port: u16, dport: u16, data: &[u8]) {
     // Port 0 is "unbound", never a destination.
-    let Some(i) = n.sockets.iter().position(|s| s.used && dport != 0 && s.port == dport) else {
+    let Some(i) = n
+        .sockets
+        .iter()
+        .position(|s| s.used && dport != 0 && s.port == dport)
+    else {
         n.stats.rx_no_socket += 1;
         return;
     };
@@ -387,7 +411,14 @@ fn deliver(n: &mut Net, src_ip: u32, src_port: u16, dport: u16, data: &[u8]) {
 
 /// Build Ethernet + IPv4 + UDP into `f` (destination MAC left zero); the
 /// frame length.
-fn build_udp(n: &mut Net, f: &mut [u8; MAX_FRAME], dst: u32, sport: u16, dport: u16, data: &[u8]) -> usize {
+fn build_udp(
+    n: &mut Net,
+    f: &mut [u8; MAX_FRAME],
+    dst: u32,
+    sport: u16,
+    dport: u16,
+    data: &[u8],
+) -> usize {
     let udp_len = 8 + data.len();
     let total = 20 + udp_len;
     f[6..12].copy_from_slice(&n.mac);

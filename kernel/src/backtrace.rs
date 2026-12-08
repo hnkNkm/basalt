@@ -23,22 +23,14 @@ fn inside(r: Range, addr: u64) -> bool {
 }
 
 fn frame_ok(r: Range, rbp: u64) -> bool {
-    rbp & 7 == 0
-        && rbp >= r.0
-        && rbp
-            .checked_add(16)
-            .map(|end| end <= r.1)
-            .unwrap_or(false)
+    rbp & 7 == 0 && rbp >= r.0 && rbp.checked_add(16).map(|end| end <= r.1).unwrap_or(false)
 }
 
 /// The stack window containing `anchor` (the current rsp or the interrupt
 /// frame's address). Including every slot/CPU range is only for the lookup;
 /// the anchor proves which stack is live, and the walk stays inside it.
 fn stack_containing(anchor: u64) -> Option<Range> {
-    let boot = (
-        BOOT_STACK_TOP - BOOT_STACK_SIZE,
-        BOOT_STACK_TOP,
-    );
+    let boot = (BOOT_STACK_TOP - BOOT_STACK_SIZE, BOOT_STACK_TOP);
     if inside(boot, anchor) {
         return Some(boot);
     }
@@ -120,10 +112,7 @@ pub fn user(rip: u64, rbp: u64) {
     let mut n = 1usize;
     let mut cur = rbp;
     while n < MAX_FRAMES {
-        if cur < lo
-            || cur & 7 != 0
-            || cur.checked_add(16).map(|end| end > hi).unwrap_or(true)
-        {
+        if cur < lo || cur & 7 != 0 || cur.checked_add(16).map(|end| end > hi).unwrap_or(true) {
             break;
         }
         let mut buf = [0u8; 16];

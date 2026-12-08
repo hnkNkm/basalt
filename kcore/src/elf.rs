@@ -107,9 +107,14 @@ pub fn parse(
     for i in 0..ehdr.phnum as u64 {
         let off = ehdr
             .phoff
-            .checked_add(i.checked_mul(ehdr.phentsize as u64).ok_or("program header offset overflow")?)
+            .checked_add(
+                i.checked_mul(ehdr.phentsize as u64)
+                    .ok_or("program header offset overflow")?,
+            )
             .ok_or("program header offset overflow")?;
-        let off_end = off.checked_add(phdr_size as u64).ok_or("program header out of range")?;
+        let off_end = off
+            .checked_add(phdr_size as u64)
+            .ok_or("program header out of range")?;
         if off_end > file_len {
             return Err("program header out of range");
         }
@@ -193,9 +198,9 @@ pub fn parse(
     if ehdr.entry >= USER_TOP {
         return Err("entry point above user space");
     }
-    let entry_ok = segments.iter().any(|s| {
-        s.flags & 1 != 0 && ehdr.entry >= s.vaddr && ehdr.entry < s.vaddr + s.memsz
-    });
+    let entry_ok = segments
+        .iter()
+        .any(|s| s.flags & 1 != 0 && ehdr.entry >= s.vaddr && ehdr.entry < s.vaddr + s.memsz);
     if !entry_ok {
         return Err("entry point not in an executable segment");
     }
@@ -209,9 +214,15 @@ pub fn parse(
 mod tests {
     use super::*;
 
-    fn p16(b: &mut [u8], o: usize, v: u16) { b[o..o + 2].copy_from_slice(&v.to_le_bytes()); }
-    fn p32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
-    fn p64(b: &mut [u8], o: usize, v: u64) { b[o..o + 8].copy_from_slice(&v.to_le_bytes()); }
+    fn p16(b: &mut [u8], o: usize, v: u16) {
+        b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    fn p32(b: &mut [u8], o: usize, v: u32) {
+        b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn p64(b: &mut [u8], o: usize, v: u64) {
+        b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    }
 
     fn image() -> Vec<u8> {
         let mut f = vec![0u8; 0x101];
@@ -227,7 +238,7 @@ mod tests {
         p16(&mut f, 52, 64); // ehsize
         p16(&mut f, 54, 56); // phentsize
         p16(&mut f, 56, 1); // phnum
-        // phdr at 64
+                            // phdr at 64
         p32(&mut f, 64, PT_LOAD);
         p32(&mut f, 68, 5); // R|X
         p64(&mut f, 72, 0x100); // offset
@@ -258,14 +269,20 @@ mod tests {
         assert_eq!(img.entry, 0x400100);
         assert_eq!(img.segments.len(), 1);
         let s = &img.segments[0];
-        assert_eq!((s.file_offset, s.vaddr, s.filesz, s.memsz, s.flags), (0x100, 0x400000, 1, 0x1000, 5));
+        assert_eq!(
+            (s.file_offset, s.vaddr, s.filesz, s.memsz, s.flags),
+            (0x100, 0x400000, 1, 0x1000, 5)
+        );
     }
 
     #[test]
     fn rejects_wx() {
         let mut f = image();
         p32(&mut f, 68, 3);
-        assert_eq!(parse_bytes(&f).err(), Some("writable and executable segment"));
+        assert_eq!(
+            parse_bytes(&f).err(),
+            Some("writable and executable segment")
+        );
     }
 
     #[test]
@@ -289,7 +306,10 @@ mod tests {
     fn rejects_entry_outside_exec_segment() {
         let mut f = image();
         p64(&mut f, 24, 0x500000);
-        assert_eq!(parse_bytes(&f).err(), Some("entry point not in an executable segment"));
+        assert_eq!(
+            parse_bytes(&f).err(),
+            Some("entry point not in an executable segment")
+        );
     }
 
     #[test]
@@ -308,7 +328,10 @@ mod tests {
 
         let mut f = image();
         p64(&mut f, 96, 2);
-        assert_eq!(parse_bytes(&f).err(), Some("PT_LOAD segment out of file bounds"));
+        assert_eq!(
+            parse_bytes(&f).err(),
+            Some("PT_LOAD segment out of file bounds")
+        );
     }
 
     #[test]
@@ -320,7 +343,10 @@ mod tests {
 
         let mut f = image();
         p64(&mut f, 80, MMAP_BASE);
-        assert_eq!(parse_bytes(&f).err(), Some("segment overlaps the mmap window"));
+        assert_eq!(
+            parse_bytes(&f).err(),
+            Some("segment overlaps the mmap window")
+        );
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! Framebuffer text console: 8x8 glyphs, cursor, scrolling, colors.
 
 use common::BootInfo;
+use font8x8::unicode::UnicodeFonts;
 use font8x8::BASIC_FONTS;
 use spin::Mutex;
-use font8x8::unicode::UnicodeFonts;
 
 const FG: (u8, u8, u8) = (220, 220, 220);
 const BG: (u8, u8, u8) = (8, 8, 12);
@@ -23,7 +23,6 @@ pub struct Console {
     cur_x: u64,
     cur_y: u64,
 }
-
 
 // The raw framebuffer pointer is valid for the whole run (all CPUs map it).
 unsafe impl Send for Console {}

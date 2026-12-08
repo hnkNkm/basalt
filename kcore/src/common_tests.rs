@@ -14,8 +14,14 @@ fn epoch_zero_and_known_dates() {
 
 #[test]
 fn leap_rules_include_century() {
-    assert_eq!(days_from_civil(2100, 3, 1) - days_from_civil(2100, 2, 28), 1);
-    assert_eq!(days_from_civil(2000, 2, 29) - days_from_civil(2000, 2, 28), 1);
+    assert_eq!(
+        days_from_civil(2100, 3, 1) - days_from_civil(2100, 2, 28),
+        1
+    );
+    assert_eq!(
+        days_from_civil(2000, 2, 29) - days_from_civil(2000, 2, 28),
+        1
+    );
     assert_eq!(civil_from_days(days_from_civil(2100, 2, 28)), (2100, 2, 28));
     assert_eq!(civil_from_days(days_from_civil(2000, 2, 29)), (2000, 2, 29));
 }

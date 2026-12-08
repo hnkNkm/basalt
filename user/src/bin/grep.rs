@@ -8,7 +8,10 @@
 #![no_main]
 
 use core::ffi::c_char;
-use ulib::{arg, close, exit, open_cstr, puts, read, report, write_all, O_RDONLY, STDIN_FILENO, STDOUT_FILENO};
+use ulib::{
+    arg, close, exit, open_cstr, puts, read, report, write_all, O_RDONLY, STDIN_FILENO,
+    STDOUT_FILENO,
+};
 
 const LINE_MAX: usize = 512;
 

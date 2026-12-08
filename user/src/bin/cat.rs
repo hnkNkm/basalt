@@ -8,7 +8,8 @@
 
 use core::ffi::{c_char, CStr};
 use ulib::{
-    arg, close, exit, open_cstr, read, stat, write, write_all, Stat, KIND_DIR, O_RDONLY, STDOUT_FILENO,
+    arg, close, exit, open_cstr, read, stat, write, write_all, Stat, KIND_DIR, O_RDONLY,
+    STDOUT_FILENO,
 };
 
 fn error(file: &CStr, msg: &[u8]) {
