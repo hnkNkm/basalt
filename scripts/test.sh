@@ -280,6 +280,95 @@ sh_cmd_orphan() {
     wait_log_count "$2" $((before_orphan + 1)) "orphan output '$2' after '$1'" "$PROMPT_TIMEOUT"
 }
 
+# send_keys_ps2 TEXT: type TEXT and Enter through the emulated PS/2 keyboard.
+send_keys_ps2() {
+    send_text "$1"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+}
+
+# sh_cmd_input_ps2 LINE INPUT: the PS/2 variant of sh_cmd_input, used where
+# the PS/2 path itself is under test (a blocked stdin reader). Both lines are
+# typed back to back, exactly like the serial helper: sh has not returned to
+# the prompt while the child runs, and the child reads the queued input.
+sh_cmd_input_ps2() {
+    before=$(sh_prompt_count)
+    send_keys_ps2 "$1"
+    send_keys_ps2 "$2"
+    wait_sh_prompt $((before + 1)) "'$1' input (PS/2)"
+}
+
+# wait_prompt_after_last_done LABEL [TIMEOUT]: the script child prints a `$ `
+# for the line that hit EOF just before its done marker; the parent's `$ ` is
+# the first prompt after the marker.
+wait_prompt_after_last_done() {
+    label=$1
+    limit=${2:-$SPIN_TIMEOUT}
+    deadline=$(( $(date +%s) + limit ))
+    while :; do
+        n=$(grep -n '^sh: script .* done$' "$LOG" 2>/dev/null | tail -1 | cut -d: -f1)
+        if [ -n "$n" ] && awk -v n="$n" 'NR > n && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+            return 0
+        fi
+        if ! qemu_alive; then
+            echo "test: FAIL - QEMU exited while waiting for the prompt after script $label" >&2
+            return 1
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            echo "test: FAIL - timed out after ${limit}s waiting for the prompt after script $label" >&2
+            return 1
+        fi
+        sleep "$POLL"
+    done
+}
+
+# sh_script_start FILE: type `sh FILE` at the parent sh prompt. The caller
+# may inject console input while the script runs, then call sh_script_finish.
+SH_SCRIPT_DONE0=0
+sh_script_start() {
+    SH_SCRIPT_DONE0=$(log_count '^sh: script .* done$')
+    type_serial "sh $1"
+}
+
+# sh_script_finish FILE [TIMEOUT]: wait for the done marker and the parent
+# prompt. The child's own prompts are ignored.
+sh_script_finish() {
+    want=$((SH_SCRIPT_DONE0 + 1))
+    wait_log_count '^sh: script .* done$' "$want" "script $1 to finish" "${2:-$SPIN_TIMEOUT}" || return 1
+    wait_prompt_after_last_done "$1" "${2:-$SPIN_TIMEOUT}"
+}
+
+# sh_script FILE [TIMEOUT]: run a complete guest script and wait for the
+# parent sh prompt.
+sh_script() {
+    sh_script_start "$1"
+    sh_script_finish "$1" "${2:-$SPIN_TIMEOUT}"
+}
+
+# sh_stdin_script_check: the script reader is on an fd >= 3, so `echo.elf`
+# inside a script must read the console. The host waits for the command line,
+# types a line, and checks that the script continues afterwards.
+sh_stdin_script_check() {
+    sh_script_start tests/stdin.sh
+    wait_log_count '^stdin-probe$' 1 "the stdin probe script to start" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^\$ echo\.elf$' 1 "echo.elf inside the stdin probe script" "$PROMPT_TIMEOUT" || return 1
+    type_serial "zz"
+    wait_log_count '^zz$' 1 "echo.elf to echo the console line" "$PROMPT_TIMEOUT" || return 1
+    sh_script_finish tests/stdin.sh
+}
+
+# sh_ps2_echo_session: typing, echo and Backspace through the PS/2 keyboard.
+# `ecx` + Backspace + `ho ps2ok` must execute `echo ps2ok`.
+sh_ps2_echo_session() {
+    before=$(sh_prompt_count)
+    send_text "ecx"
+    printf 'sendkey backspace\n' >&3
+    sleep "$KEY_DELAY"
+    send_text "ho ps2ok"
+    printf 'sendkey ret\n' >&3
+    wait_sh_prompt $((before + 1)) "PS/2 echo/backspace"
+}
+
 # sh_exit: type `exit` (status 0), wait for the kernel prompt.
 sh_exit() {
     before=$(prompt_count)
@@ -322,66 +411,14 @@ sh_ctrl_c_session() {
     send_ctrl_c
     wait_sh_prompt $((before + 1)) "ech + Ctrl-C" || return 1
     sh_cmd "echo ok" || return 1
-    sh_cmd "killt" || return 1
-    sh_cmd "kill 9999" || return 1
 }
 
-# sh_cpuhard_session: SMAP/UMIP user checks (run in the warm-up and the
-# measured session). `cpuhard` sets RFLAGS.AC and makes a syscall; `cpuhard
-# umip` runs sgdt in ring 3, which UMIP turns into #GP (process killed).
-sh_cpuhard_session() {
-    sh_cmd "cpuhard" || return 1
-    sh_cmd "cpuhard umip" || return 1
-}
-
-# sh_mmap_session: anonymous mmap/munmap/mprotect from the user shell (the
-# warm-up and the measured session): the full check program, then the two
-# programs the kernel must kill (touch an unmapped hole, write a read-only
-# page).
-sh_mmap_session() {
-    sh_cmd "mmapt" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "mmapt hole" || return 1
-    sh_cmd "mmapt ro" || return 1
-}
-
-# sh_fork_session: fork + copy-on-write from the user shell (warm-up and
-# measured session): forkt forks, shares/breaks CoW pages, exhausts the slot
-# table with forks and reaps every child.
-sh_fork_session() {
-    sh_cmd "forkt" "$SPIN_TIMEOUT" || return 1
-}
-
-# sh_write_warmup: the write-path programs once, in the warm-up session, so
-# the large `cp` and the directory snapshots have grown the
-# kernel heap before the measured session's baseline.
+# sh_write_warmup: run the measured write script once and clean up after it,
+# so every ELF/path/directory snapshot and the big pipe have grown the kernel
+# heap before the measured session's baseline.
 sh_write_warmup() {
-    sh_cmd "wr note.txt hello disk" || return 1
-    sh_cmd "wr -a note.txt more" || return 1
-    sh_cmd "cp note.txt copy.txt" || return 1
-    sh_cmd "mkdir sub" || return 1
-    sh_cmd "wr sub/a.txt x" || return 1
-    sh_cmd "rm sub/a.txt" || return 1
-    sh_cmd "rmdir sub" || return 1
-    sh_cmd "rm copy.txt" || return 1
-    sh_cmd "wrnc leak.txt gone" || return 1
-    sh_cmd "rm leak.txt" || return 1
-    # Long names (LFN create/delete paths, long directory names).
-    sh_cmd "wr my-long-note.txt hi" || return 1
-    sh_cmd "mkdir long-dir-name" || return 1
-    sh_cmd "wr long-dir-name/inner-file.txt y" || return 1
-    sh_cmd "rm long-dir-name/inner-file.txt" || return 1
-    sh_cmd "rmdir long-dir-name" || return 1
-    sh_cmd "rm my-long-note.txt" || return 1
-    sh_cmd "cat long-file-name.txt" || return 1
-    # Redirection and pipes (program snapshots, pipe buffers, the pipe-full
-    # writer blocking of a big `cat`, the abort path).
-    sh_cmd "echo hello pipe > p.txt" || return 1
-    sh_cmd "cat p.txt | wc" || return 1
-    sh_cmd "cat demo.txt | grep ll | wc" || return 1
-    sh_cmd "cat kernel.elf | wc" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "pipet" 40 || return 1
-    sh_cmd "nosuch | wc" || return 1
-    sh_cmd "cp kernel.elf k2.elf" "$SPIN_TIMEOUT" || return 1
+    sh_script tests/write.sh || return 1
+    sh_script tests/wcln.sh || return 1
 }
 
 # sh_write_session: the measured write session. Ends with NOTE.TXT (two
@@ -389,91 +426,17 @@ sh_write_warmup() {
 # and no COPY.TXT / SUB / LEAK.TXT; the host-side checks after QEMU exits
 # verify exactly that state on the disk image.
 sh_write_session() {
-    sh_cmd "wr note.txt hello disk" || return 1
-    sh_cmd "cat note.txt" || return 1
-    sh_cmd "wr -a note.txt more" || return 1
-    sh_cmd "cat note.txt" || return 1
-    sh_cmd "ls note.txt" || return 1
-    sh_cmd "cp note.txt copy.txt" || return 1
-    sh_cmd "cat copy.txt" || return 1
-    sh_cmd "mkdir sub" || return 1
-    sh_cmd "wr sub/a.txt x" || return 1
-    sh_cmd "ls sub" || return 1
-    sh_cmd "rmdir sub" || return 1
-    sh_cmd "rm sub/a.txt" || return 1
-    sh_cmd "rmdir sub" || return 1
-    sh_cmd "ls sub" || return 1
-    sh_cmd "rm copy.txt" || return 1
-    sh_cmd "rm nosuch" || return 1
-    # Data written but never closed must still reach the disk when the
-    # process is torn down.
-    sh_cmd "wrnc leak.txt gone" || return 1
-    sh_cmd "cat leak.txt" || return 1
-    sh_cmd "rm leak.txt" || return 1
-    sh_cmd "cp kernel.elf k2.elf" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "ls kernel.elf" || return 1
-    sh_cmd "ls k2.elf" || return 1
-    # Long file names. build.sh put demo.txt on the image as
-    # `long-file-name.txt` (mtools writes the LFN entries); create and remove
-    # long names and a long directory; `kept-long-name.txt` and `long-dir-name`
-    # (with `inner-file.txt`) stay for the host-side checks.
-    sh_cmd "cat long-file-name.txt" || return 1
-    sh_cmd "wr my-long-note.txt hi" || return 1
-    sh_cmd "cat my-long-note.txt" || return 1
-    sh_cmd "ls my-long-note.txt" || return 1
-    sh_cmd "mkdir long-dir-name" || return 1
-    sh_cmd "wr long-dir-name/inner-file.txt y" || return 1
-    sh_cmd "ls long-dir-name" || return 1
-    sh_cmd "rm my-long-note.txt" || return 1
-    sh_cmd "ls my-long-note.txt" || return 1
-    sh_cmd "wr kept-long-name.txt kept" || return 1
-    sh_cmd "ls kept-long-name.txt" || return 1
-    # fd inheritance, redirection and pipelines. `p.txt` stays (two lines)
-    # for the host-side checks.
-    sh_cmd "echo hello pipe > p.txt" || return 1
-    sh_cmd "cat p.txt" || return 1
-    sh_cmd "echo more >> p.txt" || return 1
-    sh_cmd "cat p.txt" || return 1
-    sh_cmd "cat p.txt | wc" || return 1
-    sh_cmd "cat demo.txt | grep line" || return 1
-    sh_cmd "wc < demo.txt" || return 1
-    sh_cmd "cat demo.txt | grep ll | wc" || return 1
-    # ~160 KB through a 4 KiB pipe: the writer blocks on a full pipe, the
-    # reader on an empty one, then EOF.
-    sh_cmd "cat kernel.elf | wc" "$SPIN_TIMEOUT" || return 1
-    # Hardening regression: the parent reads a child's pipe output to EOF
-    # BEFORE it waits, so the exited child's write end must be closed at exit,
-    # not at reap. Without it, pipet blocks until the timeout.
-    sh_cmd "pipet" 40 || return 1
-    # Ctrl-C kills every stage (busy's output goes into the pipe, so there is
-    # no marker: sh_interrupt waits 1 s), nothing may leak.
-    sh_interrupt "busy | wc" || return 1
-    sh_cmd "nosuch | wc" || return 1
-    sh_cmd "echo after pipes" || return 1
+    sh_script tests/write.sh
 }
 
 # sh_cwd_session [cleanup]: current directory, relative paths and `exec` from
 # the user shell. `d1` and `d1/f.txt` are created; with `cleanup` (the
-# warm-up) they are removed again, without it (the measured session) they stay
-# for the host-side checks. `exect` runs the exec/chdir/getcwd checks.
+# warm-up) a guest script removes them again, without it (the measured
+# session) they stay for the host-side checks.
 sh_cwd_session() {
-    sh_cmd "pwd" || return 1
-    sh_cmd "mkdir d1" || return 1
-    sh_cmd "cd d1" || return 1
-    sh_cmd "pwd" || return 1
-    sh_cmd "wr f.txt hi" || return 1
-    sh_cmd "cat f.txt" || return 1
-    sh_cmd "ls" || return 1
-    # PATH-style lookup: hello.elf lives in /, the cwd is /d1.
-    sh_cmd "hello" || return 1
-    sh_cmd "cd .." || return 1
-    sh_cmd "pwd" || return 1
-    sh_cmd "cat d1/f.txt" || return 1
-    sh_cmd "cd nosuch" || return 1
-    sh_cmd "exect" "$SPIN_TIMEOUT" || return 1
+    sh_script tests/cwd.sh || return 1
     if [ "${1:-}" = cleanup ]; then
-        sh_cmd "rm d1/f.txt" || return 1
-        sh_cmd "rmdir d1" || return 1
+        sh_script tests/dcln.sh || return 1
     fi
 }
 
@@ -483,12 +446,6 @@ sh_cwd_session() {
 sh_sig_session() {
     sh_cmd "sigt" "$SPIN_TIMEOUT" || return 1
     sh_interrupt "sigt int" '^sigt: waiting$' || return 1
-}
-
-# sh_smp_session: `smpt` spawns 4 spinning children that report which CPUs
-# they ran on (`smp: cpus seen N of M`, `smp: ok`).
-sh_smp_session() {
-    sh_cmd "smpt" "$SPIN_TIMEOUT" || return 1
 }
 
 # sh_net_session: `nett` (UDP sockets, loopback delivery; needs no NIC). With
@@ -557,22 +514,14 @@ sh_jobs_session() {
 # sh_big_warmup: the >1 MiB paths once in the warm-up session (copy, append,
 # read through a pipe, delete), on a scratch copy so BIG.BIN stays pristine.
 sh_big_warmup() {
-    sh_cmd "cp big.bin w1.bin" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "wr -a w1.bin x" || return 1
-    sh_cmd "cat w1.bin | wc" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "rm w1.bin" || return 1
+    sh_script tests/bigw.sh
 }
 
 # sh_big_session: the measured >1 MiB session. BIG.BIN is 3145728 bytes (build.sh);
 # BIG2.BIN stays as an exact copy and BIG.BIN gets "tail\n" appended, both for
 # the host-side checks.
 sh_big_session() {
-    sh_cmd "ls big.bin" || return 1
-    sh_cmd "cat big.bin | wc" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "cp big.bin big2.bin" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "ls big2.bin" || return 1
-    sh_cmd "wr -a big.bin tail" || return 1
-    sh_cmd "ls big.bin" || return 1
+    sh_script tests/big.sh
 }
 
 # sh_exec_hello: `exec hello` replaces sh with hello.elf (same pid, same
@@ -670,24 +619,21 @@ drive_shell() {
     # ends with `exit 3` so the kernel's `run:` status line covers the batch
     # status of a process whose children were reaped lazily.
     sh_start || return 1
-    sh_cmd "echo hi" || return 1
-    sh_cmd "ls" || return 1
-    sh_cmd "cat demo.txt" || return 1
-    sh_cmd "malloct" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "date" || return 1
-    sh_cmd "uptime" || return 1
-    sh_cmd "yieldt" "$SPIN_TIMEOUT" || return 1
-    sh_cpuhard_session || return 1
-    sh_mmap_session || return 1
-    sh_fork_session || return 1
+    # The bulk of the session is a guest script whose transcript is the same
+    # `$ command` text the host used to type. Interactive parts (Ctrl-C,
+    # stdin, jobs, fg, networking) stay host-driven.
+    sh_script tests/core.sh || return 1
+    sh_cmd_input "echo.elf" "zz" || return 1
+    sh_script tests/ext.sh || return 1
     sh_ctrl_c_session || return 1
+    sh_interrupt "busy | wc" || return 1
     sh_write_warmup || return 1
     sh_cwd_session cleanup || return 1
     sh_sig_session || return 1
-    sh_smp_session || return 1
     sh_net_session || return 1
     sh_jobs_session || return 1
     sh_big_warmup || return 1
+    sh_stdin_script_check || return 1
     sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
     before=$(prompt_count)
     send_keys "exit 3"
@@ -764,42 +710,17 @@ drive_shell() {
     # waits), ls/cat as external programs, then spawnt repeatedly in one
     # session (see the slot arithmetic at the loop).
     sh_start || return 1
-    sh_cmd "echo hi" || return 1
-    sh_cmd "pid" || return 1
-    sh_cmd "help" || return 1
-    sh_cmd "hello" || return 1
-    sh_cmd "args x y" || return 1
-    sh_cmd "nosuch" || return 1
-    sh_cmd "panic" || return 1
-    sh_cmd_input "echo.elf" "zz" || return 1
-    sh_cmd "ls" || return 1
-    sh_cmd "ls efi/boot" || return 1
-    sh_cmd "ls demo.txt" || return 1
-    sh_cmd "ls nosuch" || return 1
-    sh_cmd "cat demo.txt" || return 1
-    sh_cmd "cat nosuch" || return 1
-    # User heap allocator (brk-backed `alloc`) and its out-of-memory path.
-    sh_cmd "malloct" "$SPIN_TIMEOUT" || return 1
-    sh_cmd "malloct oom" || return 1
-    # Time and yield syscalls: wall clock, uptime before/after `sleep 50`, and
-    # two processes alternating through `yield`.
-    sh_cmd "date" || return 1
-    sh_cmd "uptime" || return 1
-    sh_cmd "sleep 50" || return 1
-    sh_cmd "uptime" || return 1
-    sh_cmd "yieldt" "$SPIN_TIMEOUT" || return 1
-    # CPU hardening: RFLAGS.AC cleared on kernel entry, UMIP #GP.
-    sh_cpuhard_session || return 1
-    # Anonymous mmap: see sh_mmap_session.
-    sh_mmap_session || return 1
-    # fork + copy-on-write: see sh_fork_session.
-    sh_fork_session || return 1
-    # Ctrl-C and kill: see sh_ctrl_c_session.
+    sh_script tests/core.sh || return 1
+    # PS/2 blocked-stdin check: sh has already consumed the command line and
+    # is blocked in wait, so the child reads the typed line from the console.
+    sh_cmd_input_ps2 "echo.elf" "zz" || return 1
+    sh_script tests/ext.sh || return 1
     sh_ctrl_c_session || return 1
+    sh_interrupt "busy | wc" || return 1
+    sh_ps2_echo_session || return 1
     sh_write_session || return 1
     sh_cwd_session || return 1
     sh_sig_session || return 1
-    sh_smp_session || return 1
     sh_net_session || return 1
     sh_jobs_session || return 1
     sh_big_session || return 1
@@ -1125,6 +1046,42 @@ fi
 # `> run sh.elf` and the next kernel prompt). sh's output lines start at a line
 # start because sh echoes its own Enter.
 SHS='/^> run sh\.elf$/{runs++; ins=(runs==2); next} /^> /{ins=0}'
+
+# Guest scripts: the child sh's transcript is `$ line` like the interactive
+# one, and the done marker appears at EOF. `tests/write.sh` runs in both the
+# warm-up and the measured session, so one marker exists per session.
+if ! grep -q '^sh: script tests/write.sh done$' "$LOG"; then
+    echo "test: FAIL - sh: the guest write script did not print its done marker"
+    status=1
+fi
+
+# The script file is on fd >= 3, so a stdin reader inside a script must read
+# the console: the host types `zz` at `$ echo.elf` and the next script line
+# must still run. If the script's fd leaked into fd 0, echo.elf would consume
+# the rest of the script instead.
+if ! awk '/^\$ echo stdin-probe$/{st=1; next}
+          st==1 && /^stdin-probe$/{st=2; next}
+          st==2 && /^\$ echo\.elf$/{st=3; next}
+          st==3 && /^zz$/{st=4; next}
+          st==4 && /^\$ echo after-stdin$/{st=5; next}
+          st==5 && /^after-stdin$/{st=6; next}
+          st==6 && /^sh: script tests\/stdin\.sh done$/{ok=1}
+          END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: a stdin reader in a script did not read the console (script content leaked into fd 0?)"
+    status=1
+fi
+
+# PS/2 echo and Backspace: `ecx` + Backspace + `ho ps2ok` must execute
+# `echo ps2ok`; the raw transcript contains the erase sequence, and the
+# command's output proves the line is exactly right.
+if ! grep -Fq "$(printf 'ecx\b \bho ps2ok')" "$LOG"; then
+    echo "test: FAIL - sh: PS/2 Backspace did not erase the typed 'X' in the echoed line"
+    status=1
+fi
+if ! awk "$SHS"' ins && /^ps2ok$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: PS/2 typing/Backspace did not execute 'echo ps2ok'"
+    status=1
+fi
 
 if ! awk "$SHS"' ins && /^\$ echo hi$/{c=NR} ins && c && NR>c && /^hi$/{ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - sh: 'echo hi' did not print 'hi'"
@@ -1478,7 +1435,7 @@ sh_expect() {
         ins && $0 == cmd { if (++seen == occ) { st = 1; idx = 0 } else if (st == 1) { st = 0 } ; next }
         ins && st == 1 {
             if (idx < np) { if ($0 ~ P[idx + 1]) idx++; else st = 0 }
-            else { if ($0 ~ /^\$ /) ok = 1; st = 0 }
+            else { if ($0 ~ /^sh: script .* done$/) next; if ($0 ~ /^\$ /) ok = 1; st = 0 }
         }
         END { exit ok ? 0 : 1 }' "$LOG"; then
         echo "test: FAIL - sh: occurrence $occ of '$cmd' did not print the expected lines ($*) followed by a prompt"
