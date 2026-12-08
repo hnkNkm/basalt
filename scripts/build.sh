@@ -78,6 +78,7 @@ mcopy -i build/os.img scripts/demo.txt ::long-file-name.txt
 mmd -i build/os.img ::TESTS
 mcopy -i build/os.img scripts/t/core.sh ::TESTS/CORE.SH
 mcopy -i build/os.img scripts/t/ext.sh ::TESTS/EXT.SH
+mcopy -i build/os.img scripts/t/kill.sh ::TESTS/KILL.SH
 mcopy -i build/os.img scripts/t/write.sh ::TESTS/WRITE.SH
 mcopy -i build/os.img scripts/t/wcln.sh ::TESTS/WCLN.SH
 mcopy -i build/os.img scripts/t/cwd.sh ::TESTS/CWD.SH

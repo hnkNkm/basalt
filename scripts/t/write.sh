@@ -1,3 +1,4 @@
+ls
 wr note.txt hello disk
 cat note.txt
 wr -a note.txt more
