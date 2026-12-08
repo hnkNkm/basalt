@@ -13,8 +13,9 @@
 //! appends across clusters; two descriptors on one file; unlink while open),
 //! per-descriptor `FD_CLOEXEC` (297-315: the `open`/`pipe`/`socket` flags,
 //! `fcntl` `F_GETFD`/`F_SETFD`, `dup`/`dup2` clearing, `fork` copying; the
-//! exec/spawn behaviour lives in `exect cloexec`) and a zero-length `read`
-//! on a closed fd (316: -1, not 0). Leaves no file behind.
+//! exec/spawn behaviour lives in `exect cloexec`), a zero-length `read` on a
+//! closed fd (316: -1, not 0) and invalid flag combinations that `O_CLOEXEC`
+//! must not legitimise (317-318). Leaves no file behind.
 //! Prints `fdtest: ok`, or `fdtest: FAIL <n>` naming the first failed check,
 //! then exits.
 #![no_std]
@@ -1009,6 +1010,14 @@ pub extern "C" fn _start() -> ! {
     let zf = open_cstr(c"demo.txt", O_RDONLY);
     check(zf >= 3 && close(zf as u64) == 0, 316);
     check(read(zf as u64, &mut buf[..0]) == -1, 316);
+
+    // `O_CLOEXEC` combines with the access mode but must not make an invalid
+    // combination valid: `O_TRUNC` on a read-only open and an unknown bit.
+    check(
+        open_cstr(c"demo.txt", O_RDONLY | O_CLOEXEC | O_TRUNC) == -1,
+        317,
+    );
+    check(open_cstr(c"demo.txt", O_WRONLY | O_CLOEXEC | 32) == -1, 318);
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)
