@@ -368,15 +368,31 @@ fn tmpfs(buf: &mut Buf) {
     check(read(fd as u64, &mut buf[..1]) == 0, 12);
     check(close(fd as u64) == 0, 12);
 
-    // 13. append 4 bytes across the page boundary -> 4099.
+    // 13. append 2 bytes across the page boundary -> 4097.
     let fd = open_cstr(c"/tmp/a", O_WRONLY | O_APPEND);
     check(fd >= 0, 13);
     fill(buf, 4095);
-    check(write_n(fd as u64, &buf[..4]) == 4, 13);
+    check(write_n(fd as u64, &buf[..2]) == 2, 13);
     check(close(fd as u64) == 0, 13);
-    check(stat(c"/tmp/a", &mut st) == 0 && st.size == 4099, 13);
+    check(stat(c"/tmp/a", &mut st) == 0 && st.size == 4097, 13);
 
-    // 14. the two pages read back across the boundary.
+    // 14. read 4096 bytes, the byte at 4096, EOF; append 2 more and read the
+    // 4096/4097 boundary again.
+    let fd = open_cstr(c"/tmp/a", O_RDONLY);
+    check(fd >= 0, 14);
+    check(read_n(fd as u64, buf) == 4096 && matches(buf, 0), 14);
+    check(
+        read_n(fd as u64, &mut buf[..1]) == 1 && matches(&buf[..1], 4096),
+        14,
+    );
+    check(read(fd as u64, &mut buf[..1]) == 0, 14);
+    check(close(fd as u64) == 0, 14);
+    let fd = open_cstr(c"/tmp/a", O_WRONLY | O_APPEND);
+    check(fd >= 0, 14);
+    fill(buf, 4097);
+    check(write_n(fd as u64, &buf[..2]) == 2, 14);
+    check(close(fd as u64) == 0, 14);
+    check(stat(c"/tmp/a", &mut st) == 0 && st.size == 4099, 14);
     let fd = open_cstr(c"/tmp/a", O_RDONLY);
     check(fd >= 0, 14);
     check(read_n(fd as u64, buf) == 4096 && matches(buf, 0), 14);
@@ -485,7 +501,7 @@ fn tmpfs(buf: &mut Buf) {
     let p64 = long_name_path(&mut pbuf, 64);
     check(open_cstr(p64, O_WRONLY | O_CREAT) == ERR, 20);
 
-    // 21. 256 KiB per file: four 64 KiB writes succeed; a 4096-byte write at
+    // 21. 256 KiB per file: 64 four-KiB writes succeed; a 4096-byte write at
     // EOF is -1, a 96-byte write with 44 bytes of room is partial, then -1.
     let fd = open_cstr(c"/tmp/big", O_WRONLY | O_CREAT | O_TRUNC);
     check(fd >= 0, 21);
