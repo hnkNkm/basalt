@@ -1329,7 +1329,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         }
         let elen = expand(&buf, len, &mut exp);
         let Some(ntok) = split(&mut exp, elen, &mut starts, &mut ends) else {
-            puts("sh: too many arguments (max 16)\n");
+            puts("sh: too many words (max 40)\n");
             continue;
         };
         if ntok == 0 {
