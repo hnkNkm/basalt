@@ -41,6 +41,12 @@
 //! jobs share the terminal with the shell and with each other: there is no
 //! SIGTTIN, so a background reader of stdin competes with the shell for keys.
 //!
+//! Script mode (`sh <file>`) runs a file through a 1 KiB reader on an fd >= 3.
+//! Ctrl-C during a script interrupts only the current foreground child (the
+//! shell calls `setfg(0)` at every line and `setfg(stage)` around a child), so
+//! the script continues with the next line; a background job started by the
+//! script outlives it at EOF, exactly as with an interactive shell.
+//!
 //! No allocator: every buffer is a fixed array on the stack.
 
 #![no_std]
@@ -945,14 +951,17 @@ impl<'a> ScriptReader<'a> {
         Some(b)
     }
 
-    /// Next raw line (without CR/LF); `None` at EOF.
-    fn line(&mut self, out: &mut [u8; LINE_BUF]) -> Option<usize> {
+    /// Next raw line (without CR/LF); `None` at EOF. The second value says
+    /// the line did not fit in `MAX_LINE`: the caller reports it and skips the
+    /// line instead of executing a silently truncated command.
+    fn line(&mut self, out: &mut [u8; LINE_BUF]) -> Option<(usize, bool)> {
         let mut n = 0;
         let mut any = false;
+        let mut truncated = false;
         while let Some(b) = self.byte() {
             any = true;
             if b == b'\n' {
-                return Some(n);
+                return Some((n, truncated));
             }
             if b == b'\r' {
                 continue;
@@ -960,16 +969,28 @@ impl<'a> ScriptReader<'a> {
             if n < MAX_LINE {
                 out[n] = b;
                 n += 1;
+            } else {
+                truncated = true;
             }
         }
-        if any { Some(n) } else { None }
+        if any { Some((n, truncated)) } else { None }
+    }
+
+    fn line_too_long(&self) {
+        write_all(STDOUT_FILENO, b"sh: ");
+        write_all(STDOUT_FILENO, self.path.to_bytes());
+        write_all(STDOUT_FILENO, b": line too long\n");
     }
 
     /// Next line to execute: blank lines and `#` comments are skipped without
     /// being echoed. A visible line is printed as `$ ` + line + newline.
     fn next_visible_line(&mut self, out: &mut [u8; LINE_BUF]) -> Option<usize> {
         loop {
-            let n = self.line(out)?;
+            let (n, too_long) = self.line(out)?;
+            if too_long {
+                self.line_too_long();
+                continue;
+            }
             let mut first = 0;
             while first < n && matches!(out[first], b' ' | b'\t') {
                 first += 1;
