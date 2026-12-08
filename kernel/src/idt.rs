@@ -318,7 +318,7 @@ pub struct Resume {
 /// Vectors handled WITHOUT the BKL: they touch only MMIO and atomics (the
 /// AHCI MSI, the AHCI watchdog tick, spurious and unknown vectors; see
 /// `pure_vector`). Everything else (exceptions, syscall, timer, keyboard,
-/// reschedule IPI) is a kernel entry that takes the lock.
+/// serial RX, reschedule IPI) is a kernel entry that takes the lock.
 fn is_pure(vector: u32) -> bool {
     !(vector < 32
         || vector == 0x80
