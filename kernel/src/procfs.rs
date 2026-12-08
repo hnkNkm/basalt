@@ -190,7 +190,7 @@ pub fn open(name: &str) -> Result<Snapshot, VfsError> {
             let (hused, hfree) = crate::heap::stats();
             let _ = writeln!(
                 out,
-                "frames: total {} ({} MiB), free {}, used {}\nheap:   used {} B, free {} B\n",
+                "frames: total {} ({} MiB), free {}, used {}\nheap:   used {} B, free {} B",
                 total,
                 total / 256,
                 free,

@@ -404,8 +404,16 @@ fn tmpfs(buf: &mut Buf) {
     check(read(fd as u64, &mut buf[..1]) == 0, 14);
     check(close(fd as u64) == 0, 14);
 
-    // 15. O_TRUNC frees the two pages (warm the /proc snapshot path first so
-    // its bounded Vec does not grow the kernel heap inside the window).
+    // 15. O_TRUNC frees the two pages under other handles: a reader sees EOF
+    // and a writer at its old position gets -1 (no holes). Warm the /proc
+    // snapshot path first so its bounded Vec cannot grow the heap inside the
+    // frame window.
+    let rfd = open_cstr(c"/tmp/a", O_RDONLY);
+    check(rfd >= 0, 15);
+    check(read(rfd as u64, &mut buf[..1]) == 1, 15);
+    let wfd = open_cstr(c"/tmp/a", O_WRONLY);
+    check(wfd >= 0, 15);
+    check(lseek(wfd as u64, 4090, SEEK_SET) == 4090, 15);
     let mut i = 0;
     while i < 4 {
         let _ = free_frames();
@@ -418,6 +426,10 @@ fn tmpfs(buf: &mut Buf) {
     let after = free_frames();
     check(after >= before + 2, 15);
     check(stat(c"/tmp/a", &mut st) == 0 && st.size == 0, 15);
+    check(read(rfd as u64, &mut buf[..1]) == 0, 15);
+    check(write(wfd as u64, b"x") == ERR, 15);
+    check(close(rfd as u64) == 0, 15);
+    check(close(wfd as u64) == 0, 15);
 
     // 16. overwrite from offset 0, then lseek/SEEK_END/SEEK_CUR.
     let fd = open_cstr(c"/tmp/a", O_WRONLY);
@@ -634,14 +646,34 @@ fn procfs(buf: &mut Buf) {
         26,
     );
 
-    // 27. meminfo parses (frames/free/heap).
+    // 27. meminfo is exactly the kernel's two lines: frames then heap, one
+    // newline after each (no blank third line), in the same field order.
     let n = read_file(c"/proc/meminfo", buf);
     check(n > 0, 27);
     let text = &buf[..n as usize];
-    check(text.windows(7).any(|w| w == b"frames:"), 27);
-    check(parse_after(text, 0, b"free ").is_some(), 27);
-    check(text.windows(5).any(|w| w == b"heap:"), 27);
-    check(text.windows(5).any(|w| w == b"used "), 27);
+    check(text.last() == Some(&b'\n'), 27);
+    let body = &text[..text.len() - 1];
+    let newlines = body.iter().filter(|b| **b == b'\n').count();
+    check(newlines == 1, 27);
+    let split = body.iter().position(|b| *b == b'\n').unwrap();
+    let (frames, heap) = (&body[..split], &body[split + 1..]);
+    let ordered = |s: &[u8], parts: &[&[u8]]| -> bool {
+        let mut at = 0;
+        for part in parts {
+            match s[at..].windows(part.len()).position(|w| w == *part) {
+                Some(i) => at += i + part.len(),
+                None => return false,
+            }
+        }
+        true
+    };
+    check(frames.starts_with(b"frames: total "), 27);
+    check(ordered(frames, &[b" (", b" MiB), free ", b", used "]), 27);
+    check(heap.starts_with(b"heap:   used "), 27);
+    check(
+        ordered(heap, &[b" B, free ", b" B"]) && heap.ends_with(b" B"),
+        27,
+    );
 
     // 28. uptime parses and is monotonic.
     let mut ub = [0u8; 128];
@@ -670,11 +702,11 @@ fn procfs(buf: &mut Buf) {
     check(n > 0, 28);
     let first = up_at(&ub[..n as usize]);
     check(first.is_some(), 28);
-    sleep_ms(30);
+    sleep_ms(50);
     let n = read_file(c"/proc/uptime", &mut ub);
     check(n > 0, 28);
     let second = up_at(&ub[..n as usize]);
-    check(second.is_some() && second.unwrap() >= first.unwrap(), 28);
+    check(second.is_some() && second.unwrap() > first.unwrap(), 28);
 
     // 29. ps contains this pid with the right pgid; the status file agrees.
     let pgid = getpgid(0) as u64;
