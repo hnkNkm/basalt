@@ -49,25 +49,68 @@ pub const SYS_BRK: u64 = 6;
 pub const SYS_SLEEP: u64 = 7;
 /// `getpid()`; returns the caller's pid (monotonic from 1, never reused).
 pub const SYS_GETPID: u64 = 8;
-/// `spawn(path, argv, argc)`; `rdi` = NUL-terminated path, `rsi` = array of
-/// `argc` pointers to NUL-terminated strings, `rdx` = argc (<= 16, each string
-/// <= 256 bytes incl. NUL, <= 4096 bytes in total). Returns the child's pid or
-/// `u64::MAX`. The child starts Runnable with `_start(argc, argv)` in
-/// `rdi`/`rsi`; the caller keeps running. The child inherits descriptors 0/1/2
-/// BY REFERENCE, except that a flagged (`FD_CLOEXEC`) one among them is NOT
-/// installed (the child gets that slot empty, POSIX's post-exec state); fds 3
-/// and above are never inherited.
+/// `spawn(path, argv, argc, pgid)`; `rdi` = NUL-terminated path,
+/// `rsi` = array of `argc` pointers to NUL-terminated strings, `rdx` = argc
+/// (<= 16, each string <= 256 bytes incl. NUL, <= 4096 bytes in total),
+/// `r10` = where the child starts in the process-group tree:
+/// `SPAWN_PGID_INHERIT` (0) = the caller's group, `SPAWN_PGID_NEW` = a new
+/// group whose pgid is the child's pid, `SPAWN_PGID_NEW_FG` = a new group that
+/// also becomes the console foreground before the child is Runnable, or any
+/// other value = join that existing group. The sentinels are near `u64::MAX`,
+/// above every pid (pids are handed out from 1 and never reused), so a real
+/// group value can never be mistaken for a flag. A missing join target is
+/// `u64::MAX` before anything is created. `SPAWN_PGID_NEW_FG` from a caller
+/// that is not the console foreground posts SIGTTOU to its group and restarts
+/// (unless SIGTTOU is blocked/ignored, POSIX `tcsetpgrp` rules).
+/// Returns the child's pid or `u64::MAX`. The child starts Runnable with
+/// `_start(argc, argv)` in `rdi`/`rsi`; the caller keeps running. The child
+/// inherits descriptors 0/1/2 BY REFERENCE, except that a flagged
+/// (`FD_CLOEXEC`) one among them is NOT installed (the child gets that slot
+/// empty, POSIX's post-exec state); fds 3 and above are never inherited.
 pub const SYS_SPAWN: u64 = 9;
+/// `spawn` `r10`: inherit the caller's process group.
+pub const SPAWN_PGID_INHERIT: u64 = 0;
+/// `spawn` `r10`: a new process group (pgid = the child's pid).
+pub const SPAWN_PGID_NEW: u64 = u64::MAX;
+/// `spawn` `r10`: a new group that also becomes the console foreground.
+pub const SPAWN_PGID_NEW_FG: u64 = u64::MAX - 1;
 /// `wait(pid, status, flags)`; `rdi` = child pid or 0 for any child, `rsi` =
-/// user pointer for the 8-byte exit status or 0, `rdx` = flags (0 or
-/// `WNOHANG`; any other bit is an error). Blocks until a matching child has
-/// exited, reaps it and returns its pid; `u64::MAX` when there is no matching
-/// child or the status pointer is invalid. With `WNOHANG` it returns 0 instead
-/// of blocking when matching children exist but none has exited. A signal
-/// that interrupts the blocked wait runs its handler and the wait restarts.
+/// user pointer for the 8-byte status or 0, `rdx` = flags (`WNOHANG`,
+/// `WUNTRACED`, `WCONTINUED`; any other bit is an error). Blocks until a
+/// matching child exits (reaps it), or, with `WUNTRACED`, until one stops or,
+/// with `WCONTINUED`, until one continues; returns its pid. A stop/continue
+/// report is written ONCE per event: `WIFSTOPPED(status)` is true and
+/// `WSTOPSIG(status)` names the signal; `WIFCONTINUED(status)` is true for a
+/// continuation. Exit statuses are unchanged (the code passed to `exit`), so
+/// the stop/continue tags are `STOP_TAG`/`CONT_TAG` (`1 << 63` / `1 << 62`):
+/// a tagged value is never an exit code from this kernel. `WNOHANG` returns 0
+/// instead of blocking when matching children exist but none has exited.
+/// `u64::MAX` when there is no matching child or the status pointer is
+/// invalid. A signal that interrupts the blocked wait runs its handler and
+/// the wait restarts.
 pub const SYS_WAIT: u64 = 10;
 /// `wait` flag: do not block (see `SYS_WAIT`).
 pub const WNOHANG: u64 = 1;
+/// `wait` flag: also report stopped children once.
+pub const WUNTRACED: u64 = 2;
+/// `wait` flag: also report continued children once.
+pub const WCONTINUED: u64 = 4;
+/// Status tag for a stopped child (`status = STOP_TAG | signal`).
+pub const STOP_TAG: u64 = 1 << 63;
+/// Status tag for a continued child (`status = CONT_TAG`).
+pub const CONT_TAG: u64 = 1 << 62;
+/// True when `status` reports a stop (see `SYS_WAIT`).
+pub const fn wifstopped(status: u64) -> bool {
+    status & STOP_TAG != 0
+}
+/// Signal that stopped the child (only meaningful with `wifstopped`).
+pub const fn wstopsig(status: u64) -> u64 {
+    status & !STOP_TAG
+}
+/// True when `status` reports a continuation.
+pub const fn wifcontinued(status: u64) -> bool {
+    status == CONT_TAG
+}
 /// `getdents(fd, buf, len)`; `rdi` = directory fd, `rsi` = user buffer of
 /// `DirEnt` records, `rdx` = buffer length in bytes. Returns the number of
 /// bytes written (a multiple of `size_of::<DirEnt>()`), 0 at the end of the
@@ -89,24 +132,25 @@ pub const SYS_UPTIME: u64 = 14;
 /// and assumes it holds UTC (QEMU's default), converting with
 /// `days_from_civil`; `civil_from_days` is the inverse.
 pub const SYS_TIME: u64 = 15;
-/// `setfg(pid)`: maintain the foreground SET that Ctrl-C interrupts; `rdi` =
-/// pid. 0 clears the set (Ctrl-C then reaches stdin as the byte 0x03); any
-/// other pid is ADDED to it (a pipeline's stages), and Ctrl-C kills every
-/// member and its live descendants. Allowed only for the caller itself, one of
-/// its children, or 0; anything else (or a full set) returns `u64::MAX`.
-/// Returns 0.
-pub const SYS_SETFG: u64 = 16;
+// Syscall number 16 is RESERVED and unused: it was SYS_SETFG (the old
+// per-pid foreground set). Job control now uses process groups and the console
+// tty (`SYS_SETPGID`, `SYS_TCSETPGRP`); the number stays unassigned so the
+// other numbers do not shift.
+
 /// `kill(pid, sig)`: post signal `sig` (`rsi`) to `pid`. Delivery is deferred
 /// to a safe point in the kernel and happens before the target runs again in
-/// ring 3 (default actions terminate with status 128 + sig: SIGKILL = 137).
+/// ring 3 (default actions terminate with status 128 + sig: SIGKILL = 137,
+/// or stop the process for SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU).
 /// A signal the target blocks stays pending there and does not wake a process
 /// blocked in a wait (it is delivered when the target unblocks it).
 /// Signal 0 is the POSIX existence probe: nothing is posted, and the result is
-/// 0 when `pid` is live (not a Zombie/Dead process), else `u64::MAX`. Returns
-/// 0, or `u64::MAX` for pid 0, an unknown pid, a process that already exited,
-/// or a signal number the kernel does not support. There is no permission
-/// model: any process may signal any live pid (single-user system; a shell's
-/// `kill` must reach its background jobs).
+/// 0 when `pid` is live (not a Zombie/Dead process), else `u64::MAX`. A
+/// NEGATIVE `pid` names process group `-pid`: the signal goes to every alive
+/// member (stopped ones included) and the probe succeeds when any member is
+/// alive. Returns 0, or `u64::MAX` for pid 0, an unknown pid/group, a process
+/// that already exited, or a signal number the kernel does not support. There
+/// is no permission model: any process may signal any live pid or group
+/// (single-user system; a shell's `kill` must reach its background jobs).
 pub const SYS_KILL: u64 = 17;
 /// `unlink(path)`: remove a file (not a directory); `rdi` = NUL-terminated
 /// path. Returns 0 or `u64::MAX`.
@@ -181,8 +225,8 @@ pub const SYS_GETCWD: u64 = 30;
 pub const CWD_MAX: usize = 255;
 
 /// `sigaction(sig, handler, restorer)`: set the disposition of `sig`
-/// (`SIGINT`, `SIGUSR1`, `SIGTERM`, `SIGCHLD`; `SIGKILL` and unknown numbers
-/// are -1). `handler` is `SIG_DFL` (0), `SIG_IGN` (1) or the user address of
+/// (`SIGINT`, `SIGUSR1`, `SIGTERM`, `SIGCHLD`, `SIGCONT`, `SIGTSTP`,
+/// `SIGTTIN`, `SIGTTOU`; `SIGKILL`, `SIGSTOP` and unknown numbers are -1). `handler` is `SIG_DFL` (0), `SIG_IGN` (1) or the user address of
 /// `extern "C" fn(signo)`; for a real handler `restorer` is the user address
 /// of the trampoline that executes `SYS_SIGRETURN` (the handler's return
 /// address). Both addresses must be below `USER_TOP` (anything else is -1). 0
@@ -261,6 +305,29 @@ pub const SYS_FCNTL: u64 = 38;
 /// signal delivers it at THIS syscall's exit, before user code resumes. There
 /// is no pointer argument (nothing for `probe` to check).
 pub const SYS_SIGPROCMASK: u64 = 39;
+
+/// `setpgid(pid, pgid)`: move `pid` (0 = the caller) into process group
+/// `pgid` (0 = `pid` itself). The target must be the caller or its child and
+/// still alive (not Zombie/Dead); a group other than the target's own pid must
+/// already have a member (a Zombie counts, so a shell can keep adding stages
+/// to a job whose first stage already exited). All processes share one
+/// implicit session (one console), so there is no session check. 0 on success.
+pub const SYS_SETPGID: u64 = 40;
+/// `getpgid(pid)`: the process group of `pid` (0 = the caller); -1 for an
+/// unknown/free pid.
+pub const SYS_GETPGID: u64 = 41;
+/// `tcsetpgrp(fd, pgid)`: make process group `pgid` the console foreground
+/// group; `fd` must be 0 (the console stdin) while it refers to a console
+/// object. The group must exist. A caller that is not in the current
+/// foreground group gets SIGTTOU posted to its group and the call restarts
+/// (POSIX), unless SIGTTOU is blocked or ignored (then it proceeds); the
+/// caller in the foreground group, `pgid` == the caller's own group, no
+/// foreground group, or a foreground group with no alive member always
+/// proceeds. Waking the new group's stdin waiters happens here.
+pub const SYS_TCSETPGRP: u64 = 42;
+/// `tcgetpgrp(fd)`: the console foreground process group for `fd` 0 (0 = no
+/// foreground group), or -1 for another fd.
+pub const SYS_TCGETPGRP: u64 = 43;
 /// `fcntl` command: get the descriptor flags.
 pub const F_GETFD: u64 = 1;
 /// `fcntl` command: set the descriptor flags (`arg` = 0 or `FD_CLOEXEC`).
@@ -292,9 +359,19 @@ pub const SIGKILL: u64 = 9;
 pub const SIGUSR1: u64 = 10;
 pub const SIGTERM: u64 = 15;
 pub const SIGCHLD: u64 = 17;
+/// Continue a stopped process (default: continue, otherwise discard).
+pub const SIGCONT: u64 = 18;
+/// Stop the process: uncatchable and unblockable.
+pub const SIGSTOP: u64 = 19;
+/// Terminal stop request (Ctrl-Z); default action: stop.
+pub const SIGTSTP: u64 = 20;
+/// Background read from the console; default action: stop.
+pub const SIGTTIN: u64 = 21;
+/// Background `tcsetpgrp`/foreground-spawn; default action: stop.
+pub const SIGTTOU: u64 = 22;
 /// One more than the largest signal number (disposition tables are indexed by
 /// signal number).
-pub const NSIG: usize = 18;
+pub const NSIG: usize = 23;
 /// `sigaction` handler values: default action, ignore.
 pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;

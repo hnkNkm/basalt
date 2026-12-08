@@ -63,6 +63,11 @@ impl Ring {
         (0..count).any(|i| matches!(buf[(t + i) & RING_MASK], b'\n' | CTRL_C))
     }
 
+    fn flush(&self) {
+        let h = self.head.load(Ordering::Acquire);
+        self.tail.store(h, Ordering::Relaxed);
+    }
+
     fn pop(&self) -> Option<u8> {
         let t = self.tail.load(Ordering::Relaxed);
         let h = self.head.load(Ordering::Acquire);
@@ -84,13 +89,24 @@ static CTRL_R: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::
 /// the interrupt. Like a newline it completes a blocking `read(0)`.
 pub const CTRL_C: u8 = 0x03;
 
-/// Ctrl-C from any source: interrupt the foreground set, or queue ETX for
-/// stdin when no process claims it (the shells treat ETX like a cancelled
-/// line).
+/// Ctrl-C from any source: SIGINT to the console foreground process group,
+/// or queue ETX for stdin when no process claims it (the shells treat ETX
+/// like a cancelled line).
 fn ctrl_c() {
-    if !crate::process::on_interrupt_key() {
+    if !crate::process::on_ctrl_c() {
         RING.push(CTRL_C);
     }
+}
+
+/// Ctrl-Z from any source: SIGTSTP to the console foreground process group.
+/// Nothing is queued when no process claims it.
+fn ctrl_z() {
+    crate::process::on_ctrl_z();
+}
+
+/// Drop every queued input byte (Ctrl-C/Ctrl-Z discard the partial line).
+pub fn flush() {
+    RING.flush();
 }
 
 /// Feed one byte received on COM1 through the same path as a translated
@@ -100,6 +116,7 @@ fn ctrl_c() {
 pub fn inject_serial(b: u8) {
     match b {
         0x03 => ctrl_c(),
+        0x1a => ctrl_z(),
         0x0d | 0x0a => RING.push(b'\n'),
         0x08 | 0x7f => RING.push(0x08),
         b if b == b' ' || b.is_ascii_graphic() => RING.push(b),
@@ -151,6 +168,8 @@ pub fn on_irq() {
         0x1c => RING.push(b'\n'),
         // Ctrl+C: interrupt the foreground process, or queue ETX as input.
         0x2e if ctrl => ctrl_c(),
+        // Ctrl+Z: stop the foreground process group (SIGTSTP).
+        0x2c if ctrl => ctrl_z(),
         _ => {
             if let Some(c) = lookup(sc, SHIFT.load(Ordering::Relaxed)) {
                 // Other Ctrl+letter combinations are dropped.

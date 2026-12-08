@@ -9,10 +9,11 @@
 //! host-tested here.
 //!
 //! Two rules: a bit naming no supported signal is an ERROR (strictness: a
-//! mistyped mask must not be silently ignored), while SIGKILL -- supported but
-//! never blockable -- is silently removed from the applied set (POSIX).
+//! mistyped mask must not be silently ignored), while SIGKILL and SIGSTOP --
+//! supported but never blockable -- are silently removed from the applied set
+//! (POSIX). SIGTSTP/SIGTTIN/SIGTTOU stay blockable.
 
-use common::{SIGKILL, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK};
+use common::{SIGKILL, SIGSTOP, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK};
 
 /// Apply `how`/`set` to `current` and return the NEW mask. `None` (nothing is
 /// applied) when `how` is not one of the three commands or `set` has a bit
@@ -22,7 +23,7 @@ pub fn apply(how: u64, current: u32, set: u64, supported: u32) -> Option<u32> {
     if how > SIG_SETMASK || set & !(supported as u64) != 0 {
         return None;
     }
-    let set = set as u32 & supported & !(1u32 << SIGKILL);
+    let set = set as u32 & supported & !((1u32 << SIGKILL) | (1u32 << SIGSTOP));
     Some(match how {
         SIG_BLOCK => current | set,
         SIG_UNBLOCK => current & !set,
@@ -33,14 +34,16 @@ pub fn apply(how: u64, current: u32, set: u64, supported: u32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::apply;
-    use common::{SIGCHLD, SIGINT, SIGKILL, SIGTERM, SIGUSR1};
+    use common::{SIGCHLD, SIGINT, SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGUSR1};
 
     const USR1: u32 = 1 << SIGUSR1 as u32;
     const INT: u32 = 1 << SIGINT as u32;
     const TERM: u32 = 1 << SIGTERM as u32;
     const CHLD: u32 = 1 << SIGCHLD as u32;
     const KILL: u32 = 1 << SIGKILL as u32;
-    const SUPPORTED: u32 = USR1 | INT | TERM | CHLD | KILL;
+    const STOP: u32 = 1 << SIGSTOP as u32;
+    const TSTP: u32 = 1 << SIGTSTP as u32;
+    const SUPPORTED: u32 = USR1 | INT | TERM | CHLD | KILL | STOP | TSTP;
 
     #[test]
     fn block_and_unblock_are_set_operations() {
@@ -67,11 +70,17 @@ mod tests {
     }
 
     #[test]
-    fn sigkill_is_dropped_from_every_applied_set() {
-        assert_eq!(apply(0, 0, KILL as u64, SUPPORTED), Some(0));
-        assert_eq!(apply(2, USR1, (KILL | TERM) as u64, SUPPORTED), Some(TERM));
-        // It is not an error: SIGKILL is supported, just not blockable.
+    fn sigkill_and_sigstop_are_dropped_from_every_applied_set() {
+        assert_eq!(apply(0, 0, (KILL | STOP) as u64, SUPPORTED), Some(0));
+        assert_eq!(
+            apply(2, USR1, (KILL | STOP | TERM) as u64, SUPPORTED),
+            Some(TERM)
+        );
+        // They are not errors: both are supported, just not blockable.
         assert_eq!(apply(1, 0, KILL as u64, SUPPORTED), Some(0));
+        assert_eq!(apply(1, 0, STOP as u64, SUPPORTED), Some(0));
+        // SIGTSTP-family signals stay blockable.
+        assert_eq!(apply(0, 0, TSTP as u64, SUPPORTED), Some(TSTP));
     }
 
     #[test]

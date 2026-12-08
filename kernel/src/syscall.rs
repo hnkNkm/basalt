@@ -18,12 +18,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use common::{
     DirEnt, SockAddr, Stat, CWD_MAX, F_GETFD, F_SETFD, KIND_DIR, KIND_FILE, MSG_DONTWAIT, O_APPEND,
-    O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGFRAME_STATUS, SOCK_DGRAM, SYS_BIND,
-    SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK,
-    SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
-    SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO,
-    SYS_SETFG, SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN,
-    SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD, UDP_MAX_PAYLOAD,
+    O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGFRAME_STATUS, SOCK_DGRAM,
+    SPAWN_PGID_NEW_FG, STDIN_FILENO, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP, SYS_DUP2,
+    SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID,
+    SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN,
+    SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SIGACTION,
+    SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_TCGETPGRP,
+    SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
+    UDP_MAX_PAYLOAD,
 };
 use kcore::path::{self, Cwd};
 
@@ -94,6 +96,10 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         SYS_EXIT => return Flow::Exit(regs.rdi),
         SYS_WRITE => match sys_write(regs.rdi, regs.rsi, regs.rdx) {
             SysIo::Done(v) => regs.rax = v,
+            SysIo::Restart => {
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Resume;
+            }
             SysIo::Block(wait) => {
                 // A full pipe: nothing was consumed; re-execute the `int`
                 // after a reader drained it (or the last reader closed).
@@ -103,6 +109,12 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         },
         SYS_READ => match sys_read(regs.rdi, regs.rsi, regs.rdx) {
             SysIo::Done(v) => regs.rax = v,
+            SysIo::Restart => {
+                // SIGTTIN was posted: the read is re-executed after `fg`/
+                // SIGCONT (or after the handler), like a blocking read.
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Resume;
+            }
             SysIo::Block(wait) => {
                 // Restart semantics: nothing was consumed, rax still holds
                 // SYS_READ and the args are intact; re-execute the `int`.
@@ -124,10 +136,19 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
             }
         }
         SYS_GETPID => regs.rax = process::current_pid(),
-        SYS_SPAWN => regs.rax = sys_spawn(regs.rdi, regs.rsi, regs.rdx),
+        SYS_SPAWN => match sys_spawn(regs.rdi, regs.rsi, regs.rdx, regs.r10) {
+            SpawnOutcome::Pid(pid) => regs.rax = pid,
+            SpawnOutcome::Failed => regs.rax = SYSCALL_ERR,
+            SpawnOutcome::Restart => {
+                // SIGTTOU was posted (A4); re-execute the call, which stops
+                // or, once the caller owns the terminal, proceeds.
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Resume;
+            }
+        },
         SYS_WAIT => match process::wait_child(regs.rdi, regs.rsi, regs.rdx) {
             WaitResult::NoneYet => regs.rax = 0,
-            WaitResult::Reaped(pid) => regs.rax = pid,
+            WaitResult::Reaped(pid) | WaitResult::Reported(pid) => regs.rax = pid,
             WaitResult::Error => regs.rax = SYSCALL_ERR,
             WaitResult::Block(want) => {
                 // Restart semantics, as for `read(0)`: re-execute the `int`
@@ -144,13 +165,26 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         }
         SYS_UPTIME => regs.rax = crate::timer::ticks() * 1000 / crate::timer::HZ,
         SYS_TIME => regs.rax = crate::rtc::unix_time(),
-        SYS_SETFG => {
-            regs.rax = if process::set_foreground(regs.rdi) {
+        SYS_SETPGID => {
+            regs.rax = if process::setpgid(regs.rdi, regs.rsi) {
                 0
             } else {
                 SYSCALL_ERR
             }
         }
+        SYS_GETPGID => {
+            regs.rax = process::getpgid(regs.rdi).unwrap_or(SYSCALL_ERR);
+        }
+        SYS_TCSETPGRP => match sys_tcsetpgrp(regs.rdi, regs.rsi) {
+            TcResult::Ok => regs.rax = 0,
+            TcResult::Failed => regs.rax = SYSCALL_ERR,
+            TcResult::Restart => {
+                // SIGTTOU was posted (A4): restart the syscall.
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Resume;
+            }
+        },
+        SYS_TCGETPGRP => regs.rax = sys_tcgetpgrp(regs.rdi),
         SYS_KILL => {
             regs.rax = if process::kill_pid(regs.rdi, regs.rsi) {
                 0
@@ -183,6 +217,10 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         SYS_SENDTO => regs.rax = sys_sendto(regs.rdi, regs.rsi, regs.rdx, regs.r10),
         SYS_RECVFROM => match sys_recvfrom(regs.rdi, regs.rsi, regs.rdx, regs.r10) {
             SysIo::Done(v) => regs.rax = v,
+            SysIo::Restart => {
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Resume;
+            }
             SysIo::Block(wait) => {
                 // Nothing queued: nothing was consumed, so re-execute the
                 // `int` once a datagram arrived (or a signal handler ran).
@@ -261,22 +299,83 @@ fn copy_argv(argv_ptr: u64, argc: u64) -> Option<Vec<Vec<u8>>> {
     Some(args)
 }
 
-/// `spawn(path, argv, argc)`: copy the path and argv out of the caller (every
-/// pointer validated by the `copy_*_from_user` helpers) and start the child.
-/// Limits: see `copy_argv`. Any failure returns -1 and consumes no slot. The
-/// child inherits the caller's current directory.
-fn sys_spawn(path_ptr: u64, argv_ptr: u64, argc: u64) -> u64 {
-    if argc > process::MAX_ARGC as u64 {
+/// `tcsetpgrp` outcome (SIGTTOU can restart the call, A4).
+enum TcResult {
+    Ok,
+    Failed,
+    Restart,
+}
+
+/// True when `fd` is the console stdin (fd 0 with the console stdin object).
+fn console_stdin(fd: u64) -> bool {
+    fd == STDIN_FILENO
+        && process::fds()
+            .get(fd)
+            .map(|f| f.is_stdin())
+            .unwrap_or(false)
+}
+
+/// `tcsetpgrp(fd, pgid)`: fd 0 must be the console stdin. The group must
+/// exist; a caller outside the current foreground group gets SIGTTOU and the
+/// call restarts unless it blocks/ignores SIGTTOU (POSIX).
+fn sys_tcsetpgrp(fd: u64, pgid: u64) -> TcResult {
+    if !console_stdin(fd) {
+        return TcResult::Failed;
+    }
+    if !process::tty_access_allowed() {
+        return TcResult::Restart;
+    }
+    if process::tty_setpgrp(pgid, true) {
+        TcResult::Ok
+    } else {
+        TcResult::Failed
+    }
+}
+
+/// `tcgetpgrp(fd)`: the console foreground group for fd 0, -1 otherwise.
+fn sys_tcgetpgrp(fd: u64) -> u64 {
+    if !console_stdin(fd) {
         return SYSCALL_ERR;
     }
+    process::tty_getpgrp()
+}
+
+/// Outcome of `sys_spawn` (the FG case can restart on SIGTTOU, A4).
+enum SpawnOutcome {
+    Pid(u64),
+    Failed,
+    Restart,
+}
+
+/// `spawn(path, argv, argc, pgid_flags)`: copy the path and argv out of the
+/// caller (every pointer validated by the `copy_*_from_user` helpers) and start
+/// the child in the group `r10` requests. Limits: see `copy_argv`. Any failure
+/// returns -1 and consumes no slot. The child inherits the caller's current
+/// directory. `SPAWN_PGID_NEW_FG` from a caller outside the current
+/// foreground group posts SIGTTOU to its group and restarts before anything
+/// is created (A4).
+fn sys_spawn(path_ptr: u64, argv_ptr: u64, argc: u64, pgid: u64) -> SpawnOutcome {
+    // The only flag-like r10 value is the foreground sentinel; every other
+    // value is either 0, the new-group sentinel, or a group to join (validated
+    // by `process::spawn`). Sentinels are far above every pid, so a real
+    // group can never be confused with one (A6).
+    if pgid == SPAWN_PGID_NEW_FG && !process::tty_access_allowed() {
+        return SpawnOutcome::Restart;
+    }
+    if argc > process::MAX_ARGC as u64 {
+        return SpawnOutcome::Failed;
+    }
     let Some(path) = user_path(path_ptr) else {
-        return SYSCALL_ERR;
+        return SpawnOutcome::Failed;
     };
     let Some(args) = copy_argv(argv_ptr, argc) else {
-        return SYSCALL_ERR;
+        return SpawnOutcome::Failed;
     };
     let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
-    process::spawn(&path, &refs).unwrap_or(SYSCALL_ERR)
+    match process::spawn(&path, &refs, pgid) {
+        Some(pid) => SpawnOutcome::Pid(pid),
+        None => SpawnOutcome::Failed,
+    }
 }
 
 /// `exec(path, argv, argc)`: same argument handling and limits as `spawn`;
@@ -355,6 +454,10 @@ fn sleep_deadline(ms: u64) -> u64 {
 /// dispatcher rewinds `rip` so the syscall is re-executed on wake-up).
 enum SysIo {
     Done(u64),
+    /// Restart the syscall at once (rewind `rip`, keep `rax`): console
+    /// SIGTTIN/SIGTTOU was posted, and the tail `deliver_signals` stops the
+    /// caller or runs its handler; a later SIGCONT re-executes the call.
+    Restart,
     Block(Wait),
 }
 
@@ -434,6 +537,16 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysIo {
     let len = core::cmp::min(len, MAX_READ_LEN);
     if len == 0 {
         return SysIo::Done(0);
+    }
+    // The console line discipline: only the foreground group may read fd 0.
+    // A background reader gets SIGTTIN to its group and restarts; with
+    // SIGTTIN blocked/ignored, or with no foreground group, it is -1 (A2).
+    if file.is_stdin() {
+        match process::stdin_gate() {
+            process::StdinGate::Allow => {}
+            process::StdinGate::Deny => return SysIo::Done(SYSCALL_ERR),
+            process::StdinGate::Restart => return SysIo::Restart,
+        }
     }
     if process::validate_user_range(ptr, len, true).is_err() {
         return SysIo::Done(SYSCALL_ERR);

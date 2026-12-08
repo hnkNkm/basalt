@@ -29,9 +29,11 @@ use crate::idt::{CpuRegs, InterruptFrame};
 use crate::paging::{NX, PCD, PRESENT, WRITABLE};
 use alloc::vec::Vec;
 use common::{
-    BootInfo, SigFrame, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE, PHYSMAP_BASE,
-    PROT_READ, PROT_WRITE, SIGCHLD, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGTERM,
-    SIGUSR1, SIG_DFL, SIG_IGN, USER_TOP, WNOHANG,
+    BootInfo, SigFrame, CONT_TAG, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE,
+    PHYSMAP_BASE, PROT_READ, PROT_WRITE, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT,
+    SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_DFL, SIG_IGN,
+    SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STOP_TAG, USER_TOP, WCONTINUED, WNOHANG,
+    WUNTRACED,
 };
 use core::arch::asm;
 use core::cell::UnsafeCell;
@@ -155,16 +157,29 @@ enum State {
     Runnable,
     Running,
     Blocked(Wait),
-    /// Exited with a live parent: only `pid`, `ppid`, `exit_code` and the
-    /// still-allocated resources remain until the parent reaps it.
+    /// Stopped by SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU: alive but never picked by
+    /// `pick_next`, with no CPU. Its saved `frame_rsp` is the ring-3 resume
+    /// frame. SIGKILL makes it Runnable (it then dies through the normal
+    /// `deliver_signals`/`terminate_current` on its own stack, so its fds
+    /// close at exit, not at reap); SIGCONT makes it Runnable and continues
+    /// it. Any other signal stays pending until the continue.
+    Stopped,
+    /// Exited with a live parent: only `pid`, `ppid`, `pgid`, `exit_code` and
+    /// the still-allocated resources remain until the parent reaps it.
     Zombie,
     Dead,
 }
 
 impl State {
-    /// Runnable, Running or Blocked: the process can still execute.
+    /// Runnable, Running or Blocked: the process can execute right now.
     fn is_live(self) -> bool {
         matches!(self, State::Runnable | State::Running | State::Blocked(_))
+    }
+
+    /// Runnable, Running, Blocked or Stopped: the process exists, can be
+    /// signalled and keeps a batch alive. Zombie/Dead/Free do not.
+    fn is_alive(self) -> bool {
+        self.is_live() || self == State::Stopped
     }
 }
 
@@ -177,6 +192,10 @@ struct Process {
     /// parent exited (orphan). Pids are never reused, so a stale `ppid` can
     /// never name a different process.
     ppid: u64,
+    /// Process group id (a pid; 0 only in a free slot). `spawn`/`fork` set or
+    /// inherit it, `setpgid` moves the process, `kill(-pgid)` and the console
+    /// foreground group address the whole group.
+    pgid: u64,
     /// Exit status recorded when the process dies: the `rdi` passed to
     /// `SYS_EXIT`, or `FAULT_STATUS_BASE + vector` for a ring-3 fault kill.
     /// Teardown does not clear it (`wait_child` reads it before freeing);
@@ -200,11 +219,17 @@ struct Process {
     /// Saved IDT-frame RSP to resume from: a synthetic iretq frame before the
     /// first run, then the frame captured on every preemptive switch.
     frame_rsp: u64,
-    /// Signals: pending set, handlers, signals being handled (see
-    /// `SigState`). Posted from IRQ1 (Ctrl-C), `SYS_KILL` and the exit of a
-    /// child (SIGCHLD); acted on only by `deliver_signals` just before the
-    /// slot would resume in ring 3.
+    /// Signals: pending set, blocked mask, handlers (see `SigState`). Posted
+    /// from IRQ1/serial (Ctrl-C/Ctrl-Z), `SYS_KILL` and the exit of a child
+    /// (SIGCHLD); acted on only by `deliver_signals` just before the slot
+    /// would resume in ring 3.
     sig: SigState,
+    /// Signal that stopped the slot (`State::Stopped`), 0 otherwise.
+    stop_sig: u64,
+    /// A stop/continue event was already handed to the parent by `wait`
+    /// (each event is reported once; cleared by the next stop/continue).
+    notified_stop: bool,
+    notified_cont: bool,
     /// Current directory: an absolute, lexically normalized path
     /// (`path::resolve_path`). Inherited by `spawn` and `fork`, kept by
     /// `exec`; a new `run` process starts at `/`.
@@ -220,6 +245,7 @@ impl Process {
             state: State::Free,
             pid: 0,
             ppid: 0,
+            pgid: 0,
             exit_code: 0,
             pml4: 0,
             fds: FdTable::new(),
@@ -231,6 +257,9 @@ impl Process {
             kstack_mapped: false,
             frame_rsp: 0,
             sig: SigState::new(),
+            stop_sig: 0,
+            notified_stop: false,
+            notified_cont: false,
             cwd: Cwd::root(),
             on_cpu: NO_CPU,
         }
@@ -291,12 +320,38 @@ impl SigState {
 
 /// A signal number the kernel supports.
 fn sig_valid(sig: u64) -> bool {
-    matches!(sig, SIGINT | SIGKILL | SIGUSR1 | SIGTERM | SIGCHLD)
+    matches!(
+        sig,
+        SIGINT
+            | SIGKILL
+            | SIGUSR1
+            | SIGTERM
+            | SIGCHLD
+            | SIGCONT
+            | SIGSTOP
+            | SIGTSTP
+            | SIGTTIN
+            | SIGTTOU
+    )
 }
 
 /// Bit mask of every supported signal.
-const SIG_MASK: u32 =
-    (1 << SIGINT) | (1 << SIGKILL) | (1 << SIGUSR1) | (1 << SIGTERM) | (1 << SIGCHLD);
+const SIG_MASK: u32 = (1 << SIGINT)
+    | (1 << SIGKILL)
+    | (1 << SIGUSR1)
+    | (1 << SIGTERM)
+    | (1 << SIGCHLD)
+    | (1 << SIGCONT)
+    | (1 << SIGSTOP)
+    | (1 << SIGTSTP)
+    | (1 << SIGTTIN)
+    | (1 << SIGTTOU);
+
+/// Signals whose default action stops the process.
+const STOP_SIGNALS: u32 = (1 << SIGSTOP) | (1 << SIGTSTP) | (1 << SIGTTIN) | (1 << SIGTTOU);
+
+/// Signals that can never be blocked (removed from every applied set).
+const UNBLOCKABLE: u32 = (1 << SIGKILL) | (1 << SIGSTOP);
 
 struct Sched {
     slots: [Process; MAX_PROCS],
@@ -312,12 +367,14 @@ struct Sched {
     /// because a batch process's slot may already be reaped and reused.
     batch_pid: [u64; MAX_PROCS],
     batch_code: [u64; MAX_PROCS],
-    /// Pids of the foreground set Ctrl-C interrupts (0 = unused entry; all
-    /// zero = none: Ctrl-C is then delivered to stdin as 0x03). `run` fills it
-    /// with every loaded pid; `SYS_SETFG` clears it (pid 0) or adds one pid
-    /// (a pipeline's stages). A dead pid simply matches nothing (pids are
-    /// never reused).
-    fg: [u64; MAX_PROCS],
+    /// Console tty: the foreground process group (0 = none). Only its members
+    /// may read fd 0; Ctrl-C/Ctrl-Z post to it; `wake_stdin` wakes only its
+    /// readers. A group dies with its members (pids are never reused).
+    fg_pgrp: u64,
+    /// Ctrl-Z is honoured for the foreground group. False for a kernel `run`
+    /// batch (the kernel shell cannot continue a stopped job, so Ctrl-Z is a
+    /// no-op there); a user `tcsetpgrp` sets it true.
+    fg_job_control: bool,
     /// A `run` batch is in flight (processes may exist on any CPU). The
     /// wake hooks and the Ctrl-C hook act only while it is.
     batch_active: bool,
@@ -338,7 +395,8 @@ static SCHED: SchedCell = SchedCell(UnsafeCell::new(Sched {
     fb_size: 0,
     batch_pid: [0; MAX_PROCS],
     batch_code: [0; MAX_PROCS],
-    fg: [0; MAX_PROCS],
+    fg_pgrp: 0,
+    fg_job_control: true,
     batch_active: false,
     batch_done: false,
 }));
@@ -1305,14 +1363,25 @@ pub fn run(paths: &[&str]) {
         s.batch_pid = [0; MAX_PROCS];
         s.batch_code = [0; MAX_PROCS];
     }
+    // One process group per batch: the first loaded pid names it, every other
+    // member joins it (so Ctrl-C reaches spawned descendants too).
+    let mut batch_pgid = 0u64;
     for (n, &path) in paths.iter().enumerate() {
-        match load(path, &[path.as_bytes()], 0, None, Cwd::root()) {
+        let pgid = if n == 0 {
+            PgidSpec::New
+        } else {
+            PgidSpec::Join(batch_pgid)
+        };
+        match load(path, &[path.as_bytes()], 0, None, Cwd::root(), pgid) {
             Ok(l) => {
                 print!(
                     "run: loaded '{}' pid={} entry={:#x}\n",
                     path, l.pid, l.entry
                 );
                 sched().batch_pid[n] = l.pid;
+                if n == 0 {
+                    batch_pgid = l.pid;
+                }
             }
             Err(e) => {
                 e.report(path);
@@ -1333,7 +1402,11 @@ pub fn run(paths: &[&str]) {
     let (pml4, frame) = {
         let s = sched();
         s.current = first;
-        s.fg = s.batch_pid;
+        // The batch is the console foreground group, but the kernel shell has
+        // no job control: Ctrl-Z is ignored (a stopped batch could not be
+        // continued from the `>` prompt).
+        s.fg_pgrp = batch_pgid;
+        s.fg_job_control = false;
         s.batch_active = true;
         s.batch_done = false;
         s.slots[first].state = State::Running;
@@ -1383,6 +1456,14 @@ struct Loaded {
     entry: u64,
 }
 
+/// The process group a newly loaded slot gets. `Join` is validated by the
+/// caller before `load`; `New` uses the child's own pid (known only here).
+#[derive(Clone, Copy)]
+enum PgidSpec {
+    New,
+    Join(u64),
+}
+
 /// Load `path` into the first free slot as a Runnable process with the given
 /// `argv` on its stack (`rdi = argc`, `rsi = argv`), parent pid `ppid`
 /// (0 = none) and current directory `cwd`. `inherit` is the parent's std fds
@@ -1403,6 +1484,7 @@ fn load(
     ppid: u64,
     inherit: Option<[Option<crate::fd::FileRef>; 3]>,
     cwd: Cwd,
+    pgid: PgidSpec,
 ) -> Result<Loaded, LoadErr> {
     let mut file = ElfFile::open(path).ok_or(LoadErr::NoFile)?;
     let img: Image = file.parse().map_err(LoadErr::BadElf)?;
@@ -1453,8 +1535,15 @@ fn load(
     let p = &mut sched().slots[slot];
     p.pid = pid;
     p.ppid = ppid;
+    p.pgid = match pgid {
+        PgidSpec::New => pid,
+        PgidSpec::Join(g) => g,
+    };
     p.exit_code = 0;
     p.sig = SigState::new();
+    p.stop_sig = 0;
+    p.notified_stop = false;
+    p.notified_cont = false;
     p.pml4 = pml4;
     p.kstack = kstack;
     p.kstack_mapped = true;
@@ -1527,16 +1616,34 @@ unsafe fn write_user_args(pml4: u64, argv: &[&[u8]]) -> Result<u64, &'static str
 /// inherits the parent's fds 0, 1 and 2 BY REFERENCE (the same open-file
 /// objects, so a pipe or redirected file is shared), EXCEPT that a slot
 /// flagged `FD_CLOEXEC` is not installed (the child gets it empty, the state
-/// an exec would leave); fds 3 and above are not inherited at all. Returns the
-/// child's pid, or `None` on any failure (nothing is left allocated; the
-/// parent's other processes are untouched). The child is Runnable; the caller
-/// keeps running.
-pub fn spawn(path: &str, argv: &[&[u8]]) -> Option<u64> {
-    let (ppid, std, cwd) = {
+/// an exec would leave); fds 3 and above are not inherited at all. `pgid` is
+/// the spawn `r10`: `SPAWN_PGID_INHERIT` (0) = the caller's group,
+/// `SPAWN_PGID_NEW` = a new group (pgid = child pid), `SPAWN_PGID_NEW_FG` =
+/// that new group, made the console foreground before the child runs; any
+/// other value joins that group. The sentinels are far above every pid, so a
+/// group id can never collide with them. A missing group returns `None`
+/// before anything is created. The FG permission check (SIGTTOU) is done by
+/// the syscall layer. Returns the child's pid, or `None` on any failure
+/// (nothing is left allocated; the parent's other processes are untouched).
+/// The child is Runnable; the caller keeps running.
+pub fn spawn(path: &str, argv: &[&[u8]], pgid: u64) -> Option<u64> {
+    let (ppid, my_pgid, std, cwd) = {
         let p = pcb();
-        (p.pid, p.fds.clone_std(), p.cwd)
+        (p.pid, p.pgid, p.fds.clone_std(), p.cwd)
     };
-    load(path, argv, ppid, Some(std), cwd).ok().map(|l| l.pid)
+    let spec = match pgid {
+        SPAWN_PGID_INHERIT => PgidSpec::Join(my_pgid),
+        SPAWN_PGID_NEW | SPAWN_PGID_NEW_FG => PgidSpec::New,
+        v if pgrp_exists(sched(), v) => PgidSpec::Join(v),
+        _ => return None,
+    };
+    let l = load(path, argv, ppid, Some(std), cwd, spec).ok()?;
+    if pgid == SPAWN_PGID_NEW_FG && !tty_setpgrp(l.pid, true) {
+        // Cannot happen (the group was just created), but never leave a
+        // child in a group the caller thinks is foreground.
+        return Some(l.pid);
+    }
+    Some(l.pid)
 }
 
 /// The running process's current directory (a copy; `Cwd` is plain data).
@@ -1800,7 +1907,11 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     let c = &mut sched().slots[slot];
     c.pid = pid;
     c.ppid = ppid;
+    c.pgid = pcb().pgid;
     c.exit_code = 0;
+    c.stop_sig = 0;
+    c.notified_stop = false;
+    c.notified_cont = false;
     c.sig = sig;
     c.pml4 = child_pml4;
     c.kstack = kstack;
@@ -1896,6 +2007,10 @@ unsafe fn destroy_slot(slot: usize) {
     p.frame_rsp = 0;
     p.pid = 0;
     p.ppid = 0;
+    p.pgid = 0;
+    p.stop_sig = 0;
+    p.notified_stop = false;
+    p.notified_cont = false;
     p.heap_base = 0;
     p.brk = 0;
     p.stack_low = 0;
@@ -2170,143 +2285,346 @@ pub fn fault_status(vector: u32) -> u64 {
     FAULT_STATUS_BASE + vector as u64
 }
 
-/// Post signal `sig` to slot `i` (live): it is dropped when its disposition
-/// ignores it (blocked or not), otherwise marked pending. Only a signal the
-/// target does NOT block (and SIGKILL, which can never be blocked) makes a
-/// Blocked slot Runnable, so the scheduler reaches it: a blocked signal stays
-/// pending until `sigprocmask` unblocks it. The signal itself is acted on by
-/// `deliver_signals` when the slot is about to resume (a restartable wait
-/// then re-executes after the handler, `sleep` returns early). Only flips
-/// fields: safe from IRQ context (no allocation, no locks). Returns false
-/// for a slot that is not live.
+/// Post signal `sig` to slot `i` (alive). Ignored dispositions drop it (blocked
+/// or not). The bit is marked pending; SIGCONT and the stop signals cancel each
+/// other in the pending set. Only field flips happen here, so this is safe from
+/// IRQ context (no allocation, no locks):
+/// - a Blocked slot wakes only for SIGKILL or a signal it does not block (a
+///   blocked signal never disturbs a wait);
+/// - a Stopped slot reacts only to SIGKILL (made Runnable; its next dispatch
+///   terminates it through the normal `deliver_signals`/`terminate_current` on
+///   its own stack, closing its fds AT EXIT, invariant 12) and SIGCONT (made
+///   Runnable, stop reports cleared, parent owed a continuation). Every other
+///   signal stays pending until SIGCONT;
+/// - a Running slot on another CPU gets the reschedule kick.
+///
+/// SIGCHLD is posted to the parent on a stop (`stop_current`) and continuation.
+/// Returns false for a slot that is not alive.
 fn post_signal(s: &mut Sched, i: usize, sig: u64) -> bool {
-    let p = &mut s.slots[i];
-    if !p.state.is_live() {
+    if !s.slots[i].state.is_alive() {
         return false;
-    }
-    if p.sig.ignores(sig) {
-        return true;
     }
     let bit = 1u32 << sig;
-    p.sig.pending |= bit;
-    // A process running on ANOTHER CPU only sees the signal when that CPU
-    // enters the kernel: owe it a reschedule IPI (sent fire-and-forget by
-    // `bkl_release`, never waited for).
-    if p.state == State::Running && p.on_cpu != NO_CPU {
-        let me = crate::percpu::this_index();
-        if p.on_cpu as usize != me {
-            crate::percpu::cpu_at(p.on_cpu as usize)
-                .kick
-                .store(true, Ordering::Relaxed);
+    let mut continued = false;
+    {
+        let p = &mut s.slots[i];
+        if p.sig.ignores(sig) {
+            return true;
+        }
+        // A SIGCONT whose default action would "continue" has no effect on a
+        // process that is not stopped (POSIX): drop it instead of marking it
+        // pending, so it cannot wake a sleeper or disturb a blocked syscall.
+        // `fg` sends SIGCONT to a running job's group; a caught SIGCONT is
+        // delivered normally (it may interrupt a wait like any caught signal).
+        if sig == SIGCONT && p.state != State::Stopped && p.sig.handler[SIGCONT as usize] == SIG_DFL
+        {
+            return true;
+        }
+        p.sig.pending |= bit;
+        if sig == SIGCONT {
+            p.sig.pending &= !STOP_SIGNALS;
+        } else if STOP_SIGNALS & bit != 0 {
+            p.sig.pending &= !(1u32 << SIGCONT);
+        }
+        match p.state {
+            State::Stopped => {
+                // POSIX/Linux: SIGKILL terminates a stopped process, but the
+                // termination itself runs on the target's own count when it is
+                // next dispatched; SIGCONT continues it. Everything else waits.
+                if sig == SIGKILL || sig == SIGCONT {
+                    p.state = State::Runnable;
+                    p.stop_sig = 0;
+                    p.notified_stop = false;
+                    if sig == SIGCONT {
+                        p.notified_cont = true;
+                        continued = true;
+                    }
+                }
+            }
+            State::Blocked(_) => {
+                if sig == SIGKILL || p.sig.blocked & bit == 0 {
+                    p.state = State::Runnable;
+                }
+            }
+            State::Running if p.on_cpu != NO_CPU => {
+                let me = crate::percpu::this_index();
+                if p.on_cpu as usize != me {
+                    crate::percpu::cpu_at(p.on_cpu as usize)
+                        .kick
+                        .store(true, Ordering::Relaxed);
+                }
+            }
+            _ => {}
         }
     }
-    if matches!(p.state, State::Blocked(_)) && (sig == SIGKILL || p.sig.blocked & bit == 0) {
-        p.state = State::Runnable;
+    if continued {
+        if let Some(pi) = parent_slot(s, i) {
+            wake_waiting_parent(s, pi, i);
+            post_signal(s, pi, SIGCHLD);
+        }
     }
     true
 }
 
-/// IRQ1 hook for Ctrl-C. When the foreground set is non-empty and the
-/// scheduler is running, post SIGINT to every live member and all their live
-/// descendants (ppid links) and return true; the key is consumed (a program
-/// with a SIGINT handler survives, the default action ends it with status
-/// 130). Otherwise return false and the keyboard queues 0x03 as ordinary
-/// input.
-pub fn on_interrupt_key() -> bool {
+/// The live parent slot of `i` (by pid), if any.
+fn parent_slot(s: &Sched, i: usize) -> Option<usize> {
+    let ppid = s.slots[i].ppid;
+    if ppid == 0 {
+        return None;
+    }
+    s.slots
+        .iter()
+        .position(|q| q.pid == ppid && q.state.is_alive())
+}
+
+/// Does process group `pgid` have at least one member? Zombie slots count:
+/// a shell adds a pipeline's later stages after the first may have exited.
+fn pgrp_exists(s: &Sched, pgid: u64) -> bool {
+    pgid != 0 && s.slots.iter().any(|p| p.pgid == pgid)
+}
+
+/// The console tty's foreground process group (0 = none).
+pub fn tty_getpgrp() -> u64 {
+    sched().fg_pgrp
+}
+
+/// Make `pgid` the console foreground group and wake its stdin waiters (input
+/// may already be queued, A5). `job_control` enables Ctrl-Z; the kernel shell's
+/// `run` batch passes false. 0 clears the group (end of a batch). False for an
+/// unknown non-zero group.
+pub fn tty_setpgrp(pgid: u64, job_control: bool) -> bool {
     let s = sched();
-    if !s.batch_active || s.fg.iter().all(|&p| p == 0) {
+    if pgid != 0 && !pgrp_exists(s, pgid) {
         return false;
     }
-    // Slot indices of the live foreground members, then the transitive
-    // closure over live children, as a bitmask.
-    let mut set: u32 = 0;
-    for &pid in s.fg.iter().filter(|&&p| p != 0) {
-        if let Some(i) = s
-            .slots
-            .iter()
-            .position(|p| p.pid == pid && p.state.is_live())
-        {
-            set |= 1 << i;
+    s.fg_pgrp = pgid;
+    s.fg_job_control = job_control;
+    wake_stdin_group(s, pgid);
+    true
+}
+
+/// Wake the `Wait::Stdin` sleepers of `pgid` (0 = none). Shared by every
+/// keyboard/serial IRQ (`wake_stdin`) and `tty_setpgrp`/`SPAWN_FG` (A5).
+fn wake_stdin_group(s: &mut Sched, pgid: u64) {
+    if !s.batch_active || pgid == 0 {
+        return;
+    }
+    for p in s.slots.iter_mut() {
+        if p.pgid == pgid && p.state == State::Blocked(Wait::Stdin) {
+            p.state = State::Runnable;
         }
     }
-    if set == 0 {
-        return true; // only stale foreground pids: swallow the key
+}
+
+/// Post `sig` to every alive member of process group `pgid`.
+fn post_group(s: &mut Sched, pgid: u64, sig: u64) {
+    for i in 0..MAX_PROCS {
+        if s.slots[i].pgid == pgid && s.slots[i].state.is_alive() {
+            post_signal(s, i, sig);
+        }
     }
-    loop {
-        let mut grew = false;
-        for i in 0..MAX_PROCS {
-            let q = &s.slots[i];
-            if set & (1 << i) != 0 || !q.state.is_live() || q.ppid == 0 {
-                continue;
-            }
-            if (0..MAX_PROCS).any(|j| set & (1 << j) != 0 && s.slots[j].pid == q.ppid) {
-                set |= 1 << i;
-                grew = true;
-            }
+}
+
+/// Outcome of the fd-0 foreground check (`SYS_READ`).
+pub enum StdinGate {
+    /// The caller is in the console foreground group: read normally.
+    Allow,
+    /// SIGTTIN was posted to the caller's group: rewind `rip` and re-execute
+    /// the syscall (A2); a stop happens at the exit tail, a handler runs then.
+    Restart,
+    /// No foreground group, or SIGTTIN is blocked/ignored: -1 (POSIX EIO).
+    Deny,
+}
+
+/// May the caller read the console stdin? A background reader gets SIGTTIN
+/// posted to its whole group (Linux semantics; the default action stops it and
+/// the read restarts after `fg`/SIGCONT, so `cat` sees no error).
+pub fn stdin_gate() -> StdinGate {
+    let s = sched();
+    let cur = s.current;
+    if cur >= MAX_PROCS {
+        return StdinGate::Deny;
+    }
+    let fg = s.fg_pgrp;
+    if fg == 0 {
+        return StdinGate::Deny;
+    }
+    let pgid = s.slots[cur].pgid;
+    if pgid == fg {
+        return StdinGate::Allow;
+    }
+    let bit = 1u32 << SIGTTIN;
+    if s.slots[cur].sig.blocked & bit != 0 || s.slots[cur].sig.ignores(SIGTTIN) {
+        return StdinGate::Deny;
+    }
+    post_group(s, pgid, SIGTTIN);
+    StdinGate::Restart
+}
+
+/// POSIX `tcsetpgrp`/`SPAWN_FG` permission: may the caller change the console
+/// foreground group? False means SIGTTOU was posted to the caller's group and
+/// the syscall must restart (unless SIGTTOU is blocked/ignored, in which case
+/// it proceeds). The caller in the current foreground group, no foreground
+/// group, or a foreground group with no alive member always proceed. A shell
+/// that is not the foreground group (it is waiting for a stopped job) still
+/// takes the terminal back because it ignores SIGTTOU, as real shells do.
+pub fn tty_access_allowed() -> bool {
+    let s = sched();
+    let cur = s.current;
+    if cur >= MAX_PROCS {
+        return false;
+    }
+    let fg = s.fg_pgrp;
+    let my = s.slots[cur].pgid;
+    if fg == 0 || my == fg {
+        return true;
+    }
+    if !s.slots.iter().any(|p| p.state.is_alive() && p.pgid == fg) {
+        return true; // stale/dead foreground group: do not trap the caller
+    }
+    let bit = 1u32 << SIGTTOU;
+    if s.slots[cur].sig.blocked & bit != 0 || s.slots[cur].sig.ignores(SIGTTOU) {
+        return true;
+    }
+    post_group(s, my, SIGTTOU);
+    false
+}
+
+/// Ctrl-C/Ctrl-Z from the keyboard or serial line: post to every alive member
+/// of the console foreground group and flush the pending input (POSIX: the
+/// line is discarded). Returns false when the key is not claimed: no batch, no
+/// foreground group, Ctrl-Z without job control, no alive member, or every
+/// member ignores the signal (the `etx` caller then queues 0x03 for Ctrl-C).
+fn ctrl_key(sig: u64, job_control: bool) -> bool {
+    let s = sched();
+    if !s.batch_active || s.fg_pgrp == 0 {
+        return false;
+    }
+    if job_control && !s.fg_job_control {
+        return false;
+    }
+    let fg = s.fg_pgrp;
+    let mut mask = 0u32;
+    for i in 0..MAX_PROCS {
+        if s.slots[i].state.is_alive() && s.slots[i].pgid == fg {
+            mask |= 1 << i;
         }
-        if !grew {
-            break;
+    }
+    if mask == 0 {
+        return false;
+    }
+    let mut any = false;
+    for i in 0..MAX_PROCS {
+        if mask & (1 << i) != 0 && !s.slots[i].sig.ignores(sig) {
+            any = true;
         }
+    }
+    if !any {
+        return false;
     }
     for i in 0..MAX_PROCS {
-        if set & (1 << i) != 0 {
-            post_signal(s, i, SIGINT);
+        if mask & (1 << i) != 0 {
+            post_signal(s, i, sig);
         }
     }
+    crate::keyboard::flush();
     true
 }
 
-/// `SYS_SETFG`: 0 clears the foreground set; otherwise `pid` (the caller or
-/// one of its children, live or not yet reaped) is ADDED to it, so a
-/// pipeline's stages can all be interrupted together. Entries of dead
-/// processes are dropped when the set is full; false when `pid` is not
-/// allowed or there is no room.
-pub fn set_foreground(pid: u64) -> bool {
-    let me = pcb().pid;
-    let s = sched();
-    if pid == 0 {
-        s.fg = [0; MAX_PROCS];
-        return true;
-    }
-    if pid != me && !s.slots.iter().any(|p| p.pid == pid && p.ppid == me) {
-        return false;
-    }
-    if s.fg.contains(&pid) {
-        return true;
-    }
-    for e in s.fg.iter_mut() {
-        if *e != 0 && !s.slots.iter().any(|p| p.pid == *e && p.state.is_live()) {
-            *e = 0;
-        }
-    }
-    match s.fg.iter_mut().find(|e| **e == 0) {
-        Some(e) => {
-            *e = pid;
-            true
-        }
-        None => false,
-    }
+/// Ctrl-C: SIGINT to the console foreground group; false means the keyboard
+/// should queue ETX (the shells turn it into `^C` and a fresh prompt).
+pub fn on_ctrl_c() -> bool {
+    ctrl_key(SIGINT, false)
 }
 
-/// `SYS_KILL`: post `sig` to `pid`. Signal 0 is the POSIX existence probe: it
-/// posts nothing and just reports whether `pid` is live (not Zombie/Dead/
-/// Free). False for pid 0, an unsupported signal, an unknown pid, or a
-/// process that already exited. There is no permission model: any process
-/// may signal any live pid (a single-user hobby OS; `kill.elf` must reach the
-/// shell's background jobs).
+/// Ctrl-Z: SIGTSTP to the console foreground group; false drops the key (no
+/// byte fallback). Ignored for a kernel `run` batch (no job control).
+pub fn on_ctrl_z() -> bool {
+    ctrl_key(SIGTSTP, true)
+}
+
+/// `SYS_KILL`: post `sig` to `pid`, or to the whole process group `-pid`
+/// (negative, two's complement). Signal 0 is the POSIX existence probe: it
+/// posts nothing and reports whether the pid (or any group member) is alive
+/// (not Zombie/Dead/Free). False for pid 0, an unsupported signal, an unknown
+/// pid/group, or a process that already exited. There is no permission model:
+/// any process may signal any live pid or group (a single-user hobby OS;
+/// `kill.elf` must reach the shell's background jobs).
 pub fn kill_pid(pid: u64, sig: u64) -> bool {
     if pid == 0 || (sig != 0 && !sig_valid(sig)) {
         return false;
     }
     let s = sched();
+    let signed = pid as i64;
+    if signed < 0 {
+        let pgid = signed.wrapping_neg() as u64;
+        if pgid == 0 || !s.slots.iter().any(|p| p.pgid == pgid && p.state.is_alive()) {
+            return false;
+        }
+        if sig != 0 {
+            post_group(s, pgid, sig);
+        }
+        return true;
+    }
     match s
         .slots
         .iter()
-        .position(|p| p.pid == pid && p.state.is_live())
+        .position(|p| p.pid == pid && p.state.is_alive())
     {
         Some(i) => sig == 0 || post_signal(s, i, sig),
         None => false,
     }
+}
+
+/// `SYS_SETPGID`: move `pid` (0 = caller) into group `pgid` (0 = `pid`). The
+/// target must be the caller or its child, alive (no Zombie/Dead); a group
+/// other than the target's own pid must already exist (a Zombie member
+/// counts). One implicit session, so no session check.
+pub fn setpgid(pid: u64, pgid: u64) -> bool {
+    let s = sched();
+    let cur = s.current;
+    if cur >= MAX_PROCS {
+        return false;
+    }
+    let me = s.slots[cur].pid;
+    let target = if pid == 0 {
+        cur
+    } else {
+        match s
+            .slots
+            .iter()
+            .position(|p| p.pid == pid && p.state.is_alive())
+        {
+            Some(i) => i,
+            None => return false,
+        }
+    };
+    if target != cur && s.slots[target].ppid != me {
+        return false;
+    }
+    let newg = if pgid == 0 { s.slots[target].pid } else { pgid };
+    if newg != s.slots[target].pid && !pgrp_exists(s, newg) {
+        return false;
+    }
+    s.slots[target].pgid = newg;
+    true
+}
+
+/// `SYS_GETPGID`: the group of `pid` (0 = caller), live or Zombie; `None` for
+/// an unknown/free pid.
+pub fn getpgid(pid: u64) -> Option<u64> {
+    let s = sched();
+    let i = if pid == 0 {
+        s.current
+    } else {
+        s.slots
+            .iter()
+            .position(|p| p.pid == pid && (p.state.is_alive() || p.state == State::Zombie))?
+    };
+    if i >= MAX_PROCS {
+        return None;
+    }
+    Some(s.slots[i].pgid)
 }
 
 /// `SYS_SIGACTION`: set the caller's disposition of `sig`. False (nothing
@@ -2315,7 +2633,7 @@ pub fn kill_pid(pid: u64, sig: u64) -> bool {
 /// other than 0/1). Changing a disposition to "ignore" drops a pending
 /// instance of that signal.
 pub fn sigaction(sig: u64, handler: u64, restorer: u64) -> bool {
-    if !sig_valid(sig) || sig == SIGKILL {
+    if !sig_valid(sig) || sig == SIGKILL || sig == SIGSTOP {
         return false;
     }
     if handler > SIG_IGN && (handler >= USER_TOP || restorer <= SIG_IGN || restorer >= USER_TOP) {
@@ -2340,7 +2658,9 @@ pub fn sigaction(sig: u64, handler: u64, restorer: u64) -> bool {
 pub fn sigprocmask(how: u64, set: u64) -> Option<u32> {
     let st = &mut pcb().sig;
     let prev = st.blocked;
-    st.blocked = kcore::sig::apply(how, prev, set, SIG_MASK)?;
+    // SIGKILL is dropped by `kcore::sig::apply`; SIGSTOP is the kernel's
+    // second unblockable signal.
+    st.blocked = kcore::sig::apply(how, prev, set, SIG_MASK)? & !UNBLOCKABLE;
     Some(prev)
 }
 
@@ -2456,7 +2776,7 @@ const SIGRET_RFLAGS_KEEP: u64 =
 /// number; RFLAGS is masked (`SIGRET_RFLAGS_KEEP`, IF forced). Then `frame`
 /// (the syscall frame, so every register including `rax` is replaced) gets
 /// the saved context and the blocked set becomes `old_mask` (masked to
-/// supported signals, SIGKILL removed): a forged `old_mask` is therefore only
+/// supported signals, SIGKILL/SIGSTOP removed): a forged `old_mask` is only
 /// a `sigprocmask`, which is harmless. False = the frame was refused and
 /// NOTHING changed: the caller kills the process with `SIGFRAME_STATUS`.
 /// Pure field and copy work on the kernel stack, same context as any syscall.
@@ -2499,7 +2819,7 @@ pub fn sigreturn(frame: *mut InterruptFrame) -> bool {
         f.rsp = user_rsp;
         f.ss = ss;
     }
-    pcb().sig.blocked = (old_mask as u32) & SIG_MASK & !(1u32 << SIGKILL);
+    pcb().sig.blocked = (old_mask as u32) & SIG_MASK & !UNBLOCKABLE;
     true
 }
 
@@ -2509,8 +2829,10 @@ pub fn sigreturn(frame: *mut InterruptFrame) -> bool {
 /// pending signals: SIGKILL first (never blocked), then the lowest
 /// deliverable one (`pending & !blocked`; `blocked` is the user-controlled
 /// mask, extended while a handler runs). Ignored (the disposition changed
-/// after posting): dropped. Default action: terminate with `128 + signo`
-/// (SIGCHLD defaults to ignore). Handler: `setup_handler` and resume in the
+/// after posting): dropped. Default action: stop for SIGSTOP/SIGTSTP/SIGTTIN/
+/// SIGTTOU (`stop_current`), continue-otherwise-discard for SIGCONT,
+/// terminate with `128 + signo` otherwise (SIGCHLD defaults to ignore).
+/// Handler: `setup_handler` and resume in the
 /// handler (one handler per return to ring 3; further signals wait for the
 /// `sigreturn`); if its frame cannot be written the process is terminated
 /// with `SIGFRAME_STATUS`. Loops, since the slot we switch to after a
@@ -2571,6 +2893,10 @@ pub fn deliver_signals(mut frame: *mut InterruptFrame) -> *mut InterruptFrame {
         st.pending &= !(1u32 << sig);
         match st.handler[sig as usize] {
             _ if st.ignores(sig) => {}
+            SIG_DFL if STOP_SIGNALS & (1u32 << sig) != 0 => {
+                frame = stop_current(frame, sig);
+            }
+            SIG_DFL if sig == SIGCONT => {} // continue of a running process: discard
             SIG_DFL => frame = terminate_current(FAULT_STATUS_BASE + sig),
             _ => match unsafe { setup_handler(frame, sig) } {
                 Ok(()) => return frame,
@@ -2621,6 +2947,14 @@ pub fn terminate_current(code: u64) -> *mut InterruptFrame {
         let s = sched();
         let pid = s.slots[cur].pid;
         let ppid = s.slots[cur].ppid;
+        // A3: a stopped child must not outlive its parent (no SIGHUP/SIGCONT
+        // here). Collected before the ppid links are cut.
+        let mut stopped_child = [false; MAX_PROCS];
+        for (i, q) in s.slots.iter().enumerate() {
+            if i != cur && q.pid != 0 && q.ppid == pid && q.state == State::Stopped {
+                stopped_child[i] = true;
+            }
+        }
         for (i, q) in s.slots.iter_mut().enumerate() {
             if i != cur && q.pid != 0 && q.ppid == pid {
                 q.ppid = 0;
@@ -2632,7 +2966,7 @@ pub fn terminate_current(code: u64) -> *mut InterruptFrame {
         let parent = if ppid != 0 {
             s.slots
                 .iter()
-                .position(|q| q.pid == ppid && q.state.is_live())
+                .position(|q| q.pid == ppid && q.state.is_alive())
         } else {
             None
         };
@@ -2654,21 +2988,112 @@ pub fn terminate_current(code: u64) -> *mut InterruptFrame {
             }
             None => s.slots[cur].state = State::Dead,
         }
+        // A3: process groups left orphaned (no member has a live parent outside
+        // the group) with a stopped member are killed member by member; the
+        // SIGKILL only flips state, each member terminates itself at its next
+        // dispatch (fds close at exit, invariant 12). Divergence from POSIX,
+        // which would SIGHUP + SIGCONT them: there is no SIGHUP here.
+        let mut kill = stopped_child;
+        let mut groups = [0u64; MAX_PROCS];
+        let mut ngroups = 0usize;
+        for q in s.slots.iter() {
+            if q.state == State::Stopped && !groups[..ngroups].contains(&q.pgid) {
+                groups[ngroups] = q.pgid;
+                ngroups += 1;
+            }
+        }
+        for g in &groups[..ngroups] {
+            let group = *g;
+            let has_outside_parent = s.slots.iter().any(|q| {
+                q.pgid == group
+                    && q.state.is_alive()
+                    && q.ppid != 0
+                    && s.slots
+                        .iter()
+                        .any(|r| r.pid == q.ppid && r.state.is_alive() && r.pgid != group)
+            });
+            if !has_outside_parent {
+                for i in 0..MAX_PROCS {
+                    if s.slots[i].pgid == group && s.slots[i].state.is_alive() {
+                        kill[i] = true;
+                    }
+                }
+            }
+        }
+        for i in 0..MAX_PROCS {
+            if kill[i] {
+                post_signal(s, i, SIGKILL);
+            }
+        }
     }
     schedule(cur)
+}
+
+/// Stop the Running slot on `sig` at the signal safe point (`deliver_signals`,
+/// end of `handle_interrupt`): save the ring-3 resume frame, flip to
+/// `State::Stopped`, wake a parent blocked in `wait` (a `WUNTRACED` scan
+/// reports the stop; without the flag it blocks again) and schedule the next
+/// slot. SIGCHLD is also posted (its default action is ignored, so the direct
+/// wake is what makes `wait` observe the event). Same conditions as
+/// `terminate_current` (invariant 10): the slot is Running, the frame is the
+/// ring-3 resume frame, and this runs with no kernel borrow or lock live. A
+/// later SIGCONT makes it Runnable with this exact frame, so a restarted
+/// syscall re-executes in ring 3. `pick_next` never selects a Stopped slot,
+/// and the slot has no CPU (`on_cpu = NO_CPU`).
+pub fn stop_current(frame: *mut InterruptFrame, sig: u64) -> *mut InterruptFrame {
+    let cur = sched().current;
+    assert!(cur < MAX_PROCS, "process: stop without a current process");
+    assert!(
+        crate::idt::saved_cs(frame) & 3 == 3,
+        "process: stop outside ring 3"
+    );
+    let parent = {
+        let s = sched();
+        {
+            let p = &mut s.slots[cur];
+            assert!(p.state == State::Running, "process: stop while not running");
+            p.frame_rsp = frame as u64;
+            p.state = State::Stopped;
+            p.stop_sig = sig;
+            p.notified_stop = false;
+            p.notified_cont = false;
+            p.on_cpu = NO_CPU;
+        }
+        parent_slot(s, cur)
+    };
+    if let Some(pi) = parent {
+        wake_waiting_parent(sched(), pi, cur);
+        post_signal(sched(), pi, SIGCHLD);
+    }
+    schedule(cur)
+}
+
+/// Make slot `pi` Runnable when it is blocked in `wait` for slot `child`
+/// (`w == 0` or the child's pid): the caller's own event (exit, stop,
+/// continue) is recorded already, so the restarted `wait_child` decides
+/// whether the flags want to report it.
+fn wake_waiting_parent(s: &mut Sched, pi: usize, child: usize) {
+    let pid = s.slots[child].pid;
+    if let State::Blocked(Wait::Child(w)) = s.slots[pi].state {
+        if w == 0 || w == pid {
+            s.slots[pi].state = State::Runnable;
+        }
+    }
 }
 
 /// Outcome of `wait_child`.
 pub enum WaitResult {
     /// A child was reaped; its pid (the syscall result).
     Reaped(u64),
+    /// A stop/continue event was reported (the child is still alive); its pid.
+    Reported(u64),
     /// Matching children exist but none has exited: block as `Wait::Child`
     /// (the syscall layer rewinds `rip` so `wait` is re-executed on wakeup).
     Block(u64),
     /// `WNOHANG`: matching children exist but none has exited (result 0).
     NoneYet,
     /// No matching child, the status pointer is invalid, or unknown flags
-    /// (nothing reaped).
+    /// (nothing reaped or reported).
     Error,
 }
 
@@ -2694,21 +3119,34 @@ pub enum WaitResult {
 ///    because the old stack was last touched after the CR3 switch in
 ///    `activate` and may sit in the TLB under the parent's CR3.
 pub fn wait_child(want: u64, status_ptr: u64, flags: u64) -> WaitResult {
-    if flags & !WNOHANG != 0 {
+    if flags & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
         return WaitResult::Error;
     }
     reap_dead();
     let me = pcb().pid;
     let mut zombie = None;
-    let mut live_child = false;
+    let mut stopped = None;
+    let mut continued = None;
+    let mut alive_child = false;
     for (i, q) in sched().slots.iter().enumerate() {
         if q.pid == 0 || q.ppid != me || (want != 0 && q.pid != want) {
             continue;
         }
-        if q.state == State::Zombie {
-            zombie.get_or_insert(i);
-        } else if q.state.is_live() {
-            live_child = true;
+        match q.state {
+            State::Zombie => {
+                zombie.get_or_insert(i);
+            }
+            State::Stopped => {
+                alive_child = true;
+                if flags & WUNTRACED != 0 && !q.notified_stop {
+                    stopped.get_or_insert(i);
+                }
+            }
+            st if st.is_live() => alive_child = true,
+            _ => {}
+        }
+        if flags & WCONTINUED != 0 && q.notified_cont {
+            continued.get_or_insert(i);
         }
     }
     if let Some(i) = zombie {
@@ -2721,7 +3159,27 @@ pub fn wait_child(want: u64, status_ptr: u64, flags: u64) -> WaitResult {
         unsafe { destroy_slot(i) };
         return WaitResult::Reaped(cpid);
     }
-    if live_child {
+    if let Some(i) = stopped {
+        let (cpid, sig) = (sched().slots[i].pid, sched().slots[i].stop_sig);
+        let code = STOP_TAG | sig;
+        // Report once: a failed copy must not consume the event.
+        sched().slots[i].notified_stop = true;
+        if status_ptr != 0 && copy_to_user(status_ptr, &code.to_le_bytes()).is_err() {
+            sched().slots[i].notified_stop = false;
+            return WaitResult::Error;
+        }
+        return WaitResult::Reported(cpid);
+    }
+    if let Some(i) = continued {
+        let cpid = sched().slots[i].pid;
+        sched().slots[i].notified_cont = false;
+        if status_ptr != 0 && copy_to_user(status_ptr, &CONT_TAG.to_le_bytes()).is_err() {
+            sched().slots[i].notified_cont = true;
+            return WaitResult::Error;
+        }
+        return WaitResult::Reported(cpid);
+    }
+    if alive_child {
         if flags & WNOHANG != 0 {
             WaitResult::NoneYet
         } else {
@@ -2769,7 +3227,8 @@ fn reap_dead() {
 /// point, so whatever the caller left in `rax`/`rip` is what runs on wakeup.
 /// Runs with IF=0 at syscall exit, so no ring-0 state is live in the slot.
 /// Mirrors the selection part of `deliver_signals`: a signal is deliverable
-/// when it is pending and not in the blocked mask (`pending & !blocked`).
+/// when it is pending and not in the blocked mask (`pending & !blocked`; a
+/// stop signal counts, so `deliver_signals` stops it at the tail).
 /// Ignored signals never become pending (`post_signal` drops them; changing a
 /// disposition to ignore drops a pending instance). This helper must NOT act
 /// on the signal: delivery stays at the single tail safe point.
@@ -2814,7 +3273,7 @@ fn schedule(cur: usize) -> *mut InterruptFrame {
         return activate(next);
     }
     let s = sched();
-    if !s.slots.iter().any(|p| p.state.is_live()) {
+    if !s.slots.iter().any(|p| p.state.is_alive()) {
         s.batch_done = true;
         if crate::percpu::is_bsp() {
             finish_scheduler();
@@ -2823,18 +3282,17 @@ fn schedule(cur: usize) -> *mut InterruptFrame {
     go_idle()
 }
 
-/// IRQ1 hook: new input may complete a blocked `read(0)`; make every
-/// stdin waiter Runnable (it re-checks readiness and re-blocks if needed).
+/// IRQ1/IRQ4 hook: new input may complete a blocked `read(0)`; wake only the
+/// stdin waiters of the console foreground group (a background reader never
+/// steals input, and only members of that group can be blocked in `Stdin`
+/// because `stdin_gate` sends everyone else to SIGTTIN/-1).
 pub fn wake_stdin() {
     let s = sched();
     if !s.batch_active {
         return; // no scheduler running: nothing can be Blocked
     }
-    for p in s.slots.iter_mut() {
-        if p.state == State::Blocked(Wait::Stdin) {
-            p.state = State::Runnable;
-        }
-    }
+    let pgid = s.fg_pgrp;
+    wake_stdin_group(s, pgid);
 }
 
 /// A pipe end changed state: make every process blocked on pipe `id` that can
@@ -2953,7 +3411,8 @@ unsafe extern "sysv64" fn cleanup_all_dead() {
         }
     }
     sched().current = NO_CURRENT;
-    sched().fg = [0; MAX_PROCS];
+    sched().fg_pgrp = 0;
+    sched().fg_job_control = true;
     sched().batch_active = false;
     sched().batch_done = false;
     BATCH_DONE.store(false, Ordering::Relaxed);

@@ -18,18 +18,20 @@ pub extern crate alloc;
 use core::arch::asm;
 
 pub use common::{
-    civil_from_days, civil_from_epoch, days_from_civil, epoch_from_civil, DirEnt, SigFrame,
-    SockAddr, Stat, CWD_MAX, FD_CLOEXEC, F_GETFD, F_SETFD, KIND_DIR, KIND_FILE, MMAP_BASE,
-    MMAP_END, MMAP_MAX_BYTES, MSG_DONTWAIT, NSIG, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC,
-    O_WRONLY, PROT_EXEC, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGCHLD,
-    SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGTERM, SIGUSR1, SIG_BLOCK, SIG_DFL, SIG_IGN,
-    SIG_SETMASK, SIG_UNBLOCK, SOCK_DGRAM, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, SYS_BIND,
-    SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK,
-    SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
-    SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO,
-    SYS_SETFG, SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN,
-    SYS_STAT, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD, UDP_MAX_PAYLOAD,
-    WNOHANG,
+    civil_from_days, civil_from_epoch, days_from_civil, epoch_from_civil, wifcontinued, wifstopped,
+    wstopsig, DirEnt, SigFrame, SockAddr, Stat, CONT_TAG, CWD_MAX, FD_CLOEXEC, F_GETFD, F_SETFD,
+    KIND_DIR, KIND_FILE, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, MSG_DONTWAIT, NSIG, O_APPEND,
+    O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_EXEC, PROT_READ, PROT_WRITE, SEEK_CUR,
+    SEEK_END, SEEK_SET, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGSTOP,
+    SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK,
+    SIG_UNBLOCK, SOCK_DGRAM, SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDERR_FILENO,
+    STDIN_FILENO, STDOUT_FILENO, STOP_TAG, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP,
+    SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS,
+    SYS_GETPGID, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP,
+    SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SIGACTION,
+    SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_TCGETPGRP,
+    SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
+    UDP_MAX_PAYLOAD, WCONTINUED, WNOHANG, WUNTRACED,
 };
 
 use core::ffi::{c_char, CStr};
@@ -51,6 +53,9 @@ pub unsafe fn raw_syscall(num: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
         in("rdi") arg1,
         in("rsi") arg2,
         in("rdx") arg3,
+        // Every 3-argument syscall passes a defined r10: `spawn` reads it
+        // (pgid flags), so a stale user value must never leak into a syscall.
+        in("r10") 0u64,
         options(nostack)
     );
     ret
@@ -172,6 +177,15 @@ pub fn getpid() -> i64 {
 /// `_start(argc, argv)`. The caller keeps running; `wait` for the status.
 ///
 pub fn spawn(path: &CStr, argv: &[&CStr]) -> i64 {
+    spawn_flags(path, argv, 0)
+}
+
+/// `spawn` with the process-group argument `r10`: `SPAWN_PGID_INHERIT` (0) =
+/// the caller's group, `SPAWN_PGID_NEW` = a new group for the child,
+/// `SPAWN_PGID_NEW_FG` = that new group made the console foreground before the
+/// child runs, or an existing pgid to join (the same value namespaces; the
+/// sentinels are above every pid).
+pub fn spawn_flags(path: &CStr, argv: &[&CStr], pgid: u64) -> i64 {
     if argv.len() > MAX_ARGC {
         return -1;
     }
@@ -180,11 +194,12 @@ pub fn spawn(path: &CStr, argv: &[&CStr]) -> i64 {
         *slot = a.as_ptr() as u64;
     }
     unsafe {
-        raw_syscall(
+        raw_syscall4(
             SYS_SPAWN,
             path.as_ptr() as u64,
             ptrs.as_ptr() as u64,
             argv.len() as u64,
+            pgid,
         ) as i64
     }
 }
@@ -240,6 +255,17 @@ pub fn wait(pid: u64, status: Option<&mut u64>) -> i64 {
     unsafe { raw_syscall(SYS_WAIT, pid, ptr, 0) as i64 }
 }
 
+/// `wait` with explicit flags (`WNOHANG`, `WUNTRACED`, `WCONTINUED`). A
+/// stopped/continued child is reported once; see `wifstopped`/`wstopsig`/
+/// `wifcontinued` for the status tags.
+pub fn wait_flags(pid: u64, status: Option<&mut u64>, flags: u64) -> i64 {
+    let ptr = match status {
+        Some(r) => r as *mut u64 as u64,
+        None => 0,
+    };
+    unsafe { raw_syscall(SYS_WAIT, pid, ptr, flags) as i64 }
+}
+
 /// `wait` with `WNOHANG`: like `wait`, but returns 0 at once when matching
 /// children exist and none has exited.
 pub fn wait_nohang(pid: u64, status: Option<&mut u64>) -> i64 {
@@ -250,14 +276,35 @@ pub fn wait_nohang(pid: u64, status: Option<&mut u64>) -> i64 {
     unsafe { raw_syscall(SYS_WAIT, pid, ptr, WNOHANG) as i64 }
 }
 
-/// `kill(pid, sig)`: post signal `sig` (`SIGINT`, `SIGKILL`, `SIGUSR1`,
-/// `SIGTERM`, `SIGCHLD`) to `pid`. The default action of all but `SIGCHLD`
-/// terminates the target with status 128 + `sig`. `sig == 0` posts nothing:
-/// it only asks whether `pid` is live (0) or not (-1). Returns 0, or -1 for
-/// pid 0, an unknown pid, a process that already exited or an unsupported
-/// signal. No permission model: any process may signal any live pid.
 pub fn kill(pid: u64, sig: u64) -> i64 {
     unsafe { raw_syscall(SYS_KILL, pid, sig, 0) as i64 }
+}
+
+/// `kill(-pgid, sig)`: signal every alive member of process group `pgid`;
+/// signal 0 probes whether the group exists. -1 for an unknown group.
+pub fn kill_group(pgid: u64, sig: u64) -> i64 {
+    unsafe { raw_syscall(SYS_KILL, (pgid as i64).wrapping_neg() as u64, sig, 0) as i64 }
+}
+
+/// `setpgid(pid, pgid)`: move `pid` (0 = self) into group `pgid` (0 = `pid`).
+pub fn setpgid(pid: u64, pgid: u64) -> i64 {
+    unsafe { raw_syscall(SYS_SETPGID, pid, pgid, 0) as i64 }
+}
+
+/// `getpgid(pid)`: the group of `pid` (0 = self), or -1.
+pub fn getpgid(pid: u64) -> i64 {
+    unsafe { raw_syscall(SYS_GETPGID, pid, 0, 0) as i64 }
+}
+
+/// `tcsetpgrp(fd, pgid)`: make `pgid` the console foreground group (fd 0).
+/// Restarts on SIGTTOU when the caller is not the foreground group.
+pub fn tcsetpgrp(fd: u64, pgid: u64) -> i64 {
+    unsafe { raw_syscall(SYS_TCSETPGRP, fd, pgid, 0) as i64 }
+}
+
+/// `tcgetpgrp(fd)`: the console foreground group (0 = none), or -1.
+pub fn tcgetpgrp(fd: u64) -> i64 {
+    unsafe { raw_syscall(SYS_TCGETPGRP, fd, 0, 0) as i64 }
 }
 
 // The handler's return address: `ret` from the handler lands here with `rsp`
@@ -413,14 +460,6 @@ pub fn sig_ignore(sig: u64) -> i64 {
 /// Restore the default action of `sig` (`SIG_DFL`).
 pub fn sig_default(sig: u64) -> i64 {
     sigaction_raw(sig, SIG_DFL, 0)
-}
-
-/// `set_foreground(pid)`: 0 clears the foreground set Ctrl-C interrupts;
-/// any other `pid` (the caller or one of its children) is ADDED to it, so a
-/// pipeline's stages can all be interrupted together. Returns 0, or -1 for
-/// any other pid.
-pub fn set_foreground(pid: u64) -> i64 {
-    unsafe { raw_syscall(SYS_SETFG, pid, 0, 0) as i64 }
 }
 
 /// `dup(fd)`: another descriptor (the lowest free) for the same open file.

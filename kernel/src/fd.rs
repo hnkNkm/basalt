@@ -535,6 +535,12 @@ impl OpenFile {
         matches!(&*self.kind.borrow(), FileKind::Stdout | FileKind::Stderr)
     }
 
+    /// True for the console stdin object (the console tty's read side). The
+    /// line discipline (`stdin_gate`) applies only here.
+    pub fn is_stdin(&self) -> bool {
+        matches!(&*self.kind.borrow(), FileKind::Stdin)
+    }
+
     /// Read up to `dst.len()` bytes. Stdin without a complete line and an
     /// empty pipe with writers report `Io::Block` (nothing consumed).
     /// Descriptor 0 otherwise returns at a newline or a full buffer; FAT
