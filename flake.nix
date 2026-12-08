@@ -1,5 +1,5 @@
 {
-  description = "Rust hobby OS dev environment (aarch64-darwin host)";
+  description = "Rust hobby OS dev environment (aarch64-darwin / x86_64-linux)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -11,22 +11,21 @@
 
   outputs = { self, nixpkgs, rust-overlay }:
     let
-      system = "aarch64-darwin";
-      pkgs = import nixpkgs {
-        inherit system;
-        overlays = [ rust-overlay.overlays.default ];
-      };
-      # ビルドターゲット (x86_64 UEFI / bare-metal) 用ツールチェーン
-      rustToolchain = pkgs.rust-bin.stable.latest.default.override {
-        targets = [ "x86_64-unknown-uefi" "x86_64-unknown-none" ];
-        # llvm-tools は rust-lld / llvm-objcopy 等を提供
-        extensions = [ "rust-src" "llvm-tools" ];
-      };
+      systems = [ "aarch64-darwin" "x86_64-linux" ];
 
-      # nixpkgs の OVMF はホストアーキ (aarch64) 向け AAVMF を作るため、
-      # X64 版 OVMF を edk2 でクロスビルドする。darwin では CLANGPDB
-      # ツールチェーンを使う。
-      ovmfX64 = pkgs.stdenv.mkDerivation (final: {
+      # f: system -> pkgs -> value
+      forAllSystems = f:
+        nixpkgs.lib.genAttrs systems (system:
+          f system (import nixpkgs {
+            inherit system;
+            overlays = [ rust-overlay.overlays.default ];
+          }));
+
+      # nixpkgs の OVMF はホストアーキ向けにビルドされる (aarch64-darwin では
+      # AAVMF)。aarch64-darwin では X64 版 OVMF を edk2 でクロスビルドする
+      # (darwin では CLANGPDB ツールチェーン)。x86_64-linux では nixpkgs の
+      # OVMF がそのまま X64 版になる。
+      ovmfX64 = pkgs: pkgs.stdenv.mkDerivation (final: {
         pname = "ovmf-x64";
         version = pkgs.edk2.version;
         src = pkgs.edk2.src;
@@ -75,22 +74,44 @@
       });
     in
     {
-      devShells.${system}.default = pkgs.mkShell {
-        packages = [
-          rustToolchain
-          pkgs.qemu # qemu-system-x86_64 (TCG で動作)
-          ovmfX64 # UEFI ファームウェア (X64, 4MB)
-          pkgs.mtools # mformat / mcopy で FAT イメージ作成
-          pkgs.dosfstools # fsck.fat -n でディスクイメージを検証 (test.sh)
-          pkgs.coreutils # timeout
-        ];
+      devShells = forAllSystems (system: pkgs:
+        let
+          # ビルドターゲット (x86_64 UEFI / bare-metal) 用ツールチェーン
+          rustToolchain = pkgs.rust-bin.stable.latest.default.override {
+            targets = [ "x86_64-unknown-uefi" "x86_64-unknown-none" ];
+            # llvm-tools は rust-lld / llvm-objcopy 等を提供
+            extensions = [ "rust-src" "llvm-tools" ];
+          };
 
-        shellHook = ''
-          export OVMF_CODE="${ovmfX64.fd}/FV/OVMF_CODE.fd"
-          export OVMF_VARS="${ovmfX64.fd}/FV/OVMF_VARS.fd"
-          echo "OVMF_CODE=$OVMF_CODE"
-          echo "OVMF_VARS=$OVMF_VARS"
-        '';
-      };
+          ovmf =
+            if system == "x86_64-linux"
+            then pkgs.OVMF.fd
+            else ovmfX64 pkgs;
+        in {
+          default = pkgs.mkShell {
+            packages = [
+              rustToolchain
+              pkgs.qemu # qemu-system-x86_64 (TCG で動作)
+              ovmf # UEFI ファームウェア (X64)
+              pkgs.mtools # mformat / mcopy で FAT イメージ作成
+              pkgs.dosfstools # fsck.fat -n でディスクイメージを検証 (test.sh)
+              pkgs.coreutils # timeout
+              pkgs.python3 # scripts/udp_host.py
+              pkgs.gawk # scripts/test.sh / udp_host の awk
+            ];
+
+            shellHook = if system == "x86_64-linux" then ''
+              export OVMF_CODE="${ovmf.firmware}"
+              export OVMF_VARS="${ovmf.variables}"
+              echo "OVMF_CODE=$OVMF_CODE"
+              echo "OVMF_VARS=$OVMF_VARS"
+            '' else ''
+              export OVMF_CODE="${ovmf.fd}/FV/OVMF_CODE.fd"
+              export OVMF_VARS="${ovmf.fd}/FV/OVMF_VARS.fd"
+              echo "OVMF_CODE=$OVMF_CODE"
+              echo "OVMF_VARS=$OVMF_VARS"
+            '';
+          };
+        });
     };
 }

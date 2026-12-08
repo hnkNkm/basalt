@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# A new push to the same branch cancels the run in flight.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Enables flakes/nix-command; its udev rule is harmless when QEMU runs
+      # with the default TCG accelerator (see the ACCEL note below).
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Formatting and clippy
+        run: nix develop -c scripts/lint.sh
+
+      - name: Host unit tests
+        run: nix develop -c scripts/unit.sh
+
+      # TCG on purpose: `-cpu max` then has deterministic x86_64 features
+      # (SMEP/SMAP/UMIP) and matches local runs. KVM is opt-in via ACCEL.
+      # The harness runs the boot shard alone, then runs the four remaining
+      # shards concurrently (default JOBS); this is the intended 4-vCPU shape.
+      - name: End-to-end QEMU suite (TCG)
+        run: nix develop -c scripts/test.sh
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: serial-logs
+          if-no-files-found: ignore
+          path: |
+            build/shard-*/serial.log
+            build/shard-*/driver.log
+            build/shard-*/qemu.log
+            serial.log
