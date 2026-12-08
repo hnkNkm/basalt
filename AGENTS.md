@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-A hobby x86_64 OS written from scratch in Rust (git repo name `basalt`): UEFI boot loader, freestanding higher-half kernel, ring-3 demo programs, and a CUI shell on the GOP framebuffer. Built and tested on Apple Silicon macOS with Nix + QEMU (TCG).
+A hobby x86_64 OS written from scratch in Rust (git repo name `basalt`): UEFI boot loader, freestanding higher-half kernel, ring-3 demo programs, and a CUI shell on the GOP framebuffer. Built and tested on Apple Silicon macOS and x86_64 Linux with Nix + QEMU (TCG); CI runs on Ubuntu x86_64.
 
 Scope is intentionally narrow:
 
@@ -175,6 +175,7 @@ scripts/build.sh            # boot -> kernel -> user, then build/os.img
 scripts/run.sh              # interactive QEMU window, serial on stdio (SMP=${SMP:-4} CPUs; `SMP=1 scripts/run.sh` for one; NET=1 default adds virtio-net, `NET=0` none)
 scripts/test.sh [shard...] # 5 headless QEMU shards (-smp $SMP, default 4; `SMP=1` proves the one-CPU path; `NET=0` proves the no-NIC path) + per-shard serial-log assertions (SHARD_TIMEOUT 240 s), then host mtools/fsck.fat checks on the fs shard image
 nix develop -c scripts/test.sh   # non-interactive form of any of the above
+ACCEL=kvm nix develop -c scripts/test.sh # local Linux only; host CPU features must match
 nix develop -c scripts/unit.sh   # host unit tests for kcore (test.sh runs this first; ~1 s cached)
 scripts/debug.sh                 # QEMU paused with -s -S; prints the lldb recipe
 scripts/symbolize.sh [log [elf]] # offline bt/ubt/rip -> function+offset (+file:line)
@@ -289,19 +290,20 @@ Host tests are different: `scripts/unit.sh` targets the host triple and override
 |`kcore/src/net.rs`|Host-tested big-endian and checksum helpers used by `kernel/src/net.rs`|
 |`user/src/lib.rs`|`ulib` wrappers for all ring-3 binaries|
 |`scripts/build.sh`, `scripts/test.sh`, `unit.sh`, `debug.sh`, `symbolize.sh`, `lint.sh`|Image assembly (debug sidecar + stripped image), QA contract, host tests, QEMU/lldb debugging, offline symbolization, fmt/clippy gate|
-|`flake.nix`|Pinned toolchain, QEMU, mtools, dosfstools (`fsck.fat`), X64 OVMF|
+|`flake.nix`|Pinned toolchain, QEMU, mtools, dosfstools (`fsck.fat`), per-system X64 OVMF, python3/gawk|
+|`.github/workflows/ci.yml`|Ubuntu x86_64 CI: fmt/clippy, host unit tests, default TCG suite; logs on failure|
 
 ## Runtime/Tooling Preferences
 
-- Nix flake only (no Homebrew, no global cargo/npm installs). `flake.nix` is pinned to `aarch64-darwin`; other hosts must edit `system` and the OVMF build.
-- Rust is rust-overlay `stable.latest` with targets `x86_64-unknown-uefi` and `x86_64-unknown-none` plus `rust-src`/`llvm-tools`. The devShell adds qemu, mtools, dosfstools, coreutils and a custom X64 OVMF (edk2 CLANGPDB, `FD_SIZE_4MB`; nixpkgs' OVMF is AAVMF on this host); `shellHook` exports `OVMF_CODE`/`OVMF_VARS`.
+- Nix flake only (no Homebrew, no global cargo/npm installs). `flake.nix` exposes `aarch64-darwin` and `x86_64-linux` devShells. Darwin builds the X64 OVMF with edk2/CLANGPDB (nixpkgs OVMF is AAVMF there); Linux uses nixpkgs `OVMF.fd` (`OVMF_CODE`/`OVMF_VARS`, same 4 MiB layout). Both shells export those variables.
+- Rust is rust-overlay `stable.latest` with targets `x86_64-unknown-uefi` and `x86_64-unknown-none` plus `rust-src`/`llvm-tools`. The devShell adds qemu, mtools, dosfstools, coreutils, `python3` (for `scripts/udp_host.py`) and `gawk` (so macOS and Linux use the same `awk`), plus the per-system X64 OVMF described above.
 - Custom targets need `RUSTC_BOOTSTRAP=1` + `build-std` (already in `.cargo/config.toml`).
-- QEMU: `-machine q35 -cpu max -smp "$SMP" -m 512M` (SMP default 4) plus `$NETARGS` (both scripts): by default (`NET=1`) a virtio-net device behind user-mode networking (`-netdev user,id=n0,hostfwd=udp:127.0.0.1:<port>-:7 -device virtio-net-pci,netdev=n0,disable-legacy=on`; `test.sh` picks two free host UDP ports per shard, `run.sh` uses `NET_PORT`, default 7777), `-nic none` only with `NET=0`. OVMF pflash, raw `build/os.img`. Interactive: `-serial stdio`. Test: `-display none`, serial on a per-shard pipe chardev (`build/shard-<name>/serial`), monitor on a per-shard fifo; the parent concatenates the shard logs to `serial.log`. Apple Silicon means TCG, which is slow; hence the long timeouts.
+- QEMU: `-machine q35 -cpu max -smp "$SMP" -m 512M` (SMP default 4) plus `$NETARGS` and optional `$ACCELARGS` (both scripts). `ACCEL` is empty by default (QEMU TCG, the CI mode); `ACCEL=kvm` adds `-accel kvm` for local Linux runs, but then SMEP/SMAP/UMIP and the LAPIC band depend on the host CPU and are not guaranteed. `$NETARGS`: by default (`NET=1`) a virtio-net device behind user-mode networking (`-netdev user,id=n0,hostfwd=udp:127.0.0.1:<port>-:7 -device virtio-net-pci,netdev=n0,disable-legacy=on`; `test.sh` picks two free host UDP ports per shard, `run.sh` uses `NET_PORT`, default 7777), `-nic none` only with `NET=0`. OVMF pflash, raw `build/os.img`. Interactive: `-serial stdio`. Test: `-display none`, serial on a per-shard pipe chardev (`build/shard-<name>/serial`), monitor on a per-shard fifo; the parent concatenates the shard logs to `serial.log`. TCG (Apple Silicon and CI) is slow; hence the long timeouts. KVM is opt-in and local-only.
 - Ignored artifacts: `/target`, `/build`, `serial.log`, `dbg-serial.log`, `dbg2-serial.log`, `qemu-trace.log`, `.direnv/` (named logs, not `*.log`). Never commit them. `.worktrees/` holds feature-branch worktrees.
 
 ## Testing & QA
 
-QA has two layers. `scripts/unit.sh` runs host `#[test]`s for `kcore` (pure logic); `scripts/test.sh` runs it first, then the end-to-end suite in five independent QEMU shards: `boot`, `kern`, `sh`, `fs`, `net`. `scripts/test.sh` builds once, copies `build/os.img`, a fresh `OVMF_VARS` and two free host UDP ports per shard, then runs `boot` alone (its `sleep 3000`/`uptime` check is the only host-clock coupled one), then `kern`, `sh`, `fs`, `net` in parallel. `JOBS=N` caps the parallel batch (0 = all at once); `SHARDS="fs net"` or positional shard names select a subset; `scripts/test.sh fs` is the development loop. A shard is the same script re-entered with `P5_SHARD`; each has `build/shard-<name>/{os.img,VARS.fd,serial.log,qemu.log,monitor.fifo,serial.in,serial.out}`. The parent concatenates the shard logs into `serial.log`, prints `test: OK (...)` only when every shard exited 0 and wrote its `pass` marker, and on failure names the shard and dumps its driver/serial/QEMU logs. A full run takes about 45-60 s on the M4 host.
+QA has three layers. `scripts/lint.sh` is the format/clippy gate; `scripts/unit.sh` runs host `#[test]`s for `kcore` (pure logic); `scripts/test.sh` runs unit first, then the end-to-end suite in five independent QEMU shards: `boot`, `kern`, `sh`, `fs`, `net`. `scripts/test.sh` builds once, copies `build/os.img`, a fresh `OVMF_VARS` and two free host UDP ports per shard, then runs `boot` alone (its `sleep 3000`/`uptime` check is the only host-clock coupled one), then `kern`, `sh`, `fs`, `net` in parallel. `JOBS=N` caps the parallel batch (0 = all at once); `SHARDS="fs net"` or positional shard names select a subset; `scripts/test.sh fs` is the development loop. A shard is the same script re-entered with `P5_SHARD`; each has `build/shard-<name>/{os.img,VARS.fd,serial.log,qemu.log,monitor.fifo,serial.in,serial.out}`. The parent concatenates the shard logs into `serial.log`, prints `test: OK (...)` only when every shard exited 0 and wrote its `pass` marker, and on failure names the shard and dumps its driver/serial/QEMU logs. A full run takes about 45-60 s on the M4 host.
 
 Commands are typed over COM1 (`-chardev pipe,path=build/shard-<name>/serial`; the parent opens `serial.in` on fd 4 and a `cat serial.out` reader runs before QEMU). PS/2 `sendkey` is kept only for the assertions that must prove IRQ1: Ctrl-C, the kernel/sh line cancel, `echo.elf`'s blocked stdin, and the sh backspace test. The serial receive path is IRQ4/vector 36 (invariant 22). Each shard's common baseline runs the kernel shell basics, a PS/2 line cancel, a serial Ctrl-C and `irqs`; `check_common` then enforces the per-shard invariants (no `EXCEPTION`/`KERNEL PANIC` except after the explicit end-of-shard `crash` trigger, the expected `process: fault` count, ready exactly once, boot order, SMP/cpu/APIC/IOAPIC/serial/AHCI/NET boot lines, the LAPIC band, and identical `frames:` lines, ≥3).
 
@@ -352,4 +354,4 @@ To add a case:
 3. Add a `grep`/`awk` assertion that prints `test: FAIL - ...` and sets `status=1`; use `awk` when ordering matters. For a new user program also add its build.sh copy lines (see Development Commands).
 4. Keep each shard under `SHARD_TIMEOUT`; use `scripts/test.sh <shard>` while developing. For debugging use `scripts/run.sh`, or QEMU manually with `-d int,cpu_reset -D qemu-trace.log`.
 
-There is no coverage tooling and no CI. Hardware-facing code has no host unit tests: extend the serial assertions instead. Pure logic that extracts cleanly belongs in `kcore` and gets a host test; a second copy of that logic or its tests in `kernel/` is not acceptable.
+There is no coverage tooling. GitHub Actions (`.github/workflows/ci.yml`) runs `scripts/lint.sh`, `scripts/unit.sh` and the default `scripts/test.sh` on `ubuntu-latest` with TCG for push/PR to `main` and `workflow_dispatch`; it uploads shard logs on failure. The workflow has not run yet because this phase does not push. Hardware-facing code has no host unit tests: extend the serial assertions instead. Pure logic that extracts cleanly belongs in `kcore` and gets a host test; a second copy of that logic or its tests in `kernel/` is not acceptable.

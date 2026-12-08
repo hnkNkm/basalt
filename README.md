@@ -1,6 +1,6 @@
 # os — スクラッチから書いた x86_64 ホビー OS
 
-Rust でゼロから書いた x86_64 向けの小さな OS です。UEFI ブートローダ、オリジナルのカーネル（フレームアロケータ・ヒープアロケータ・割り込み・ドライバはすべて手書き）、フレームバッファ上の CUI シェルを持ちます。macOS (Apple Silicon) 上の Nix 開発環境 + QEMU (TCG) でビルド・動作確認をしています。
+Rust でゼロから書いた x86_64 向けの小さな OS です。UEFI ブートローダ、オリジナルのカーネル（フレームアロケータ・ヒープアロケータ・割り込み・ドライバはすべて手書き）、フレームバッファ上の CUI シェルを持ちます。macOS (Apple Silicon) と x86_64 Linux の Nix 開発環境 + QEMU (TCG) でビルド・動作確認しています。CI は Ubuntu x86_64 の TCG で動きます。
 
 ## 構成
 
@@ -20,7 +20,7 @@ scripts/  build.sh / run.sh / test.sh / unit.sh / debug.sh / symbolize.sh / lint
 nix develop -c scripts/build.sh
 
 # ウィンドウ付きで対話実行
-nix develop -c scripts/run.sh          # SMP=1 のように環境変数で CPU 数を変えられる (既定 4)。NET=0 で NIC なし (既定は virtio-net)
+nix develop -c scripts/run.sh          # SMP=1 のように環境変数で CPU 数を変えられる (既定 4)。NET=0 で NIC なし (既定は virtio-net)。ACCEL=kvm で Linux の KVM (ホスト CPU 依存)
 
 # ホスト側ユニットテスト (kcore, QEMU 不要。test.sh も最初に実行する)
 nix develop -c scripts/unit.sh
@@ -37,7 +37,7 @@ JOBS=2 nix develop -c scripts/test.sh
 
 `scripts/run.sh` (対話実行) で起動すると、カーネルは FAT 上に `SH.ELF` があれば起動時に自動でユーザ空間シェル `sh.elf` を init として起動し、そのまま `$ ` プロンプトに着地します (`[os] init: starting sh.elf` → `sh: type 'help' for commands, 'exit' for the kernel shell` → `$ `)。`exit` で sh を終了するとカーネルシェル (`> `) になり、`run sh.elf` で再び sh に入れます。`SH.ELF` がない、または読み込みに失敗した場合は 1 行メッセージを出してカーネルシェルから始まります。
 
-`scripts/test.sh` は最初に `scripts/unit.sh` を実行します (kcore のホスト側 unit test。キャッシュ済みなら 1 秒未満)。ここで失敗すると QEMU は起動しません。`test.sh` の集計行には `unit Ns` が出ます。
+`scripts/test.sh` も `ACCEL=kvm` を受け付けます（Linux のローカル用。SMEP/SMAP/UMIP と LAPIC 較正はホスト CPU 依存なので CI は TCG のままです）。`scripts/test.sh` は最初に `scripts/unit.sh` を実行します (kcore のホスト側 unit test。キャッシュ済みなら 1 秒未満)。ここで失敗すると QEMU は起動しません。`test.sh` の集計行には `unit Ns` が出ます。
 
 `test.sh` は QA を5つの独立した QEMU (`boot` / `kern` / `sh` / `fs` / `net`) に分割します。`build.sh` は1回だけ実行し、各シャードに `os.img` と `VARS.fd`、ホスト UDP ポート、シリアル/モニタ FIFO を複製します。`boot` (実時間との `sleep 3000`/`uptime` 検査) と `sh` (`killt`/`kill` が並列 TCG 起動に敏感) は単独で先に実行し、`kern`/`fs`/`net` を並列にします。`SHARDS="fs net"` または引数でサブセットを選べ、`JOBS` で同時数を制限できます。`boot` は最後に `crash panic`、`kern` は最後に `crash fault` を実行して診断経路を検証します（`> crash ...` のマーカー以降だけを許し、それ以外のパニック/例外は今までどおり失敗）。各シャードのログは `build/shard-<名前>/serial.log` にあり、親がそれらを `serial.log` にまとめます。通常のシェルコマンドは COM1 へ1行ずつ書き込み (`-chardev pipe`)、PS/2 の `sendkey` は Ctrl-C・行キャンセル・stdin・Backspace の経路証明だけに残しています。ゲスト側の `scripts/t/*.sh` は `sh <file>` で実行され、対話時と同じ `$ コマンド` を表示します。
 
@@ -57,13 +57,15 @@ nix develop -c scripts/unit.sh -- --nocapture
 
 ## 整形・Lint
 
-`rustfmt.toml` は edition だけを指定した最小構成です。整形は `cargo fmt --all`、Lint は `scripts/lint.sh` が `cargo fmt --all --check` と全クレートの clippy (`-D warnings`) を実行します（kernel/user/boot は実ターゲット、common/kcore はホスト、kcore は `--tests` も）。`scripts/test.sh` には入れていません。CI（ステップ5）がこれを呼びます。
+`rustfmt.toml` は edition だけを指定した最小構成です。整形は `cargo fmt --all`、Lint は `scripts/lint.sh` が `cargo fmt --all --check` と全クレートの clippy (`-D warnings`) を実行します（kernel/user/boot は実ターゲット、common/kcore はホスト、kcore は `--tests` も）。`scripts/test.sh` には入れていません。CI がこれを呼びます。
 
 ```sh
 nix develop -c scripts/lint.sh
 ```
 
 Lint 修正は意味を変えない範囲だけです。MMIO/volatile・インライン asm・`repr`/ABI・ループ境界・算術の意味は clippy のために変えません。ハードウェア/ABI 上必要な指摘は `#[allow(clippy::...)]` と一行の理由を付けます。`static mut` の `&raw` アクセスもそのままです。整形のみのコミット `9f71216` は `.git-blame-ignore-revs` に登録しています。
+
+`flake.nix` は `aarch64-darwin` と `x86_64-linux` の devShell を提供します。darwin は edk2/CLANGPDB で X64 OVMF を作り、Linux は nixpkgs の `OVMF.fd` を使います。どちらも `python3` と `gawk` を入れており、OVMF の 4 MiB レイアウトは共通です。
 
 `test.sh` はブート順序 (バナー → `[os] init: starting sh.elf` → sh の挨拶 → `$ ` → `exit` → カーネルの `ready.` → `> `)、組み込みコマンド (help/version/ls/cat/date/uptime/clear)、異常系、全ユーザプログラム、stdin エコー、スケジューラの交互実行、`meminfo` によるフレームリーク確認、リング3 のクラッシュ復帰、ユーザ空間シェル `sh.elf` (組み込み・外部コマンド・終了コード・Dead スロットの遅延回収)、`dup`/`dup2`/`pipe` とリダイレクション・パイプライン (`wc`/`grep`、4 KiB のパイプを通る `cat kernel.elf | wc` のバイト数一致、`busy | wc` の Ctrl-C)、ファイル書き込み (`wr`/`cp`/`mkdir`/`rm`/`rmdir`、長いファイル名 (`build.sh` が `long-file-name.txt` を置き、ホスト側で `mtype`/`mdir` と `fsck.fat -n` により LFN エントリを検証)、256 セクタを超える `cp kernel.elf k2.elf`、`close` せず終了しても反映されること) とテスト終了後のホスト側検証 (mtools の `mtype`/`mdir`/`mcopy` で内容を確認し、2 つの FAT コピーの一致と `fsck.fat -n` も確認)、割り込み (ACPI/APIC/IOAPIC の起動ログ、`irqs` のカウンタ (AHCI の MSI 完了割り込みを含む)、`sleep 3000` を挟んだ `uptime` がホストの時計と合うこと)、`fork` と CoW (`forkt`、`run forkt.elf` 前後のフレーム数一致で参照カウントの収支を確認)、無名 mmap (`mmapt` / `mmapt hole` / `mmapt ro` の 142、`run mmapt.elf` 前後のフレーム数一致)、CPU 保護機能 (起動ログの `smep on, smap on, umip on`、`cpuhard` / `cpuhard umip` の終了コード 141)、Ctrl-C (`busy`/`sleep 100000` の終了コード 130、`^C` での行破棄、カーネルシェルの `run busy.elf`) と `kill` (`killt`)、1 MiB を超えるファイル (3 MiB の `BIG.BIN` の `ls` / `cat | wc` / `cp` / `wr -a`、カーネルシェルの `cat` が 1 MiB で切れないこと、`cp` 中のカーネルヒープの増加が 512 KiB 未満であること、ホスト側の `cmp`)、`exec` とカレントディレクトリ (`cd`/`pwd`、相対パス、`/` と `/bin` からのコマンド検索、`exect`、測定セッション末尾の `exec hello` で `sh` が置き換わりカーネルの `> ` に戻ること、ホスト側の `D1/F.TXT`) までを検証します。 ネットワークは `nett` (ソケット)、ホストとの UDP エコー往復 (`host: udp echo ok`)、ゲストからホストへの送信 (`host: udp recv ok`) を検証します (`NET=0` では NIC なしの経路になり、`nett` だけが実行されます)。
 
@@ -87,6 +89,8 @@ lldb build/kernel.debug.elf
 (lldb) breakpoint set -n kernel_main
 (lldb) continue
 ```
+
+CI (`.github/workflows/ci.yml`) は `ubuntu-latest` で push/PR (main) と手動実行を契機に、`scripts/lint.sh` → `scripts/unit.sh` → 既定の `scripts/test.sh` を TCG で実行し、失敗時は `build/shard-*/{serial,driver,qemu}.log` と `serial.log` を artifact に残します。まだ push していないため、このワークフローは未実行です。
 
 `scripts/test.sh` は `boot` シャードの最後に `crash panic`、`kern` シャードの最後に `crash fault`（どちらもカーネル専用で `help` には出ない）を実行し、パニック/例外・2個以上の `bt`・シンボル化結果を検査します。通常のコマンド列の途中で起きたパニック/例外は従来どおり失敗です。
 
