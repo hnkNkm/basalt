@@ -2101,14 +2101,16 @@ if grep -q "vfst: FAIL" "$LOG"; then
 fi
 # The measured kernel run sits between two meminfos; its frames must return.
 if ! awk '
-    /^> meminfo$/ { if (phase==2) phase=3; else if (phase==0) phase=1; next }
-    phase==1 && /^frames:/ { match($0, /free [0-9]+/); f1=substr($0, RSTART+5, RLENGTH-5); phase=2; next }
-    phase==2 && /^> run vfst\.elf$/ { phase=3; next }
-    phase==3 && /^> meminfo$/ { next }
-    phase==3 && /^frames:/ {
-        match($0, /free [0-9]+/); f2=substr($0, RSTART+5, RLENGTH-5);
-        if (f1=="" || f2=="" || f1!=f2) bad=1; pairs++; phase=0; next
+    /^frames:/ {
+        match($0, /free [0-9]+/); after=substr($0, RSTART+5, RLENGTH-5);
+        if (want) {
+            if (before=="" || after=="" || before!=after) bad=1;
+            pairs++; want=0; armed=0;
+        }
+        last=after; next
     }
+    /^> run vfst\.elf$/ { if (last != "") { before=last; armed=1 } next }
+    armed && /^> meminfo$/ { want=1; armed=0; next }
     END { exit (pairs>=1 && !bad)?0:1 }' "$LOG"; then
     echo "test: FAIL - free frames changed around the measured kernel 'run vfst.elf'"
     status=1
