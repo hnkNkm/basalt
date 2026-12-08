@@ -1344,12 +1344,8 @@ pub fn run(paths: &[&str]) {
         print!("run: too many processes (max {})\n", MAX_PROCS);
         return;
     }
-    if !crate::ahci::present() {
-        print!("ahci: no disk\n");
-        return;
-    }
-    if !crate::fat::mounted() {
-        print!("fat: not mounted\n");
+    if !crate::vfs::has_root() {
+        print!("vfs: no root filesystem\n");
         return;
     }
     if sched().slots.iter().any(|p| p.state != State::Free) {
@@ -2033,26 +2029,22 @@ fn destroy_all_slots() {
 /// (nothing of it is held in the heap; each segment page is read straight into
 /// its frame). The file is closed when this guard drops, on every path.
 struct ElfFile {
-    id: crate::fat::FileId,
-    cur: crate::fat::Cursor,
+    file: crate::vfs::VfsFile,
 }
 
 impl ElfFile {
     fn open(path: &str) -> Option<ElfFile> {
-        let id = crate::fat::open_file(path, false, false).ok()?;
-        Some(ElfFile {
-            id,
-            cur: crate::fat::Cursor::new(),
-        })
+        let file = crate::vfs::open(path, crate::vfs::OpenMode::Read).ok()?;
+        Some(ElfFile { file })
     }
 
     /// Read exactly `buf.len()` bytes at `off`.
     fn read(&mut self, off: u64, buf: &mut [u8]) -> bool {
-        matches!(crate::fat::read_at(self.id, &mut self.cur, off, buf), Ok(n) if n == buf.len())
+        matches!(self.file.read_at(off, buf), Ok(n) if n == buf.len())
     }
 
     fn parse(&mut self) -> Result<Image, &'static str> {
-        let len = crate::fat::size(self.id);
+        let len = self.file.size();
         kcore::elf::parse(len, &mut |off, buf| self.read(off, buf))
     }
 }
@@ -2060,7 +2052,7 @@ impl ElfFile {
 impl Drop for ElfFile {
     fn drop(&mut self) {
         // A read-only open has nothing to commit; the result is irrelevant.
-        let _ = crate::fat::close(self.id);
+        let _ = self.file.close();
     }
 }
 

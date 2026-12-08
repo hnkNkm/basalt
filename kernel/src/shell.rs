@@ -14,11 +14,11 @@ const INIT_PATH: &str = "sh.elf";
 /// and return when it and everything it spawned is gone. A missing file or
 /// filesystem only prints one line: the kernel shell below is the fallback.
 fn start_init() {
-    if !crate::ahci::present() || !crate::fat::mounted() {
+    if !crate::vfs::has_root() {
         print!("[os] init: no filesystem, using the kernel shell\n");
         return;
     }
-    match crate::fat::stat(INIT_PATH) {
+    match crate::vfs::lookup(INIT_PATH) {
         Some((_, false)) => {
             print!("[os] init: starting {}\n", INIT_PATH);
             crate::process::run(&[INIT_PATH]);
@@ -105,43 +105,29 @@ fn exec(line: &str) {
         },
         "ls" => {
             let path = args.first().copied().unwrap_or("/");
-            if !crate::ahci::present() {
-                print!("ahci: no disk\n");
-            } else if !crate::fat::mounted() {
-                print!("fat: not mounted\n");
-            } else {
-                match crate::fat::list(path) {
-                    Some(items) if items.is_empty() => print!("(empty)\n"),
-                    Some(items) => {
-                        for (name, size, is_dir) in items {
-                            if is_dir {
-                                print!("{:<12} <DIR>\n", name);
-                            } else {
-                                print!("{:<12} {}\n", name, size);
-                            }
+            match crate::vfs::list(path) {
+                Some(items) if items.is_empty() => print!("(empty)\n"),
+                Some(items) => {
+                    for (name, size, is_dir) in items {
+                        if is_dir {
+                            print!("{:<12} <DIR>\n", name);
+                        } else {
+                            print!("{:<12} {}\n", name, size);
                         }
                     }
-                    None => print!("ls: cannot read directory '{}'\n", path),
                 }
+                None => print!("ls: cannot read directory '{}'\n", path),
             }
         }
         "cat" => match args.first() {
             None => print!("usage: cat <file>\n"),
-            Some(path) => {
-                if !crate::ahci::present() {
-                    print!("ahci: no disk\n");
-                } else if !crate::fat::mounted() {
-                    print!("fat: not mounted\n");
-                } else {
-                    match crate::fat::open_file(path, false, false) {
-                        Ok(id) => {
-                            cat_stream(id);
-                            let _ = crate::fat::close(id);
-                        }
-                        Err(_) => print!("cat: no such file: '{}'\n", path),
-                    }
+            Some(path) => match crate::vfs::open(path, crate::vfs::OpenMode::Read) {
+                Ok(mut file) => {
+                    cat_stream(&mut file);
+                    let _ = file.close();
                 }
-            }
+                Err(_) => print!("cat: no such file: '{}'\n", path),
+            },
         },
         "crash" => match args.first().copied() {
             Some("panic") => panic!("shell: crash panic"),
@@ -221,16 +207,15 @@ fn is_text(chunk: &[u8]) -> bool {
 /// first chunk decides text or binary (a binary file prints only the hex
 /// preview of its first bytes and its true size); later non-text bytes of a
 /// text-looking file are printed as `?`.
-fn cat_stream(id: crate::fat::FileId) {
-    let total = crate::fat::size(id);
-    let mut cur = crate::fat::Cursor::new();
+fn cat_stream(file: &mut crate::vfs::VfsFile) {
+    let total = file.size();
     let mut buf = [0u8; 4096];
     let mut off = 0u64;
     loop {
-        let n = match crate::fat::read_at(id, &mut cur, off, &mut buf) {
+        let n = match file.read_at(off, &mut buf) {
             Ok(n) => n,
-            Err(e) => {
-                print!("cat: read error: {}\n", e);
+            Err(_) => {
+                print!("cat: read error\n");
                 return;
             }
         };

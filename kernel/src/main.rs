@@ -41,6 +41,7 @@ mod shell;
 mod smp;
 mod syscall;
 mod timer;
+mod vfs;
 mod virtio_net;
 
 use common::BootInfo;
@@ -88,7 +89,7 @@ fn kernel_main(bi: &BootInfo) -> ! {
         bi.bitmap_bytes / 1024
     );
     ahci::init();
-    fat::init();
+    vfs::init();
     net::init(); // PCI scan + virtio-net (silent without a NIC)
     smp::start(bi); // application processors (silent with one CPU)
     shell::run()

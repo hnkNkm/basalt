@@ -228,9 +228,9 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
                 return Flow::Block(wait);
             }
         },
-        SYS_UNLINK => regs.rax = sys_path_op(regs.rdi, crate::fat::unlink),
-        SYS_MKDIR => regs.rax = sys_path_op(regs.rdi, crate::fat::mkdir),
-        SYS_RMDIR => regs.rax = sys_path_op(regs.rdi, crate::fat::rmdir),
+        SYS_UNLINK => regs.rax = sys_path_op(regs.rdi, PathOp::Unlink),
+        SYS_MKDIR => regs.rax = sys_path_op(regs.rdi, PathOp::Mkdir),
+        SYS_RMDIR => regs.rax = sys_path_op(regs.rdi, PathOp::Rmdir),
         SYS_CHDIR => regs.rax = sys_chdir(regs.rdi),
         SYS_GETCWD => regs.rax = sys_getcwd(regs.rdi, regs.rsi),
         SYS_DUP => regs.rax = sys_dup(regs.rdi),
@@ -417,7 +417,7 @@ fn sys_chdir(ptr: u64) -> u64 {
     let Some(path) = user_path(ptr) else {
         return SYSCALL_ERR;
     };
-    match crate::fat::stat(&path) {
+    match crate::vfs::lookup(&path) {
         Some((_, true)) => {}
         _ => return SYSCALL_ERR,
     }
@@ -603,15 +603,28 @@ fn sys_open(ptr: u64, flags: u64) -> u64 {
     }
 }
 
-/// `unlink`/`mkdir`/`rmdir(path)`: copy the path, run the FAT operation,
-/// 0 on success and -1 on any failure (bad pointer, missing path, a name that
-/// is neither a valid 8.3 nor a valid long file name, directory not empty, ...).
-fn sys_path_op(ptr: u64, op: fn(&str) -> Result<(), &'static str>) -> u64 {
+/// Which directory mutation `sys_path_op` runs.
+enum PathOp {
+    Unlink,
+    Mkdir,
+    Rmdir,
+}
+
+/// `unlink`/`mkdir`/`rmdir(path)`: copy the path, run the VFS operation, 0 on
+/// success and -1 on any failure (bad pointer, missing path, a name that is
+/// neither a valid 8.3 nor a valid long file name, directory not empty, a
+/// mount point, an I/O error).
+fn sys_path_op(ptr: u64, op: PathOp) -> u64 {
     let Some(path) = user_path(ptr) else {
         return SYSCALL_ERR;
     };
     let path = path.as_str();
-    match op(path) {
+    let r = match op {
+        PathOp::Unlink => crate::vfs::unlink(path),
+        PathOp::Mkdir => crate::vfs::mkdir(path),
+        PathOp::Rmdir => crate::vfs::rmdir(path),
+    };
+    match r {
         Ok(()) => 0,
         Err(_) => SYSCALL_ERR,
     }
@@ -866,12 +879,12 @@ fn sys_stat(path_ptr: u64, out_ptr: u64) -> u64 {
         return SYSCALL_ERR;
     };
     let path = path.as_str();
-    let Some((size, is_dir)) = crate::fat::stat(path) else {
+    let Some((size, is_dir)) = crate::vfs::lookup(path) else {
         return SYSCALL_ERR;
     };
     let kind = if is_dir { KIND_DIR } else { KIND_FILE };
     let mut out = [0u8; 16];
-    out[..8].copy_from_slice(&(size as u64).to_le_bytes());
+    out[..8].copy_from_slice(&size.to_le_bytes());
     out[8..].copy_from_slice(&(kind as u64).to_le_bytes());
     match process::copy_to_user(out_ptr, &out) {
         Ok(()) => 0,
