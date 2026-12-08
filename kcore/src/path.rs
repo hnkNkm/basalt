@@ -88,3 +88,50 @@ pub fn resolve_path(cwd: &str, path: &str) -> Result<String, &'static str> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamps_parent_at_root_and_normalizes() {
+        assert_eq!(resolve_path("/", "..").unwrap(), "/");
+        assert_eq!(resolve_path("/a/b", "../../..").unwrap(), "/");
+        assert_eq!(resolve_path("/a/b", "c/../d").unwrap(), "/a/b/d");
+        assert_eq!(resolve_path("/", "//a///./b/").unwrap(), "/a/b");
+        assert_eq!(resolve_path("/a", "/x/y").unwrap(), "/x/y");
+        assert_eq!(resolve_path("/a/B", "C").unwrap(), "/a/B/C");
+        assert_eq!(resolve_path("/", "a/..").unwrap(), "/");
+    }
+
+    #[test]
+    fn keeps_case_and_drops_trailing_slash() {
+        assert_eq!(resolve_path("/A", "b/").unwrap(), "/A/b");
+        assert_eq!(resolve_path("/", "MiXeD.TxT").unwrap(), "/MiXeD.TxT");
+    }
+
+    #[test]
+    fn cwd_boundary_is_255_bytes() {
+        let ok = format!("/{}", "a".repeat(254));
+        assert_eq!(ok.len(), CWD_MAX);
+        assert!(Cwd::new(&ok).is_some());
+        assert_eq!(Cwd::new(&ok).unwrap().as_str(), ok);
+
+        let too_long = format!("/{}", "a".repeat(255));
+        assert_eq!(too_long.len(), CWD_MAX + 1);
+        assert!(Cwd::new(&too_long).is_none());
+        assert!(Cwd::new("relative").is_none());
+        assert!(Cwd::new("").is_none());
+    }
+
+    #[test]
+    fn resolved_boundary_is_511_bytes() {
+        let cwd = format!("/{}", "a".repeat(254)); // 255
+        let rel = "b".repeat(255); // + '/' = 256 -> 511 total
+        let r = resolve_path(&cwd, &rel).unwrap();
+        assert_eq!(r.len(), RESOLVED_MAX);
+
+        let rel2 = "b".repeat(256); // 512 result
+        assert!(resolve_path(&cwd, &rel2).is_err());
+    }
+}

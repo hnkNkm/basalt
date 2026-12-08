@@ -29,6 +29,7 @@
 //! All state is protected by the BKL.
 
 use crate::print;
+use kcore::net::{be16, be32, csum_add, csum_fold, put16, put32, udp_sum};
 
 pub const OUR_IP: u32 = ip4(10, 0, 2, 15);
 pub const GATEWAY: u32 = ip4(10, 0, 2, 2);
@@ -190,61 +191,6 @@ pub fn init() {
         }
         Some(Err(e)) => print!("[os] net: virtio-net init failed ({})\n", e),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Checksums and byte helpers
-// ---------------------------------------------------------------------------
-
-fn be16(b: &[u8], o: usize) -> u16 {
-    u16::from_be_bytes([b[o], b[o + 1]])
-}
-
-fn be32(b: &[u8], o: usize) -> u32 {
-    u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
-}
-
-fn put16(b: &mut [u8], o: usize, v: u16) {
-    b[o..o + 2].copy_from_slice(&v.to_be_bytes());
-}
-
-fn put32(b: &mut [u8], o: usize, v: u32) {
-    b[o..o + 4].copy_from_slice(&v.to_be_bytes());
-}
-
-/// Add `data` (big-endian 16-bit words, an odd last byte padded with 0) to a
-/// ones'-complement running sum.
-fn csum_add(mut sum: u32, data: &[u8]) -> u32 {
-    let mut i = 0;
-    while i + 1 < data.len() {
-        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < data.len() {
-        sum += (data[i] as u32) << 8;
-    }
-    sum
-}
-
-fn csum_fold(mut sum: u32) -> u16 {
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    sum as u16
-}
-
-/// UDP checksum over the pseudo header and `udp` (header + payload, with the
-/// checksum field as it stands). A received datagram is valid when the result
-/// is 0xffff; for a sent one the field is zero and the result complemented.
-fn udp_sum(src: u32, dst: u32, udp: &[u8]) -> u16 {
-    let mut s = 0u32;
-    s += src >> 16;
-    s += src & 0xffff;
-    s += dst >> 16;
-    s += dst & 0xffff;
-    s += 17;
-    s += udp.len() as u32;
-    csum_fold(csum_add(s, udp))
 }
 
 // ---------------------------------------------------------------------------

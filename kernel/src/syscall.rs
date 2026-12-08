@@ -12,7 +12,7 @@
 
 use crate::fd::{self, Io};
 use crate::idt::InterruptFrame;
-use crate::path::{self, Cwd};
+use kcore::path::{self, Cwd};
 use crate::print;
 use crate::process::{self, Wait, WaitResult};
 use alloc::string::String;

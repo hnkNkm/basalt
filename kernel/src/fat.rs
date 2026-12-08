@@ -50,13 +50,11 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use common::PHYSMAP_BASE;
+use kcore::fat::{is_lfn_entry, live_len, long_name, parse_bpb, plan_name, long_name_run, RawEntry, Slot, ATTR_LFN};
 
 /// Drive layout info.
 struct Fat {
-    bytes_per_sector: usize,
     sectors_per_cluster: usize,
-    /// LBA of the volume's boot sector (0 for a bare FAT volume).
-    base: u64,
     fat_start: u64, // LBA of FAT 0
     nfats: usize,
     fat32: bool,
@@ -185,69 +183,22 @@ fn read_sectors_vec(lba: u64, count: usize) -> Option<Vec<u8>> {
 /// Parse and sanity-check the boot sector at `base`; `None` unless it looks
 /// like a FAT16/FAT32 BPB with 512-byte sectors.
 fn parse_volume(base: u64) -> Option<Fat> {
-    let bs = read_sectors_vec(base, 1)?;
-    let u16le = |o: usize| u16::from_le_bytes([bs[o], bs[o + 1]]) as usize;
-    let u32le = |o: usize| u32::from_le_bytes([bs[o], bs[o + 1], bs[o + 2], bs[o + 3]]) as u64;
-    let bps = u16le(0x0b);
-    let spc = bs[0x0d] as usize;
-    let reserved = u16le(0x0e) as u64;
-    let nfats = bs[0x10] as usize;
-    let root_entries = u16le(0x11);
-    let tot16 = u16le(0x13) as u64;
-    let fat16_size = u16le(0x16) as u64;
-    let tot32 = u32le(0x20);
-    let fat32_size = u32le(0x24);
-    let root_cluster = u32le(0x2c) as u32;
-    if bs[510] != 0x55 || bs[511] != 0xaa {
-        return None;
-    }
-    if bps != 512 || spc == 0 || !spc.is_power_of_two() || spc > 128 {
-        return None;
-    }
-    if reserved == 0 || nfats == 0 || nfats > 4 {
-        return None;
-    }
-    let total = if tot16 != 0 { tot16 } else { tot32 };
-    let (fat32, fat_sectors) = if fat16_size == 0 {
-        (true, fat32_size)
-    } else {
-        (false, fat16_size)
-    };
-    if total == 0 || fat_sectors == 0 {
-        return None;
-    }
-    let root_sectors = if fat32 {
-        0
-    } else {
-        (root_entries * 32 + bps - 1) / bps
-    };
-    let fat_start = base + reserved;
-    let root_start = fat_start + (nfats as u64) * fat_sectors;
-    let data_start = root_start + root_sectors as u64;
-    if base + total <= data_start {
-        return None;
-    }
-    let clusters = ((base + total - data_start) / spc as u64) as u32;
-    let fsinfo = u16le(0x30) as u64;
-    let fsinfo_lba = if fat32 && fsinfo != 0 && fsinfo != 0xffff {
-        Some(base + fsinfo)
-    } else {
-        None
-    };
+    let raw = read_sectors_vec(base, 1)?;
+    let mut bs = [0u8; 512];
+    bs.copy_from_slice(&raw[..512]);
+    let g = parse_bpb(&bs, base).ok()?;
     Some(Fat {
-        bytes_per_sector: bps,
-        sectors_per_cluster: spc,
-        base,
-        fat_start,
-        nfats,
-        fat32,
-        root_start,
-        fat_sectors: fat_sectors as usize,
-        root_sectors,
-        data_start,
-        root_cluster,
-        clusters,
-        fsinfo_lba,
+        sectors_per_cluster: g.sectors_per_cluster,
+        fat_start: g.fat_start,
+        nfats: g.nfats,
+        fat32: g.fat32,
+        root_start: g.root_start,
+        fat_sectors: g.fat_sectors,
+        root_sectors: g.root_sectors,
+        data_start: g.data_start,
+        root_cluster: g.root_cluster,
+        clusters: g.clusters,
+        fsinfo_lba: g.fsinfo_lba,
     })
 }
 
@@ -353,16 +304,6 @@ fn read_cluster(cluster: u32) -> Option<Vec<u8>> {
     read_sectors_vec(cluster_lba(cluster), fat().sectors_per_cluster)
 }
 
-/// Raw 32-byte directory entry.
-type RawEntry = [u8; 32];
-
-/// One 32-byte directory slot together with its position on disk.
-struct Slot {
-    lba: u64,
-    off: usize,
-    e: RawEntry,
-}
-
 /// A cluster number the filesystem can hold data in.
 fn valid_cluster(c: u32) -> bool {
     c >= 2 && c < fat().clusters + 2 && !is_eoc(c)
@@ -430,12 +371,6 @@ fn dir_slots(dir_cluster: Option<u32>) -> Option<Vec<Slot>> {
     Some(out)
 }
 
-/// Number of used slots: the index of the first 0x00 slot (it and everything
-/// after it are free), or all of them in a full directory.
-fn live_len(slots: &[Slot]) -> usize {
-    slots.iter().position(|s| s.e[0] == 0x00).unwrap_or(slots.len())
-}
-
 /// "NAME    EXT" 8.3 display form: "NAME.EXT" (or "NAME", ".", "..").
 fn entry_name(e: &RawEntry) -> String {
     if e[0] == b'.' {
@@ -472,7 +407,6 @@ fn name_matches(input: &str, e: &RawEntry) -> bool {
 
 const ATTR_VOLUME_ID: u8 = 0x08;
 const ATTR_DIRECTORY: u8 = 0x10;
-const ATTR_LFN: u8 = 0x0f;
 
 /// True for directory metadata slots (volume label or LFN entry).
 /// Callers skip these; deleted entries are filtered separately.
@@ -493,74 +427,6 @@ fn is_metadata(e: &RawEntry) -> bool {
 // UTF-8 of at most 255 bytes (an unpaired surrogate makes the run invalid);
 // any other run is ignored and the entry is shown under its 8.3 name. The NT
 // lower-case flags in byte 12 are never honoured.
-
-/// Offsets (within a 32-byte LFN entry) of its 13 UTF-16LE units.
-const LFN_OFFS: [usize; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
-/// Most LFN entries of one name (20 x 13 = 260 >= 255 units).
-const LFN_MAX_ENTRIES: usize = 20;
-
-/// A live LFN entry (attribute 0x0F; deleted/end slots excluded).
-fn is_lfn_entry(e: &RawEntry) -> bool {
-    e[0] != 0x00 && e[0] != 0xe5 && e[11] & 0x3f == ATTR_LFN
-}
-
-/// Checksum of an 11-byte short name, as stored in every LFN entry.
-fn lfn_checksum(short: &[u8]) -> u8 {
-    let mut sum = 0u8;
-    for &c in &short[..11] {
-        sum = ((sum >> 1) | (sum << 7)).wrapping_add(c);
-    }
-    sum
-}
-
-/// The long name of the 8.3 entry at `slots[i]`, if a valid LFN run precedes
-/// it (see the module notes above).
-fn long_name(slots: &[Slot], i: usize) -> Option<String> {
-    long_name_run(slots, i).map(|(s, _)| s)
-}
-
-/// Like `long_name`, also returning the number of LFN entries of the run
-/// (the run occupies `slots[i - n..i]`).
-fn long_name_run(slots: &[Slot], i: usize) -> Option<(String, usize)> {
-    let sum = lfn_checksum(&slots[i].e[0..11]);
-    let mut units: Vec<u16> = Vec::new();
-    let mut expect = 1usize;
-    let mut k = i;
-    loop {
-        if k == 0 || expect > LFN_MAX_ENTRIES {
-            return None;
-        }
-        k -= 1;
-        let e = &slots[k].e;
-        if !is_lfn_entry(e) || e[13] != sum || e[26] != 0 || e[27] != 0 {
-            return None;
-        }
-        if (e[0] & 0x3f) as usize != expect {
-            return None;
-        }
-        for o in LFN_OFFS {
-            units.push(u16::from_le_bytes([e[o], e[o + 1]]));
-        }
-        if e[0] & 0x40 != 0 {
-            break;
-        }
-        expect += 1;
-    }
-    if let Some(end) = units.iter().position(|&u| u == 0) {
-        units.truncate(end);
-    }
-    if units.is_empty() || units.len() > 255 {
-        return None;
-    }
-    let mut s = String::new();
-    for r in char::decode_utf16(units.iter().copied()) {
-        s.push(r.ok()?); // an unpaired surrogate invalidates the run
-    }
-    if s.len() > 255 {
-        return None;
-    }
-    Some((s, expect))
-}
 
 /// The name shown for `slots[i]`: its long name, else the 8.3 form.
 fn display_name(slots: &[Slot], i: usize) -> String {
@@ -977,42 +843,6 @@ fn new_entry(name: [u8; 11], attr: u8, cluster: u32) -> RawEntry {
     e
 }
 
-/// A short-name character, uppercased, or None when it is not allowed.
-fn name_char(c: u8) -> Option<u8> {
-    let u = c.to_ascii_uppercase();
-    if u.is_ascii_uppercase() || u.is_ascii_digit() || b"!#$%&'()-@^_`{}~".contains(&u) {
-        Some(u)
-    } else {
-        None
-    }
-}
-
-/// Space-padded 11-byte 8.3 name for `name`, uppercased; None unless it is
-/// 1-8 characters, optionally a dot and 1-3 more, all allowed in short names
-/// (anything else needs a long name: see `plan_name`).
-fn to_83(name: &str) -> Option<[u8; 11]> {
-    let (base, ext) = match name.split_once('.') {
-        Some((b, x)) => (b, x),
-        None => (name, ""),
-    };
-    if base.is_empty()
-        || base.len() > 8
-        || ext.len() > 3
-        || (name.contains('.') && ext.is_empty())
-        || ext.contains('.')
-    {
-        return None;
-    }
-    let mut out = [b' '; 11];
-    for (i, c) in base.bytes().enumerate() {
-        out[i] = name_char(c)?;
-    }
-    for (i, c) in ext.bytes().enumerate() {
-        out[8 + i] = name_char(c)?;
-    }
-    Some(out)
-}
-
 /// A looked-up path: its parent directory, last component, the parent's slots
 /// and the index of the matching slot (None when the name does not exist).
 struct Target {
@@ -1040,152 +870,6 @@ fn resolve(path: &str) -> Result<Target, &'static str> {
         slots,
         idx,
     })
-}
-
-/// A character a new long name may contain: no control characters and none
-/// of `\ / : * ? " < > |`.
-fn long_char_ok(c: char) -> bool {
-    !(c < ' ' || c == '\u{7f}' || "\\/:*?\"<>|".contains(c))
-}
-
-/// A creatable long name: 1-255 UTF-16 units and at most 255 UTF-8 bytes,
-/// allowed characters only, no leading space, no trailing space or dot.
-fn valid_long_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 255
-        && name.encode_utf16().count() <= 255
-        && name.chars().all(long_char_ok)
-        && !name.starts_with(' ')
-        && !name.ends_with(' ')
-        && !name.ends_with('.')
-}
-
-/// Short-name character for the alias basis: upper-cased when valid in an
-/// 8.3 name, `_` for everything else (`+ , ; = [ ]`, non-ASCII, ...).
-fn alias_char(c: char) -> u8 {
-    if c.is_ascii() {
-        if let Some(u) = name_char(c as u8) {
-            return u;
-        }
-    }
-    b'_'
-}
-
-fn pack_short(base: &[u8], ext: &[u8]) -> [u8; 11] {
-    let mut out = [b' '; 11];
-    out[..base.len()].copy_from_slice(base);
-    out[8..8 + ext.len()].copy_from_slice(ext);
-    out
-}
-
-/// A short alias for `name` that no used slot of the directory has yet,
-/// following the Microsoft scheme in spirit: leading dots/spaces dropped,
-/// spaces and inner dots removed, the text after the last dot (3 characters)
-/// is the extension, the rest the basis, all upper-cased with unusable
-/// characters turned into `_`. `BASIS~N.EXT` with the first six basis
-/// characters and N = 1..9; when those are all taken, two basis characters,
-/// four hex digits of a hash of the long name and `~N` (the hash is salted
-/// until a free alias turns up).
-fn make_alias(name: &str, slots: &[Slot]) -> Result<[u8; 11], &'static str> {
-    let trimmed = name.trim_start_matches(|c| c == '.' || c == ' ');
-    let (base_src, ext_src) = match trimmed.rfind('.') {
-        Some(p) => (&trimmed[..p], &trimmed[p + 1..]),
-        None => (trimmed, ""),
-    };
-    let mut base: Vec<u8> = base_src
-        .chars()
-        .filter(|&c| c != ' ' && c != '.')
-        .map(alias_char)
-        .collect();
-    if base.is_empty() {
-        base.push(b'_');
-    }
-    let ext: Vec<u8> = ext_src
-        .chars()
-        .filter(|&c| c != ' ')
-        .map(alias_char)
-        .take(3)
-        .collect();
-    let live = live_len(slots);
-    let taken = |short: &[u8; 11]| {
-        slots[..live]
-            .iter()
-            .any(|s| s.e[0] != 0xe5 && s.e[11] & 0x3f != ATTR_LFN && s.e[..11] == short[..])
-    };
-    for n in 1..=9u8 {
-        let mut b: Vec<u8> = base[..base.len().min(6)].to_vec();
-        b.push(b'~');
-        b.push(b'0' + n);
-        let short = pack_short(&b, &ext);
-        if !taken(&short) {
-            return Ok(short);
-        }
-    }
-    let mut h: u32 = 0x811c_9dc5; // FNV-1a of the long name
-    for &c in name.as_bytes() {
-        h = (h ^ c as u32).wrapping_mul(0x0100_0193);
-    }
-    for salt in 0..256u32 {
-        let hv = h.wrapping_add(salt.wrapping_mul(0x9e37));
-        let hex = (hv ^ (hv >> 16)) & 0xffff;
-        for n in 1..=9u8 {
-            let mut b: Vec<u8> = base[..base.len().min(2)].to_vec();
-            for shift in [12, 8, 4, 0] {
-                b.push(b"0123456789ABCDEF"[((hex >> shift) & 0xf) as usize]);
-            }
-            b.push(b'~');
-            b.push(b'0' + n);
-            let short = pack_short(&b, &ext);
-            if !taken(&short) {
-                return Ok(short);
-            }
-        }
-    }
-    Err("fat: no free short alias")
-}
-
-/// LFN entries for `name` (disk order: highest ordinal first), carrying the
-/// checksum of `short`.
-fn build_lfn(name: &str, short: &[u8; 11]) -> Vec<RawEntry> {
-    let sum = lfn_checksum(short);
-    let units: Vec<u16> = name.encode_utf16().collect();
-    let n = (units.len() + 12) / 13;
-    let mut out = Vec::with_capacity(n);
-    for ord in (1..=n).rev() {
-        let mut e = [0u8; 32];
-        e[0] = ord as u8 | if ord == n { 0x40 } else { 0 };
-        e[11] = ATTR_LFN;
-        e[13] = sum;
-        for (j, &o) in LFN_OFFS.iter().enumerate() {
-            let idx = (ord - 1) * 13 + j;
-            let u = if idx < units.len() {
-                units[idx]
-            } else if idx == units.len() {
-                0x0000 // terminator
-            } else {
-                0xffff // padding
-            };
-            e[o..o + 2].copy_from_slice(&u.to_le_bytes());
-        }
-        out.push(e);
-    }
-    out
-}
-
-/// The on-disk names for a new entry called `name` in a directory with
-/// `slots`: (short name, LFN entries). A name that is a valid 8.3 name when
-/// case is ignored is stored upper-cased with no LFN; any other valid name
-/// gets LFN entries and a generated unique alias.
-fn plan_name(name: &str, slots: &[Slot]) -> Result<([u8; 11], Vec<RawEntry>), &'static str> {
-    if let Some(short) = to_83(name) {
-        return Ok((short, Vec::new()));
-    }
-    if !valid_long_name(name) {
-        return Err("fat: invalid file name");
-    }
-    let short = make_alias(name, slots)?;
-    let lfn = build_lfn(name, &short);
-    Ok((short, lfn))
 }
 
 /// Where the slots of a new entry go (see `plan_slots`).

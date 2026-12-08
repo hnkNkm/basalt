@@ -8,6 +8,7 @@ name = "kernel"
 path = "src/main.rs"
 
 [dependencies]
+kcore = { path = "../kcore" }
 spin = "0.9.8"
 font8x8 = { version = "0.3.1", default-features = false, features = ["unicode"] }
 common = { path = "../common" }

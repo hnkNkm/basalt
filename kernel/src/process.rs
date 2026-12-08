@@ -23,14 +23,14 @@
 use crate::print;
 
 use alloc::vec::Vec;
-use crate::elf::Image;
+use kcore::elf::Image;
 use crate::fd::FdTable;
 use crate::frames::{self, alloc_frame, free_frame};
 use crate::gdt::{USER_CODE_SEL, USER_DATA_SEL};
 use crate::idt::{CpuRegs, InterruptFrame};
-use crate::path::Cwd;
+use kcore::path::Cwd;
 use crate::paging::{NX, PCD, PRESENT, WRITABLE};
-use crate::vma::VmaTable;
+use kcore::vma::VmaTable;
 use common::{
     BootInfo, SigFrame, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE, PHYSMAP_BASE,
     PROT_READ, PROT_WRITE, SIGCHLD, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGTERM,
@@ -1870,7 +1870,7 @@ impl ElfFile {
 
     fn parse(&mut self) -> Result<Image, &'static str> {
         let len = crate::fat::size(self.id);
-        crate::elf::parse(len, &mut |off, buf| self.read(off, buf))
+        kcore::elf::parse(len, &mut |off, buf| self.read(off, buf))
     }
 }
 

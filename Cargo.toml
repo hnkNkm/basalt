@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["common", "boot", "kernel", "user"]
+members = ["common", "kcore", "boot", "kernel", "user"]
 
 [workspace.package]
 version = "0.1.0"

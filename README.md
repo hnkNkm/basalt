@@ -7,9 +7,10 @@ Rust でゼロから書いた x86_64 向けの小さな OS です。UEFI ブー�
 ```
 boot/     UEFI ブートローダ (x86_64-unknown-uefi, uefi クレートのみ使用)
 kernel/   フリースタンディングカーネル (x86_64-os 独自ターゲット, no_std)
+kcore/    カーネルと共有する純粋ロジック (path / VMA / ELF 検証 / FAT の名前・BPB / ネットの checksum)。ホストで unit test
 user/     リング3 プログラム (init のユーザシェル sh を含む, x86_64-user 独自ターゲット, no_std)
 common/   boot・kernel・user で共有する BootInfo 構造体・アドレス定数・システムコール番号・fd/seek 定数
-scripts/  build.sh / run.sh / test.sh
+scripts/  build.sh / run.sh / test.sh / unit.sh
 ```
 
 ## ビルド・実行・テスト
@@ -20,6 +21,9 @@ nix develop -c scripts/build.sh
 
 # ウィンドウ付きで対話実行
 nix develop -c scripts/run.sh          # SMP=1 のように環境変数で CPU 数を変えられる (既定 4)。NET=0 で NIC なし (既定は virtio-net)
+
+# ホスト側ユニットテスト (kcore, QEMU 不要。test.sh も最初に実行する)
+nix develop -c scripts/unit.sh
 
 # ヘッドレス自動テスト (5シャードを並列実行し、各 serial.log を検証)
 nix develop -c scripts/test.sh
@@ -33,7 +37,23 @@ JOBS=2 nix develop -c scripts/test.sh
 
 `scripts/run.sh` (対話実行) で起動すると、カーネルは FAT 上に `SH.ELF` があれば起動時に自動でユーザ空間シェル `sh.elf` を init として起動し、そのまま `$ ` プロンプトに着地します (`[os] init: starting sh.elf` → `sh: type 'help' for commands, 'exit' for the kernel shell` → `$ `)。`exit` で sh を終了するとカーネルシェル (`> `) になり、`run sh.elf` で再び sh に入れます。`SH.ELF` がない、または読み込みに失敗した場合は 1 行メッセージを出してカーネルシェルから始まります。
 
+`scripts/test.sh` は最初に `scripts/unit.sh` を実行します (kcore のホスト側 unit test。キャッシュ済みなら 1 秒未満)。ここで失敗すると QEMU は起動しません。`test.sh` の集計行には `unit Ns` が出ます。
+
 `test.sh` は QA を5つの独立した QEMU (`boot` / `kern` / `sh` / `fs` / `net`) に分割します。`build.sh` は1回だけ実行し、各シャードに `os.img` と `VARS.fd`、ホスト UDP ポート、シリアル/モニタ FIFO を複製します。`boot` (実時間との `sleep 3000`/`uptime` 検査) と `sh` (`killt`/`kill` が並列 TCG 起動に敏感) は単独で先に実行し、`kern`/`fs`/`net` を並列にします。`SHARDS="fs net"` または引数でサブセットを選べ、`JOBS` で同時数を制限できます。各シャードのログは `build/shard-<名前>/serial.log` にあり、親がそれらを `serial.log` にまとめます。通常のシェルコマンドは COM1 へ1行ずつ書き込み (`-chardev pipe`)、PS/2 の `sendkey` は Ctrl-C・行キャンセル・stdin・Backspace の経路証明だけに残しています。ゲスト側の `scripts/t/*.sh` は `sh <file>` で実行され、対話時と同じ `$ コマンド` を表示します。
+
+## ホスト側ユニットテスト (kcore)
+
+`kcore/` はカーネルから使う純粋ロジックだけを置くクレートです。ハードウェア (port I/O・MMIO)、ロック、プロセス/ページテーブル、グローバルな可変状態に触れない関数だけを移します (`Vec`/`String` を返すのは可)。現在は path 正規化と `Cwd`、VMA テーブル、ユーザ ELF の検証、FAT の BPB 解析と LFN/8.3 名の組み立て、ネットワークの big-endian/checksum ヘルパーが入っています。FAT の mount/I/O とキャッシュ、ARP/IPv4/UDP・ソケット、mmap のページ操作はカーネル側 (`kernel/src/`) に残し、従来どおり QEMU の serial 検査で守ります。
+
+テストは各モジュールの `#[cfg(test)] mod tests` に置きます (`kcore/src/common_tests.rs` は `common` の日時関数用)。`no_std` はテスト時だけ外れ、std が使えます。追加するときは、受理する入力と拒否する入力の両方を `#[test]` にし、エラーを返す API ならエラー文字列も確認してください。
+
+```sh
+nix develop -c scripts/unit.sh              # 全部
+nix develop -c scripts/unit.sh path::       # モジュール/テスト名で絞る (cargo test のフィルタ)
+nix develop -c scripts/unit.sh -- --nocapture
+```
+
+`scripts/unit.sh` はホスト triple を `rustc -vV` から取り、`-Zbuild-std=` で build-std を空にして std との衝突を避けます (`RUSTC_BOOTSTRAP=1` はスクリプトが設定)。カーネル側で純粋関数を移したときはテストも一緒に移し、カーネルは `kcore::<module>::...` を import します。同じロジックやテストを `kernel/` に二重に置かないでください。
 
 `test.sh` はブート順序 (バナー → `[os] init: starting sh.elf` → sh の挨拶 → `$ ` → `exit` → カーネルの `ready.` → `> `)、組み込みコマンド (help/version/ls/cat/date/uptime/clear)、異常系、全ユーザプログラム、stdin エコー、スケジューラの交互実行、`meminfo` によるフレームリーク確認、リング3 のクラッシュ復帰、ユーザ空間シェル `sh.elf` (組み込み・外部コマンド・終了コード・Dead スロットの遅延回収)、`dup`/`dup2`/`pipe` とリダイレクション・パイプライン (`wc`/`grep`、4 KiB のパイプを通る `cat kernel.elf | wc` のバイト数一致、`busy | wc` の Ctrl-C)、ファイル書き込み (`wr`/`cp`/`mkdir`/`rm`/`rmdir`、長いファイル名 (`build.sh` が `long-file-name.txt` を置き、ホスト側で `mtype`/`mdir` と `fsck.fat -n` により LFN エントリを検証)、256 セクタを超える `cp kernel.elf k2.elf`、`close` せず終了しても反映されること) とテスト終了後のホスト側検証 (mtools の `mtype`/`mdir`/`mcopy` で内容を確認し、2 つの FAT コピーの一致と `fsck.fat -n` も確認)、割り込み (ACPI/APIC/IOAPIC の起動ログ、`irqs` のカウンタ (AHCI の MSI 完了割り込みを含む)、`sleep 3000` を挟んだ `uptime` がホストの時計と合うこと)、`fork` と CoW (`forkt`、`run forkt.elf` 前後のフレーム数一致で参照カウントの収支を確認)、無名 mmap (`mmapt` / `mmapt hole` / `mmapt ro` の 142、`run mmapt.elf` 前後のフレーム数一致)、CPU 保護機能 (起動ログの `smep on, smap on, umip on`、`cpuhard` / `cpuhard umip` の終了コード 141)、Ctrl-C (`busy`/`sleep 100000` の終了コード 130、`^C` での行破棄、カーネルシェルの `run busy.elf`) と `kill` (`killt`)、1 MiB を超えるファイル (3 MiB の `BIG.BIN` の `ls` / `cat | wc` / `cp` / `wr -a`、カーネルシェルの `cat` が 1 MiB で切れないこと、`cp` 中のカーネルヒープの増加が 512 KiB 未満であること、ホスト側の `cmp`)、`exec` とカレントディレクトリ (`cd`/`pwd`、相対パス、`/` と `/bin` からのコマンド検索、`exect`、測定セッション末尾の `exec hello` で `sh` が置き換わりカーネルの `> ` に戻ること、ホスト側の `D1/F.TXT`) までを検証します。 ネットワークは `nett` (ソケット)、ホストとの UDP エコー往復 (`host: udp echo ok`)、ゲストからホストへの送信 (`host: udp recv ok`) を検証します (`NET=0` では NIC なしの経路になり、`nett` だけが実行されます)。
 
@@ -141,7 +161,7 @@ GDT にユーザコード (0x18) / ユーザデータ (0x20) デスクリプタ 
 
 `fork` はフレームごとの参照カウント (フレームビットマップの横に `u16` を 1 つずつ。「余分な所有者の数」を持ち、0 なら所有者 1 人) で共有フレームを管理する。ユーザデータのフレームはすべて `release` (最後の所有者のときだけ解放) で解放するので、親・子・孫のどれが先に終了しても、`munmap` しても、フレームは 1 回だけプールへ戻る。テーブルは起動時にフレームビットマップから連続領域として確保し、physmap 経由で参照する (動かず、ロック不要で、割り込み禁止のページフォルト経路からも使える)。
 
-シェルの `run <file> [<file>...]` は FAT から ELF64 を開いてヘッダだけを読み (PT_LOAD のみ、ブートローダと同じ形状の手書きパーサ `kernel/src/elf.rs`)、ファイルごとにプロセススロットを 1 つ使ってユーザ用ページテーブル (PML4 を新規確保し、カーネルの PML4[256] = physmap と PML4[511] = 高半分をエントリ共有) を構築する。パーサは信頼境界として ET_EXEC / x86_64 であること、W+X セグメントがないこと、vaddr がページ境界かつユーザ空間 (`0x0000_8000_0000_0000` 未満) に収まること、セグメントが重ならないこと、イメージが 64 MiB 以下であること、エントリポイントが実行可能セグメント内にあることを検証し、満たさない ELF は拒否する (ヘッダは必要な部分だけを読み、プログラムヘッダは最大 64 個)。セグメントの内容はファイル全体をヒープに載せず、ページごとに `read_at` で新しいフレームへ直接読み込む。コードセグメントは RX、データは RW+NX、ユーザスタックは最上部 0x7ffff000 の 8 ページ、フレームバッファはカーネル側出力用に 1:1 (PCD) でマップ。各スロットは独自の PML4・カーネルスタック (共有 PML4[511] 内の別ウィンドウ)・fd テーブル・brk/スタック状態を持ち、TSS.RSP0 はスイッチのたびにそのスロットのスタック先頭へ更新される。遷移は合成した `InterruptFrame` (SS=0x23 / RSP=ユーザスタック / RFLAGS=0x202 / CS=0x1b) への `iretq`。
+シェルの `run <file> [<file>...]` は FAT から ELF64 を開いてヘッダだけを読み (PT_LOAD のみ、ブートローダと同じ形状の手書きパーサ)、ファイルごとにプロセススロットを 1 つ使ってユーザ用ページテーブル (PML4 を新規確保し、カーネルの PML4[256] = physmap と PML4[511] = 高半分をエントリ共有) を構築する。パーサ (`kcore/src/elf.rs`、ホストで unit test 済み) は信頼境界として ET_EXEC / x86_64 であること、W+X セグメントがないこと、vaddr がページ境界かつユーザ空間 (`0x0000_8000_0000_0000` 未満) に収まること、セグメントが重ならないこと、イメージが 64 MiB 以下であること、エントリポイントが実行可能セグメント内にあることを検証し、満たさない ELF は拒否する (ヘッダは必要な部分だけを読み、プログラムヘッダは最大 64 個)。セグメントの内容はファイル全体をヒープに載せず、ページごとに `read_at` で新しいフレームへ直接読み込む。コードセグメントは RX、データは RW+NX、ユーザスタックは最上部 0x7ffff000 の 8 ページ、フレームバッファはカーネル側出力用に 1:1 (PCD) でマップ。各スロットは独自の PML4・カーネルスタック (共有 PML4[511] 内の別ウィンドウ)・fd テーブル・brk/スタック状態を持ち、TSS.RSP0 はスイッチのたびにそのスロットのスタック先頭へ更新される。遷移は合成した `InterruptFrame` (SS=0x23 / RSP=ユーザスタック / RFLAGS=0x202 / CS=0x1b) への `iretq`。
 
 タイマ割り込み (APIC モードは LAPIC タイマ、フォールバックは PIT、100 Hz、ベクタ 32) は EOI を送って tick を数えた後、割り込み元フレームがリング3 のときだけラウンドロビンで次の実行可能スロットを選ぶ。リング0 のカーネルフレームは切り替えない: カーネルはヒープ/コンソール・FAT キャッシュ/バウンス・AHCI コマンド状態などのグローバルロックや、スロット単位の可変参照を保持している可能性があるため。そのためブロックはカーネルの途中では行わず、完了できないシステムコール (行の揃っていない `read(0)`、`sleep`、子がまだ終了していない `wait`) は syscall の出口でプロセスを Blocked にして別スロットのフレームへ切り替える。キー入力 (IRQ1 → ベクタ 33)・タイマ (ベクタ 32)・子の終了 (wait 中の親) が待機中のスロットを実行可能に戻す。したがって入力待ちの echo は他のプロセスを止めない (`run echo.elf spin_b.elf` では echo の入力待ち中も spin_b は走り切る)。実行可能なスロットが無くブロック中のスロットだけが残る間、カーネルは `sti`/`hlt` でアイドルする。IDT スタブはハンドラの返したフレーム RSP からレジスタを復元して `iretq` する。終了・リング3フォルトでは、生きている親がいればスロットを Zombie に、そうでなければ Dead にし、次の実行可能プロセスがあればそこへ切り替える。最後のプロセスが終わると、ブートスタック rsp・カーネル CR3・カーネルデータセレクタを復元し、全 Dead スロットのユーザ AS・カーネルスタックを解放し (fd は終了時に閉じ済み)、シェルへ戻る。`run` は全プロセスの完了まで待ち、読み込みに失敗した場合は作成済みスロットを破棄する。`fork` 後の exec、シェルからのバックグラウンド実行、優先度、SMP は範囲外。
 
@@ -237,7 +257,7 @@ MADT で有効 (ENABLED) と示されたプロセッサ (AP) を (起動可能�
 
 ## ネットワーク
 
-QEMU のユーザモードネットワーク (slirp) 上で、virtio-net ドライバと最小限の ARP / IPv4 / UDP スタックが動きます (`kernel/src/pci.rs`, `virtio_net.rs`, `net.rs`)。TCP・ICMP・DHCP・DNS・IPv6・フラグメント再構成はありません。
+QEMU のユーザモードネットワーク (slirp) 上で、virtio-net ドライバと最小限の ARP / IPv4 / UDP スタックが動きます (`kernel/src/pci.rs`, `virtio_net.rs`, `net.rs`、checksum は `kcore::net`)。TCP・ICMP・DHCP・DNS・IPv6・フラグメント再構成はありません。
 
 - **構成**: 静的 IP 10.0.2.15/24、ゲートウェイ (= ホスト) 10.0.2.2、MAC はデバイスから取得。`run.sh`/`test.sh` は `NET=1` (既定) で `-netdev user,... -device virtio-net-pci,...,disable-legacy=on` を付け、`NET=0` で `-nic none` に戻します (NIC なしでも従来どおり起動し、起動ログの `[os] net:` 行も出ません。ソケットはローカル配送だけ使えます)。
 - **ドライバ**: virtio 1.x (modern) の PCI のみ。機能は `VERSION_1` と `MAC` だけです。キューは受信 (0)・送信 (1) の 2 本 (各 32 エントリの split virtqueue で、ディスクリプタ表・available ring・used ring をそれぞれ 1 フレームに置く)。受信バッファ 32 個と送信バッファ 16 個 (各 2 KiB) は初期化時に確保して以後解放しません。送信バッファが尽きたらパケットを捨てます (デバイスを待ちません)。デバイスは信用せず、キューサイズはちょうど 32 (それより小さければ初期化失敗)、通知オフセットと capability の長さ・位置を検証し、失敗したら `[os] net: virtio-net init failed (...)` を出して NIC なしのまま起動を続けます。バッファの所有はビットマスク (受信は投入済み、送信は送信中) で管理し、未処理でない id の完了は無視して数えます。1 回のポーリングで処理する受信フレームは最大 32 個です。

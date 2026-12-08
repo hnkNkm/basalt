@@ -39,11 +39,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "875488b8711a968268c7cf5d139578713097ca4635a76044e8fe8eedf831d07e"
 
 [[package]]
+name = "kcore"
+version = "0.1.0"
+dependencies = [
+ "common",
+]
+
+[[package]]
 name = "kernel"
 version = "0.1.0"
 dependencies = [
  "common",
  "font8x8",
+ "kcore",
  "spin",
 ]
 

@@ -55,8 +55,11 @@ if [ -z "${P5_SHARD:-}" ]; then
     fi
 
     run_t0=$(date +%s)
+    scripts/unit.sh || { echo "test: FAIL - host unit tests failed" >&2; exit 1; }
+    unit_seconds=$(( $(date +%s) - run_t0 ))
+    build_t0=$(date +%s)
     scripts/build.sh
-    build_seconds=$(( $(date +%s) - run_t0 ))
+    build_seconds=$(( $(date +%s) - build_t0 ))
     : > serial.log
     if [ "$NET" = 1 ]; then
         python3 scripts/udp_host.py ports $((2 * shard_count)) > build/shard-ports.txt
@@ -121,7 +124,7 @@ if [ -z "${P5_SHARD:-}" ]; then
     done
     wait || true
 
-    printf 'test: build %ss; shards:' "$build_seconds" >&2
+    printf 'test: unit %ss; build %ss; shards:' "$unit_seconds" "$build_seconds" >&2
     for s in $SHARD_LIST; do
         printf ' %s=%ss' "$s" "$(cat "build/shard-$s/seconds" 2>/dev/null || echo '?')" >&2
     done
@@ -181,6 +184,7 @@ POLL=0.02          # seconds between log polls
 TOTAL_TIMEOUT=$SHARD_TIMEOUT
 
 if [ "${P5_SKIP_BUILD:-0}" != 1 ]; then
+    scripts/unit.sh
     scripts/build.sh
     mkdir -p "$D"
     cp build/os.img "$IMG"
