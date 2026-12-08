@@ -782,6 +782,25 @@ sh_jobctl_session() {
     wait_sh_prompt $((before + 1)) "fg busy + Ctrl-C" "$SPIN_TIMEOUT" || return 1
     wait_log_count '^sh: busy: exited with status 130$' $((exit_before + 1)) "fg'd busy to die of Ctrl-C" "$PROMPT_TIMEOUT" || return 1
 
+    # A stopped background job that dies without fg/bg must still be reported
+    # done and freed (the stop flag must not pin the job slot).
+    stop_before=$(log_count '\] stopped jobt$')
+    done_before=$(log_count '^\[[0-9]*\] done (status 137)$')
+    launch_before=$(log_count '^\[[0-9]*\] [0-9]*$')
+    send_keys "jobt tty &"
+    wait_log_count '^\[[0-9]*\] [0-9]*$' $((launch_before + 1)) "the background tty job to start" "$PROMPT_TIMEOUT" || return 1
+    stopped_pid=$(grep '^\[[0-9]*\] [0-9]*$' "$LOG" | tail -1 | awk '{print $2}')
+    # The shell is at the prompt; only a foreground command returns it to
+    # reap_jobs, which prints the stop notice.
+    sh_cmd "sleep 300" || return 1
+    wait_log_count '\] stopped jobt$' $((stop_before + 1)) "the background tty job to stop" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "kill -9 $stopped_pid" || return 1
+    # SIGKILL only makes a stopped slot runnable; it terminates on its own
+    # stack, so give it a scheduler turn and return to a prompt that reaps.
+    sh_cmd "sleep 300" || return 1
+    wait_log_count '^\[[0-9]*\] done (status 137)$' $((done_before + 1)) "the killed stopped job to be reported done" "$PROMPT_TIMEOUT" || return 1
+    sh_cmd "jobs" || return 1
+
     # A stopped child orphaned by its parent's exit must not keep the batch
     # alive (A3): jobt exits without killing it; the kernel does.
     sh_cmd "jobt orphan" || return 1
@@ -1979,6 +1998,13 @@ fi
 
 # Ctrl-Z stops the foreground CPU hog, jobs shows stopped, bg resumes it in
 # the background, fg brings it back and Ctrl-C ends it with 130.
+
+# A stopped background job killed without fg/bg is reported done (137) and
+# the following `jobs` (the last one in the measured session) is empty.
+if ! awk '/^\[[0-9]+\] done \(status 137\)$/{seen=1; next} seen && /^\$ jobs$/{ins=1; bad=0; next} ins && /^\$ /{lastbad=bad; ins=0; seen=0} ins && /^\[[0-9]+\] [0-9]+ (running|stopped) /{bad=1} END{exit (ins==0 && lastbad==0 && seen==0)?0:1}' "$LOG"; then
+    echo "test: FAIL - a killed stopped job was not reaped, or jobs still listed it"
+    status=1
+fi
 if ! awk "$SHS"' ins && /^\$ busy ctrlz$/{st=1; next} ins && st==1 && /^busy: start$/{st=2; next} ins && st==2 && /\] stopped busy$/{st=3; next} ins && st==3 && /^\[[0-9]*\] [0-9]* stopped busy$/{st=4; next} ins && st==4 && /^\$ bg$/{st=5; next} ins && st==5 && /^\[[0-9]*\] [0-9]* running busy$/{st=6; next} ins && st==6 && /^\$ fg$/{st=7; next} ins && st==7 && /^fg: busy$/{st=8; next} ins && st==8 && /^sh: busy: exited with status 130$/{st=9; next} ins && st==9 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - sh: Ctrl-Z/bg/fg + Ctrl-C did not stop, resume and finish busy with 130"
     status=1

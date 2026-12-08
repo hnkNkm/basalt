@@ -44,7 +44,7 @@
 //! A line ending in `&` runs in the background: the stages are spawned in
 //! their own group (`SPAWN_PGID_NEW`), not waited for, and the shell prints
 //! `[N] <pid>` (the last stage's pid) and prompts again. Before each prompt it
-//! reaps finished jobs with `WNOHANG|WUNTRACED` and prints `[N] done
+//! reaps finished jobs with `WNOHANG|WUNTRACED|WCONTINUED` and prints `[N] done
 //! (status S)` (S = the last stage's status) or `[N] stopped <cmd>`; `jobs`
 //! lists `[N] <pid> running|stopped <command>`. `kill [-SIG] <pid>` is the
 //! external `kill.elf`. On `exit` the shell SIGKILLs every stopped job (the
@@ -69,7 +69,7 @@ use ulib::{
     tcsetpgrp, wait_flags, wifcontinued, wifstopped, write, write_all, Line, Stat, CWD_MAX,
     KIND_FILE, MAX_ARGC, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGCONT,
     SIGINT, SIGKILL, SIGTSTP, SIGTTIN, SIGTTOU, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDIN_FILENO,
-    STDOUT_FILENO, WNOHANG, WUNTRACED,
+    STDOUT_FILENO, WCONTINUED, WNOHANG, WUNTRACED,
 };
 
 /// Longest input line, matching the kernel shell.
@@ -661,10 +661,13 @@ fn job_note_stop(pid: u64) -> bool {
     false
 }
 
-/// Poll every job with `WNOHANG|WUNTRACED`; print `[N] done (status S)` for
-/// the ones that finished, `[N] stopped <cmd>` once when a job stops (SIGTTIN
-/// on a background reader, Ctrl-Z), and free finished slots. Called before
-/// each prompt.
+/// Poll every job with `WNOHANG|WUNTRACED|WCONTINUED`; print `[N] done
+/// (status S)` for the ones that finished, `[N] stopped <cmd>` once when a job
+/// stops (SIGTTIN on a background reader, Ctrl-Z), and free finished slots.
+/// `WCONTINUED` clears a stale stop flag on an external SIGCONT; a job whose
+/// stages all finished while stopped is marked done regardless (a stopped job
+/// can be killed without `bg`/`fg`, so `stopped` must not pin the slot).
+/// Called before each prompt.
 fn reap_jobs() {
     let mut i = 0;
     while i < MAX_JOBS {
@@ -674,7 +677,7 @@ fn reap_jobs() {
                 let (pid, done) = (jobs()[i].pids[k], jobs()[i].done[k]);
                 if !done {
                     let mut st = 0u64;
-                    let r = wait_flags(pid, Some(&mut st), WNOHANG | WUNTRACED);
+                    let r = wait_flags(pid, Some(&mut st), WNOHANG | WUNTRACED | WCONTINUED);
                     if r == pid as i64 {
                         if wifstopped(st) {
                             // The stop notice is emitted after the per-stage
@@ -695,6 +698,11 @@ fn reap_jobs() {
                     }
                 }
                 k += 1;
+            }
+            // A job can stop, then die (SIGKILL or an external SIGCONT+exit)
+            // without fg/bg ever clearing `stopped`: all stages done wins.
+            if jobs()[i].used && job_finished(&jobs()[i]) {
+                jobs()[i].stopped = false;
             }
             if jobs()[i].used && jobs()[i].stopped && !jobs()[i].stop_printed {
                 print_stopped(i);
