@@ -11,6 +11,12 @@
 # an exception dump gets `  -> function+0xoffset` appended. Symbols come from
 # `llvm-nm -n` in the rust sysroot (llvm-tools); no debug info is required for
 # function+offset, but addr2line is used for file:line when it works.
+#
+# A frame pointer's saved RIP is a RETURN address: it points AFTER the call.
+# Look it up at addr-1 (but print the original address) so the line maps to
+# the call site. The exception's faulting RIP is exact: `bt #0` after an
+# EXCEPTION, `ubt #0`, and every `rip=` line. Panic `bt #0` is the panic
+# handler's return address, so it is adjusted like all frames >= 1.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -118,6 +124,11 @@ symbol_for() {
     printf '%s' "$annot"
 }
 
+adjust_for_return() {
+    hex=$(printf '%s' "$1" | sed 's/^0[xX]//' | tr 'A-F' 'a-f')
+    printf '0x%016x' "$((0x$hex - 1))"
+}
+
 annotate() {
     line=$1
     addr=$2
@@ -129,10 +140,25 @@ if [ -n "$LOG" ]; then
 else
     exec 3<&0
 fi
+fault_kind=
 while IFS= read -r line <&3; do
-    addr=
     case $line in
-        '  bt #'*|'  ubt #'*)
+        'KERNEL PANIC'*) fault_kind=panic ;;
+        'EXCEPTION'*) fault_kind=exception ;;
+        'process: fault'*) fault_kind=user ;;
+    esac
+    addr=
+    kind=
+    num=
+    case $line in
+        '  bt #'*)
+            kind=bt
+            num=$(printf '%s\n' "$line" | sed -n 's/.*#[0-9][0-9]* .*/&/p' | sed 's/.*#\([0-9][0-9]*\).*/\1/')
+            addr=$(printf '%s\n' "$line" | sed -n 's/.*#[0-9][0-9]* \(0x[0-9a-fA-F]*\).*/\1/p')
+            ;;
+        '  ubt #'*)
+            kind=ubt
+            num=$(printf '%s\n' "$line" | sed -n 's/.*#[0-9][0-9]* .*/&/p' | sed 's/.*#\([0-9][0-9]*\).*/\1/')
             addr=$(printf '%s\n' "$line" | sed -n 's/.*#[0-9][0-9]* \(0x[0-9a-fA-F]*\).*/\1/p')
             ;;
         *'rip=0x'*)
@@ -140,7 +166,17 @@ while IFS= read -r line <&3; do
             ;;
     esac
     if [ -n "$addr" ]; then
-        annotate "$line" "$addr"
+        lookup=$addr
+        if [ "$kind" = bt ] && [ "$num" != 0 ]; then
+            lookup=$(adjust_for_return "$addr")
+        elif [ "$kind" = bt ] && [ "$num" = 0 ] && [ "$fault_kind" != exception ]; then
+            # Panic (or an unknown kernel stop): the handler's saved RIP is a
+            # return address. An EXCEPTION's #0 is the faulting instruction.
+            lookup=$(adjust_for_return "$addr")
+        elif [ "$kind" = ubt ] && [ "$num" != 0 ]; then
+            lookup=$(adjust_for_return "$addr")
+        fi
+        annotate "$line" "$lookup"
     else
         printf '%s\n' "$line"
     fi

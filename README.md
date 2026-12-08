@@ -61,7 +61,7 @@ nix develop -c scripts/unit.sh -- --nocapture
 
 カーネルのパニックは `KERNEL PANIC: file:line: message`、リング0例外は `EXCEPTION N (...) err=...` の後に、フレームポインタをたどった `  bt #N 0x...` を出します（最大24フレーム、8バイト境界・単調増加・既知のカーネルスタック内だけを読む）。リング3の `process: fault` では `  ubt #N 0x...` も出ます。ユーザ側の連鎖は `copy_from_user` 経由で読むので、壊れた `rbp` でもカーネルを巻き込みません。この処理は BKL・ヒープ・コンソールロックを取らず、AP上でも panic 中でも動きます。
 
-`scripts/symbolize.sh [log [elf]]` はシリアルログ（省略時は stdin）の `bt`/`ubt` と `rip=` のアドレスに `function+0xoffset` を付けます。ログと一緒に `build/kernel.debug.elf` を渡すと、`addr2line` が使える環境では `file:line` も付きます。`llvm-nm` は rust sysroot の llvm-tools から取ります。
+`scripts/symbolize.sh [log [elf]]` はシリアルログ（省略時は stdin）の `bt`/`ubt` と `rip=` のアドレスに `function+0xoffset` を付けます。フレームの保存 RIP は RETURN アドレス（call の直後）なので、表示は元のアドレスのまま、シンボルと `file:line` は `addr - 1` で引きます。例外の `bt #0`・`ubt #0`・`rip=` はフォールトした命令そのものなので調整しません（パニックの `bt #0` はハンドラの戻りアドレスなので調整します）。ログと一緒に `build/kernel.debug.elf` を渡すと、`addr2line` が使える環境では `file:line` も付きます。`llvm-nm` は rust sysroot の llvm-tools から取ります。
 
 ```sh
 nix develop -c scripts/symbolize.sh build/shard-kern/serial.log build/kernel.debug.elf
