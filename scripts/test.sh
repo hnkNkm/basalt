@@ -16,6 +16,13 @@ SMP=${SMP:-4}
 # user-mode network. Every shard gets its own free host ports; the `net`
 # shard uses them, the others only prove the NIC still attaches.
 NET=${NET:-1}
+# Empty = QEMU default (TCG); ACCEL=kvm is an opt-in Linux test.
+ACCEL=${ACCEL:-}
+if [ -n "$ACCEL" ]; then
+    ACCELARGS="-accel $ACCEL"
+else
+    ACCELARGS=
+fi
 OVMF_CODE=${OVMF_CODE:?OVMF_CODE not set - run inside 'nix develop'}
 OVMF_VARS=${OVMF_VARS:?OVMF_VARS not set - run inside 'nix develop'}
 SHARD_TIMEOUT=${SHARD_TIMEOUT:-240}
@@ -83,7 +90,7 @@ if [ -z "${P5_SHARD:-}" ]; then
     run_shard() {
         s=$1
         t0=$(date +%s)
-        if env SMP="$SMP" NET="$NET" OVMF_CODE="$OVMF_CODE" OVMF_VARS="$OVMF_VARS" \
+        if env SMP="$SMP" NET="$NET" ACCEL="$ACCEL" OVMF_CODE="$OVMF_CODE" OVMF_VARS="$OVMF_VARS" \
             SHARD_TIMEOUT="$SHARD_TIMEOUT" P5_SHARD="$s" P5_SKIP_BUILD=1 \
             "$0" > "build/shard-$s/driver.log" 2>&1; then
             st=0
@@ -235,7 +242,7 @@ serial_pid=$!
 exec 5>&-
 
 timeout "$TOTAL_TIMEOUT" qemu-system-x86_64 \
-    -machine q35 -cpu max -smp "$SMP" -m 512M $NETARGS \
+    -machine q35 -cpu max -smp "$SMP" -m 512M $NETARGS $ACCELARGS \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file="$VARS" \
     -drive format=raw,file="$IMG" \
