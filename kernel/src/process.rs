@@ -1338,7 +1338,6 @@ impl LoadErr {
 }
 
 struct Loaded {
-    slot: usize,
     pid: u64,
     entry: u64,
 }
@@ -1427,7 +1426,6 @@ fn load(
     p.fds.install_std(inherit.unwrap_or_else(crate::fd::fresh_std));
     p.state = State::Runnable;
     Ok(Loaded {
-        slot,
         pid,
         entry: img.entry,
     })
@@ -2877,7 +2875,6 @@ unsafe extern "sysv64" fn cleanup_all_dead() {
 }
 
 core::arch::global_asm!(
-    ".intel_syntax noprefix",
     //
     // Save the shell's callee-saved registers and boot-stack rsp, remember
     // the kernel CR3, then enter the first process through its synthetic

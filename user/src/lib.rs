@@ -254,7 +254,7 @@ extern "C" {
 /// blocked `read`/`wait`/pipe write restarts after the handler, `sleep_ms`
 /// returns early.
 pub fn sigaction(sig: u64, handler: extern "C" fn(u64)) -> i64 {
-    sigaction_raw(sig, handler as usize as u64, __ulib_sigreturn as usize as u64)
+    sigaction_raw(sig, handler as usize as u64, __ulib_sigreturn as *const () as usize as u64)
 }
 
 /// `sigaction` with explicit `SIG_DFL` / `SIG_IGN` / address values.

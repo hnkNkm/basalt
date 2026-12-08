@@ -515,7 +515,7 @@ pub extern "C" fn _start() -> ! {
     // The kernel must not write through read-only user pages: this program's
     // own text (PRESENT|USER, not writable) as the destination of `read`,
     // `stat` and `pipe` is refused, and the text is intact afterwards.
-    let text = _start as usize as u64;
+    let text = _start as *const () as usize as u64;
     let before = unsafe { core::ptr::read_volatile(text as *const u32) };
     let fr = open_cstr(c"demo.txt", O_RDONLY);
     check(fr >= 3, 194);

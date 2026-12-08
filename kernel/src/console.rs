@@ -14,7 +14,6 @@ static CONSOLE: Mutex<Option<Console>> = Mutex::new(None);
 pub struct Console {
     base: *mut u32,
     stride_px: u64,
-    width: u64,
     height: u64,
     cols: u64,
     rows: u64,
@@ -36,7 +35,6 @@ pub fn init(bi: &BootInfo) {
     let c = Console {
         base: bi.fb_addr as *mut u32,
         stride_px: bi.fb_stride_px,
-        width: bi.fb_width,
         height: bi.fb_height,
         cols: bi.fb_width / 8,
         rows: bi.fb_height / 8,

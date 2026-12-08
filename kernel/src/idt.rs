@@ -464,7 +464,6 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
 }
 
 core::arch::global_asm!(
-    ".intel_syntax noprefix",
     // One stub per vector. `has_err=1` vectors already have the CPU-pushed
     // error code on the stack; the others get a synthetic 0 so the register
     // block and the stack frame shape stay identical.

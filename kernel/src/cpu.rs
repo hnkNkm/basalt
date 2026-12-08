@@ -26,9 +26,9 @@ const ECX_UMIP: u32 = 1 << 2;
 /// Enable every supported hardening feature and log one `[os] cpu:` line.
 /// Call once, with the kernel CR3 active and before the first user process.
 pub fn init() {
-    // SAFETY: CPUID is always available in long mode; leaf 7 is only read
-    // when the maximum basic leaf covers it.
-    let (ebx, ecx) = unsafe {
+    // CPUID is always available in long mode; leaf 7 is only read when the
+    // maximum basic leaf covers it.
+    let (ebx, ecx) = {
         if __cpuid_count(0, 0).eax >= 7 {
             let r = __cpuid_count(7, 0);
             (r.ebx, r.ecx)
