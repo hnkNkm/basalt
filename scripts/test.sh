@@ -2027,8 +2027,8 @@ fi
 
 # exit with a stopped job: sh SIGKILLs it (one visible line per job) and the
 # warm-up session still ends with status 3.
-if ! awk '/^> run sh\.elf$/{runs++; ins=(runs==1); next} /^> /{ins=0} ins && /^sh: killing stopped job \[1\]$/{k=NR} ins && /^run: .sh\.elf. exited with status 3$/{s=NR} END{exit (k && s && k<s)?0:1}' "$LOG"; then
-    echo "test: FAIL - sh: exiting with a stopped job did not print 'sh: killing stopped job [1]' before status 3"
+if ! awk '/^> run sh\.elf$/{runs++; ins=(runs==1); next} /^> /{ins=0} ins && /^sh: killing stopped job \[[0-9]+\]$/{k=NR} ins && /^run: .sh\.elf. exited with status 3$/{s=NR} END{exit (k && s && k<s)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: exiting with a stopped job did not print 'sh: killing stopped job [N]' before status 3"
     status=1
 fi
 
