@@ -10,7 +10,7 @@ kernel/   フリースタンディングカーネル (x86_64-os 独自ターゲ�
 kcore/    カーネルと共有する純粋ロジック (path / VMA / ELF 検証 / FAT の名前・BPB / ネットの checksum)。ホストで unit test
 user/     リング3 プログラム (init のユーザシェル sh を含む, x86_64-user 独自ターゲット, no_std)
 common/   boot・kernel・user で共有する BootInfo 構造体・アドレス定数・システムコール番号・fd/seek 定数
-scripts/  build.sh / run.sh / test.sh / unit.sh / debug.sh / symbolize.sh
+scripts/  build.sh / run.sh / test.sh / unit.sh / debug.sh / symbolize.sh / lint.sh
 ```
 
 ## ビルド・実行・テスト
@@ -54,6 +54,16 @@ nix develop -c scripts/unit.sh -- --nocapture
 ```
 
 `scripts/unit.sh` はホスト triple を `rustc -vV` から取り、`-Zbuild-std=` で build-std を空にして std との衝突を避けます (`RUSTC_BOOTSTRAP=1` はスクリプトが設定)。カーネル側で純粋関数を移したときはテストも一緒に移し、カーネルは `kcore::<module>::...` を import します。同じロジックやテストを `kernel/` に二重に置かないでください。
+
+## 整形・Lint
+
+`rustfmt.toml` は edition だけを指定した最小構成です。整形は `cargo fmt --all`、Lint は `scripts/lint.sh` が `cargo fmt --all --check` と全クレートの clippy (`-D warnings`) を実行します（kernel/user/boot は実ターゲット、common/kcore はホスト、kcore は `--tests` も）。`scripts/test.sh` には入れていません。CI（ステップ5）がこれを呼びます。
+
+```sh
+nix develop -c scripts/lint.sh
+```
+
+Lint 修正は意味を変えない範囲だけです。MMIO/volatile・インライン asm・`repr`/ABI・ループ境界・算術の意味は clippy のために変えません。ハードウェア/ABI 上必要な指摘は `#[allow(clippy::...)]` と一行の理由を付けます。`static mut` の `&raw` アクセスもそのままです。整形のみのコミット `9f71216` は `.git-blame-ignore-revs` に登録しています。
 
 `test.sh` はブート順序 (バナー → `[os] init: starting sh.elf` → sh の挨拶 → `$ ` → `exit` → カーネルの `ready.` → `> `)、組み込みコマンド (help/version/ls/cat/date/uptime/clear)、異常系、全ユーザプログラム、stdin エコー、スケジューラの交互実行、`meminfo` によるフレームリーク確認、リング3 のクラッシュ復帰、ユーザ空間シェル `sh.elf` (組み込み・外部コマンド・終了コード・Dead スロットの遅延回収)、`dup`/`dup2`/`pipe` とリダイレクション・パイプライン (`wc`/`grep`、4 KiB のパイプを通る `cat kernel.elf | wc` のバイト数一致、`busy | wc` の Ctrl-C)、ファイル書き込み (`wr`/`cp`/`mkdir`/`rm`/`rmdir`、長いファイル名 (`build.sh` が `long-file-name.txt` を置き、ホスト側で `mtype`/`mdir` と `fsck.fat -n` により LFN エントリを検証)、256 セクタを超える `cp kernel.elf k2.elf`、`close` せず終了しても反映されること) とテスト終了後のホスト側検証 (mtools の `mtype`/`mdir`/`mcopy` で内容を確認し、2 つの FAT コピーの一致と `fsck.fat -n` も確認)、割り込み (ACPI/APIC/IOAPIC の起動ログ、`irqs` のカウンタ (AHCI の MSI 完了割り込みを含む)、`sleep 3000` を挟んだ `uptime` がホストの時計と合うこと)、`fork` と CoW (`forkt`、`run forkt.elf` 前後のフレーム数一致で参照カウントの収支を確認)、無名 mmap (`mmapt` / `mmapt hole` / `mmapt ro` の 142、`run mmapt.elf` 前後のフレーム数一致)、CPU 保護機能 (起動ログの `smep on, smap on, umip on`、`cpuhard` / `cpuhard umip` の終了コード 141)、Ctrl-C (`busy`/`sleep 100000` の終了コード 130、`^C` での行破棄、カーネルシェルの `run busy.elf`) と `kill` (`killt`)、1 MiB を超えるファイル (3 MiB の `BIG.BIN` の `ls` / `cat | wc` / `cp` / `wr -a`、カーネルシェルの `cat` が 1 MiB で切れないこと、`cp` 中のカーネルヒープの増加が 512 KiB 未満であること、ホスト側の `cmp`)、`exec` とカレントディレクトリ (`cd`/`pwd`、相対パス、`/` と `/bin` からのコマンド検索、`exect`、測定セッション末尾の `exec hello` で `sh` が置き換わりカーネルの `> ` に戻ること、ホスト側の `D1/F.TXT`) までを検証します。 ネットワークは `nett` (ソケット)、ホストとの UDP エコー往復 (`host: udp echo ok`)、ゲストからホストへの送信 (`host: udp recv ok`) を検証します (`NET=0` では NIC なしの経路になり、`nett` だけが実行されます)。
 

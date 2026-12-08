@@ -117,7 +117,7 @@ kernel/src/      Flat module-per-subsystem: main.rs + 34 modules (the `mod` line
 kcore/src/       Pure host-testable logic used by the kernel (fat, elf, path, vma, net); tests inline
 common/src/      lib.rs: BootInfo/MemEntry, address constants, syscall/fd/seek constants
 user/src/        lib.rs = `ulib`; main.rs = `hello`; bin/ = crash, probe, echo, heap, fdtest, spin_a, spin_b, panic, sleep, args, spawnt, pipet, sh, ls, cat, malloct, date, uptime, yieldt, busy, kill, killt, wr, rm, mkdir, rmdir, cp, wrnc, wc, grep, cpuhard, mmapt, forkt, exect, sigt, smpt, udpecho, udpsend, nett
-scripts/         build.sh, run.sh, test.sh, unit.sh, debug.sh, symbolize.sh, demo.txt, t/*.sh guest scripts
+scripts/         build.sh, run.sh, test.sh, unit.sh, debug.sh, symbolize.sh, lint.sh, demo.txt, t/*.sh guest scripts
 .worktrees/      git worktrees p0, p1, qa (full tree copies) - exclude from searches, never edit
 ```
 
@@ -178,6 +178,7 @@ nix develop -c scripts/test.sh   # non-interactive form of any of the above
 nix develop -c scripts/unit.sh   # host unit tests for kcore (test.sh runs this first; ~1 s cached)
 scripts/debug.sh                 # QEMU paused with -s -S; prints the lldb recipe
 scripts/symbolize.sh [log [elf]] # offline bt/ubt/rip -> function+offset (+file:line)
+scripts/lint.sh                 # rustfmt --check + clippy -D warnings for every crate
 ```
 
 - `build.sh` needs cargo + mtools + the rust `llvm-tools` component (`llvm-objcopy`). It keeps `build/kernel.debug.elf` (the unstripped kernel with DWARF, ~1.1 MB) and installs `--strip-debug` copies of every ELF on the image, so the boot loader's `kernel.elf` stays small (`.symtab` is kept for `scripts/symbolize.sh`). It does `rm -rf build` first, so `build/VARS.fd` (NVRAM) and logs are wiped on every build. It stages `build/esp/`, creates a 64 MiB image (`truncate`, C130 H16 S63, `mformat`) and copies `EFI/BOOT/BOOTX64.EFI`, `kernel.elf`, `demo.txt` and a second copy `long-file-name.txt` (both from `scripts/demo.txt`; the latter makes mtools write LFN entries) and the user ELFs as uppercase 8.3 names: `HELLO.ELF CRASH.ELF PROBE.ELF ECHO.ELF HEAP.ELF FDTEST.ELF SPIN_A.ELF SPIN_B.ELF PANIC.ELF SLEEP.ELF ARGS.ELF SPAWNT.ELF PIPET.ELF SH.ELF LS.ELF CAT.ELF MALLOCT.ELF DATE.ELF UPTIME.ELF YIELDT.ELF BUSY.ELF KILL.ELF KILLT.ELF WR.ELF RM.ELF MKDIR.ELF RMDIR.ELF CP.ELF WRNC.ELF WC.ELF GREP.ELF CPUHARD.ELF MMAPT.ELF FORKT.ELF EXECT.ELF SIGT.ELF`, plus `BIG.BIN`: a generated 3 MiB file (awk: 786432 unique 4-byte words, bytes 1..127, so any misplaced block differs) for the >1 MiB streaming tests.
@@ -195,7 +196,10 @@ Host tests are different: `scripts/unit.sh` targets the host triple and override
 
 - Release profile: `opt-level = 2`, `panic = "abort"`, `codegen-units = 1`, `lto = "thin"`. Link args: kernel `-Tkernel/linker.ld --gc-sections --nmagic`, user `-Tuser/link.ld`. Kernel code model `kernel`, user `small`; soft-float, no SSE/MMX/AVX, redzone disabled.
 - Adding a user program: `[[bin]]` in `user/Cargo.toml` + `user/src/bin/<name>.rs`, a `cp` and an uppercase 8.3 `mcopy` line in `scripts/build.sh`, and a case in `scripts/test.sh`.
-- No `cargo run`, Makefile/justfile, CI config, rustfmt or clippy config. Host tests are `scripts/unit.sh` (only `kcore`); `scripts/test.sh` runs it first, so a pure-logic regression fails in seconds instead of after the QEMU suite. Do not invent other test commands.
+- **Formatting:** all Rust is `cargo fmt --all` with the minimal `rustfmt.toml` (`edition = "2021"`). The formatting change `9f71216` is listed in `.git-blame-ignore-revs`; use `git config blame.ignoreRevsFile .git-blame-ignore-revs` locally. A formatting-only commit must contain no logic, ABI, asm or string changes.
+- **Linting:** `scripts/lint.sh` runs `cargo fmt --all --check` and clippy with `-D warnings` for boot/kernel/user with their real targets and for common/kcore on the host (kcore with `--tests`). It is deliberately not part of `scripts/test.sh`; CI (step 5) calls it. Do not switch a crate to host clippy without `-Zbuild-std=` (the workspace config otherwise mixes a custom `alloc` with the host `std`).
+- **Clippy fixes:** only semantics-preserving changes. Never alter MMIO/volatile accesses, inline asm, `repr`/ABI layouts, loop bounds or arithmetic to satisfy a lint. For hardware/ABI code where a lint is wrong, use a targeted `#[allow(clippy::...)]` with a one-line reason; crate-level allows need the reason in the commit body. `static mut` remains accessed through `&raw`/raw pointers even where clippy suggests a direct reference (`deref_addrof`).
+- Host tests are `scripts/unit.sh` (only `kcore`); `scripts/test.sh` runs it first, so a pure-logic regression fails in seconds instead of after the QEMU suite. Do not invent other test commands.
 - Frame pointers are enabled by the per-target `rustflags` in `.cargo/config.toml` (`-C force-frame-pointers=yes`, kernel and user). Rustflags are part of Cargo's fingerprint, so a normal build rebuilds; a target-JSON change alone does not invalidate fingerprints. Do not replace this with only a target-JSON option.
 - The `.cargo/config.toml` target blocks also carry the link scripts; do not remove the frame-pointer flag when editing them.
 
@@ -223,6 +227,7 @@ Host tests are different: `scripts/unit.sh` targets the host triple and override
 - User ABI: numbers/flags live in `common/src/lib.rs`; `ulib` re-exports them. `ulib` API: `raw_syscall`, `exit`, `write`, `read`, `open_cstr(&CStr, flags)` (e.g. `c"demo.txt"`; no `&str` variant), `close`, `lseek`, `brk`, `sleep_ms`, `getpid`, `spawn(&CStr, &[&CStr])`, `exec(&CStr, &[&CStr])` (returns only on failure), `chdir(&CStr)`, `getcwd(&mut [u8])` (length or -1), `wait(pid, Option<&mut u64>)`, `yield_now()`, `uptime_ms()`, `time()` (+ re-exported `civil_from_epoch`/`days_from_civil`/...), `Line::num_pad`, `getdents(fd, &mut [DirEnt]) -> i64` (entry count, 0 at the end), `stat(&CStr, &mut Stat) -> i64` (re-exports `DirEnt`, `Stat`, `KIND_*`), `arg(argv, i)`, `socket()`, `bind(fd, port)`, `sendto(fd, &[u8], &SockAddr)`, `recvfrom(fd, &mut [u8], &mut SockAddr)` (+ `raw_syscall4`, `ip4`, `parse_ip4`, `parse_num`, `Line::ip`), `Line` (fmt-free line builder), `puts`; wrappers return `i64` (-1 on error) except `brk` (`u64`).
 - User programs: `#[unsafe(no_mangle)] pub extern "C" fn _start() -> !` (or `_start(argc: usize, argv: *const *const c_char)`; `rdi`/`rsi` are set by the kernel), no own `#[panic_handler]` (the single handler lives in `ulib`: writes `panic\n` to stderr, `exit(101)`; only `crash.rs`, which does not link ulib, keeps a `loop {}` handler), linked at `0x400000`. `ulib` provides `memcpy`/`memmove`/`memset`/`memcmp`/`bcmp` (`user/src/mem.rs`, `global_asm` ported from `memfuncs.rs`; `compiler_builtins`' `mem` feature is off, so there is no duplicate) and a `#[global_allocator]` (`user/src/heap.rs`, first-fit free list over `brk`), so ordinary Rust (stack arrays, slice `==`, `format!`, `Vec`/`String`/`Box`) works. `ulib` re-exports the crate: write `use ulib::alloc::vec::Vec;`, not `extern crate alloc;`. Still avoid `CStr::from_ptr`/`strlen` (not provided; use `ulib::arg`). Programs that do not link `ulib` (`crash`) get none of this. Out of memory (`brk` fails, e.g. past the 64 MiB window) makes `alloc` return null; the default alloc-error path panics → `panic`, exit 101 (`malloct oom`). Check that a new program links.
 - README is Japanese; code and `test.sh` are the source of truth. Source comments/doc comments are English.
+- Formatting: `cargo fmt --all` is mechanical; a dedicated fmt commit is listed in `.git-blame-ignore-revs`. `scripts/lint.sh` is the local/CI gate. New lint suppressions must name the lint and give a one-line reason; do not suppress a whole crate except for a documented structural rule (currently only the kernel's explicit table-index loops and entry ABI).
 - Git: commit subjects are Japanese prose with a prefix, either English conventional (`fix:`, `docs:`, `test:`, `refactor:`, `chore:`, `feat:`, `merge:`) or Japanese scope (`カーネル:`, `ユーザ:`, `ドキュメント:`, `修正:`). Work happens on `feat/<topic>` branches merged with `merge: <topic> を <branch> に統合`.
 
 ### High-risk invariants (read before editing kernel code)
@@ -266,7 +271,7 @@ Host tests are different: `scripts/unit.sh` targets the host triple and override
 
 |Path|Why it matters|
 |---|---|
-|`Cargo.toml`|Workspace members, release profile|
+|`Cargo.toml`, `rustfmt.toml`, `.git-blame-ignore-revs`|Workspace members/release profile, minimal formatting config, fmt hash to ignore|
 |`.cargo/config.toml`|`RUSTC_BOOTSTRAP`, `build-std`, relative `RUST_TARGET_PATH`, per-target link args and `force-frame-pointers=yes`|
 |`kernel/x86_64-os.json`, `user/x86_64-user.json`|Custom targets (`rust-lld`, soft float, no redzone)|
 |`kernel/linker.ld`, `user/link.ld`|Kernel at `0xffffffff80100000` (phys 1 MiB); user fixed at `0x400000`|
@@ -283,7 +288,7 @@ Host tests are different: `scripts/unit.sh` targets the host triple and override
 |`kcore/src/fat.rs`|Host-tested BPB parsing, LFN assembly/planning and 8.3 aliases; the kernel's `fat.rs` keeps mount, I/O and the cache|
 |`kcore/src/net.rs`|Host-tested big-endian and checksum helpers used by `kernel/src/net.rs`|
 |`user/src/lib.rs`|`ulib` wrappers for all ring-3 binaries|
-|`scripts/build.sh`, `scripts/test.sh`, `unit.sh`, `debug.sh`, `symbolize.sh`|Image assembly (debug sidecar + stripped image), QA contract, host tests, QEMU/lldb debugging, offline symbolization|
+|`scripts/build.sh`, `scripts/test.sh`, `unit.sh`, `debug.sh`, `symbolize.sh`, `lint.sh`|Image assembly (debug sidecar + stripped image), QA contract, host tests, QEMU/lldb debugging, offline symbolization, fmt/clippy gate|
 |`flake.nix`|Pinned toolchain, QEMU, mtools, dosfstools (`fsck.fat`), X64 OVMF|
 
 ## Runtime/Tooling Preferences
