@@ -43,6 +43,10 @@ const APIC_BASE_X2APIC: u64 = 1 << 10;
 const CALIBRATION_PIT_COUNTS: u16 = 59_659;
 const CALIBRATION_TICKS: u32 = 5;
 const CALIBRATION_SAMPLES: u32 = 4;
+/// A sample below this is a PIT/OUT2 artefact (e.g. an early terminal count),
+/// not a real LAPIC rate. Reject it; if every sample is rejected the caller
+/// falls back to the PIC/PIT path.
+const CALIBRATION_MIN_PER_TICK: u32 = 100_000;
 
 /// PIT channel 2 one-shot helpers (speaker gate off, no interrupt).
 fn pit2_arm(count: u16) {
@@ -179,7 +183,9 @@ fn spin_until(done: impl Fn() -> bool) -> bool {
 }
 
 /// Measure LAPIC timer counts per `timer::HZ` tick against PIT channel 2's
-/// one-shot output. Channel 0's IRQ is not used as the reference: under TCG
+/// one-shot output. Each sample can spin up to `CALIBRATION_SPIN_LIMIT`
+/// iterations; a broken PIT therefore costs at most ~4x that before the
+/// caller falls back to the PIC/PIT path. Channel 0's IRQ is not used as the reference: under TCG
 /// with several guests running a delayed/coalesced PIT interrupt inflates the
 /// window (observed up to 3x). Channel 2 counts down in hardware and its OUT
 /// bit is polled, so a descheduled vCPU pauses both clocks together.
@@ -208,6 +214,9 @@ pub fn calibrate() -> Result<u32, &'static str> {
             continue;
         }
         let per_tick = (u32::MAX - cur) / CALIBRATION_TICKS;
+        if per_tick < CALIBRATION_MIN_PER_TICK {
+            continue;
+        }
         if per_tick < best {
             best = per_tick;
         }

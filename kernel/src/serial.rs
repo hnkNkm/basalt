@@ -35,7 +35,11 @@ pub fn drain_rx() {
 /// IRQ4 handler: drain every pending byte. IIR bit 0 = no interrupt; 0b010 /
 /// 0b110 = RX data / FIFO timeout; 0b011 = line status (read LSR to clear).
 pub fn on_irq() {
-    loop {
+    // Bound the drain: a broken/misbehaving UART that keeps re-asserting a
+    // status source must not spin with IF=0 and the BKL held. 64 iterations
+    // cover four full 16-byte FIFOs plus status interrupts; the next IRQ (or
+    // `drain_rx`) picks up anything left.
+    for _ in 0..64 {
         let iir = Port(COM1 + 2).inb();
         if iir & 0x01 != 0 {
             return;
