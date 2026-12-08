@@ -1115,8 +1115,8 @@ check_common() {
         echo "test: FAIL - boot log lacks the IOAPIC keyboard route (irq1 -> vector 33)"
         status=1
     fi
-    if ! grep -Eq '^\[os\] serial: rx irq4 -> vector 34$' "$LOG"; then
-        echo "test: FAIL - boot log lacks the COM1 receive route ('[os] serial: rx irq4 -> vector 34')"
+    if ! grep -Eq '^\[os\] serial: rx irq4 -> vector 36$' "$LOG"; then
+        echo "test: FAIL - boot log lacks the COM1 receive route ('[os] serial: rx irq4 -> vector 36')"
         status=1
     fi
     if ! grep -q '^\[os\] irq: apic mode, pic masked' "$LOG" || grep -q 'pic/pit fallback' "$LOG"; then
@@ -1573,8 +1573,8 @@ if ! grep -Eq '^\[os\] ioapic: irq1 -> gsi [0-9]+ \(pin [0-9]+ of ioapic id [0-9
     status=1
 fi
 
-if ! grep -Eq '^\[os\] serial: rx irq4 -> vector 34$' "$LOG"; then
-    echo "test: FAIL - boot log lacks the COM1 receive route ('[os] serial: rx irq4 -> vector 34')"
+if ! grep -Eq '^\[os\] serial: rx irq4 -> vector 36$' "$LOG"; then
+    echo "test: FAIL - boot log lacks the COM1 receive route ('[os] serial: rx irq4 -> vector 36')"
     status=1
 fi
 

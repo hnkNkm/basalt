@@ -3,7 +3,7 @@
 //!
 //! Two modes, one dispatch path. The default is the APIC mode: the local APIC
 //! timer (vector 32), the I/O APIC (ISA IRQ1 -> vector 33) and COM1 RX
-//! (ISA IRQ4 -> vector 34), found through the ACPI MADT, with the 8259
+//! (ISA IRQ4 -> vector 36), found through the ACPI MADT, with the 8259
 //! remapped to 32..47 and fully masked. If the CPU has no local APIC or the
 //! RSDP/MADT cannot be used, the PIC + PIT path stays: the same vectors,
 //! with the PIC unmasking IRQ0/IRQ1/IRQ4. Handlers never care which one is
@@ -18,7 +18,7 @@ pub const VEC_TIMER: u32 = 32;
 /// Keyboard interrupt (PIC IRQ1 in the fallback, I/O APIC route otherwise).
 pub const VEC_KEYBOARD: u32 = 33;
 /// COM1 receive interrupt (PIC IRQ4 in the fallback, I/O APIC route otherwise).
-pub const VEC_SERIAL: u32 = 34;
+pub const VEC_SERIAL: u32 = 36;
 /// Reserved for the AHCI MSI (APIC mode only; the dispatch arm EOIs the LAPIC).
 pub const VEC_AHCI: u32 = 0x40;
 /// Watchdog tick used only while an AHCI command is awaited (see `ahci.rs`):
