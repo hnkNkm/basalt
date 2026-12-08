@@ -12,6 +12,7 @@ SMP=${SMP:-4}
 # guest and `nc -u 127.0.0.1 7777` on the host talk to each other). NET=0 = no
 # NIC.
 NET=${NET:-1}
+QEMU_EXTRA=${QEMU_EXTRA:-}
 if [ "$NET" = 1 ]; then
     NETARGS="-netdev user,id=n0,hostfwd=udp:127.0.0.1:${NET_PORT:-7777}-:7 -device virtio-net-pci,netdev=n0,disable-legacy=on"
 else
@@ -32,7 +33,7 @@ if [ ! -f build/VARS.fd ]; then
 fi
 
 exec qemu-system-x86_64 \
-    -machine q35 -cpu max -smp "$SMP" -m 512M $NETARGS \
+    -machine q35 -cpu max -smp "$SMP" -m 512M $NETARGS $QEMU_EXTRA \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file=build/VARS.fd \
     -drive format=raw,file=build/os.img \

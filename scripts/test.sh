@@ -375,6 +375,15 @@ run_cmd() {
     wait_prompt $((before + 1)) "$1" "${2:-$PROMPT_TIMEOUT}"
 }
 
+# crash_trigger CMD PATTERN: the last command of a shard. It halts the CPU, so
+# wait for the explicit fault/panic line and at least two backtrace frames
+# instead of a prompt.
+crash_trigger() {
+    send_keys "$1"
+    wait_for_log "$2" "$1" "$PROMPT_TIMEOUT" || return 1
+    wait_for_log '^  bt #1 ' "$1 backtrace" "$PROMPT_TIMEOUT"
+}
+
 # run_interactive CMD READY_PATTERN INPUT [READY_TIMEOUT]: type CMD, wait until
 # READY_PATTERN has matched one more line (the program started and is blocked
 # on stdin, or some other process finished), type INPUT + Enter, then wait for
@@ -1000,6 +1009,14 @@ drive_shard() {
         run_cmd "meminfo" || return 1
     fi
 
+    # Deliberate end-of-shard diagnostics. The machine halts, so these are
+    # the last commands; check_common allows exactly these after their marker.
+    if [ "$SHARD" = boot ]; then
+        crash_trigger "crash panic" "KERNEL PANIC" || return 1
+    elif [ "$SHARD" = kern ]; then
+        crash_trigger "crash fault" "^EXCEPTION 14 " || return 1
+    fi
+
     printf 'quit\n' >&3
 }
 
@@ -1086,7 +1103,7 @@ check_common() {
         echo "test: FAIL - kernel banner missing from $LOG"
         status=1
     fi
-    if grep -q "EXCEPTION\|KERNEL PANIC" "$LOG"; then
+    if ! awk '/^> crash (panic|fault)$/ { allow=1; next } /EXCEPTION|KERNEL PANIC/ { if (!allow) bad=1 } END { exit bad ? 1 : 0 }' "$LOG"; then
         echo "test: FAIL - kernel took an exception or panic (see $LOG)"
         status=1
     fi
@@ -1255,8 +1272,8 @@ if ! awk '/^> cat \/demo.txt$/{c=NR} /hello from the ESP/{if (c && NR > c) ok=1}
     status=1
 fi
 
-if grep -q "EXCEPTION" "$LOG"; then
-    echo "test: FAIL - kernel took an exception (see $LOG)"
+if ! awk '/^> crash (panic|fault)$/ { allow=1; next } /EXCEPTION|KERNEL PANIC/ { if (!allow) bad=1 } END { exit bad ? 1 : 0 }' "$LOG"; then
+    echo "test: FAIL - kernel took an exception or panic (see $LOG)"
     status=1
 fi
 
@@ -2201,6 +2218,40 @@ else
 fi
 
 fi
+
+# Deliberate crash diagnostics: the trigger must have produced a real
+# backtrace, and offline symbolization must map it back to the shell.
+if [ "$SHARD" = boot ] || [ "$SHARD" = kern ]; then
+    if [ "$SHARD" = boot ]; then
+        crash_marker="KERNEL PANIC"
+        crash_cmd="crash panic"
+    else
+        crash_marker="^EXCEPTION 14 "
+        crash_cmd="crash fault"
+    fi
+    if ! grep -q "$crash_marker" "$LOG" || ! grep -q "^> $crash_cmd$" "$LOG"; then
+        echo "test: FAIL - shard $SHARD did not run '$crash_cmd' and log '$crash_marker'"
+        status=1
+    fi
+    if [ "$(grep -c '^  bt #' "$LOG" || true)" -lt 2 ]; then
+        echo "test: FAIL - shard $SHARD crash did not emit at least 2 'bt #' lines"
+        status=1
+    fi
+    if ! scripts/symbolize.sh "$LOG" build/kernel.debug.elf > "$D/symbolized.log"; then
+        echo "test: FAIL - shard $SHARD symbolization failed"
+        status=1
+    else
+        if ! grep -q '^  bt #.*-> .*shell::' "$D/symbolized.log"; then
+            echo "test: FAIL - shard $SHARD backtrace did not symbolize to a shell function"
+            status=1
+        fi
+        if ! grep -q '^  bt #.*-> .*shell::run' "$D/symbolized.log"; then
+            echo "test: FAIL - shard $SHARD backtrace did not include shell::run"
+            status=1
+        fi
+    fi
+fi
+
 if [ "$status" -ne 0 ]; then
     echo "---- $LOG ----"
     cat "$LOG"
