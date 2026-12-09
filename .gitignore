@@ -5,3 +5,4 @@ dbg-serial.log
 dbg2-serial.log
 qemu-trace.log
 .direnv/
+/.omp/
