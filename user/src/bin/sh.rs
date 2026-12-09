@@ -66,14 +66,14 @@ use core::ffi::{c_char, CStr};
 use ulib::{
     arg, chdir, close, dup, dup2, exec, exit, getcwd, getpid, kill_group, open_cstr, pipe_flags,
     puts, read, set_cloexec, setpgid, sig_default, sig_ignore, spawn_flags, stat, tcgetpgrp,
-    tcsetpgrp, wait_flags, wifcontinued, wifstopped, write, write_all, Line, Stat, CWD_MAX,
-    KIND_FILE, MAX_ARGC, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGCONT,
-    SIGINT, SIGKILL, SIGTSTP, SIGTTIN, SIGTTOU, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDIN_FILENO,
-    STDOUT_FILENO, WCONTINUED, WNOHANG, WUNTRACED,
+    tcsetpgrp, tcsets, wait_flags, wifcontinued, wifstopped, write, write_all, Line, Stat, Termios,
+    CWD_MAX, KIND_FILE, MAX_ARGC, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
+    SIGCONT, SIGINT, SIGKILL, SIGTSTP, SIGTTIN, SIGTTOU, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG,
+    STDIN_FILENO, STDOUT_FILENO, WCONTINUED, WNOHANG, WUNTRACED,
 };
 
-/// Longest input line, matching the kernel shell.
-const MAX_LINE: usize = 128;
+/// Longest input line, matching the kernel editor's 256-byte line buffer.
+const MAX_LINE: usize = 256;
 /// `MAX_LINE` + NUL for the last word.
 const LINE_BUF: usize = MAX_LINE + 1;
 /// The line with a space on each side of every operator (at most 3x as long)
@@ -109,8 +109,11 @@ enum Input {
 /// ignored SIGINT falls back to ETX. The shell only collects the bytes and
 /// prints none of them itself.
 ///
-/// `read(0, 1 byte)` returns as soon as one byte is queued, so the 128-byte
+/// `read(0, 1 byte)` returns as soon as one byte is queued, so the 256-byte
 /// line cap and the Ctrl-C/newline paths still work one byte at a time.
+///
+/// A VEOF on a partial line returns those bytes without a newline; like a
+/// POSIX shell, this loop keeps collecting until Enter (or Ctrl-C).
 fn read_line(buf: &mut [u8; LINE_BUF]) -> Input {
     let mut len = 0;
     let mut one = [0u8; 1];
@@ -132,6 +135,13 @@ fn read_line(buf: &mut [u8; LINE_BUF]) -> Input {
             _ => {}
         }
     }
+}
+
+/// Restore the console's cooked default when the shell takes the tty back. A
+/// foreground job that changed (or was killed while changing) termios must
+/// not leave the shell with echo off or raw input.
+fn restore_tty() {
+    let _ = tcsets(STDIN_FILENO, &Termios::new());
 }
 
 /// Copy `src[..len]` to `out`, putting a space on each side of `|`, `<`, `>`
@@ -846,6 +856,7 @@ fn run_fg(argv: &[&CStr]) {
             if jobs()[idx].stopped {
                 print_stopped(idx);
                 tcsetpgrp(STDIN_FILENO, getpid() as u64);
+                restore_tty();
                 return;
             }
             continue;
@@ -859,6 +870,7 @@ fn run_fg(argv: &[&CStr]) {
         }
     }
     tcsetpgrp(STDIN_FILENO, getpid() as u64);
+    restore_tty();
     if jobs()[idx].stopped {
         return;
     }
@@ -1087,6 +1099,7 @@ fn run_line(
         wait_line(&pids[..spawned], spawned, &mut done, &mut last);
         if !background {
             tcsetpgrp(STDIN_FILENO, getpid() as u64);
+            restore_tty();
         }
         return;
     }
@@ -1110,6 +1123,7 @@ fn run_line(
     // shell ignores SIGTTOU, so the kernel's rule lets this through even
     // while a stopped job still owns the foreground.
     tcsetpgrp(STDIN_FILENO, getpid() as u64);
+    restore_tty();
     if stopped {
         if let Some(i) = add_job_at(&pids[..spawned], &done, pids[0], argv[0][0].to_bytes()) {
             jobs()[i].stopped = true;
@@ -1299,7 +1313,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                 match read_line(&mut buf) {
                     Input::Line(len) => len,
                     Input::Interrupted => continue,
-                    Input::Eof => sh_quit(1),
+                    Input::Eof => sh_quit(0),
                 }
             }
         };

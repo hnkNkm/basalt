@@ -1555,6 +1555,13 @@ if ! awk '/^> run echo\.elf$/{cmd=NR; loaded=0} /^run: loaded .echo\.elf./{if (c
     status=1
 fi
 
+# The measured `run echo.elf` must print exactly one hello between its
+# `run: loaded` line and the next prompt (ECHO is cleared for this program).
+if ! awk '/^> run echo\.elf$/{runs++; cmd=(runs==2); loaded=0; hellos=0; done=0} /^run: loaded .echo\.elf./{if (cmd) loaded=NR} /^hello$/{if (cmd && loaded && NR > loaded) hellos++} /^> /{if (cmd && loaded && hellos==1) done=1} END{exit done?0:1}' "$LOG"; then
+    echo "test: FAIL - measured run echo.elf did not print exactly one hello"
+    status=1
+fi
+
 if ! awk '/^> run echo\.elf$/{cmd=NR; loaded=0} /^run: loaded .echo\.elf./{if (cmd) loaded=NR} /^hello$/{if (loaded && NR > loaded) echoed=NR} /^> /{if (echoed && NR > echoed) done=NR} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); if (!done) before=v; else if (!after) after=v} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
     echo "test: FAIL - free frame count changed around the interactive echo.elf run"
     status=1
@@ -2178,12 +2185,14 @@ fi
 
 # ttyt raw: ISIG=0 must deliver Ctrl-C as 0x03, not kill the process; ESC is
 # data too. ECHO=1 makes the fd layer echo `z<` before the program's lines.
-if ! grep -Fq 'z<' "$LOG"; then
-    echo "test: FAIL - sh: ttyt raw did not echo the typed 'z<' through ECHO"
+# Scope every raw assertion to the measured run so the warm-up cannot satisfy it.
+raw_section=$(awk "$SHS"' ins && /^\$ ttyt raw$/{st=1; next} ins && st==1 && /^ttyt: raw ok$/{st=0; next} ins && st==1 {print}' "$LOG")
+if [ "$(printf '%s\n' "$raw_section" | grep -F -c 'z<' || true)" -ne 1 ]; then
+    echo "test: FAIL - sh: ttyt raw did not echo the typed 'z<' through ECHO exactly once"
     status=1
 fi
 for v in 122 60 27 3; do
-    if ! grep -Fq "ttyt: raw byte $v" "$LOG"; then
+    if ! printf '%s\n' "$raw_section" | grep -Fq "ttyt: raw byte $v"; then
         echo "test: FAIL - sh: ttyt raw did not read byte $v as data"
         status=1
     fi
