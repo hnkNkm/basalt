@@ -93,15 +93,20 @@ pub const CTRL_C: u8 = 0x03;
 /// or queue ETX for stdin when no process claims it (the shells treat ETX
 /// like a cancelled line).
 fn ctrl_c() {
-    if !crate::process::on_ctrl_c() {
+    if !crate::process::console_isig() || !crate::process::on_ctrl_c() {
         RING.push(CTRL_C);
     }
 }
 
 /// Ctrl-Z from any source: SIGTSTP to the console foreground process group.
-/// Nothing is queued when no process claims it.
+/// With `ISIG` clear it is ordinary input (`0x1a`); without a claiming
+/// foreground process nothing is queued, as before.
 fn ctrl_z() {
-    crate::process::on_ctrl_z();
+    if crate::process::console_isig() {
+        crate::process::on_ctrl_z();
+    } else {
+        RING.push(0x1a);
+    }
 }
 
 /// Drop every queued input byte (Ctrl-C/Ctrl-Z discard the partial line).
@@ -119,6 +124,8 @@ pub fn inject_serial(b: u8) {
         0x1a => ctrl_z(),
         0x0d | 0x0a => RING.push(b'\n'),
         0x08 | 0x7f => RING.push(0x08),
+        // ESC is data for a raw tty (and is ignored by both shells).
+        0x1b => RING.push(0x1b),
         b if b == b' ' || b.is_ascii_graphic() => RING.push(b),
         _ => {}
     }
@@ -196,6 +203,7 @@ pub fn pop() -> Option<u8> {
 
 fn lookup(sc: u8, shift: bool) -> Option<u8> {
     let (base, upper): (u8, u8) = match sc {
+        0x01 => (0x1b, 0x1b),
         0x02 => (b'1', b'!'),
         0x03 => (b'2', b'@'),
         0x04 => (b'3', b'#'),

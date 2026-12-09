@@ -85,7 +85,7 @@ use crate::process::Wait;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use common::{
-    DirEnt, DIRENT_NAME_MAX, FD_CLOEXEC, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_TRUNC,
+    DirEnt, DIRENT_NAME_MAX, ECHO, FD_CLOEXEC, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_TRUNC,
     STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO,
 };
 use core::cell::RefCell;
@@ -559,17 +559,7 @@ impl OpenFile {
                 if !crate::keyboard::input_ready(dst.len()) {
                     return Ok(Io::Block(Wait::Stdin));
                 }
-                // Ready: a newline lies within the first `dst.len()` bytes, or
-                // at least `dst.len()` bytes are queued, or the ring is full.
-                let mut n = 0;
-                while let Some(b) = crate::keyboard::pop() {
-                    dst[n] = b;
-                    n += 1;
-                    if b == b'\n' || b == crate::keyboard::CTRL_C || n == dst.len() {
-                        break;
-                    }
-                }
-                Ok(Io::Done(n))
+                Ok(read_raw(dst))
             }
             FileKind::File { file } => {
                 // A readable `/dev/tty` is the console input behind the same
@@ -582,6 +572,7 @@ impl OpenFile {
                     if !crate::keyboard::input_ready(dst.len()) {
                         return Ok(Io::Block(Wait::Stdin));
                     }
+                    return Ok(read_raw(dst));
                 }
                 match file.read(dst) {
                     Ok(n) => Ok(Io::Done(n)),
@@ -730,6 +721,25 @@ fn read_canonical(dst: &mut [u8]) -> Io {
         Some(n) => Io::Done(n),
         None => Io::Block(Wait::Stdin),
     }
+}
+
+/// Byte-oriented console read. The caller has checked `input_ready`. A raw
+/// tty with `ECHO` set echoes each consumed byte through the console sink
+/// (the byte-oriented path has no editor to do it).
+fn read_raw(dst: &mut [u8]) -> Io {
+    let echo = crate::process::console_tty().termios().lflag & ECHO != 0;
+    let mut n = 0;
+    while let Some(b) = crate::keyboard::pop() {
+        dst[n] = b;
+        n += 1;
+        if echo {
+            print_bytes(&[b]);
+        }
+        if b == b'\n' || b == crate::keyboard::CTRL_C || n == dst.len() {
+            break;
+        }
+    }
+    Io::Done(n)
 }
 
 /// Emit raw bytes. Valid UTF-8 goes through `print!` (serial + console);

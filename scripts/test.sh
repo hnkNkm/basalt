@@ -339,6 +339,12 @@ send_text() {
     done
 }
 
+# send_esc: ESC through the PS/2 keyboard (a data byte for a raw tty).
+send_esc() {
+    printf 'sendkey esc\n' >&3
+    sleep "$KEY_DELAY"
+}
+
 # Type a command over COM1, then press Enter (part of the line).
 send_keys() {
     type_serial "$1"
@@ -581,6 +587,22 @@ sh_tty_termios() {
     printf 'sendkey ret\n' >&3
     wait_log_count '^ttyt: termios ok$' $((ok_before + 1)) "ttyt termios to finish" "$PROMPT_TIMEOUT" || return 1
     wait_sh_prompt $((before + 1)) "ttyt termios" || return 1
+}
+
+# sh_tty_raw: raw mode receives `z`, `<`, ESC and serial Ctrl-C as data (the
+# last two are not signals); ECHO=1 makes the fd layer echo them. The program
+# prints each byte and `ttyt: raw ok`, then sh prompts again.
+sh_tty_raw() {
+    before=$(sh_prompt_count)
+    ready_before=$(log_count '^ttyt: raw ready$')
+    ok_before=$(log_count '^ttyt: raw ok$')
+    send_keys "ttyt raw"
+    wait_log_count '^ttyt: raw ready$' $((ready_before + 1)) "ttyt raw to become ready" "$PROMPT_TIMEOUT" || return 1
+    send_text "z<"
+    send_esc
+    send_serial_ctrl_c
+    wait_log_count '^ttyt: raw ok$' $((ok_before + 1)) "ttyt raw to finish" "$PROMPT_TIMEOUT" || return 1
+    wait_sh_prompt $((before + 1)) "ttyt raw" || return 1
 }
 
 # sh_exit: type `exit` (status 0), wait for the kernel prompt.
@@ -1022,6 +1044,7 @@ drive_shard() {
                 sh_jobctl_session || return 1
                 sh_cmd "ttyt session" || return 1
                 sh_tty_termios wx y || return 1
+                sh_tty_raw || return 1
                 sh_stdin_script_check || return 1
                 sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
                 ;;
@@ -1145,6 +1168,7 @@ drive_shard() {
         sh_interrupt "busy | wc" || return 1
         sh_ps2_echo_session || return 1
         sh_tty_termios ab c || return 1
+        sh_tty_raw || return 1
         sh_sig_session || return 1
         sh_jobs_session || return 1
         sh_jobctl_session || return 1
@@ -2109,6 +2133,23 @@ fi
 
 if grep -q "ttyt: termios FAIL" "$LOG"; then
     echo "test: FAIL - ttyt termios reported a failing check"
+    status=1
+fi
+
+# ttyt raw: ISIG=0 must deliver Ctrl-C as 0x03, not kill the process; ESC is
+# data too. ECHO=1 makes the fd layer echo `z<` before the program's lines.
+if ! grep -Fq 'z<' "$LOG"; then
+    echo "test: FAIL - sh: ttyt raw did not echo the typed 'z<' through ECHO"
+    status=1
+fi
+for v in 122 60 27 3; do
+    if ! grep -Fq "ttyt: raw byte $v" "$LOG"; then
+        echo "test: FAIL - sh: ttyt raw did not read byte $v as data"
+        status=1
+    fi
+done
+if grep -q "ttyt: raw FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt raw reported a failing check"
     status=1
 fi
 

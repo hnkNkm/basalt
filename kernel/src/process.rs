@@ -29,7 +29,7 @@ use crate::idt::{CpuRegs, InterruptFrame};
 use crate::paging::{NX, PCD, PRESENT, WRITABLE};
 use alloc::vec::Vec;
 use common::{
-    BootInfo, SigFrame, CONT_TAG, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE,
+    BootInfo, SigFrame, CONT_TAG, ISIG, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE,
     PHYSMAP_BASE, PROT_READ, PROT_WRITE, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT,
     SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_DFL, SIG_IGN,
     SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STOP_TAG, USER_TOP, WCONTINUED, WNOHANG,
@@ -565,6 +565,12 @@ pub fn fds() -> &'static mut FdTable {
 pub fn console_tty() -> &'static mut crate::tty::Tty {
     let s = sched();
     &mut s.tty
+}
+
+/// Whether the console tty's `ISIG` is on: Ctrl-C/Ctrl-Z signal the
+/// foreground group instead of becoming input bytes.
+pub fn console_isig() -> bool {
+    console_tty().termios().lflag & ISIG != 0
 }
 
 /// Close every descriptor flagged `FD_CLOEXEC` (`exec`, after the new image
@@ -2631,6 +2637,10 @@ fn ctrl_key(sig: u64, job_control: bool) -> bool {
             post_signal(s, i, sig);
         }
     }
+    // A claimed Ctrl-C/Ctrl-Z discards the line in the kernel editor too, not
+    // only the bytes still queued in the ring. A partial line must not leak
+    // into a handler or the process that reads next.
+    s.tty.clear_editor();
     crate::keyboard::flush();
     true
 }

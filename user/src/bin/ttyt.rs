@@ -1,6 +1,11 @@
 //! Tty/session regression. P7 starts with the session ledger; later steps
 //! extend this binary with `termios`, `canon`, `raw`, `ctty` and `hup` modes.
 //!
+//! Mode `raw`: a raw tty (`ICANON|ISIG` clear, `ECHO` on) reads `z`, `<`,
+//! ESC and Ctrl-C as four data bytes (the last two are not signals). The
+//! kernel echoes them; the program then prints each value and restores the
+//! original attributes. It fails if Ctrl-C kills it or ESC is dropped.
+//!
 //! Mode `session`:
 //!  1. `getsid(0)` names the caller's own session (the boot session is 0) and
 //!     `getsid(getpid())` agrees;
@@ -21,7 +26,7 @@
 use core::ffi::c_char;
 use ulib::{
     arg, close, exit, fork, getpid, getsid, kill, pipe, read, setsid, tcgets, tcsets, wait, write,
-    yield_now, Line, Termios, ECHO, ECHOE, ICANON, VEOF, VERASE, VKILL,
+    yield_now, Line, Termios, ECHO, ECHOE, ICANON, ISIG, VEOF, VERASE, VKILL,
 };
 
 fn fail(n: u64) -> ! {
@@ -147,6 +152,53 @@ fn termios() -> ! {
     exit(0)
 }
 
+fn raw_fail(orig: &Termios, n: u64) -> ! {
+    let _ = tcsets(0, orig);
+    Line::new().str("ttyt: raw FAIL ").num(n).str("\n").flush();
+    exit(1)
+}
+
+/// Step-2 raw gate: `ISIG=0` turns Ctrl-C/ESC into data, and `ECHO=1` makes
+/// the fd layer echo the raw bytes. One `read` of four bytes proves all four
+/// reached the program unchanged; `z<` proves `<` was echoed live.
+fn raw() -> ! {
+    let mut orig = Termios::new();
+    if tcgets(0, &mut orig) != 0 {
+        Line::new().str("ttyt: raw FAIL 1\n").flush();
+        exit(1)
+    }
+    let mut t = orig;
+    t.lflag &= !(ISIG | ICANON | ECHOE);
+    t.lflag |= ECHO;
+    t.cc.fill(0);
+    if tcsets(0, &t) != 0 {
+        raw_fail(&orig, 2)
+    }
+    Line::new().str("ttyt: raw ready\n").flush();
+
+    let mut buf = [0u8; 4];
+    let n = read(0, &mut buf);
+    if tcsets(0, &orig) != 0 {
+        raw_fail(&orig, 3)
+    }
+    if n != 4 {
+        raw_fail(&orig, 4)
+    }
+    let want = [b'z', b'<', 0x1b, 0x03];
+    for (i, &b) in buf.iter().enumerate() {
+        if b != want[i] {
+            raw_fail(&orig, 5 + i as u64)
+        }
+        Line::new()
+            .str("ttyt: raw byte ")
+            .num(b as u64)
+            .str("\n")
+            .flush();
+    }
+    Line::new().str("ttyt: raw ok\n").flush();
+    exit(0)
+}
+
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
@@ -160,6 +212,9 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     }
     if mode == b"termios" {
         termios();
+    }
+    if mode == b"raw" {
+        raw();
     }
     let mut out = Line::new();
     out.str("ttyt: ").bytes(mode).str(": not yet\n").flush();

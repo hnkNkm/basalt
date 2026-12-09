@@ -82,6 +82,12 @@ impl Tty {
         self.editor.clear();
     }
 
+    /// Discard a partial/ready line (a claimed Ctrl-C/Ctrl-Z or a mode
+    /// change). Does not touch the queued bytes.
+    pub fn clear_editor(&mut self) {
+        self.editor.clear();
+    }
+
     pub fn canonical(&self) -> bool {
         self.termios.lflag & ICANON != 0
     }
