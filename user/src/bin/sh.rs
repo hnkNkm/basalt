@@ -72,7 +72,8 @@ use ulib::{
     STDIN_FILENO, STDOUT_FILENO, WCONTINUED, WNOHANG, WUNTRACED,
 };
 
-/// Longest input line, matching the kernel editor's 256-byte line buffer.
+/// Longest input line. The kernel editor accepts 1024 bytes; sh keeps its own
+/// 256-byte command limit and consumes (but does not store) the rest.
 const MAX_LINE: usize = 256;
 /// `MAX_LINE` + NUL for the last word.
 const LINE_BUF: usize = MAX_LINE + 1;
@@ -856,7 +857,7 @@ fn run_fg(argv: &[&CStr]) {
             if jobs()[idx].stopped {
                 print_stopped(idx);
                 tcsetpgrp(STDIN_FILENO, getpid() as u64);
-                restore_tty();
+                // A stopped job keeps its termios for the next `fg`.
                 return;
             }
             continue;
@@ -870,10 +871,10 @@ fn run_fg(argv: &[&CStr]) {
         }
     }
     tcsetpgrp(STDIN_FILENO, getpid() as u64);
-    restore_tty();
     if jobs()[idx].stopped {
         return;
     }
+    restore_tty();
     if !job_finished(&jobs()[idx]) {
         report(b"fg", "wait failed, the job is still running\n");
         return;
@@ -1123,7 +1124,6 @@ fn run_line(
     // shell ignores SIGTTOU, so the kernel's rule lets this through even
     // while a stopped job still owns the foreground.
     tcsetpgrp(STDIN_FILENO, getpid() as u64);
-    restore_tty();
     if stopped {
         if let Some(i) = add_job_at(&pids[..spawned], &done, pids[0], argv[0][0].to_bytes()) {
             jobs()[i].stopped = true;
@@ -1137,6 +1137,9 @@ fn run_line(
         }
         return;
     }
+    // Only a finished job gives the shell its cooked default back; a stopped
+    // job keeps the mode it set for the next fg.
+    restore_tty();
     if status != 0 {
         let w = argv[p.stages - 1][0].to_bytes();
         write(STDOUT_FILENO, b"sh: ");

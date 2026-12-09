@@ -1,5 +1,5 @@
 //! `kill [-SIG] <pid>`: send a signal to a process. `SIG` is a number or a
-//! name (`INT`, `KILL`, `USR1`, `TERM`, `CHLD`, with or without a `SIG`
+//! name (`HUP`, `INT`, `KILL`, `USR1`, `TERM`, `CHLD`, with or without a `SIG`
 //! prefix); the default is `KILL` (exit status 137). `kill -0 <pid>` sends
 //! nothing: it only checks that the process is live (exit 0, no output).
 //! Prints
@@ -10,7 +10,7 @@
 #![no_main]
 
 use core::ffi::c_char;
-use ulib::{arg, exit, kill, puts, Line, SIGCHLD, SIGINT, SIGKILL, SIGTERM, SIGUSR1};
+use ulib::{arg, exit, kill, puts, Line, SIGCHLD, SIGINT, SIGKILL, SIGTERM, SIGUSR1, SIG_HUP};
 
 fn usage() -> ! {
     puts("usage: kill [-SIG] <pid>\n");
@@ -39,6 +39,7 @@ fn parse_sig(a: &[u8]) -> Option<u64> {
     }
     let name = a.strip_prefix(b"SIG").unwrap_or(a);
     match name {
+        b"HUP" => Some(SIG_HUP),
         b"INT" => Some(SIGINT),
         b"KILL" => Some(SIGKILL),
         b"USR1" => Some(SIGUSR1),

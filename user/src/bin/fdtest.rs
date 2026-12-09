@@ -1189,6 +1189,11 @@ pub extern "C" fn _start() -> ! {
     check(tiocspgrp(0, getpgid(0) as u64) == 0, 331);
     check(tcgetpgrp(0) == getpgid(0), 331);
 
+    // A zero-length console read must not touch the buffer (raw mode used to
+    // index dst[0]).
+    let mut empty = [0u8; 0];
+    check(read(0, &mut empty) == 0, 332);
+
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)
 }

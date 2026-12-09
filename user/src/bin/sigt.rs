@@ -33,7 +33,8 @@
 //!     keeps the mask (the new image queries it); 22. a signal posted inside
 //!     its own handler stays pending until `sigreturn` and never nests;
 //! 23. a `spawn` child starts with an EMPTY mask even when the parent has a
-//!     signal blocked (the helper reports its mask from the new process).
+//!     signal blocked (the helper reports its mask from the new process);
+//! 24. SIGHUP's default action terminates with 129.
 //!
 //! Prints `sigt: in handler` once and `sig: ok`, or `sig: FAIL <n>` (exit 1).
 //! The same binary is its own helper: `sigt.elf exit0`, `read`, `badrip`,
@@ -52,7 +53,7 @@ use ulib::{
     arg, close, dup, dup2, exec, exit, fork, getpid, kill, pipe, puts, read, sig_bit, sig_default,
     sig_ignore, sigaction, sigaction_raw, sigprocmask, sleep_ms, spawn, uptime_ms, wait,
     wait_nohang, write, Line, SigFrame, SIGCHLD, SIGINT, SIGKILL, SIGTERM, SIGUSR1, SIG_BLOCK,
-    SIG_SETMASK, SIG_UNBLOCK, STDIN_FILENO, STDOUT_FILENO, SYS_SIGRETURN,
+    SIG_HUP, SIG_SETMASK, SIG_UNBLOCK, STDIN_FILENO, STDOUT_FILENO, SYS_SIGRETURN,
 };
 
 const KERNEL_PTR: u64 = 0xffff_ffff_8010_0000;
@@ -272,7 +273,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             b"blockall" => {
                 // Every supported signal, SIGKILL included: the kernel drops
                 // SIGKILL, so SIGKILL still ends this process.
-                let all = sig_bit(SIGINT)
+                let all = sig_bit(SIG_HUP)
+                    | sig_bit(SIGINT)
                     | sig_bit(SIGKILL)
                     | sig_bit(SIGUSR1)
                     | sig_bit(SIGTERM)
@@ -460,7 +462,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     // 19: a bad `how` and a set bit naming no supported signal are -1 and
     // change nothing (signal 1 = SIGHUP is not implemented).
     check(sigprocmask(3, 0) == -1, 19);
-    check(sigprocmask(SIG_BLOCK, sig_bit(1)) == -1, 19);
+    check(sigprocmask(SIG_BLOCK, sig_bit(3)) == -1, 19);
     check(sigprocmask(SIG_BLOCK, 0) == 0, 19);
 
     // 16: SIGKILL is silently dropped from every applied set, and a child
@@ -561,6 +563,16 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     let kid = helper(c"mask0");
     check(kid > 0 && status_of(kid) == 0, 23);
     check(sigprocmask(SIG_SETMASK, 0) == usr1 as i64, 23);
+
+    // 24: SIGHUP is a supported default-terminate signal (129).
+    let kid = fork();
+    check(kid >= 0, 24);
+    if kid == 0 {
+        sleep_ms(100_000);
+        exit(0);
+    }
+    check(kill(kid as u64, SIG_HUP) == 0, 24);
+    check(status_of(kid) == 129, 24);
 
     puts("sig: ok\n");
     exit(0)

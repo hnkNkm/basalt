@@ -1,6 +1,5 @@
-//! Tty/session regression. P7 starts with the session ledger; later steps
-//! extend this binary with `termios`, `canon`, `raw`, `rawtime`, `rawbytes`,
-//! `ctty` and `hup` modes.
+//! Tty/session regression: session ledger, `termios`, `canon`, `raw`,
+//! `rawtime`, `rawbytes`, `ctty` and `hup` modes.
 //!
 //! Mode `raw`: a raw tty (`ICANON|ISIG` clear, `ECHO` on, `VMIN=4`) reads
 //! `z`, `<`, ESC and Ctrl-C as four data bytes (the last two are not signals).
@@ -9,7 +8,7 @@
 //!
 //! Mode `rawtime`: `VMIN=0, VTIME=2` with no input returns 0 after the
 //! timeout and prints `ttyt: timeout`. Mode `rawbytes`: `VMIN=4` returns after
-//! four typed bytes and prints `ttyt: rawbytes 4`.
+//! four typed bytes and prints `ttyt: rawbytes <bytes>`.
 //!
 //! Mode `session`:
 //!  1. `getsid(0)` names the caller's own session (the boot session is 0) and
@@ -30,8 +29,10 @@
 
 use core::ffi::c_char;
 use ulib::{
-    arg, close, exit, fork, getpid, getsid, kill, pipe, read, setsid, tcgets, tcsets, wait, write,
-    yield_now, Line, Termios, ECHO, ECHOE, ICANON, ISIG, VEOF, VERASE, VKILL, VMIN, VTIME,
+    arg, close, exit, fork, getpid, getsid, kill, open_cstr, pipe, read, setsid, sig_ignore,
+    sigaction, tcgets, tcsetpgrp, tcsets, tiocnotty, tiocsctty, uptime_ms, wait, write, yield_now,
+    Line, Termios, ECHO, ECHOE, ICANON, ISIG, O_RDONLY, SIGTTOU, SIG_HUP, VEOF, VERASE, VKILL,
+    VMIN, VTIME,
 };
 
 fn fail(n: u64) -> ! {
@@ -278,11 +279,13 @@ fn rawtime() -> ! {
     Line::new().str("ttyt: rawtime ready\n").flush();
 
     let mut buf = [0u8; 1];
+    let t0 = uptime_ms();
     let n = read(0, &mut buf);
+    let elapsed = uptime_ms().wrapping_sub(t0);
     if tcsets(0, &orig) != 0 {
         rawtime_fail(&orig, 3)
     }
-    if n != 0 {
+    if n != 0 || elapsed < 150 {
         rawtime_fail(&orig, 4)
     }
     Line::new().str("ttyt: timeout\n").flush();
@@ -324,8 +327,153 @@ fn rawbytes() -> ! {
     if n != 4 {
         rawbytes_fail(&orig, 4)
     }
-    Line::new().str("ttyt: rawbytes 4\n").flush();
+    Line::new()
+        .str("ttyt: rawbytes ")
+        .bytes(&buf)
+        .str("\n")
+        .flush();
     Line::new().str("ttyt: rawbytes ok\n").flush();
+    exit(0)
+}
+
+fn ctty_fail(n: u64) -> ! {
+    Line::new().str("ttyt: ctty FAIL ").num(n).str("\n").flush();
+    exit(1)
+}
+
+/// Step-5 controlling-terminal check: a new session has no `/dev/tty` until
+/// TIOCSCTTY; TIOCNOTTY removes it again. The parent ignores SIGHUP because
+/// the child's TIOCNOTTY posts it to the foreground (parent) group.
+fn ctty() -> ! {
+    Line::new().str("ttyt: ctty ready\n").flush();
+    if sig_ignore(SIG_HUP) != 0 {
+        ctty_fail(1)
+    }
+    let kid = fork();
+    if kid == 0 {
+        if setsid() != 0 {
+            exit(1)
+        }
+        let fd = open_cstr(c"/dev/tty", O_RDONLY);
+        if fd >= 0 {
+            close(fd as u64);
+            exit(2)
+        }
+        if tiocsctty(0) != 0 {
+            exit(3)
+        }
+        let fd = open_cstr(c"/dev/tty", O_RDONLY);
+        if fd < 0 {
+            exit(4)
+        }
+        close(fd as u64);
+        if tiocnotty(0) != 0 {
+            exit(5)
+        }
+        let fd = open_cstr(c"/dev/tty", O_RDONLY);
+        if fd >= 0 {
+            close(fd as u64);
+            exit(6)
+        }
+        exit(0)
+    }
+    if kid < 0 {
+        ctty_fail(2)
+    }
+    let mut st = 0u64;
+    if wait(kid as u64, Some(&mut st)) != kid || st != 0 {
+        ctty_fail(3)
+    }
+    Line::new().str("ttyt: ctty ok\n").flush();
+    exit(0)
+}
+
+extern "C" fn on_hup(_sig: u64) {
+    Line::new().str("ttyt: hup caught\n").flush();
+    exit(0)
+}
+
+fn hup_fail(n: u64) -> ! {
+    Line::new().str("ttyt: hup FAIL ").num(n).str("\n").flush();
+    exit(1)
+}
+
+/// Step-5 hangup check: a session leader that owns the console and exits
+/// hangs up its foreground group. The grandchild installs a SIGHUP handler,
+/// reports its pid and blocks in `read(0)`; the child exits.
+fn hup() -> ! {
+    Line::new().str("ttyt: hup ready\n").flush();
+    let Some((pr, pw)) = pipe() else { hup_fail(1) };
+    let kid = fork();
+    if kid == 0 {
+        close(pr);
+        if setsid() != 0 {
+            exit(1)
+        }
+        if tiocsctty(0) != 0 {
+            exit(2)
+        }
+        if sig_ignore(SIGTTOU) != 0 {
+            exit(3)
+        }
+        if tcsetpgrp(0, getpid() as u64) < 0 {
+            exit(4)
+        }
+        // The child must not exit before the grandchild's handler is
+        // installed (otherwise the HUP could kill it first).
+        let Some((sr, sw)) = pipe() else { exit(9) };
+        let grand = fork();
+        if grand == 0 {
+            close(sr);
+            if sigaction(SIG_HUP, on_hup) != 0 {
+                exit(5)
+            }
+            if write(sw, &[1]) != 1 {
+                exit(10)
+            }
+            close(sw);
+            let pid = getpid() as u64;
+            if write(pw, &pid.to_le_bytes()) != 8 {
+                exit(6)
+            }
+            close(pw);
+            let mut b = [0u8; 1];
+            let _ = read(0, &mut b);
+            exit(7)
+        }
+        if grand < 0 {
+            exit(8)
+        }
+        close(sw);
+        let mut sync = [0u8; 1];
+        if read(sr, &mut sync) != 1 {
+            exit(11)
+        }
+        close(sr);
+        close(pw);
+        exit(0)
+    }
+    if kid < 0 {
+        hup_fail(2)
+    }
+    close(pw);
+    let mut buf = [0u8; 8];
+    if read(pr, &mut buf) != 8 {
+        hup_fail(3)
+    }
+    close(pr);
+    let grand = u64::from_le_bytes(buf);
+    let mut st = 0u64;
+    let _ = wait(kid as u64, Some(&mut st));
+    let mut tries = 0u64;
+    while kill(grand, 0) == 0 && tries < 100_000 {
+        yield_now();
+        tries += 1;
+    }
+    if kill(grand, 0) == 0 {
+        hup_fail(4)
+    }
+    Line::new().str("ttyt: hup ok\n").flush();
     exit(0)
 }
 
@@ -354,6 +502,12 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     }
     if mode == b"rawbytes" {
         rawbytes();
+    }
+    if mode == b"ctty" {
+        ctty();
+    }
+    if mode == b"hup" {
+        hup();
     }
     let mut out = Line::new();
     out.str("ttyt: ").bytes(mode).str(": not yet\n").flush();
