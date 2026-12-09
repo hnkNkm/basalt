@@ -29,13 +29,14 @@ use core::arch::asm;
 use ulib::{
     chdir, close, dup, dup2, exit, fcntl_getfd, fcntl_setfd, fork, getdents, getpgid, getpid,
     getsid, kill, lseek, mkdir, mmap, munmap, open_cstr, pipe, pipe_flags, raw_syscall, read,
-    rmdir, setpgid, setsid, sigaction_raw, stat, unlink, wait, wait_nohang, write, yield_now,
-    DirEnt, Stat, FD_CLOEXEC,
-    F_SETFD, KIND_DIR, KIND_FILE, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
-    PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGUSR1, SOCK_DGRAM,
-    STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_FCNTL, SYS_GETCWD, SYS_GETDENTS,
-    SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT,
-    SYS_UNLINK, SYS_WAIT, SYS_WRITE,
+    rmdir, setpgid, setsid, sig_ignore, sigaction_raw, stat, tcgetpgrp, tcgets, tcsets, tiocgpgrp,
+    tiocspgrp, unlink, wait, wait_nohang, write, yield_now, DirEnt, Stat, Termios, ECHO,
+    FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY,
+    O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGTTOU,
+    SIGUSR1, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_FCNTL, SYS_GETCWD,
+    SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_SIGRETURN,
+    SYS_SOCKET, SYS_STAT, SYS_UNLINK, SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGPGRP, TIOCSPGRP,
+    VMIN,
 };
 
 /// A kernel-text pointer and an address no user mapping covers.
@@ -1075,10 +1076,7 @@ pub extern "C" fn _start() -> ! {
         let n = read(sr, &mut raw);
         close(sr);
         let parent_pgid = u64::from_le_bytes(raw);
-        let ok = setsid() == 0
-            && n == 8
-            && setpgid(0, 0) == -1
-            && setpgid(0, parent_pgid) == -1;
+        let ok = setsid() == 0 && n == 8 && setpgid(0, 0) == -1 && setpgid(0, parent_pgid) == -1;
         exit(if ok { 0 } else { 1 });
     }
     check(sg > 0, 325);
@@ -1087,6 +1085,103 @@ pub extern "C" fn _start() -> ! {
     close(sw);
     let mut gst = 0u64;
     check(wait(sg as u64, Some(&mut gst)) == sg && gst == 0, 325);
+
+    // Default termios is behavior-inert (ISIG only, no canonical/echo) and
+    // TCSETS/TCGETS round-trip.
+    let mut t0 = Termios::new();
+    check(
+        tcgets(0, &mut t0) == 0 && t0.lflag & ISIG != 0 && t0.lflag & (ICANON | ECHO) == 0,
+        326,
+    );
+    check(tcsets(0, &t0) == 0, 326);
+    let mut rt = Termios::new();
+    check(tcgets(0, &mut rt) == 0 && rt == t0, 326);
+
+    // Wrong fd, unknown request and hostile pointers.
+    let mut bad = Termios::new();
+    check(
+        tcgets(1, &mut bad) == -1
+            && tcsets(1, &t0) == -1
+            && tcgets(99, &mut bad) == -1
+            && unsafe { raw_syscall(SYS_IOCTL, 0, 0xdead, 0) } == ERR,
+        327,
+    );
+    check(
+        unsafe { raw_syscall(SYS_IOCTL, 0, TCGETS, KERNEL_PTR) } == ERR
+            && unsafe { raw_syscall(SYS_IOCTL, 0, TCSETS, UNMAPPED_PTR) } == ERR,
+        327,
+    );
+
+    // Whole-block validation: an unknown flag, a reserved cc slot and a
+    // non-zero VMIN are all -1 with the attributes unchanged.
+    let mut bad = t0;
+    bad.lflag |= 1 << 31;
+    check(tcsets(0, &bad) == -1, 328);
+    let mut bad = t0;
+    bad.cc[5] = 1;
+    check(tcsets(0, &bad) == -1, 328);
+    let mut bad = t0;
+    bad.cc[VMIN] = 1;
+    check(tcsets(0, &bad) == -1, 328);
+    let mut now = Termios::new();
+    check(tcgets(0, &mut now) == 0 && now == t0, 328);
+
+    // A readable `/dev/tty` shares the attributes; a write-only one is not a
+    // console input handle.
+    let tr = open_cstr(c"/dev/tty", O_RDONLY);
+    check(
+        tr >= 3 && tcgets(tr as u64, &mut rt) == 0 && tcsets(tr as u64, &t0) == 0,
+        329,
+    );
+    let mut pg = 0u64;
+    check(
+        tiocgpgrp(tr as u64, &mut pg) == 0 && pg as i64 == tcgetpgrp(0),
+        329,
+    );
+    check(close(tr as u64) == 0, 329);
+    let tw = open_cstr(c"/dev/tty", O_WRONLY);
+    check(
+        tw >= 3 && tcgets(tw as u64, &mut rt) == -1 && tcsets(tw as u64, &t0) == -1,
+        329,
+    );
+    check(close(tw as u64) == 0, 329);
+
+    // TIOCGPGRP/TIOCSPGRP match tcgetpgrp/tcsetpgrp: current group, pgrp 0
+    // and an unknown group, plus bad pointers.
+    let mut pg = 0u64;
+    check(tiocgpgrp(0, &mut pg) == 0 && pg as i64 == tcgetpgrp(0), 330);
+    check(tiocgpgrp(1, &mut pg) == -1, 330);
+    check(
+        unsafe { raw_syscall(SYS_IOCTL, 0, TIOCGPGRP, KERNEL_PTR) } == ERR
+            && unsafe { raw_syscall(SYS_IOCTL, 0, TIOCSPGRP, KERNEL_PTR) } == ERR,
+        330,
+    );
+    let my_pg = getpgid(0) as u64;
+    check(
+        tiocspgrp(0, my_pg) == 0 && tiocspgrp(0, 0) == -1 && tiocspgrp(0, my_pg + 10_000) == -1,
+        330,
+    );
+
+    // A background child that ignores SIGTTOU may take the tty with
+    // TIOCSPGRP; after it exits the parent (also ignoring SIGTTOU) takes it
+    // back because the old foreground group has no alive member.
+    check(sig_ignore(SIGTTOU) == 0, 331);
+    let bg = fork();
+    if bg == 0 {
+        if setpgid(0, 0) != 0 {
+            exit(1)
+        }
+        exit(if tiocspgrp(0, getpid() as u64) == 0 {
+            0
+        } else {
+            1
+        });
+    }
+    check(bg > 0, 331);
+    let mut bgst = 0u64;
+    check(wait(bg as u64, Some(&mut bgst)) == bg && bgst == 0, 331);
+    check(tiocspgrp(0, getpgid(0) as u64) == 0, 331);
+    check(tcgetpgrp(0) == getpgid(0), 331);
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)

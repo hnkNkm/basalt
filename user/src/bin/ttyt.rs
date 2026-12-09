@@ -20,7 +20,8 @@
 
 use core::ffi::c_char;
 use ulib::{
-    arg, close, exit, fork, getpid, getsid, kill, pipe, read, setsid, wait, write, yield_now, Line,
+    arg, close, exit, fork, getpid, getsid, kill, pipe, read, setsid, tcgets, tcsets, wait, write,
+    yield_now, Line, Termios, ECHO, ECHOE, ICANON, VEOF, VERASE, VKILL,
 };
 
 fn fail(n: u64) -> ! {
@@ -96,6 +97,56 @@ fn session() -> ! {
     exit(0)
 }
 
+fn termios_fail(orig: &Termios, n: u64) -> ! {
+    let _ = tcsets(0, orig);
+    Line::new()
+        .str("ttyt: termios FAIL ")
+        .num(n)
+        .str("\n")
+        .flush();
+    exit(1)
+}
+
+/// Step-2 gate: enable canonical line editing with ECHO/ECHOE, let the host
+/// type one line (erase included), verify the kernel returns it with the
+/// newline, restore the original attributes, and print the edited line.
+fn termios() -> ! {
+    let mut orig = Termios::new();
+    if tcgets(0, &mut orig) != 0 {
+        Line::new().str("ttyt: termios FAIL 1\n").flush();
+        exit(1)
+    }
+    if tcsets(0, &orig) != 0 {
+        Line::new().str("ttyt: termios FAIL 2\n").flush();
+        exit(1)
+    }
+    let mut t = orig;
+    t.lflag |= ICANON | ECHO | ECHOE;
+    t.cc[VERASE] = 0x08;
+    t.cc[VKILL] = 0x15;
+    t.cc[VEOF] = 0x04;
+    if tcsets(0, &t) != 0 {
+        termios_fail(&orig, 3)
+    }
+    Line::new().str("ttyt: termios ready\n").flush();
+
+    let mut buf = [0u8; 128];
+    let n = read(0, &mut buf);
+    if tcsets(0, &orig) != 0 {
+        termios_fail(&orig, 4)
+    }
+    if n <= 0 || buf[(n - 1) as usize] != b'\n' {
+        termios_fail(&orig, 5)
+    }
+    Line::new()
+        .str("ttyt: termios line ")
+        .bytes(&buf[..(n - 1) as usize])
+        .str("\n")
+        .flush();
+    Line::new().str("ttyt: termios ok\n").flush();
+    exit(0)
+}
+
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
@@ -106,6 +157,9 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     };
     if mode == b"session" {
         session();
+    }
+    if mode == b"termios" {
+        termios();
     }
     let mut out = Line::new();
     out.str("ttyt: ").bytes(mode).str(": not yet\n").flush();

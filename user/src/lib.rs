@@ -19,19 +19,21 @@ use core::arch::asm;
 
 pub use common::{
     civil_from_days, civil_from_epoch, days_from_civil, epoch_from_civil, wifcontinued, wifstopped,
-    wstopsig, DirEnt, SigFrame, SockAddr, Stat, CONT_TAG, CWD_MAX, FD_CLOEXEC, F_GETFD, F_SETFD,
-    KIND_DIR, KIND_FILE, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, MSG_DONTWAIT, NSIG, O_APPEND,
-    O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_EXEC, PROT_READ, PROT_WRITE, SEEK_CUR,
-    SEEK_END, SEEK_SET, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGSTOP,
-    SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK,
-    SIG_UNBLOCK, SOCK_DGRAM, SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDERR_FILENO,
-    STDIN_FILENO, STDOUT_FILENO, STOP_TAG, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP,
-    SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS,
-    SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT,
-    SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID,
-    SYS_SETSID, SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN,
-    SYS_STAT, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
-    SYS_YIELD, UDP_MAX_PAYLOAD, WCONTINUED, WNOHANG, WUNTRACED,
+    wstopsig, DirEnt, SigFrame, SockAddr, Stat, Termios, CONT_TAG, CWD_MAX, ECHO, ECHOE,
+    FD_CLOEXEC, F_GETFD, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, MMAP_BASE, MMAP_END,
+    MMAP_MAX_BYTES, MSG_DONTWAIT, NSIG, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
+    PROT_EXEC, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGCHLD, SIGCONT,
+    SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU,
+    SIGUSR1, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SOCK_DGRAM, SPAWN_PGID_INHERIT,
+    SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, STOP_TAG,
+    SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL,
+    SYS_FORK, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_IOCTL,
+    SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE,
+    SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SIGACTION,
+    SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_TCGETPGRP,
+    SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD, TCGETS,
+    TCSETS, TIOCGPGRP, TIOCSPGRP, UDP_MAX_PAYLOAD, VEOF, VERASE, VKILL, VMIN, VTIME, WCONTINUED,
+    WNOHANG, WUNTRACED,
 };
 
 use core::ffi::{c_char, CStr};
@@ -305,6 +307,35 @@ pub fn setsid() -> i64 {
 /// `getsid(pid)`: the session of `pid` (0 = self), or -1 for an unknown pid.
 pub fn getsid(pid: u64) -> i64 {
     unsafe { raw_syscall(SYS_GETSID, pid, 0, 0) as i64 }
+}
+
+/// Raw `ioctl(fd, request, arg)`. `arg` is a user pointer for the termios and
+/// process-group requests; see [`tcgets`], [`tcsets`], [`tiocgpgrp`] and
+/// [`tiocspgrp`].
+pub fn ioctl(fd: u64, request: u64, arg: u64) -> i64 {
+    unsafe { raw_syscall(SYS_IOCTL, fd, request, arg) as i64 }
+}
+
+/// `TCGETS`: read the console tty attributes, 0 or -1.
+pub fn tcgets(fd: u64, out: &mut Termios) -> i64 {
+    ioctl(fd, TCGETS, out as *mut Termios as u64)
+}
+
+/// `TCSETS`: replace the console tty attributes (whole-block validation), 0
+/// or -1 with nothing changed.
+pub fn tcsets(fd: u64, termios: &Termios) -> i64 {
+    ioctl(fd, TCSETS, termios as *const Termios as u64)
+}
+
+/// `TIOCGPGRP`: read the console foreground process group (0 = none), 0 or -1.
+pub fn tiocgpgrp(fd: u64, out: &mut u64) -> i64 {
+    ioctl(fd, TIOCGPGRP, out as *mut u64 as u64)
+}
+
+/// `TIOCSPGRP`: make `pgid` the console foreground group. Restarts on SIGTTOU
+/// for a background caller that does not ignore/block it, like `tcsetpgrp`.
+pub fn tiocspgrp(fd: u64, pgid: u64) -> i64 {
+    ioctl(fd, TIOCSPGRP, &pgid as *const u64 as u64)
 }
 
 /// `tcsetpgrp(fd, pgid)`: make `pgid` the console foreground group (fd 0).
