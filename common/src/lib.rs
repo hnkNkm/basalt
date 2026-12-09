@@ -334,8 +334,9 @@ pub const SYS_TCSETPGRP: u64 = 42;
 /// foreground group), or -1 for another fd.
 pub const SYS_TCGETPGRP: u64 = 43;
 /// `setsid()`: start a new session. The caller becomes its session leader and
-/// process-group leader (`sid = pgid = pid`) and loses the console as its
-/// controlling terminal. -1 when the caller is already a process-group leader
+/// process-group leader (`sid = pgid = pid`) and clears the `ctty` flag (the
+/// `/dev/tty`/`tcsetpgrp` enforcement arrives in a later P7 step). -1 when the
+/// caller is already a process-group leader
 /// (`pgid == pid`), 0 on success. The boot session is `sid = 0`; a process
 /// started by the kernel `run`/init path has `sid = 0` and a controlling
 /// terminal.
@@ -343,6 +344,13 @@ pub const SYS_SETSID: u64 = 44;
 /// `getsid(pid)`: the session id of `pid` (0 = the caller), live or Zombie;
 /// -1 for an unknown/free pid.
 pub const SYS_GETSID: u64 = 45;
+/// `ioctl(fd, request, arg)`: console tty attributes and foreground group.
+/// Only a readable console handle (fd 0 with the console stdin object, or a
+/// readable `/dev/tty`) is accepted for the termios requests. `arg` is a user
+/// pointer except where the request says otherwise; a bad fd, request or
+/// pointer is -1. `TIOCSPGRP` can restart (SIGTTOU), exactly like
+/// `SYS_TCSETPGRP`.
+pub const SYS_IOCTL: u64 = 46;
 /// `fcntl` command: get the descriptor flags.
 pub const F_GETFD: u64 = 1;
 /// `fcntl` command: set the descriptor flags (`arg` = 0 or `FD_CLOEXEC`).
@@ -527,6 +535,76 @@ pub struct Stat {
 }
 
 const _: () = assert!(core::mem::size_of::<Stat>() == 16);
+
+/// `ioctl` requests for the console tty (Linux x86_64 values).
+/// `TCGETS`/`TCSETS` copy one [`Termios`] through the user pointer `arg`.
+/// `TIOCGPGRP`/`TIOCSPGRP` copy one `u64` process-group id through `arg`.
+pub const TCGETS: u64 = 0x5401;
+pub const TCSETS: u64 = 0x5402;
+pub const TIOCGPGRP: u64 = 0x540f;
+pub const TIOCSPGRP: u64 = 0x5410;
+
+/// `Termios.lflag` bits implemented by P7. Every other lflag bit is rejected
+/// by `TCSETS` (as are every iflag/oflag/cflag bit: those fields must be 0).
+pub const ISIG: u32 = 0x0001;
+pub const ICANON: u32 = 0x0002;
+pub const ECHO: u32 = 0x0008;
+pub const ECHOE: u32 = 0x0010;
+/// Mask of lflag bits this kernel understands.
+pub const TERMIOS_LFLAG_SUPPORTED: u32 = ISIG | ICANON | ECHO | ECHOE;
+
+/// `Termios.cc` indices. 0 disables a control character. `VMIN`/`VTIME` are
+/// reserved until the raw-mode step: `TCSETS` rejects a non-zero value now.
+pub const VERASE: usize = 0;
+pub const VKILL: usize = 1;
+pub const VEOF: usize = 2;
+pub const VMIN: usize = 3;
+pub const VTIME: usize = 4;
+/// Number of control-character slots in [`Termios::cc`]; 5..7 are reserved.
+pub const TERMIOS_NCCS: usize = 8;
+
+/// Console tty attributes copied by `TCGETS`/`TCSETS`: 24 bytes, `repr(C)`,
+/// align 4, no padding. Offsets: `iflag` 0, `oflag` 4, `cflag` 8, `lflag` 12,
+/// `cc` 16. The default is the behavior-inert Step-2 state: `ISIG` only,
+/// `ICANON`/`ECHO`/`ECHOE` clear, every cc slot 0.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Termios {
+    /// Input flags. No bit is implemented; `TCSETS` requires 0.
+    pub iflag: u32,
+    /// Output flags. No bit is implemented; `TCSETS` requires 0.
+    pub oflag: u32,
+    /// Control flags. No bit is implemented; `TCSETS` requires 0.
+    pub cflag: u32,
+    /// Local flags: `ISIG`, `ICANON`, `ECHO`, `ECHOE` (see the constants).
+    pub lflag: u32,
+    /// Control characters at `VERASE`/`VKILL`/`VEOF`/`VMIN`/`VTIME`; the
+    /// remaining three bytes are reserved and must be 0.
+    pub cc: [u8; TERMIOS_NCCS],
+}
+
+const _: () = assert!(core::mem::size_of::<Termios>() == 24);
+const _: () = assert!(core::mem::align_of::<Termios>() == 4);
+
+impl Termios {
+    /// The Step-2 default: raw/byte-oriented (`ICANON`/`ECHO`/`ECHOE` clear),
+    /// signals enabled, no control characters, no timing.
+    pub const fn new() -> Self {
+        Termios {
+            iflag: 0,
+            oflag: 0,
+            cflag: 0,
+            lflag: ISIG,
+            cc: [0; TERMIOS_NCCS],
+        }
+    }
+}
+
+impl Default for Termios {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Days since 1970-01-01 of the proleptic Gregorian date `y-m-d` (`m` 1..=12,
 /// `d` 1..=31). Howard Hinnant's `days_from_civil`; shared by the kernel
