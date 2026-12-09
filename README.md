@@ -7,7 +7,7 @@ Rust でゼロから書いた x86_64 向けの小さな OS です。UEFI ブー�
 ```
 boot/     UEFI ブートローダ (x86_64-unknown-uefi, uefi クレートのみ使用)
 kernel/   フリースタンディングカーネル (x86_64-os 独自ターゲット, no_std)
-kcore/    カーネルと共有する純粋ロジック (path / VMA / ELF 検証 / FAT の名前・BPB / VFS のマウント解決 / tmpfs の名前・ページ計算 / ネットの checksum)。ホストで unit test
+kcore/    カーネルと共有する純粋ロジック (path / VMA / ELF 検証 / FAT の名前・BPB / VFS のマウント解決 / tmpfs の名前・ページ計算 / tty の termios/editor / sig のマスク計算 / ネットの checksum)。ホストで unit test
 user/     リング3 プログラム (init のユーザシェル sh を含む, x86_64-user 独自ターゲット, no_std)
 common/   boot・kernel・user で共有する BootInfo 構造体・アドレス定数・システムコール番号・fd/seek 定数
 scripts/  build.sh / run.sh / test.sh / unit.sh / debug.sh / symbolize.sh / lint.sh
@@ -43,7 +43,7 @@ JOBS=2 nix develop -c scripts/test.sh
 
 ## ホスト側ユニットテスト (kcore)
 
-`kcore/` はカーネルから使う純粋ロジックだけを置くクレートです。ハードウェア (port I/O・MMIO)、ロック、プロセス/ページテーブル、グローバルな可変状態に触れない関数だけを移します (`Vec`/`String` を返すのは可)。現在は path 正規化と `Cwd`、VMA テーブル、ユーザ ELF の検証、FAT の BPB 解析と LFN/8.3 名の組み立て、VFS の最長マウント一致、tmpfs の名前検証とページ数/書き込み容量、ネットワークの big-endian/checksum ヘルパー、`sigprocmask` のマスク計算が入っています。FAT の mount/I/O とキャッシュ、ARP/IPv4/UDP・ソケット、mmap のページ操作はカーネル側 (`kernel/src/`) に残し、従来どおり QEMU の serial 検査で守ります。
+`kcore/` はカーネルから使う純粋ロジックだけを置くクレートです。ハードウェア (port I/O・MMIO)、ロック、プロセス/ページテーブル、グローバルな可変状態に触れない関数だけを移します (`Vec`/`String` を返すのは可)。現在は path 正規化と `Cwd`、VMA テーブル、ユーザ ELF の検証、FAT の BPB 解析と LFN/8.3 名の組み立て、VFS の最長マウント一致、tmpfs の名前検証とページ数/書き込み容量、ネットワークの big-endian/checksum ヘルパー、`sigprocmask` のマスク計算、tty の `Termios` 検証と行編集器が入っています。FAT の mount/I/O とキャッシュ、ARP/IPv4/UDP・ソケット、mmap のページ操作はカーネル側 (`kernel/src/`) に残し、従来どおり QEMU の serial 検査で守ります。
 
 テストは各モジュールの `#[cfg(test)] mod tests` に置きます (`kcore/src/common_tests.rs` は `common` の日時関数用)。`no_std` はテスト時だけ外れ、std が使えます。追加するときは、受理する入力と拒否する入力の両方を `#[test]` にし、エラーを返す API ならエラー文字列も確認してください。
 
