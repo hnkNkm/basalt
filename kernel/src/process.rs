@@ -589,29 +589,38 @@ pub fn has_ctty() -> bool {
 
 /// `TIOCSCTTY`: attach the caller's session to the console. The caller must
 /// be that session's leader, not already have a controlling terminal, and
-/// the console must be owned by nobody or by this session.
+/// the console must be owned by nobody or by this session. A leader's attach
+/// applies to every slot in its session (children may have been forked before
+/// the attach).
 pub fn tty_setsid_owner() -> bool {
     let s = sched();
     let cur = s.current;
     if cur >= MAX_PROCS {
         return false;
     }
-    let p = &s.slots[cur];
-    if p.sid != p.pid || p.ctty {
+    let (sid, pid, has_ctty) = {
+        let p = &s.slots[cur];
+        (p.sid, p.pid, p.ctty)
+    };
+    if sid != pid || has_ctty {
         return false;
     }
-    let sid = p.sid;
     let owner = s.tty.owner_sid();
     if owner != 0 && owner != sid {
         return false;
     }
-    s.slots[cur].ctty = true;
+    for q in s.slots.iter_mut() {
+        if q.sid == sid {
+            q.ctty = true;
+        }
+    }
     s.tty.set_owner_sid(sid);
     true
 }
 
 /// `TIOCNOTTY`: detach the caller's controlling terminal. A session leader
-/// also posts SIGHUP to the console foreground group and releases ownership.
+/// detaches every slot in its session, posts SIGHUP to the console
+/// foreground group and releases ownership; a non-leader clears only itself.
 pub fn tty_relinquish() -> bool {
     let s = sched();
     let cur = s.current;
@@ -620,13 +629,19 @@ pub fn tty_relinquish() -> bool {
     }
     let sid = s.slots[cur].sid;
     let pid = s.slots[cur].pid;
-    s.slots[cur].ctty = false;
     if sid == pid {
+        for q in s.slots.iter_mut() {
+            if q.sid == sid {
+                q.ctty = false;
+            }
+        }
         let fg = s.tty.fg_pgrp();
         post_group(s, fg, SIG_HUP);
         if s.tty.owner_sid() == sid {
             s.tty.set_owner_sid(0);
         }
+    } else {
+        s.slots[cur].ctty = false;
     }
     true
 }

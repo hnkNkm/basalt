@@ -359,8 +359,47 @@ fn ctty() -> ! {
             close(fd as u64);
             exit(2)
         }
+        // Fork the sibling BEFORE acquiring the terminal. It inherits the new
+        // session with `ctty = false` and waits; only a session-wide attach
+        // can make its later `/dev/tty` open succeed.
+        let Some((sr, sw)) = pipe() else { exit(7) };
+        let sib = fork();
+        if sib == 0 {
+            close(sw);
+            let mut go = [0u8; 1];
+            if read(sr, &mut go) != 1 {
+                exit(10)
+            }
+            close(sr);
+            let fd = open_cstr(c"/dev/tty", O_RDONLY);
+            if fd < 0 {
+                exit(11)
+            }
+            close(fd as u64);
+            exit(0)
+        }
+        if sib < 0 {
+            close(sr);
+            close(sw);
+            exit(8)
+        }
+        close(sr);
         if tiocsctty(0) != 0 {
+            close(sw);
+            let mut st = 0u64;
+            let _ = wait(sib as u64, Some(&mut st));
             exit(3)
+        }
+        if write(sw, &[1]) != 1 {
+            close(sw);
+            let mut st = 0u64;
+            let _ = wait(sib as u64, Some(&mut st));
+            exit(9)
+        }
+        close(sw);
+        let mut st = 0u64;
+        if wait(sib as u64, Some(&mut st)) != sib || st != 0 {
+            exit(9)
         }
         let fd = open_cstr(c"/dev/tty", O_RDONLY);
         if fd < 0 {
