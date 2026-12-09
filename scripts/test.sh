@@ -564,6 +564,25 @@ sh_ps2_echo_session() {
     wait_sh_prompt $((before + 1)) "PS/2 echo/backspace"
 }
 
+# sh_tty_termios PREFIX SUFFIX: run `ttyt termios`, wait until it has enabled
+# canonical mode and is blocked in read, then type PREFIX + Backspace +
+# SUFFIX + Enter. The kernel must echo live; wait for the program's line and
+# `ttyt: termios ok`, then for sh's next prompt.
+sh_tty_termios() {
+    before=$(sh_prompt_count)
+    ready_before=$(log_count '^ttyt: termios ready$')
+    ok_before=$(log_count '^ttyt: termios ok$')
+    send_keys "ttyt termios"
+    wait_log_count '^ttyt: termios ready$' $((ready_before + 1)) "ttyt termios to become ready" "$PROMPT_TIMEOUT" || return 1
+    send_text "$1"
+    printf 'sendkey backspace\n' >&3
+    sleep "$KEY_DELAY"
+    send_text "$2"
+    printf 'sendkey ret\n' >&3
+    wait_log_count '^ttyt: termios ok$' $((ok_before + 1)) "ttyt termios to finish" "$PROMPT_TIMEOUT" || return 1
+    wait_sh_prompt $((before + 1)) "ttyt termios" || return 1
+}
+
 # sh_exit: type `exit` (status 0), wait for the kernel prompt.
 sh_exit() {
     before=$(prompt_count)
@@ -1002,6 +1021,7 @@ drive_shard() {
                 sh_jobs_session || return 1
                 sh_jobctl_session || return 1
                 sh_cmd "ttyt session" || return 1
+                sh_tty_termios wx y || return 1
                 sh_stdin_script_check || return 1
                 sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
                 ;;
@@ -1124,6 +1144,7 @@ drive_shard() {
         sh_ctrl_c_session || return 1
         sh_interrupt "busy | wc" || return 1
         sh_ps2_echo_session || return 1
+        sh_tty_termios ab c || return 1
         sh_sig_session || return 1
         sh_jobs_session || return 1
         sh_jobctl_session || return 1
@@ -2071,6 +2092,23 @@ fi
 
 if grep -q "ttyt: session FAIL" "$LOG"; then
     echo "test: FAIL - ttyt session reported a failing check"
+    status=1
+fi
+
+# ttyt termios: live kernel echo of `ab` + Backspace + `c` must appear once,
+# read must return `ac\n`, and the program must report ok.
+if [ "$(grep -F -c "$(printf 'ab\b \bc')" "$LOG" || true)" -ne 1 ]; then
+    echo "test: FAIL - sh: ttyt termios did not echo 'ab' + erase + 'c' exactly once"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ ttyt termios$/{st=1; next} ins && st==1 && /^ttyt: termios ready$/{st=2; next} ins && st==2 && /^ttyt: termios line ac$/{st=3; next} ins && st==3 && /^ttyt: termios ok$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ttyt termios' did not report line ac and ok in order"
+    status=1
+fi
+
+if grep -q "ttyt: termios FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt termios reported a failing check"
     status=1
 fi
 
