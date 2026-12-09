@@ -12,8 +12,8 @@
 //! `ICANON` is set; otherwise the fd layer keeps the byte-oriented path and
 //! echoes raw bytes when `ECHO` is set. Echo is generated only from the
 //! `read` context, never from the IRQ path. `Termios::raw()` is available for
-//! programs that want the old byte-oriented behavior. VMIN/VTIME are still
-//! reserved (0).
+//! programs that want the old byte-oriented behavior. Raw `VMIN`/`VTIME` are
+//! handled by `fd::read_raw` (minimum-byte and first-byte-or-timeout modes).
 //!
 //! `fg_pgrp` is a pid (0 = no foreground group). A group with no alive member
 //! may remain named until the next `tty_setpgrp`, but `stdin_gate` never
@@ -34,6 +34,8 @@ pub struct Tty {
     editor: Editor,
     /// Deadline (timer ticks) of a raw `VMIN=0, VTIME>0` read; 0 = none.
     raw_deadline: u64,
+    /// Session id that owns the console as its controlling terminal (0 = none).
+    owner_sid: u64,
 }
 
 impl Tty {
@@ -44,6 +46,7 @@ impl Tty {
             termios: Termios::new(),
             editor: Editor::new(),
             raw_deadline: 0,
+            owner_sid: 0,
         }
     }
 
@@ -73,6 +76,7 @@ impl Tty {
         self.termios = Termios::new();
         self.editor.clear();
         self.raw_deadline = 0;
+        self.owner_sid = 0;
     }
 
     /// The current attributes (a plain copy; `Termios` has no pointers).
@@ -101,6 +105,15 @@ impl Tty {
 
     pub fn clear_raw_deadline(&mut self) {
         self.raw_deadline = 0;
+    }
+
+    /// Session id owning the console as a controlling terminal (0 = none).
+    pub fn owner_sid(&self) -> u64 {
+        self.owner_sid
+    }
+
+    pub fn set_owner_sid(&mut self, sid: u64) {
+        self.owner_sid = sid;
     }
 
     /// Discard a partial/ready line (a claimed Ctrl-C/Ctrl-Z or a mode

@@ -369,6 +369,9 @@ pub fn open(path: &str, mode: OpenMode) -> Result<VfsFile, VfsError> {
         }
         Fs::Dev => {
             let id = devfs::lookup(leaf(rel)).ok_or(VfsError::NotFound)?;
+            if id == devfs::DevId::Tty && !crate::process::has_ctty() {
+                return Err(VfsError::NotFound);
+            }
             FsHandle::Dev(id)
         }
         Fs::Tmp => FsHandle::Tmp(tmpfs::open(rel, create, trunc)?),

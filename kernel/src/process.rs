@@ -31,7 +31,7 @@ use alloc::vec::Vec;
 use common::{
     BootInfo, SigFrame, CONT_TAG, ISIG, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE,
     PHYSMAP_BASE, PROT_READ, PROT_WRITE, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT,
-    SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_DFL, SIG_IGN,
+    SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_DFL, SIG_HUP, SIG_IGN,
     SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STOP_TAG, USER_TOP, WCONTINUED, WNOHANG,
     WUNTRACED,
 };
@@ -340,7 +340,8 @@ impl SigState {
 fn sig_valid(sig: u64) -> bool {
     matches!(
         sig,
-        SIGINT
+        SIG_HUP
+            | SIGINT
             | SIGKILL
             | SIGUSR1
             | SIGTERM
@@ -354,7 +355,8 @@ fn sig_valid(sig: u64) -> bool {
 }
 
 /// Bit mask of every supported signal.
-const SIG_MASK: u32 = (1 << SIGINT)
+const SIG_MASK: u32 = (1 << SIG_HUP)
+    | (1 << SIGINT)
     | (1 << SIGKILL)
     | (1 << SIGUSR1)
     | (1 << SIGTERM)
@@ -576,6 +578,57 @@ pub fn console_tty() -> &'static mut crate::tty::Tty {
 /// foreground group instead of becoming input bytes.
 pub fn console_isig() -> bool {
     console_tty().termios().lflag & ISIG != 0
+}
+
+/// Does the current process have a controlling terminal? Used by `/dev/tty`
+/// open; the kernel shell (`NO_CURRENT`) has none.
+pub fn has_ctty() -> bool {
+    let s = sched();
+    s.current < MAX_PROCS && s.slots[s.current].ctty
+}
+
+/// `TIOCSCTTY`: attach the caller's session to the console. The caller must
+/// be that session's leader, not already have a controlling terminal, and
+/// the console must be owned by nobody or by this session.
+pub fn tty_setsid_owner() -> bool {
+    let s = sched();
+    let cur = s.current;
+    if cur >= MAX_PROCS {
+        return false;
+    }
+    let p = &s.slots[cur];
+    if p.sid != p.pid || p.ctty {
+        return false;
+    }
+    let sid = p.sid;
+    let owner = s.tty.owner_sid();
+    if owner != 0 && owner != sid {
+        return false;
+    }
+    s.slots[cur].ctty = true;
+    s.tty.set_owner_sid(sid);
+    true
+}
+
+/// `TIOCNOTTY`: detach the caller's controlling terminal. A session leader
+/// also posts SIGHUP to the console foreground group and releases ownership.
+pub fn tty_relinquish() -> bool {
+    let s = sched();
+    let cur = s.current;
+    if cur >= MAX_PROCS || !s.slots[cur].ctty {
+        return false;
+    }
+    let sid = s.slots[cur].sid;
+    let pid = s.slots[cur].pid;
+    s.slots[cur].ctty = false;
+    if sid == pid {
+        let fg = s.tty.fg_pgrp();
+        post_group(s, fg, SIG_HUP);
+        if s.tty.owner_sid() == sid {
+            s.tty.set_owner_sid(0);
+        }
+    }
+    true
 }
 
 /// Close every descriptor flagged `FD_CLOEXEC` (`exec`, after the new image
@@ -2653,6 +2706,7 @@ fn ctrl_key(sig: u64, job_control: bool) -> bool {
     // only the bytes still queued in the ring. A partial line must not leak
     // into a handler or the process that reads next.
     s.tty.clear_editor();
+    s.tty.clear_raw_deadline();
     crate::keyboard::flush();
     true
 }
@@ -2765,7 +2819,7 @@ pub fn getpgid(pid: u64) -> Option<u64> {
 /// process-group leader (`pgid == pid`), exactly the POSIX condition: a
 /// leader cannot leave the group it names. On success `sid` and `pgid` become
 /// the caller's pid and the controlling terminal is dropped (`ctty = false`);
-/// the matching fd 0 / `/dev/tty` checks arrive in a later P7 step. Returns
+/// `/dev/tty` is gated on this flag and `TIOCSCTTY` can set it again. Returns
 /// true (the syscall layer reports 0) or false (-1).
 pub fn setsid() -> bool {
     let s = sched();
@@ -3112,6 +3166,9 @@ pub fn terminate_current(code: u64) -> *mut InterruptFrame {
         cur < MAX_PROCS,
         "process: terminate without a current process"
     );
+    // A dying timed raw reader must not leave a past deadline for the next
+    // reader.
+    sched().tty.clear_raw_deadline();
     // No scheduler borrow may be live across the drop (`wake_pipe` calls
     // `sched()`).
     let fds = core::mem::replace(&mut sched().slots[cur].fds, FdTable::new());
@@ -3164,6 +3221,18 @@ pub fn terminate_current(code: u64) -> *mut InterruptFrame {
                 post_signal(s, pi, SIGCHLD);
             }
             None => s.slots[cur].state = State::Dead,
+        }
+        // A session leader that controlled the console hangs up its
+        // foreground group once it no longer counts as alive. Posting only
+        // sets bits/wakes; delivery is at each target's safe point.
+        let sid = s.slots[cur].sid;
+        let ctty = s.slots[cur].ctty;
+        if sid == pid && ctty {
+            let fg = s.tty.fg_pgrp();
+            post_group(s, fg, SIG_HUP);
+            if s.tty.owner_sid() == sid {
+                s.tty.set_owner_sid(0);
+            }
         }
         // A3: process groups left orphaned (no member has a live parent outside
         // the group) with a stopped member are killed member by member; the

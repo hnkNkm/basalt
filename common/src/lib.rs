@@ -229,8 +229,8 @@ pub const SYS_GETCWD: u64 = 30;
 pub const CWD_MAX: usize = 255;
 
 /// `sigaction(sig, handler, restorer)`: set the disposition of `sig`
-/// (`SIGINT`, `SIGUSR1`, `SIGTERM`, `SIGCHLD`, `SIGCONT`, `SIGTSTP`,
-/// `SIGTTIN`, `SIGTTOU`; `SIGKILL`, `SIGSTOP` and unknown numbers are -1). `handler` is `SIG_DFL` (0), `SIG_IGN` (1) or the user address of
+/// (`SIG_HUP`, `SIGINT`, `SIGUSR1`, `SIGTERM`, `SIGCHLD`, `SIGCONT`,
+/// `SIGTSTP`, `SIGTTIN`, `SIGTTOU`; `SIGKILL`, `SIGSTOP` and unknown numbers are -1). `handler` is `SIG_DFL` (0), `SIG_IGN` (1) or the user address of
 /// `extern "C" fn(signo)`; for a real handler `restorer` is the user address
 /// of the trampoline that executes `SYS_SIGRETURN` (the handler's return
 /// address). Both addresses must be below `USER_TOP` (anything else is -1). 0
@@ -300,7 +300,7 @@ pub const SYS_FCNTL: u64 = 38;
 
 /// `sigprocmask(how, set)`: change the caller's blocked-signal set (its signal
 /// mask). `how` is `SIG_BLOCK`, `SIG_UNBLOCK` or `SIG_SETMASK`; `set` is passed
-/// BY VALUE as a bitmask (bit n = signal n, i.e. `1 << sig`; `NSIG` is 18, so
+/// BY VALUE as a bitmask (bit n = signal n, i.e. `1 << sig`; `NSIG` is 24, so
 /// it fits in `rdi`/`rsi`). Returns the PREVIOUS mask, or `u64::MAX` for an
 /// unknown `how` or a set bit naming no supported signal (strict: a typo must
 /// not be silently ignored) -- except SIGKILL, which is silently dropped from
@@ -377,6 +377,8 @@ pub struct SockAddr {
 }
 
 /// Signal numbers (Linux values). SIGKILL cannot be caught or ignored.
+/// Hangup (controlling terminal leader exit/`TIOCNOTTY`); default terminates.
+pub const SIG_HUP: u64 = 1;
 pub const SIGINT: u64 = 2;
 pub const SIGKILL: u64 = 9;
 pub const SIGUSR1: u64 = 10;
@@ -394,7 +396,7 @@ pub const SIGTTIN: u64 = 21;
 pub const SIGTTOU: u64 = 22;
 /// One more than the largest signal number (disposition tables are indexed by
 /// signal number).
-pub const NSIG: usize = 23;
+pub const NSIG: usize = 24;
 /// `sigaction` handler values: default action, ignore.
 pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
@@ -543,6 +545,10 @@ pub const TCGETS: u64 = 0x5401;
 pub const TCSETS: u64 = 0x5402;
 pub const TIOCGPGRP: u64 = 0x540f;
 pub const TIOCSPGRP: u64 = 0x5410;
+/// Attach the caller's session to the console as its controlling terminal.
+pub const TIOCSCTTY: u64 = 0x540e;
+/// Detach the caller's controlling terminal.
+pub const TIOCNOTTY: u64 = 0x5422;
 
 /// `Termios.lflag` bits implemented by P7. Every other lflag bit is rejected
 /// by `TCSETS` (as are every iflag/oflag/cflag bit: those fields must be 0).

@@ -711,6 +711,9 @@ impl Drop for OpenFile {
 /// `Wait::Stdin` block (the syscall rewinds and re-executes after a wake).
 /// The tty editor keeps a partial line across those re-executions.
 fn read_canonical(dst: &mut [u8]) -> Io {
+    if dst.is_empty() {
+        return Io::Done(0);
+    }
     match crate::process::console_tty().read(dst) {
         Some(n) => Io::Done(n),
         None => Io::Block(Wait::Stdin),
@@ -727,6 +730,9 @@ fn read_canonical(dst: &mut [u8]) -> Io {
 /// `VMIN=0,VTIME=0` returns 0 at once with no input. The deadline is stored
 /// in the tty so a syscall restart after a wake cannot extend it.
 fn read_raw(dst: &mut [u8]) -> Io {
+    if dst.is_empty() {
+        return Io::Done(0);
+    }
     let t = crate::process::console_tty();
     let term = t.termios();
     let isig = term.lflag & ISIG != 0;
@@ -735,6 +741,7 @@ fn read_raw(dst: &mut [u8]) -> Io {
     if vmin == 0 {
         if !crate::keyboard::input_ready(1, isig) {
             if vtime == 0 {
+                t.clear_raw_deadline();
                 return Io::Done(0);
             }
             let now = crate::timer::ticks();
@@ -754,6 +761,7 @@ fn read_raw(dst: &mut [u8]) -> Io {
     } else {
         let want = core::cmp::min(vmin, dst.len());
         if !crate::keyboard::input_ready(want, isig) {
+            t.clear_raw_deadline();
             return Io::Block(Wait::Stdin);
         }
     }

@@ -25,7 +25,7 @@ use common::{
     SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID,
     SYS_SETSID, SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN,
     SYS_STAT, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
-    SYS_YIELD, TCGETS, TCSETS, TIOCGPGRP, TIOCSPGRP, UDP_MAX_PAYLOAD,
+    SYS_YIELD, TCGETS, TCSETS, TIOCGPGRP, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, UDP_MAX_PAYLOAD,
 };
 use kcore::path::{self, Cwd};
 
@@ -420,8 +420,9 @@ fn u64_to_user(ptr: u64, v: u64) -> bool {
 }
 
 /// `ioctl(fd, request, arg)`: `TCGETS`/`TCSETS` copy one `Termios`;
-/// `TIOCGPGRP`/`TIOCSPGRP` copy one `u64` pgrp. TCSETS validates the WHOLE
-/// block before committing anything. TIOCSPGRP follows `tcsetpgrp` exactly:
+/// `TIOCGPGRP`/`TIOCSPGRP` copy one `u64` pgrp; `TIOCSCTTY`/`TIOCNOTTY`
+/// attach/detach the controlling terminal. TCSETS validates the WHOLE block
+/// before committing anything. TIOCSPGRP follows `tcsetpgrp` exactly:
 /// pgrp 0 and a group with no alive member are -1, and a caller outside the
 /// foreground group gets SIGTTOU and restarts unless it blocks/ignores it.
 fn sys_ioctl(fd: u64, request: u64, arg: u64) -> IoctlResult {
@@ -448,6 +449,16 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> IoctlResult {
             process::console_tty().set_termios(t);
             IoctlResult::Done(0)
         }
+        TIOCSCTTY => IoctlResult::Done(if process::tty_setsid_owner() {
+            0
+        } else {
+            SYSCALL_ERR
+        }),
+        TIOCNOTTY => IoctlResult::Done(if process::tty_relinquish() {
+            0
+        } else {
+            SYSCALL_ERR
+        }),
         TIOCGPGRP => {
             let pgid = process::tty_getpgrp();
             let v = if u64_to_user(arg, pgid) {
