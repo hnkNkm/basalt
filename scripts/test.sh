@@ -981,6 +981,7 @@ drive_shard() {
         # Process-group/tty/stop syscalls (new ELF snapshot) and the
         # self-stopping batch (deadlock breaker).
         run_cmd "run jobt.elf" "$SPIN_TIMEOUT" || return 1
+        run_cmd "run ttyt.elf" "$SPIN_TIMEOUT" || return 1
         run_cmd "run selfstop.elf" "$SPIN_TIMEOUT" || return 1
     fi
 
@@ -1000,6 +1001,7 @@ drive_shard() {
                 sh_sig_session || return 1
                 sh_jobs_session || return 1
                 sh_jobctl_session || return 1
+                sh_cmd "ttyt session" || return 1
                 sh_stdin_script_check || return 1
                 sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
                 ;;
@@ -1081,6 +1083,10 @@ drive_shard() {
     # helper and the (A3-killed) orphan must return their frames.
     run_cmd "run jobt.elf" "$SPIN_TIMEOUT" || return 1
     run_cmd "meminfo" || return 1
+    # Session ledger: the measured run sits between the meminfo after jobt and
+    # the one below (the warm-up above grew the ttyt ELF snapshot).
+    run_cmd "run ttyt.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "meminfo" || return 1
     # A batch whose only process SIGSTOPs itself: nobody can continue it, so
     # the scheduler SIGKILLs it (A1) and `run` reports 137.
     run_cmd "run selfstop.elf" "$SPIN_TIMEOUT" || return 1
@@ -1121,6 +1127,7 @@ drive_shard() {
         sh_sig_session || return 1
         sh_jobs_session || return 1
         sh_jobctl_session || return 1
+        sh_cmd "ttyt session" || return 1
         sh_tty_session || return 1
         # Dead-slot reaping proof. 8 slots - 1 (sh) = 7 usable. spawnt itself
         # needs 1 and, at its peak, one live child (args, panic, then the
@@ -1923,6 +1930,23 @@ if ! awk '/^> run jobt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match
     status=1
 fi
 
+# ttyt session: loaded -> one line per check -> `ttyt: session ok` -> prompt,
+# and the measured run (the second) sits between two frames lines.
+if ! awk '/^> run ttyt\.elf$/{runs++; cmd=NR; loaded=0; ok=0; next} /^run: loaded .ttyt\.elf./{if (cmd) loaded=NR} /^ttyt: session ok$/{if (runs==2 && loaded && NR > loaded) ok=1} /^> /{if (runs==2 && ok) done=1} END{exit done?0:1}' "$LOG"; then
+    echo "test: FAIL - kernel 'run ttyt.elf' (session mode) did not print 'ttyt: session ok' after 'run: loaded'"
+    status=1
+fi
+
+if grep -q "ttyt: session FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt session reported a failing check"
+    status=1
+fi
+
+if ! awk '/^> run ttyt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^ttyt: session ok$/{if (runs==2) done=1} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - free frame count changed around the measured run ttyt.elf (session mode)"
+    status=1
+fi
+
 if ! awk '/^> run selfstop\.elf$/{st=1; next} st==1 && /^selfstop: stopping$/{st=2; next} st==2 && /^run: .selfstop\.elf. exited with status 137$/{st=3; next} st==3 && /^> /{ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - a run batch stopped by its only process did not get SIGKILLed (status 137)"
     status=1
@@ -2017,6 +2041,17 @@ fi
 
 if grep -q "jobt: FAIL" "$LOG"; then
     echo "test: FAIL - jobt reported a failing check"
+    status=1
+fi
+
+# ttyt session from the user shell: the session ledger (setsid/getsid).
+if ! awk "$SHS"' ins && /^\$ ttyt session$/{st=1; next} ins && st==1 && /^ttyt: session ok$/{st=2; next} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ttyt session' did not print 'ttyt: session ok' and return to the prompt"
+    status=1
+fi
+
+if grep -q "ttyt: session FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt session reported a failing check"
     status=1
 fi
 
