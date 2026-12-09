@@ -2674,9 +2674,10 @@ pub fn kill_pid(pid: u64, sig: u64) -> bool {
 }
 
 /// `SYS_SETPGID`: move `pid` (0 = caller) into group `pgid` (0 = `pid`). The
-/// target must be the caller or its child, alive (no Zombie/Dead); a group
-/// other than the target's own pid must already exist (a Zombie member
-/// counts). One implicit session, so no session check.
+/// target must be the caller or its child, alive (no Zombie/Dead), not a
+/// session leader, and in the CALLER's session; a group other than the
+/// target's own pid must already exist (a Zombie member counts). A child
+/// that called `setsid` therefore cannot be moved back.
 pub fn setpgid(pid: u64, pgid: u64) -> bool {
     let s = sched();
     let cur = s.current;
@@ -2699,8 +2700,15 @@ pub fn setpgid(pid: u64, pgid: u64) -> bool {
     if target != cur && s.slots[target].ppid != me {
         return false;
     }
-    let newg = if pgid == 0 { s.slots[target].pid } else { pgid };
-    if newg != s.slots[target].pid && !pgrp_exists(s, newg) {
+    let target_pid = s.slots[target].pid;
+    let target_sid = s.slots[target].sid;
+    // POSIX EPERM: a session leader cannot leave its group, and a process in
+    // another session (e.g. a child that called setsid) cannot be moved.
+    if target_sid == target_pid || target_sid != s.slots[cur].sid {
+        return false;
+    }
+    let newg = if pgid == 0 { target_pid } else { pgid };
+    if newg != target_pid && !pgrp_exists(s, newg) {
         return false;
     }
     s.slots[target].pgid = newg;

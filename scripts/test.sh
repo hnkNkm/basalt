@@ -1942,8 +1942,27 @@ if grep -q "ttyt: session FAIL" "$LOG"; then
     status=1
 fi
 
-if ! awk '/^> run ttyt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^ttyt: session ok$/{if (runs==2) done=1} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
-    echo "test: FAIL - free frame count changed around the measured run ttyt.elf (session mode)"
+# The measured pair must be exactly jobt -> meminfo/frames -> ttyt ->
+# meminfo/frames; another command or a frames line elsewhere does not count.
+if ! awk '
+    function free_at(s) { match(s, /free [0-9]+/); return substr(s, RSTART+5, RLENGTH-5) }
+    /^> / {
+        if ($0 == "> run jobt.elf" && state == 0) state = 1;
+        else if ($0 == "> meminfo" && state == 1) state = 2;
+        else if ($0 == "> run ttyt.elf" && state == 3) state = 4;
+        else if ($0 == "> meminfo" && state == 4) state = 5;
+        else state = 0;
+        next;
+    }
+    /^frames:/ {
+        v = free_at($0);
+        if (state == 2) { before = v; state = 3 }
+        else if (state == 5) { after = v; state = 6; done = 1 }
+        next;
+    }
+    END { exit (done && before != "" && after != "" && before == after) ? 0 : 1 }
+' "$LOG"; then
+    echo "test: FAIL - free frame count changed in the exact jobt->meminfo->ttyt->meminfo sequence"
     status=1
 fi
 

@@ -15,10 +15,11 @@
 //! `fcntl` `F_GETFD`/`F_SETFD`, `dup`/`dup2` clearing, `fork` copying; the
 //! exec/spawn behaviour lives in `exect cloexec`), a zero-length `read` on a
 //! closed fd (316: -1, not 0) and invalid flag combinations that `O_CLOEXEC`
-//! must not legitimise (317-318); sessions (319-324: `getsid(0)`/self,
-//! unknown pid, `setsid` refusal for a group leader, and a forked child's
-//! new session visible to the parent while the child is a Zombie). Leaves no
-//! file behind.
+//! must not legitimise (317-318); sessions (319-325: `getsid(0)`/self,
+//! unknown pid, `setsid` refusal for a group leader, a forked child's new
+//! session visible to the parent while the child is a Zombie, and a session
+//! leader that cannot `setpgid` itself or be moved back to the parent's
+//! group). Leaves no file behind.
 //! Prints `fdtest: ok`, or `fdtest: FAIL <n>` naming the first failed check,
 //! then exits.
 #![no_std]
@@ -26,9 +27,10 @@
 
 use core::arch::asm;
 use ulib::{
-    chdir, close, dup, dup2, exit, fcntl_getfd, fcntl_setfd, fork, getdents, getpid, getsid, kill,
-    lseek, mkdir, mmap, munmap, open_cstr, pipe, pipe_flags, raw_syscall, read, rmdir, setsid,
-    sigaction_raw, stat, unlink, wait, wait_nohang, write, yield_now, DirEnt, Stat, FD_CLOEXEC,
+    chdir, close, dup, dup2, exit, fcntl_getfd, fcntl_setfd, fork, getdents, getpgid, getpid,
+    getsid, kill, lseek, mkdir, mmap, munmap, open_cstr, pipe, pipe_flags, raw_syscall, read,
+    rmdir, setpgid, setsid, sigaction_raw, stat, unlink, wait, wait_nohang, write, yield_now,
+    DirEnt, Stat, FD_CLOEXEC,
     F_SETFD, KIND_DIR, KIND_FILE, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
     PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGUSR1, SOCK_DGRAM,
     STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_FCNTL, SYS_GETCWD, SYS_GETDENTS,
@@ -1058,6 +1060,33 @@ pub extern "C" fn _start() -> ! {
     check(kill(sk as u64, 0) == -1 && getsid(sk as u64) == sk, 323);
     let mut sst = 0u64;
     check(wait(sk as u64, Some(&mut sst)) == sk && sst == 0, 324);
+
+    // A child that calls setsid is a session leader and leaves the parent's
+    // session: setpgid(0,0) and moving it back to the parent's group are -1.
+    let my_pgid = getpgid(0) as u64;
+    let (sr, sw) = match pipe() {
+        Some(p) => p,
+        None => fail(325),
+    };
+    let sg = fork();
+    if sg == 0 {
+        close(sw);
+        let mut raw = [0u8; 8];
+        let n = read(sr, &mut raw);
+        close(sr);
+        let parent_pgid = u64::from_le_bytes(raw);
+        let ok = setsid() == 0
+            && n == 8
+            && setpgid(0, 0) == -1
+            && setpgid(0, parent_pgid) == -1;
+        exit(if ok { 0 } else { 1 });
+    }
+    check(sg > 0, 325);
+    close(sr);
+    write(sw, &my_pgid.to_le_bytes());
+    close(sw);
+    let mut gst = 0u64;
+    check(wait(sg as u64, Some(&mut gst)) == sg && gst == 0, 325);
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)

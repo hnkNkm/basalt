@@ -314,8 +314,9 @@ pub const SYS_SIGPROCMASK: u64 = 39;
 /// `pgid` (0 = `pid` itself). The target must be the caller or its child and
 /// still alive (not Zombie/Dead); a group other than the target's own pid must
 /// already have a member (a Zombie counts, so a shell can keep adding stages
-/// to a job whose first stage already exited). Changing groups never changes
-/// the session; there is no session check here. 0 on success.
+/// to a job whose first stage already exited). The target must not be a
+/// session leader and must be in the caller's session, so a child that called
+/// `setsid` cannot be moved back. 0 on success.
 pub const SYS_SETPGID: u64 = 40;
 /// `getpgid(pid)`: the process group of `pid` (0 = the caller); -1 for an
 /// unknown/free pid.
