@@ -44,6 +44,7 @@ mod smp;
 mod syscall;
 mod timer;
 mod tmpfs;
+mod tty;
 mod vfs;
 mod virtio_net;
 

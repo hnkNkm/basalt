@@ -314,8 +314,8 @@ pub const SYS_SIGPROCMASK: u64 = 39;
 /// `pgid` (0 = `pid` itself). The target must be the caller or its child and
 /// still alive (not Zombie/Dead); a group other than the target's own pid must
 /// already have a member (a Zombie counts, so a shell can keep adding stages
-/// to a job whose first stage already exited). All processes share one
-/// implicit session (one console), so there is no session check. 0 on success.
+/// to a job whose first stage already exited). Changing groups never changes
+/// the session; there is no session check here. 0 on success.
 pub const SYS_SETPGID: u64 = 40;
 /// `getpgid(pid)`: the process group of `pid` (0 = the caller); -1 for an
 /// unknown/free pid.
@@ -332,6 +332,16 @@ pub const SYS_TCSETPGRP: u64 = 42;
 /// `tcgetpgrp(fd)`: the console foreground process group for `fd` 0 (0 = no
 /// foreground group), or -1 for another fd.
 pub const SYS_TCGETPGRP: u64 = 43;
+/// `setsid()`: start a new session. The caller becomes its session leader and
+/// process-group leader (`sid = pgid = pid`) and loses the console as its
+/// controlling terminal. -1 when the caller is already a process-group leader
+/// (`pgid == pid`), 0 on success. The boot session is `sid = 0`; a process
+/// started by the kernel `run`/init path has `sid = 0` and a controlling
+/// terminal.
+pub const SYS_SETSID: u64 = 44;
+/// `getsid(pid)`: the session id of `pid` (0 = the caller), live or Zombie;
+/// -1 for an unknown/free pid.
+pub const SYS_GETSID: u64 = 45;
 /// `fcntl` command: get the descriptor flags.
 pub const F_GETFD: u64 = 1;
 /// `fcntl` command: set the descriptor flags (`arg` = 0 or `FD_CLOEXEC`).
