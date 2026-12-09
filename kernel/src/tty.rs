@@ -1,14 +1,17 @@
-//! The console tty ledger: the foreground process group and Ctrl-Z policy.
+//! The console tty ledger: attributes, line editor, foreground group and
+//! Ctrl-Z policy.
 //!
 //! There is ONE console; sessions share it until Step 5. Its state lives in
-//! `Sched.tty` and is touched only under the BKL, like the
-//! scheduler slots. Keeping it as a field (rather than a second static) lets
-//! the existing `&mut Sched` call paths read and update it without a second
-//! borrow; this module owns the type and its methods.
+//! `Sched.tty` and is touched only under the BKL, like the scheduler slots.
+//! Keeping it as a field (rather than a second static) lets the existing
+//! `&mut Sched` call paths read and update it without a second borrow; this
+//! module owns the type and its methods.
 //!
-//! Later P7 steps add termios, the canonical line editor and the VMIN/VTIME
-//! deadline here; this module already owns the foreground group so
-//! `process.rs` does not grow a second copy of the tty state.
+//! Step 2 adds the shared `Termios` and the canonical line editor. The
+//! editor is entered only when `ICANON` is set; otherwise the fd layer keeps
+//! the byte-oriented path, so the default (`ICANON` clear) is behavior-inert.
+//! Echo is generated here, from the `read` context, never from the IRQ path.
+//! VMIN/VTIME are still reserved (0) until the raw-mode step.
 //!
 //! `fg_pgrp` is a pid (0 = no foreground group). A group with no alive member
 //! may remain named until the next `tty_setpgrp`, but `stdin_gate` never
@@ -18,11 +21,15 @@
 //! `batch_active` stays in `Sched`: it gates the kernel-shell `run` batch,
 //! not the terminal, and callers pass it explicitly.
 
-/// Console tty state. Plain `Copy` data and no allocation (IRQ paths read it).
-#[derive(Clone, Copy)]
+use common::{Termios, ICANON};
+use kcore::tty::{Editor, Event};
+
+/// Console tty state. No allocation (IRQ paths read the policy fields).
 pub struct Tty {
     fg_pgrp: u64,
     job_control: bool,
+    termios: Termios,
+    editor: Editor,
 }
 
 impl Tty {
@@ -30,6 +37,8 @@ impl Tty {
         Tty {
             fg_pgrp: 0,
             job_control: true,
+            termios: Termios::new(),
+            editor: Editor::new(),
         }
     }
 
@@ -52,8 +61,66 @@ impl Tty {
         self.job_control = job_control;
     }
 
-    /// End of a batch: no foreground group, Ctrl-Z enabled for the next one.
+    /// End of a batch: no foreground group, Ctrl-Z enabled for the next one,
+    /// and the default (byte-oriented) attributes with an empty editor.
     pub fn reset(&mut self) {
         self.set_foreground(0, true);
+        self.termios = Termios::new();
+        self.editor.clear();
+    }
+
+    /// The current attributes (a plain copy; `Termios` has no pointers).
+    pub fn termios(&self) -> Termios {
+        self.termios
+    }
+
+    /// Apply an already validated attribute block. A pending/ready line is
+    /// discarded: changing the discipline must not leak an old line into the
+    /// new mode.
+    pub fn set_termios(&mut self, t: Termios) {
+        self.termios = t;
+        self.editor.clear();
+    }
+
+    pub fn canonical(&self) -> bool {
+        self.termios.lflag & ICANON != 0
+    }
+
+    /// Feed queued console bytes through the editor. `Some(n)` is a completed
+    /// read (including `n = 0` at VEOF); `None` means no complete line yet and
+    /// the caller must block as `Wait::Stdin` and re-execute. Called only
+    /// when `canonical()`; echo goes through the console byte sink.
+    pub fn read(&mut self, dst: &mut [u8]) -> Option<usize> {
+        if dst.is_empty() {
+            return Some(0);
+        }
+        if self.editor.is_ready() {
+            return Some(self.editor.take(dst));
+        }
+        loop {
+            let b = crate::keyboard::pop()?;
+            let f = self.editor.feed(&self.termios, b);
+            if f.echo_len > 0 {
+                crate::fd::print_bytes(&f.echo[..f.echo_len]);
+            }
+            match f.event {
+                Event::Line => return Some(self.editor.take(dst)),
+                Event::Eof => {
+                    self.editor.clear();
+                    return Some(0);
+                }
+                Event::Interrupt => {
+                    self.editor.clear();
+                    dst[0] = crate::keyboard::CTRL_C;
+                    return Some(1);
+                }
+                Event::Byte(b) => {
+                    // Defensive: `read` is called only in canonical mode.
+                    dst[0] = b;
+                    return Some(1);
+                }
+                Event::None | Event::Dropped => {}
+            }
+        }
     }
 }

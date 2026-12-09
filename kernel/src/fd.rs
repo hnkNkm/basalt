@@ -553,6 +553,9 @@ impl OpenFile {
         let mut k = self.kind.borrow_mut();
         match &mut *k {
             FileKind::Stdin => {
+                if crate::process::console_tty().canonical() {
+                    return Ok(read_canonical(dst));
+                }
                 if !crate::keyboard::input_ready(dst.len()) {
                     return Ok(Io::Block(Wait::Stdin));
                 }
@@ -570,10 +573,15 @@ impl OpenFile {
             }
             FileKind::File { file } => {
                 // A readable `/dev/tty` is the console input behind the same
-                // line discipline as fd 0: wait for a complete line and let
-                // `wake_stdin` wake this `Wait::Stdin`.
-                if file.console_input() && !crate::keyboard::input_ready(dst.len()) {
-                    return Ok(Io::Block(Wait::Stdin));
+                // line discipline as fd 0. Canonical mode shares the tty
+                // editor; the byte-oriented path keeps the old wait/wake.
+                if file.console_input() {
+                    if crate::process::console_tty().canonical() {
+                        return Ok(read_canonical(dst));
+                    }
+                    if !crate::keyboard::input_ready(dst.len()) {
+                        return Ok(Io::Block(Wait::Stdin));
+                    }
                 }
                 match file.read(dst) {
                     Ok(n) => Ok(Io::Done(n)),
@@ -711,6 +719,16 @@ impl Drop for OpenFile {
             FileKind::Udp { sock } => crate::net::close(*sock),
             _ => {}
         }
+    }
+}
+
+/// One canonical console read: a completed line/EOF, or the unchanged
+/// `Wait::Stdin` block (the syscall rewinds and re-executes after a wake).
+/// The tty editor keeps a partial line across those re-executions.
+fn read_canonical(dst: &mut [u8]) -> Io {
+    match crate::process::console_tty().read(dst) {
+        Some(n) => Io::Done(n),
+        None => Io::Block(Wait::Stdin),
     }
 }
 

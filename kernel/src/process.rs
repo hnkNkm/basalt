@@ -560,6 +560,13 @@ pub fn fds() -> &'static mut FdTable {
     &mut pcb().fds
 }
 
+/// The one console tty (`kernel/src/tty.rs`), under the BKL. Callers must not
+/// hold another `Sched` borrow across this accessor.
+pub fn console_tty() -> &'static mut crate::tty::Tty {
+    let s = sched();
+    &mut s.tty
+}
+
 /// Close every descriptor flagged `FD_CLOEXEC` (`exec`, after the new image
 /// is committed). The references are taken out of the table first and dropped
 /// outside any borrow: a last-reference drop can commit a FAT file or wake a
