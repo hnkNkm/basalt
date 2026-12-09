@@ -32,6 +32,8 @@ pub struct Tty {
     job_control: bool,
     termios: Termios,
     editor: Editor,
+    /// Deadline (timer ticks) of a raw `VMIN=0, VTIME>0` read; 0 = none.
+    raw_deadline: u64,
 }
 
 impl Tty {
@@ -41,6 +43,7 @@ impl Tty {
             job_control: true,
             termios: Termios::new(),
             editor: Editor::new(),
+            raw_deadline: 0,
         }
     }
 
@@ -69,6 +72,7 @@ impl Tty {
         self.set_foreground(0, true);
         self.termios = Termios::new();
         self.editor.clear();
+        self.raw_deadline = 0;
     }
 
     /// The current attributes (a plain copy; `Termios` has no pointers).
@@ -82,6 +86,21 @@ impl Tty {
     pub fn set_termios(&mut self, t: Termios) {
         self.termios = t;
         self.editor.clear();
+        self.raw_deadline = 0;
+    }
+
+    /// Deadline of the pending raw timed read (0 = none). The read stores it
+    /// once so a syscall restart after a wake does not extend the wait.
+    pub fn raw_deadline(&self) -> u64 {
+        self.raw_deadline
+    }
+
+    pub fn set_raw_deadline(&mut self, until_tick: u64) {
+        self.raw_deadline = until_tick;
+    }
+
+    pub fn clear_raw_deadline(&mut self) {
+        self.raw_deadline = 0;
     }
 
     /// Discard a partial/ready line (a claimed Ctrl-C/Ctrl-Z or a mode

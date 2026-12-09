@@ -85,8 +85,8 @@ use crate::process::Wait;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use common::{
-    DirEnt, DIRENT_NAME_MAX, ECHO, FD_CLOEXEC, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_TRUNC,
-    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO,
+    DirEnt, DIRENT_NAME_MAX, ECHO, FD_CLOEXEC, ISIG, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT,
+    O_TRUNC, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, VMIN, VTIME,
 };
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -556,11 +556,7 @@ impl OpenFile {
                 if crate::process::console_tty().canonical() {
                     return Ok(read_canonical(dst));
                 }
-                let isig = crate::process::console_isig();
-                if !crate::keyboard::input_ready(dst.len(), isig) {
-                    return Ok(Io::Block(Wait::Stdin));
-                }
-                Ok(read_raw(dst, isig))
+                Ok(read_raw(dst))
             }
             FileKind::File { file } => {
                 // A readable `/dev/tty` is the console input behind the same
@@ -570,11 +566,7 @@ impl OpenFile {
                     if crate::process::console_tty().canonical() {
                         return Ok(read_canonical(dst));
                     }
-                    let isig = crate::process::console_isig();
-                    if !crate::keyboard::input_ready(dst.len(), isig) {
-                        return Ok(Io::Block(Wait::Stdin));
-                    }
-                    return Ok(read_raw(dst, isig));
+                    return Ok(read_raw(dst));
                 }
                 match file.read(dst) {
                     Ok(n) => Ok(Io::Done(n)),
@@ -725,12 +717,52 @@ fn read_canonical(dst: &mut [u8]) -> Io {
     }
 }
 
-/// Byte-oriented console read. The caller has checked `input_ready`. A raw
-/// tty with `ECHO` set echoes each consumed byte through the console sink
-/// (the byte-oriented path has no editor to do it). ETX terminates the read
-/// only when `ISIG` is on; with `ISIG` off it is ordinary data.
-fn read_raw(dst: &mut [u8], isig: bool) -> Io {
-    let echo = crate::process::console_tty().termios().lflag & ECHO != 0;
+/// Byte-oriented console read. A raw tty with `ECHO` set echoes each consumed
+/// byte through the console sink (the byte-oriented path has no editor to do
+/// it). ETX terminates the read only when `ISIG` is on.
+///
+/// `VMIN`/`VTIME`: `VMIN>0,VTIME=0` waits for `min(VMIN,len)` bytes
+/// (`Wait::Stdin`); `VMIN=0,VTIME>0` waits for the first byte or a stored
+/// deadline (`Wait::TtyTimeout`), then returns what is available or 0;
+/// `VMIN=0,VTIME=0` returns 0 at once with no input. The deadline is stored
+/// in the tty so a syscall restart after a wake cannot extend it.
+fn read_raw(dst: &mut [u8]) -> Io {
+    let t = crate::process::console_tty();
+    let term = t.termios();
+    let isig = term.lflag & ISIG != 0;
+    let vmin = term.cc[VMIN] as usize;
+    let vtime = term.cc[VTIME] as u64;
+    if vmin == 0 {
+        if !crate::keyboard::input_ready(1, isig) {
+            if vtime == 0 {
+                return Io::Done(0);
+            }
+            let now = crate::timer::ticks();
+            let until_tick = if t.raw_deadline() == 0 {
+                let d = now + vtime * 10; // VTIME is 100 ms; the tick is 10 ms
+                t.set_raw_deadline(d);
+                d
+            } else {
+                t.raw_deadline()
+            };
+            if until_tick <= now {
+                t.clear_raw_deadline();
+                return Io::Done(0);
+            }
+            return Io::Block(Wait::TtyTimeout { until_tick });
+        }
+    } else {
+        let want = core::cmp::min(vmin, dst.len());
+        if !crate::keyboard::input_ready(want, isig) {
+            return Io::Block(Wait::Stdin);
+        }
+    }
+    let limit = if vmin == 0 {
+        dst.len()
+    } else {
+        core::cmp::min(vmin, dst.len())
+    };
+    let echo = term.lflag & ECHO != 0;
     let mut n = 0;
     while let Some(b) = crate::keyboard::pop() {
         dst[n] = b;
@@ -738,10 +770,11 @@ fn read_raw(dst: &mut [u8], isig: bool) -> Io {
         if echo {
             print_bytes(&[b]);
         }
-        if b == b'\n' || (isig && b == crate::keyboard::CTRL_C) || n == dst.len() {
+        if b == b'\n' || (isig && b == crate::keyboard::CTRL_C) || n == limit {
             break;
         }
     }
+    t.clear_raw_deadline();
     Io::Done(n)
 }
 

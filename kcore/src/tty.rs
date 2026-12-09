@@ -66,8 +66,9 @@ impl Feed {
 
 /// Validate a whole attribute block. Nothing is applied unless every field is
 /// understood: only the four lflag bits in `TERMIOS_LFLAG_SUPPORTED` are
-/// accepted, iflag/oflag/cflag must be 0, the five named cc slots are the only
-/// usable ones (5..7 must be 0), and VMIN/VTIME are still reserved (0).
+/// accepted, iflag/oflag/cflag must be 0, and the five named cc slots are the
+/// only usable ones (5..7 must be 0). VMIN/VTIME are meaningful only in raw
+/// mode (`ICANON` clear); `(VMIN>0, VTIME>0)` is ambiguous and rejected.
 pub fn validate(t: &Termios) -> Result<(), &'static str> {
     if t.iflag != 0 {
         return Err("tty: unsupported input flags");
@@ -81,8 +82,13 @@ pub fn validate(t: &Termios) -> Result<(), &'static str> {
     if t.lflag & !TERMIOS_LFLAG_SUPPORTED != 0 {
         return Err("tty: unsupported local flags");
     }
-    if t.cc[VMIN] != 0 || t.cc[VTIME] != 0 {
-        return Err("tty: raw timing is not implemented");
+    let vmin = t.cc[VMIN];
+    let vtime = t.cc[VTIME];
+    if t.lflag & ICANON != 0 && (vmin != 0 || vtime != 0) {
+        return Err("tty: raw timing in canonical mode");
+    }
+    if vmin != 0 && vtime != 0 {
+        return Err("tty: ambiguous VMIN/VTIME");
     }
     let mut i = VTIME + 1;
     while i < TERMIOS_NCCS {
@@ -269,8 +275,22 @@ mod tests {
         t = Termios::new();
         t.cc[5] = 1;
         assert!(validate(&t).is_err());
+        assert_eq!(validate(&Termios::raw()), Ok(()));
+        let mut t = Termios::raw();
+        t.cc[VMIN] = 1;
+        assert_eq!(validate(&t), Ok(()));
+        t = Termios::raw();
+        t.cc[VTIME] = 1;
+        assert_eq!(validate(&t), Ok(()));
+        t = Termios::raw();
+        t.cc[VMIN] = 1;
+        t.cc[VTIME] = 1;
+        assert!(validate(&t).is_err());
         t = Termios::new();
         t.cc[VMIN] = 1;
+        assert!(validate(&t).is_err());
+        t = Termios::new();
+        t.cc[VTIME] = 1;
         assert!(validate(&t).is_err());
     }
 

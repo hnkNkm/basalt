@@ -623,6 +623,21 @@ sh_tty_raw() {
     wait_sh_prompt $((before + 1)) "ttyt raw" || return 1
 }
 
+# sh_tty_rawbytes: `VMIN=4` blocks until four PS/2 bytes arrive, then prints
+# `ttyt: rawbytes 4` and returns to sh.
+sh_tty_rawbytes() {
+    before=$(sh_prompt_count)
+    ready_before=$(log_count '^ttyt: rawbytes ready$')
+    bytes_before=$(log_count '^ttyt: rawbytes 4$')
+    ok_before=$(log_count '^ttyt: rawbytes ok$')
+    send_keys "ttyt rawbytes"
+    wait_log_count '^ttyt: rawbytes ready$' $((ready_before + 1)) "ttyt rawbytes to become ready" "$PROMPT_TIMEOUT" || return 1
+    send_text "wxyz"
+    wait_log_count '^ttyt: rawbytes 4$' $((bytes_before + 1)) "ttyt rawbytes to read four bytes" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^ttyt: rawbytes ok$' $((ok_before + 1)) "ttyt rawbytes to finish" "$PROMPT_TIMEOUT" || return 1
+    wait_sh_prompt $((before + 1)) "ttyt rawbytes" || return 1
+}
+
 # sh_exit: type `exit` (status 0), wait for the kernel prompt.
 sh_exit() {
     before=$(prompt_count)
@@ -1064,6 +1079,8 @@ drive_shard() {
                 sh_tty_termios wx y || return 1
                 sh_tty_canon wx y || return 1
                 sh_tty_raw || return 1
+                sh_cmd "ttyt rawtime" || return 1
+                sh_tty_rawbytes || return 1
                 sh_stdin_script_check || return 1
                 sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
                 ;;
@@ -1189,6 +1206,8 @@ drive_shard() {
         sh_tty_termios ab c || return 1
         sh_tty_canon ab c || return 1
         sh_tty_raw || return 1
+        sh_cmd "ttyt rawtime" || return 1
+        sh_tty_rawbytes || return 1
         sh_sig_session || return 1
         sh_jobs_session || return 1
         sh_jobctl_session || return 1
@@ -2091,8 +2110,8 @@ if ! awk '/^> run sh\.elf$/{runs++; ins=(runs==1); next} ins && /^run: .sh\.elf.
     status=1
 fi
 
-if ! awk '/^> run sh\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs>=2 && after=="") after=v} END{exit (before!="" && after!="" && before==after)?0:1}' "$LOG"; then
-    echo "test: FAIL - free frame count changed around the measured sh.elf session"
+if ! awk '/^> run sh\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs>=2 && after=="") after=v} /^ttyt: rawtime ok$/{if (runs==2) rawtime=1} /^ttyt: rawbytes 4$/{if (runs==2) rawbytes=1} END{exit (before!="" && after!="" && before==after && rawtime && rawbytes)?0:1}' "$LOG"; then
+    echo "test: FAIL - free frame count changed (or raw timing was skipped) around the measured sh.elf session"
     status=1
 fi
 
@@ -2199,6 +2218,26 @@ for v in 122 60 27 3; do
 done
 if grep -q "ttyt: raw FAIL" "$LOG"; then
     echo "test: FAIL - ttyt raw reported a failing check"
+    status=1
+fi
+
+# ttyt rawtime: VMIN=0/VTIME=2 with no input returns 0 after the timeout.
+if ! awk "$SHS"' ins && /^\$ ttyt rawtime$/{st=1; next} ins && st==1 && /^ttyt: rawtime ready$/{st=2; next} ins && st==2 && /^ttyt: timeout$/{st=3; next} ins && st==3 && /^ttyt: rawtime ok$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ttyt rawtime' did not time out with 0 and return to the prompt"
+    status=1
+fi
+if grep -q "ttyt: rawtime FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt rawtime reported a failing check"
+    status=1
+fi
+
+# ttyt rawbytes: VMIN=4 returns exactly after four PS/2 bytes.
+if ! awk "$SHS"' ins && /^\$ ttyt rawbytes$/{st=1; next} ins && st==1 && /^ttyt: rawbytes ready$/{st=2; next} ins && st==2 && /^ttyt: rawbytes 4$/{st=3; next} ins && st==3 && /^ttyt: rawbytes ok$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ttyt rawbytes' did not return after four bytes and finish"
+    status=1
+fi
+if grep -q "ttyt: rawbytes FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt rawbytes reported a failing check"
     status=1
 fi
 

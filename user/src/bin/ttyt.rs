@@ -1,10 +1,15 @@
 //! Tty/session regression. P7 starts with the session ledger; later steps
-//! extend this binary with `termios`, `canon`, `raw`, `ctty` and `hup` modes.
+//! extend this binary with `termios`, `canon`, `raw`, `rawtime`, `rawbytes`,
+//! `ctty` and `hup` modes.
 //!
-//! Mode `raw`: a raw tty (`ICANON|ISIG` clear, `ECHO` on) reads `z`, `<`,
-//! ESC and Ctrl-C as four data bytes (the last two are not signals). The
-//! kernel echoes them; the program then prints each value and restores the
+//! Mode `raw`: a raw tty (`ICANON|ISIG` clear, `ECHO` on, `VMIN=4`) reads
+//! `z`, `<`, ESC and Ctrl-C as four data bytes (the last two are not signals).
+//! The kernel echoes them; the program then prints each value and restores the
 //! original attributes. It fails if Ctrl-C kills it or ESC is dropped.
+//!
+//! Mode `rawtime`: `VMIN=0, VTIME=2` with no input returns 0 after the
+//! timeout and prints `ttyt: timeout`. Mode `rawbytes`: `VMIN=4` returns after
+//! four typed bytes and prints `ttyt: rawbytes 4`.
 //!
 //! Mode `session`:
 //!  1. `getsid(0)` names the caller's own session (the boot session is 0) and
@@ -26,7 +31,7 @@
 use core::ffi::c_char;
 use ulib::{
     arg, close, exit, fork, getpid, getsid, kill, pipe, read, setsid, tcgets, tcsets, wait, write,
-    yield_now, Line, Termios, ECHO, ECHOE, ICANON, ISIG, VEOF, VERASE, VKILL,
+    yield_now, Line, Termios, ECHO, ECHOE, ICANON, ISIG, VEOF, VERASE, VKILL, VMIN, VTIME,
 };
 
 fn fail(n: u64) -> ! {
@@ -216,6 +221,7 @@ fn raw() -> ! {
     t.lflag &= !(ISIG | ICANON | ECHOE);
     t.lflag |= ECHO;
     t.cc.fill(0);
+    t.cc[VMIN] = 4;
     if tcsets(0, &t) != 0 {
         raw_fail(&orig, 2)
     }
@@ -244,6 +250,85 @@ fn raw() -> ! {
     exit(0)
 }
 
+fn rawtime_fail(orig: &Termios, n: u64) -> ! {
+    let _ = tcsets(0, orig);
+    Line::new()
+        .str("ttyt: rawtime FAIL ")
+        .num(n)
+        .str("\n")
+        .flush();
+    exit(1)
+}
+
+/// Step-4 timed raw read: `VMIN=0, VTIME=2` with no input must return 0 after
+/// two 100 ms intervals.
+fn rawtime() -> ! {
+    let mut orig = Termios::new();
+    if tcgets(0, &mut orig) != 0 {
+        Line::new().str("ttyt: rawtime FAIL 1\n").flush();
+        exit(1)
+    }
+    let mut t = orig;
+    t.lflag &= !(ISIG | ICANON | ECHO | ECHOE);
+    t.cc.fill(0);
+    t.cc[VTIME] = 2;
+    if tcsets(0, &t) != 0 {
+        rawtime_fail(&orig, 2)
+    }
+    Line::new().str("ttyt: rawtime ready\n").flush();
+
+    let mut buf = [0u8; 1];
+    let n = read(0, &mut buf);
+    if tcsets(0, &orig) != 0 {
+        rawtime_fail(&orig, 3)
+    }
+    if n != 0 {
+        rawtime_fail(&orig, 4)
+    }
+    Line::new().str("ttyt: timeout\n").flush();
+    Line::new().str("ttyt: rawtime ok\n").flush();
+    exit(0)
+}
+
+fn rawbytes_fail(orig: &Termios, n: u64) -> ! {
+    let _ = tcsets(0, orig);
+    Line::new()
+        .str("ttyt: rawbytes FAIL ")
+        .num(n)
+        .str("\n")
+        .flush();
+    exit(1)
+}
+
+/// Step-4 minimum raw read: `VMIN=4` returns after four typed bytes.
+fn rawbytes() -> ! {
+    let mut orig = Termios::new();
+    if tcgets(0, &mut orig) != 0 {
+        Line::new().str("ttyt: rawbytes FAIL 1\n").flush();
+        exit(1)
+    }
+    let mut t = orig;
+    t.lflag &= !(ISIG | ICANON | ECHO | ECHOE);
+    t.cc.fill(0);
+    t.cc[VMIN] = 4;
+    if tcsets(0, &t) != 0 {
+        rawbytes_fail(&orig, 2)
+    }
+    Line::new().str("ttyt: rawbytes ready\n").flush();
+
+    let mut buf = [0u8; 4];
+    let n = read(0, &mut buf);
+    if tcsets(0, &orig) != 0 {
+        rawbytes_fail(&orig, 3)
+    }
+    if n != 4 {
+        rawbytes_fail(&orig, 4)
+    }
+    Line::new().str("ttyt: rawbytes 4\n").flush();
+    Line::new().str("ttyt: rawbytes ok\n").flush();
+    exit(0)
+}
+
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
@@ -263,6 +348,12 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     }
     if mode == b"raw" {
         raw();
+    }
+    if mode == b"rawtime" {
+        rawtime();
+    }
+    if mode == b"rawbytes" {
+        rawbytes();
     }
     let mut out = Line::new();
     out.str("ttyt: ").bytes(mode).str(": not yet\n").flush();

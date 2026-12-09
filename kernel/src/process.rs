@@ -132,6 +132,11 @@ pub enum Wait {
     /// `read(0)` found no complete line; woken by any keyboard IRQ and the
     /// syscall is re-executed (the caller rewound `rip`).
     Stdin,
+    /// A raw `read` with `VMIN=0, VTIME>0` is waiting for the first byte or
+    /// the deadline. The input IRQ wakes it for data; the timer wakes it once
+    /// `timer::ticks() >= until_tick`. The deadline lives in the tty, so the
+    /// restarted syscall does not extend it.
+    TtyTimeout { until_tick: u64 },
     /// `sleep`; woken by the timer once `timer::ticks() >= until_tick`. The
     /// syscall already completed (`rax = 0`), so no re-execution.
     Sleep { until_tick: u64 },
@@ -2513,14 +2518,21 @@ pub fn tty_setpgrp(pgid: u64, job_control: bool) -> bool {
     true
 }
 
-/// Wake the `Wait::Stdin` sleepers of `pgid` (0 = none). Shared by every
-/// keyboard/serial IRQ (`wake_stdin`) and `tty_setpgrp`/`SPAWN_FG` (A5).
+/// Wake the console readers of `pgid` (0 = none): `Wait::Stdin` and a timed
+/// raw `Wait::TtyTimeout`. Shared by every keyboard/serial IRQ (`wake_stdin`)
+/// and `tty_setpgrp`/`SPAWN_FG` (A5). A timed reader re-checks its stored
+/// deadline after the wake, so an early wake only re-blocks.
 fn wake_stdin_group(s: &mut Sched, pgid: u64) {
     if !s.batch_active || pgid == 0 {
         return;
     }
     for p in s.slots.iter_mut() {
-        if p.pgid == pgid && p.state == State::Blocked(Wait::Stdin) {
+        if p.pgid == pgid
+            && matches!(
+                p.state,
+                State::Blocked(Wait::Stdin | Wait::TtyTimeout { .. })
+            )
+        {
             p.state = State::Runnable;
         }
     }
@@ -3524,8 +3536,9 @@ pub fn wake_udp(sock: usize) {
     }
 }
 
-/// Timer hook of the boot CPU (after the tick is counted): wake sleepers
-/// whose deadline has passed. Runs on every boot-CPU tick, idle or not.
+/// Timer hook of the boot CPU (after the tick is counted): wake sleepers and
+/// timed raw tty reads whose deadline has passed. Runs on every boot-CPU
+/// tick, idle or not.
 pub fn wake_sleepers() {
     let s = sched();
     if !s.batch_active {
@@ -3533,10 +3546,13 @@ pub fn wake_sleepers() {
     }
     let now = crate::timer::ticks();
     for p in s.slots.iter_mut() {
-        if let State::Blocked(Wait::Sleep { until_tick }) = p.state {
-            if until_tick <= now {
+        match p.state {
+            State::Blocked(Wait::Sleep { until_tick } | Wait::TtyTimeout { until_tick })
+                if until_tick <= now =>
+            {
                 p.state = State::Runnable;
             }
+            _ => {}
         }
     }
 }
