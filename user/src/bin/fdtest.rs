@@ -30,7 +30,7 @@ use ulib::{
     chdir, close, dup, dup2, exit, fcntl_getfd, fcntl_setfd, fork, getdents, getpgid, getpid,
     getsid, kill, lseek, mkdir, mmap, munmap, open_cstr, pipe, pipe_flags, raw_syscall, read,
     rmdir, setpgid, setsid, sig_ignore, sigaction_raw, stat, tcgetpgrp, tcgets, tcsets, tiocgpgrp,
-    tiocspgrp, unlink, wait, wait_nohang, write, yield_now, DirEnt, Stat, Termios, ECHO,
+    tiocspgrp, unlink, wait, wait_nohang, write, yield_now, DirEnt, Stat, Termios, ECHO, ECHOE,
     FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY,
     O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGTTOU,
     SIGUSR1, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_FCNTL, SYS_GETCWD,
@@ -1090,7 +1090,7 @@ pub extern "C" fn _start() -> ! {
     // TCSETS/TCGETS round-trip.
     let mut t0 = Termios::new();
     check(
-        tcgets(0, &mut t0) == 0 && t0.lflag & ISIG != 0 && t0.lflag & (ICANON | ECHO) == 0,
+        tcgets(0, &mut t0) == 0 && t0.lflag & ISIG != 0 && t0.lflag & (ICANON | ECHO | ECHOE) == 0,
         326,
     );
     check(tcsets(0, &t0) == 0, 326);
