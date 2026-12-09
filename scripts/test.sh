@@ -623,17 +623,43 @@ sh_tty_raw() {
     wait_sh_prompt $((before + 1)) "ttyt raw" || return 1
 }
 
+# sh_tty_ctty: a new session has no /dev/tty until TIOCSCTTY, then loses it
+# after TIOCNOTTY. No input is typed.
+sh_tty_ctty() {
+    before=$(sh_prompt_count)
+    ready_before=$(log_count '^ttyt: ctty ready$')
+    ok_before=$(log_count '^ttyt: ctty ok$')
+    send_keys "ttyt ctty"
+    wait_log_count '^ttyt: ctty ready$' $((ready_before + 1)) "ttyt ctty to become ready" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^ttyt: ctty ok$' $((ok_before + 1)) "ttyt ctty to finish" "$PROMPT_TIMEOUT" || return 1
+    wait_sh_prompt $((before + 1)) "ttyt ctty" || return 1
+}
+
+# sh_tty_hup: the session leader exits and SIGHUP reaches the foreground
+# grandchild's handler; the parent reports ok.
+sh_tty_hup() {
+    before=$(sh_prompt_count)
+    ready_before=$(log_count '^ttyt: hup ready$')
+    caught_before=$(log_count '^ttyt: hup caught$')
+    ok_before=$(log_count '^ttyt: hup ok$')
+    send_keys "ttyt hup"
+    wait_log_count '^ttyt: hup ready$' $((ready_before + 1)) "ttyt hup to become ready" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^ttyt: hup caught$' $((caught_before + 1)) "the grandchild to catch SIGHUP" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^ttyt: hup ok$' $((ok_before + 1)) "ttyt hup to finish" "$PROMPT_TIMEOUT" || return 1
+    wait_sh_prompt $((before + 1)) "ttyt hup" || return 1
+}
+
 # sh_tty_rawbytes: `VMIN=4` blocks until four PS/2 bytes arrive, then prints
-# `ttyt: rawbytes 4` and returns to sh.
+# `ttyt: rawbytes wxyz` and returns to sh.
 sh_tty_rawbytes() {
     before=$(sh_prompt_count)
     ready_before=$(log_count '^ttyt: rawbytes ready$')
-    bytes_before=$(log_count '^ttyt: rawbytes 4$')
+    bytes_before=$(log_count '^ttyt: rawbytes wxyz$')
     ok_before=$(log_count '^ttyt: rawbytes ok$')
     send_keys "ttyt rawbytes"
     wait_log_count '^ttyt: rawbytes ready$' $((ready_before + 1)) "ttyt rawbytes to become ready" "$PROMPT_TIMEOUT" || return 1
     send_text "wxyz"
-    wait_log_count '^ttyt: rawbytes 4$' $((bytes_before + 1)) "ttyt rawbytes to read four bytes" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^ttyt: rawbytes wxyz$' $((bytes_before + 1)) "ttyt rawbytes to read four bytes" "$PROMPT_TIMEOUT" || return 1
     wait_log_count '^ttyt: rawbytes ok$' $((ok_before + 1)) "ttyt rawbytes to finish" "$PROMPT_TIMEOUT" || return 1
     wait_sh_prompt $((before + 1)) "ttyt rawbytes" || return 1
 }
@@ -1081,6 +1107,8 @@ drive_shard() {
                 sh_tty_raw || return 1
                 sh_cmd "ttyt rawtime" || return 1
                 sh_tty_rawbytes || return 1
+                sh_tty_ctty || return 1
+                sh_tty_hup || return 1
                 sh_stdin_script_check || return 1
                 sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
                 ;;
@@ -1208,6 +1236,8 @@ drive_shard() {
         sh_tty_raw || return 1
         sh_cmd "ttyt rawtime" || return 1
         sh_tty_rawbytes || return 1
+        sh_tty_ctty || return 1
+        sh_tty_hup || return 1
         sh_sig_session || return 1
         sh_jobs_session || return 1
         sh_jobctl_session || return 1
@@ -2110,7 +2140,7 @@ if ! awk '/^> run sh\.elf$/{runs++; ins=(runs==1); next} ins && /^run: .sh\.elf.
     status=1
 fi
 
-if ! awk '/^> run sh\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs>=2 && after=="") after=v} /^ttyt: rawtime ok$/{if (runs==2) rawtime=1} /^ttyt: rawbytes 4$/{if (runs==2) rawbytes=1} END{exit (before!="" && after!="" && before==after && rawtime && rawbytes)?0:1}' "$LOG"; then
+if ! awk '/^> run sh\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs>=2 && after=="") after=v} /^ttyt: rawtime ok$/{if (runs==2) rawtime=1} /^ttyt: rawbytes wxyz$/{if (runs==2) rawbytes=1} /^ttyt: ctty ok$/{if (runs==2) ctty=1} /^ttyt: hup ok$/{if (runs==2) hup=1} END{exit (before!="" && after!="" && before==after && rawtime && rawbytes && ctty && hup)?0:1}' "$LOG"; then
     echo "test: FAIL - free frame count changed (or raw timing was skipped) around the measured sh.elf session"
     status=1
 fi
@@ -2231,13 +2261,33 @@ if grep -q "ttyt: rawtime FAIL" "$LOG"; then
     status=1
 fi
 
-# ttyt rawbytes: VMIN=4 returns exactly after four PS/2 bytes.
-if ! awk "$SHS"' ins && /^\$ ttyt rawbytes$/{st=1; next} ins && st==1 && /^ttyt: rawbytes ready$/{st=2; next} ins && st==2 && /^ttyt: rawbytes 4$/{st=3; next} ins && st==3 && /^ttyt: rawbytes ok$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+# ttyt rawbytes: VMIN=4 returns exactly after four PS/2 bytes and prints them.
+if ! awk "$SHS"' ins && /^\$ ttyt rawbytes$/{st=1; next} ins && st==1 && /^ttyt: rawbytes ready$/{st=2; next} ins && st==2 && /^ttyt: rawbytes wxyz$/{st=3; next} ins && st==3 && /^ttyt: rawbytes ok$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - sh: 'ttyt rawbytes' did not return after four bytes and finish"
     status=1
 fi
 if grep -q "ttyt: rawbytes FAIL" "$LOG"; then
     echo "test: FAIL - ttyt rawbytes reported a failing check"
+    status=1
+fi
+
+# ttyt ctty: /dev/tty is gated on the controlling terminal.
+if ! awk "$SHS"' ins && /^\$ ttyt ctty$/{st=1; next} ins && st==1 && /^ttyt: ctty ready$/{st=2; next} ins && st==2 && /^ttyt: ctty ok$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ttyt ctty' did not attach/detach /dev/tty and finish"
+    status=1
+fi
+if grep -q "ttyt: ctty FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt ctty reported a failing check"
+    status=1
+fi
+
+# ttyt hup: the session leader's exit hangs up the foreground grandchild.
+if ! awk "$SHS"' ins && /^\$ ttyt hup$/{st=1; next} ins && st==1 && /^ttyt: hup ready$/{st=2; next} ins && st==2 && /^ttyt: hup caught$/{st=3; next} ins && st==3 && /^ttyt: hup ok$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ttyt hup' did not deliver SIGHUP and finish"
+    status=1
+fi
+if grep -q "ttyt: hup FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt hup reported a failing check"
     status=1
 fi
 
