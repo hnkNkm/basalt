@@ -229,8 +229,8 @@ pub const SYS_GETCWD: u64 = 30;
 pub const CWD_MAX: usize = 255;
 
 /// `sigaction(sig, handler, restorer)`: set the disposition of `sig`
-/// (`SIGINT`, `SIGUSR1`, `SIGTERM`, `SIGCHLD`, `SIGCONT`, `SIGTSTP`,
-/// `SIGTTIN`, `SIGTTOU`; `SIGKILL`, `SIGSTOP` and unknown numbers are -1). `handler` is `SIG_DFL` (0), `SIG_IGN` (1) or the user address of
+/// (`SIG_HUP`, `SIGINT`, `SIGUSR1`, `SIGTERM`, `SIGCHLD`, `SIGCONT`,
+/// `SIGTSTP`, `SIGTTIN`, `SIGTTOU`; `SIGKILL`, `SIGSTOP` and unknown numbers are -1). `handler` is `SIG_DFL` (0), `SIG_IGN` (1) or the user address of
 /// `extern "C" fn(signo)`; for a real handler `restorer` is the user address
 /// of the trampoline that executes `SYS_SIGRETURN` (the handler's return
 /// address). Both addresses must be below `USER_TOP` (anything else is -1). 0
@@ -300,11 +300,11 @@ pub const SYS_FCNTL: u64 = 38;
 
 /// `sigprocmask(how, set)`: change the caller's blocked-signal set (its signal
 /// mask). `how` is `SIG_BLOCK`, `SIG_UNBLOCK` or `SIG_SETMASK`; `set` is passed
-/// BY VALUE as a bitmask (bit n = signal n, i.e. `1 << sig`; `NSIG` is 18, so
+/// BY VALUE as a bitmask (bit n = signal n, i.e. `1 << sig`; `NSIG` is 24, so
 /// it fits in `rdi`/`rsi`). Returns the PREVIOUS mask, or `u64::MAX` for an
 /// unknown `how` or a set bit naming no supported signal (strict: a typo must
-/// not be silently ignored) -- except SIGKILL, which is silently dropped from
-/// the applied set because it can never be blocked. A blocked signal stays
+/// not be silently ignored) -- except SIGKILL and SIGSTOP, which are silently
+/// dropped from the applied set because they can never be blocked. A blocked signal stays
 /// pending and does not wake a process blocked in a wait; unblocking a pending
 /// signal delivers it at THIS syscall's exit, before user code resumes. There
 /// is no pointer argument (nothing for `probe` to check).
@@ -314,8 +314,9 @@ pub const SYS_SIGPROCMASK: u64 = 39;
 /// `pgid` (0 = `pid` itself). The target must be the caller or its child and
 /// still alive (not Zombie/Dead); a group other than the target's own pid must
 /// already have a member (a Zombie counts, so a shell can keep adding stages
-/// to a job whose first stage already exited). All processes share one
-/// implicit session (one console), so there is no session check. 0 on success.
+/// to a job whose first stage already exited). The target must not be a
+/// session leader and must be in the caller's session, so a child that called
+/// `setsid` cannot be moved back. 0 on success.
 pub const SYS_SETPGID: u64 = 40;
 /// `getpgid(pid)`: the process group of `pid` (0 = the caller); -1 for an
 /// unknown/free pid.
@@ -332,6 +333,24 @@ pub const SYS_TCSETPGRP: u64 = 42;
 /// `tcgetpgrp(fd)`: the console foreground process group for `fd` 0 (0 = no
 /// foreground group), or -1 for another fd.
 pub const SYS_TCGETPGRP: u64 = 43;
+/// `setsid()`: start a new session. The caller becomes its session leader and
+/// process-group leader (`sid = pgid = pid`) and clears the `ctty` flag
+/// (`/dev/tty` opens require it; `TIOCSCTTY` reattaches a session leader's
+/// whole session). -1 when the caller is already a process-group leader
+/// (`pgid == pid`), 0 on success. The boot session is `sid = 0`; a process
+/// started by the kernel `run`/init path has `sid = 0` and a controlling
+/// terminal.
+pub const SYS_SETSID: u64 = 44;
+/// `getsid(pid)`: the session id of `pid` (0 = the caller), live or Zombie;
+/// -1 for an unknown/free pid.
+pub const SYS_GETSID: u64 = 45;
+/// `ioctl(fd, request, arg)`: console tty attributes and foreground group.
+/// Only a readable console handle (fd 0 with the console stdin object, or a
+/// readable `/dev/tty`) is accepted for the termios requests. `arg` is a user
+/// pointer except where the request says otherwise; a bad fd, request or
+/// pointer is -1. `TIOCSPGRP` can restart (SIGTTOU), exactly like
+/// `SYS_TCSETPGRP`.
+pub const SYS_IOCTL: u64 = 46;
 /// `fcntl` command: get the descriptor flags.
 pub const F_GETFD: u64 = 1;
 /// `fcntl` command: set the descriptor flags (`arg` = 0 or `FD_CLOEXEC`).
@@ -358,6 +377,8 @@ pub struct SockAddr {
 }
 
 /// Signal numbers (Linux values). SIGKILL cannot be caught or ignored.
+/// Hangup (controlling terminal leader exit/`TIOCNOTTY`); default terminates.
+pub const SIG_HUP: u64 = 1;
 pub const SIGINT: u64 = 2;
 pub const SIGKILL: u64 = 9;
 pub const SIGUSR1: u64 = 10;
@@ -375,7 +396,7 @@ pub const SIGTTIN: u64 = 21;
 pub const SIGTTOU: u64 = 22;
 /// One more than the largest signal number (disposition tables are indexed by
 /// signal number).
-pub const NSIG: usize = 23;
+pub const NSIG: usize = 24;
 /// `sigaction` handler values: default action, ignore.
 pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
@@ -516,6 +537,98 @@ pub struct Stat {
 }
 
 const _: () = assert!(core::mem::size_of::<Stat>() == 16);
+
+/// `ioctl` requests for the console tty (Linux x86_64 values).
+/// `TCGETS`/`TCSETS` copy one [`Termios`] through the user pointer `arg`.
+/// `TIOCGPGRP`/`TIOCSPGRP` copy one `u64` process-group id through `arg`.
+pub const TCGETS: u64 = 0x5401;
+pub const TCSETS: u64 = 0x5402;
+pub const TIOCGPGRP: u64 = 0x540f;
+pub const TIOCSPGRP: u64 = 0x5410;
+/// Attach the caller's session to the console as its controlling terminal.
+pub const TIOCSCTTY: u64 = 0x540e;
+/// Detach the caller's controlling terminal.
+pub const TIOCNOTTY: u64 = 0x5422;
+
+/// `Termios.lflag` bits implemented by P7. Every other lflag bit is rejected
+/// by `TCSETS` (as are every iflag/oflag/cflag bit: those fields must be 0).
+pub const ISIG: u32 = 0x0001;
+pub const ICANON: u32 = 0x0002;
+pub const ECHO: u32 = 0x0008;
+pub const ECHOE: u32 = 0x0010;
+/// Mask of lflag bits this kernel understands.
+pub const TERMIOS_LFLAG_SUPPORTED: u32 = ISIG | ICANON | ECHO | ECHOE;
+
+/// `Termios.cc` indices. 0 disables a control character. `VMIN`/`VTIME` are
+/// consulted only when `ICANON` is clear; `kcore::tty::validate` accepts raw
+/// timing (canonical non-zero and `(>0,>0)` are rejected).
+pub const VERASE: usize = 0;
+pub const VKILL: usize = 1;
+pub const VEOF: usize = 2;
+pub const VMIN: usize = 3;
+pub const VTIME: usize = 4;
+/// Number of control-character slots in [`Termios::cc`]; 5..7 are reserved.
+pub const TERMIOS_NCCS: usize = 8;
+
+/// Console tty attributes copied by `TCGETS`/`TCSETS`: 24 bytes, `repr(C)`,
+/// align 4, no padding. Offsets: `iflag` 0, `oflag` 4, `cflag` 8, `lflag` 12,
+/// `cc` 16. The default is cooked: `ISIG|ICANON|ECHO|ECHOE` with the standard
+/// erase/kill/EOF characters; `raw()` is the old inert `ISIG`-only block.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Termios {
+    /// Input flags. No bit is implemented; `TCSETS` requires 0.
+    pub iflag: u32,
+    /// Output flags. No bit is implemented; `TCSETS` requires 0.
+    pub oflag: u32,
+    /// Control flags. No bit is implemented; `TCSETS` requires 0.
+    pub cflag: u32,
+    /// Local flags: `ISIG`, `ICANON`, `ECHO`, `ECHOE` (see the constants).
+    pub lflag: u32,
+    /// Control characters at `VERASE`/`VKILL`/`VEOF`/`VMIN`/`VTIME`; the
+    /// remaining three bytes are reserved and must be 0.
+    pub cc: [u8; TERMIOS_NCCS],
+}
+
+const _: () = assert!(core::mem::size_of::<Termios>() == 24);
+const _: () = assert!(core::mem::align_of::<Termios>() == 4);
+
+impl Termios {
+    /// The console default: cooked canonical editing with echo, signals
+    /// enabled, and the standard erase/kill/EOF characters. Raw timing
+    /// (`VMIN`/`VTIME`) remains 0.
+    pub const fn new() -> Self {
+        let mut cc = [0; TERMIOS_NCCS];
+        cc[VERASE] = 0x08;
+        cc[VKILL] = 0x15;
+        cc[VEOF] = 0x04;
+        Termios {
+            iflag: 0,
+            oflag: 0,
+            cflag: 0,
+            lflag: ISIG | ICANON | ECHO | ECHOE,
+            cc,
+        }
+    }
+
+    /// The old behavior-inert block: `ISIG` only, canonical/echo clear, every
+    /// control character 0. Emulates a terminal that does no line editing.
+    pub const fn raw() -> Self {
+        Termios {
+            iflag: 0,
+            oflag: 0,
+            cflag: 0,
+            lflag: ISIG,
+            cc: [0; TERMIOS_NCCS],
+        }
+    }
+}
+
+impl Default for Termios {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Days since 1970-01-01 of the proleptic Gregorian date `y-m-d` (`m` 1..=12,
 /// `d` 1..=31). Howard Hinnant's `days_from_civil`; shared by the kernel

@@ -2,7 +2,9 @@
 //!
 //! This crate is `no_std` (with `alloc`) and depends only on `common`: paths,
 //! VMAs, the user-ELF trust boundary, network checksum/byte helpers, FAT
-//! name/BPB logic, tmpfs names/page math, signal-mask arithmetic and VFS mount resolution. It is compiled into the kernel and can be tested on the
+//! name/BPB logic, tmpfs names/page math, signal-mask arithmetic, VFS mount
+//! resolution and the tty termios/line-editor policy. It is compiled into the
+//! kernel and can be tested on the
 //! host with `scripts/unit.sh`; nothing here touches hardware, locks or the
 //! scheduler.
 
@@ -16,6 +18,7 @@ pub mod net;
 pub mod path;
 pub mod sig;
 pub mod tmpfs;
+pub mod tty;
 pub mod vfs;
 pub mod vma;
 

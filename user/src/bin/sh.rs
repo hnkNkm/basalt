@@ -66,14 +66,15 @@ use core::ffi::{c_char, CStr};
 use ulib::{
     arg, chdir, close, dup, dup2, exec, exit, getcwd, getpid, kill_group, open_cstr, pipe_flags,
     puts, read, set_cloexec, setpgid, sig_default, sig_ignore, spawn_flags, stat, tcgetpgrp,
-    tcsetpgrp, wait_flags, wifcontinued, wifstopped, write, write_all, Line, Stat, CWD_MAX,
-    KIND_FILE, MAX_ARGC, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGCONT,
-    SIGINT, SIGKILL, SIGTSTP, SIGTTIN, SIGTTOU, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDIN_FILENO,
-    STDOUT_FILENO, WCONTINUED, WNOHANG, WUNTRACED,
+    tcsetpgrp, tcsets, wait_flags, wifcontinued, wifstopped, write, write_all, Line, Stat, Termios,
+    CWD_MAX, KIND_FILE, MAX_ARGC, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
+    SIGCONT, SIGINT, SIGKILL, SIGTSTP, SIGTTIN, SIGTTOU, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG,
+    STDIN_FILENO, STDOUT_FILENO, WCONTINUED, WNOHANG, WUNTRACED,
 };
 
-/// Longest input line, matching the kernel shell.
-const MAX_LINE: usize = 128;
+/// Longest input line. The kernel editor accepts 1024 bytes; sh keeps its own
+/// 256-byte command limit and consumes (but does not store) the rest.
+const MAX_LINE: usize = 256;
 /// `MAX_LINE` + NUL for the last word.
 const LINE_BUF: usize = MAX_LINE + 1;
 /// The line with a space on each side of every operator (at most 3x as long)
@@ -104,16 +105,16 @@ enum Input {
     Eof,
 }
 
-/// Read one line into `buf`, echoing as typed. Ctrl-C (the kernel delivers
-/// 0x03 while nothing is foreground) prints `^C`, discards the line and ends
-/// the read so the caller re-prompts.
+/// Read one line into `buf`. The kernel console is in cooked mode by default:
+/// it echoes the typed bytes, handles erase/kill/EOF and prints `^C` when an
+/// ignored SIGINT falls back to ETX. The shell only collects the bytes and
+/// prints none of them itself.
 ///
-/// `read(0, 1 byte)` returns as soon as one byte is queued, so editing keys
-/// act immediately. Backspace (0x08, what `keyboard.rs` produces; 0x7f is
-/// accepted too) drops the last byte and prints `\x08 \x08`: the framebuffer
-/// console treats 0x08 as "move left and blank the cell" (the space and the
-/// second 0x08 are then no-ops there), while a serial terminal needs the
-/// space to erase the glyph, so both views stay readable.
+/// `read(0, 1 byte)` returns as soon as one byte is queued, so the 256-byte
+/// line cap and the Ctrl-C/newline paths still work one byte at a time.
+///
+/// A VEOF on a partial line returns those bytes without a newline; like a
+/// POSIX shell, this loop keeps collecting until Enter (or Ctrl-C).
 fn read_line(buf: &mut [u8; LINE_BUF]) -> Input {
     let mut len = 0;
     let mut one = [0u8; 1];
@@ -123,28 +124,25 @@ fn read_line(buf: &mut [u8; LINE_BUF]) -> Input {
         }
         let b = one[0];
         match b {
-            0x03 => {
-                write(STDOUT_FILENO, b"^C\n");
-                return Input::Interrupted;
-            }
-            b'\n' => {
-                write(STDOUT_FILENO, b"\n");
-                return Input::Line(len);
-            }
+            0x03 => return Input::Interrupted,
+            b'\n' => return Input::Line(len),
             0x08 | 0x7f => {
-                if len > 0 {
-                    len -= 1;
-                    write(STDOUT_FILENO, b"\x08 \x08");
-                }
+                len = len.saturating_sub(1);
             }
             0x20..=0x7e if len < MAX_LINE => {
                 buf[len] = b;
                 len += 1;
-                write(STDOUT_FILENO, &one);
             }
             _ => {}
         }
     }
+}
+
+/// Restore the console's cooked default when the shell takes the tty back. A
+/// foreground job that changed (or was killed while changing) termios must
+/// not leave the shell with echo off or raw input.
+fn restore_tty() {
+    let _ = tcsets(STDIN_FILENO, &Termios::new());
 }
 
 /// Copy `src[..len]` to `out`, putting a space on each side of `|`, `<`, `>`
@@ -859,6 +857,7 @@ fn run_fg(argv: &[&CStr]) {
             if jobs()[idx].stopped {
                 print_stopped(idx);
                 tcsetpgrp(STDIN_FILENO, getpid() as u64);
+                // A stopped job keeps its termios for the next `fg`.
                 return;
             }
             continue;
@@ -875,6 +874,7 @@ fn run_fg(argv: &[&CStr]) {
     if jobs()[idx].stopped {
         return;
     }
+    restore_tty();
     if !job_finished(&jobs()[idx]) {
         report(b"fg", "wait failed, the job is still running\n");
         return;
@@ -1100,6 +1100,7 @@ fn run_line(
         wait_line(&pids[..spawned], spawned, &mut done, &mut last);
         if !background {
             tcsetpgrp(STDIN_FILENO, getpid() as u64);
+            restore_tty();
         }
         return;
     }
@@ -1136,6 +1137,9 @@ fn run_line(
         }
         return;
     }
+    // Only a finished job gives the shell its cooked default back; a stopped
+    // job keeps the mode it set for the next fg.
+    restore_tty();
     if status != 0 {
         let w = argv[p.stages - 1][0].to_bytes();
         write(STDOUT_FILENO, b"sh: ");
@@ -1312,7 +1316,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                 match read_line(&mut buf) {
                     Input::Line(len) => len,
                     Input::Interrupted => continue,
-                    Input::Eof => sh_quit(1),
+                    Input::Eof => sh_quit(0),
                 }
             }
         };

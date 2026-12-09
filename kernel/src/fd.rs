@@ -85,8 +85,8 @@ use crate::process::Wait;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use common::{
-    DirEnt, DIRENT_NAME_MAX, FD_CLOEXEC, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_TRUNC,
-    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO,
+    DirEnt, DIRENT_NAME_MAX, ECHO, FD_CLOEXEC, ISIG, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT,
+    O_TRUNC, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, VMIN, VTIME,
 };
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -553,27 +553,20 @@ impl OpenFile {
         let mut k = self.kind.borrow_mut();
         match &mut *k {
             FileKind::Stdin => {
-                if !crate::keyboard::input_ready(dst.len()) {
-                    return Ok(Io::Block(Wait::Stdin));
+                if crate::process::console_tty().canonical() {
+                    return Ok(read_canonical(dst));
                 }
-                // Ready: a newline lies within the first `dst.len()` bytes, or
-                // at least `dst.len()` bytes are queued, or the ring is full.
-                let mut n = 0;
-                while let Some(b) = crate::keyboard::pop() {
-                    dst[n] = b;
-                    n += 1;
-                    if b == b'\n' || b == crate::keyboard::CTRL_C || n == dst.len() {
-                        break;
-                    }
-                }
-                Ok(Io::Done(n))
+                Ok(read_raw(dst))
             }
             FileKind::File { file } => {
                 // A readable `/dev/tty` is the console input behind the same
-                // line discipline as fd 0: wait for a complete line and let
-                // `wake_stdin` wake this `Wait::Stdin`.
-                if file.console_input() && !crate::keyboard::input_ready(dst.len()) {
-                    return Ok(Io::Block(Wait::Stdin));
+                // line discipline as fd 0. Canonical mode shares the tty
+                // editor; the byte-oriented path keeps the old wait/wake.
+                if file.console_input() {
+                    if crate::process::console_tty().canonical() {
+                        return Ok(read_canonical(dst));
+                    }
+                    return Ok(read_raw(dst));
                 }
                 match file.read(dst) {
                     Ok(n) => Ok(Io::Done(n)),
@@ -712,6 +705,85 @@ impl Drop for OpenFile {
             _ => {}
         }
     }
+}
+
+/// One canonical console read: a completed line/EOF, or the unchanged
+/// `Wait::Stdin` block (the syscall rewinds and re-executes after a wake).
+/// The tty editor keeps a partial line across those re-executions.
+fn read_canonical(dst: &mut [u8]) -> Io {
+    if dst.is_empty() {
+        return Io::Done(0);
+    }
+    match crate::process::console_tty().read(dst) {
+        Some(n) => Io::Done(n),
+        None => Io::Block(Wait::Stdin),
+    }
+}
+
+/// Byte-oriented console read. A raw tty with `ECHO` set echoes each consumed
+/// byte through the console sink (the byte-oriented path has no editor to do
+/// it). ETX terminates the read only when `ISIG` is on.
+///
+/// `VMIN`/`VTIME`: `VMIN>0,VTIME=0` waits for `min(VMIN,len)` bytes
+/// (`Wait::Stdin`); `VMIN=0,VTIME>0` waits for the first byte or a stored
+/// deadline (`Wait::TtyTimeout`), then returns what is available or 0;
+/// `VMIN=0,VTIME=0` returns 0 at once with no input. The deadline is stored
+/// in the tty so a syscall restart after a wake cannot extend it.
+fn read_raw(dst: &mut [u8]) -> Io {
+    if dst.is_empty() {
+        return Io::Done(0);
+    }
+    let t = crate::process::console_tty();
+    let term = t.termios();
+    let isig = term.lflag & ISIG != 0;
+    let vmin = term.cc[VMIN] as usize;
+    let vtime = term.cc[VTIME] as u64;
+    if vmin == 0 {
+        if !crate::keyboard::input_ready(1, isig) {
+            if vtime == 0 {
+                t.clear_raw_deadline();
+                return Io::Done(0);
+            }
+            let now = crate::timer::ticks();
+            let until_tick = if t.raw_deadline() == 0 {
+                let d = now + vtime * 10; // VTIME is 100 ms; the tick is 10 ms
+                t.set_raw_deadline(d);
+                d
+            } else {
+                t.raw_deadline()
+            };
+            if until_tick <= now {
+                t.clear_raw_deadline();
+                return Io::Done(0);
+            }
+            return Io::Block(Wait::TtyTimeout { until_tick });
+        }
+    } else {
+        let want = core::cmp::min(vmin, dst.len());
+        if !crate::keyboard::input_ready(want, isig) {
+            t.clear_raw_deadline();
+            return Io::Block(Wait::Stdin);
+        }
+    }
+    let limit = if vmin == 0 {
+        dst.len()
+    } else {
+        core::cmp::min(vmin, dst.len())
+    };
+    let echo = term.lflag & ECHO != 0;
+    let mut n = 0;
+    while let Some(b) = crate::keyboard::pop() {
+        dst[n] = b;
+        n += 1;
+        if echo {
+            print_bytes(&[b]);
+        }
+        if b == b'\n' || (isig && b == crate::keyboard::CTRL_C) || n == limit {
+            break;
+        }
+    }
+    t.clear_raw_deadline();
+    Io::Done(n)
 }
 
 /// Emit raw bytes. Valid UTF-8 goes through `print!` (serial + console);

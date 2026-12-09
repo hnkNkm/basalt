@@ -29,9 +29,9 @@ use crate::idt::{CpuRegs, InterruptFrame};
 use crate::paging::{NX, PCD, PRESENT, WRITABLE};
 use alloc::vec::Vec;
 use common::{
-    BootInfo, SigFrame, CONT_TAG, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE,
+    BootInfo, SigFrame, CONT_TAG, ISIG, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE,
     PHYSMAP_BASE, PROT_READ, PROT_WRITE, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT,
-    SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_DFL, SIG_IGN,
+    SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_DFL, SIG_HUP, SIG_IGN,
     SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STOP_TAG, USER_TOP, WCONTINUED, WNOHANG,
     WUNTRACED,
 };
@@ -132,6 +132,11 @@ pub enum Wait {
     /// `read(0)` found no complete line; woken by any keyboard IRQ and the
     /// syscall is re-executed (the caller rewound `rip`).
     Stdin,
+    /// A raw `read` with `VMIN=0, VTIME>0` is waiting for the first byte or
+    /// the deadline. The input IRQ wakes it for data; the timer wakes it once
+    /// `timer::ticks() >= until_tick`. The deadline lives in the tty, so the
+    /// restarted syscall does not extend it.
+    TtyTimeout { until_tick: u64 },
     /// `sleep`; woken by the timer once `timer::ticks() >= until_tick`. The
     /// syscall already completed (`rax = 0`), so no re-execution.
     Sleep { until_tick: u64 },
@@ -196,6 +201,17 @@ struct Process {
     /// inherit it, `setpgid` moves the process, `kill(-pgid)` and the console
     /// foreground group address the whole group.
     pgid: u64,
+    /// Session id (a pid; 0 = the boot session). A child inherits it from
+    /// `fork`/`spawn`, `exec` keeps it, and `setsid` starts a new session
+    /// (`sid = pgid = pid`). Pids are never reused, so a stale sid can never
+    /// name a different process.
+    sid: u64,
+    /// Whether this process has the console as its controlling terminal.
+    /// True for the boot session (kernel `run`/init and everything they
+    /// spawn/fork); `setsid` clears it. `/dev/tty` open is gated on it, and a
+    /// session leader that owns the console posts SIGHUP on exit or
+    /// `TIOCNOTTY`.
+    ctty: bool,
     /// Exit status recorded when the process dies: the `rdi` passed to
     /// `SYS_EXIT`, or `FAULT_STATUS_BASE + vector` for a ring-3 fault kill.
     /// Teardown does not clear it (`wait_child` reads it before freeing);
@@ -246,6 +262,8 @@ impl Process {
             pid: 0,
             ppid: 0,
             pgid: 0,
+            sid: 0,
+            ctty: true,
             exit_code: 0,
             pml4: 0,
             fds: FdTable::new(),
@@ -322,7 +340,8 @@ impl SigState {
 fn sig_valid(sig: u64) -> bool {
     matches!(
         sig,
-        SIGINT
+        SIG_HUP
+            | SIGINT
             | SIGKILL
             | SIGUSR1
             | SIGTERM
@@ -336,7 +355,8 @@ fn sig_valid(sig: u64) -> bool {
 }
 
 /// Bit mask of every supported signal.
-const SIG_MASK: u32 = (1 << SIGINT)
+const SIG_MASK: u32 = (1 << SIG_HUP)
+    | (1 << SIGINT)
     | (1 << SIGKILL)
     | (1 << SIGUSR1)
     | (1 << SIGTERM)
@@ -367,14 +387,10 @@ struct Sched {
     /// because a batch process's slot may already be reaped and reused.
     batch_pid: [u64; MAX_PROCS],
     batch_code: [u64; MAX_PROCS],
-    /// Console tty: the foreground process group (0 = none). Only its members
-    /// may read fd 0; Ctrl-C/Ctrl-Z post to it; `wake_stdin` wakes only its
-    /// readers. A group dies with its members (pids are never reused).
-    fg_pgrp: u64,
-    /// Ctrl-Z is honoured for the foreground group. False for a kernel `run`
-    /// batch (the kernel shell cannot continue a stopped job, so Ctrl-Z is a
-    /// no-op there); a user `tcsetpgrp` sets it true.
-    fg_job_control: bool,
+    /// The one console tty: foreground group and Ctrl-Z policy
+    /// (`kernel/src/tty.rs`). `batch_active` below is separate: it gates the
+    /// kernel-shell `run` batch, not the terminal.
+    tty: crate::tty::Tty,
     /// A `run` batch is in flight (processes may exist on any CPU). The
     /// wake hooks and the Ctrl-C hook act only while it is.
     batch_active: bool,
@@ -395,8 +411,7 @@ static SCHED: SchedCell = SchedCell(UnsafeCell::new(Sched {
     fb_size: 0,
     batch_pid: [0; MAX_PROCS],
     batch_code: [0; MAX_PROCS],
-    fg_pgrp: 0,
-    fg_job_control: true,
+    tty: crate::tty::Tty::new(),
     batch_active: false,
     batch_done: false,
 }));
@@ -550,6 +565,85 @@ pub fn current_cr3() -> u64 {
 /// touches the table from interrupt context).
 pub fn fds() -> &'static mut FdTable {
     &mut pcb().fds
+}
+
+/// The one console tty (`kernel/src/tty.rs`), under the BKL. Callers must not
+/// hold another `Sched` borrow across this accessor.
+pub fn console_tty() -> &'static mut crate::tty::Tty {
+    let s = sched();
+    &mut s.tty
+}
+
+/// Whether the console tty's `ISIG` is on: Ctrl-C/Ctrl-Z signal the
+/// foreground group instead of becoming input bytes.
+pub fn console_isig() -> bool {
+    console_tty().termios().lflag & ISIG != 0
+}
+
+/// Does the current process have a controlling terminal? Used by `/dev/tty`
+/// open; the kernel shell (`NO_CURRENT`) has none.
+pub fn has_ctty() -> bool {
+    let s = sched();
+    s.current < MAX_PROCS && s.slots[s.current].ctty
+}
+
+/// `TIOCSCTTY`: attach the caller's session to the console. The caller must
+/// be that session's leader, not already have a controlling terminal, and
+/// the console must be owned by nobody or by this session. A leader's attach
+/// applies to every slot in its session (children may have been forked before
+/// the attach).
+pub fn tty_setsid_owner() -> bool {
+    let s = sched();
+    let cur = s.current;
+    if cur >= MAX_PROCS {
+        return false;
+    }
+    let (sid, pid, has_ctty) = {
+        let p = &s.slots[cur];
+        (p.sid, p.pid, p.ctty)
+    };
+    if sid != pid || has_ctty {
+        return false;
+    }
+    let owner = s.tty.owner_sid();
+    if owner != 0 && owner != sid {
+        return false;
+    }
+    for q in s.slots.iter_mut() {
+        if q.sid == sid {
+            q.ctty = true;
+        }
+    }
+    s.tty.set_owner_sid(sid);
+    true
+}
+
+/// `TIOCNOTTY`: detach the caller's controlling terminal. A session leader
+/// detaches every slot in its session, posts SIGHUP to the console
+/// foreground group and releases ownership; a non-leader clears only itself.
+pub fn tty_relinquish() -> bool {
+    let s = sched();
+    let cur = s.current;
+    if cur >= MAX_PROCS || !s.slots[cur].ctty {
+        return false;
+    }
+    let sid = s.slots[cur].sid;
+    let pid = s.slots[cur].pid;
+    if sid == pid {
+        for q in s.slots.iter_mut() {
+            if q.sid == sid {
+                q.ctty = false;
+            }
+        }
+        let fg = s.tty.fg_pgrp();
+        post_group(s, fg, SIG_HUP);
+        if s.tty.owner_sid() == sid {
+            s.tty.set_owner_sid(0);
+        }
+    } else {
+        s.slots[cur].ctty = false;
+    }
+    true
 }
 
 /// Close every descriptor flagged `FD_CLOEXEC` (`exec`, after the new image
@@ -1368,7 +1462,15 @@ pub fn run(paths: &[&str]) {
         } else {
             PgidSpec::Join(batch_pgid)
         };
-        match load(path, &[path.as_bytes()], 0, None, Cwd::root(), pgid) {
+        match load(
+            path,
+            &[path.as_bytes()],
+            0,
+            None,
+            Cwd::root(),
+            pgid,
+            LoadSession { sid: 0, ctty: true },
+        ) {
             Ok(l) => {
                 print!(
                     "run: loaded '{}' pid={} entry={:#x}\n",
@@ -1401,8 +1503,7 @@ pub fn run(paths: &[&str]) {
         // The batch is the console foreground group, but the kernel shell has
         // no job control: Ctrl-Z is ignored (a stopped batch could not be
         // continued from the `>` prompt).
-        s.fg_pgrp = batch_pgid;
-        s.fg_job_control = false;
+        s.tty.set_foreground(batch_pgid, false);
         s.batch_active = true;
         s.batch_done = false;
         s.slots[first].state = State::Running;
@@ -1460,6 +1561,15 @@ enum PgidSpec {
     Join(u64),
 }
 
+/// Session identity inherited by a newly loaded slot: the boot session is
+/// `sid = 0` with the console as controlling terminal, `spawn` passes the
+/// caller's pair, and `setsid` changes it later.
+#[derive(Clone, Copy)]
+struct LoadSession {
+    sid: u64,
+    ctty: bool,
+}
+
 /// Load `path` into the first free slot as a Runnable process with the given
 /// `argv` on its stack (`rdi = argc`, `rsi = argv`), parent pid `ppid`
 /// (0 = none) and current directory `cwd`. `inherit` is the parent's std fds
@@ -1481,6 +1591,7 @@ fn load(
     inherit: Option<[Option<crate::fd::FileRef>; 3]>,
     cwd: Cwd,
     pgid: PgidSpec,
+    session: LoadSession,
 ) -> Result<Loaded, LoadErr> {
     let mut file = ElfFile::open(path).ok_or(LoadErr::NoFile)?;
     let img: Image = file.parse().map_err(LoadErr::BadElf)?;
@@ -1535,6 +1646,8 @@ fn load(
         PgidSpec::New => pid,
         PgidSpec::Join(g) => g,
     };
+    p.sid = session.sid;
+    p.ctty = session.ctty;
     p.exit_code = 0;
     p.sig = SigState::new();
     p.stop_sig = 0;
@@ -1623,9 +1736,18 @@ unsafe fn write_user_args(pml4: u64, argv: &[&[u8]]) -> Result<u64, &'static str
 /// (nothing is left allocated; the parent's other processes are untouched).
 /// The child is Runnable; the caller keeps running.
 pub fn spawn(path: &str, argv: &[&[u8]], pgid: u64) -> Option<u64> {
-    let (ppid, my_pgid, std, cwd) = {
+    let (ppid, my_pgid, session, std, cwd) = {
         let p = pcb();
-        (p.pid, p.pgid, p.fds.clone_std(), p.cwd)
+        (
+            p.pid,
+            p.pgid,
+            LoadSession {
+                sid: p.sid,
+                ctty: p.ctty,
+            },
+            p.fds.clone_std(),
+            p.cwd,
+        )
     };
     let spec = match pgid {
         SPAWN_PGID_INHERIT => PgidSpec::Join(my_pgid),
@@ -1633,7 +1755,7 @@ pub fn spawn(path: &str, argv: &[&[u8]], pgid: u64) -> Option<u64> {
         v if pgrp_exists(sched(), v) => PgidSpec::Join(v),
         _ => return None,
     };
-    let l = load(path, argv, ppid, Some(std), cwd, spec).ok()?;
+    let l = load(path, argv, ppid, Some(std), cwd, spec, session).ok()?;
     if pgid == SPAWN_PGID_NEW_FG && !tty_setpgrp(l.pid, true) {
         // Cannot happen (the group was just created), but never leave a
         // child in a group the caller thinks is foreground.
@@ -1911,10 +2033,13 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     let Some(slot) = sched().slots.iter().position(|p| p.state == State::Free) else {
         return FAIL;
     };
-    let (ppid, parent_pml4, heap_base, brk, stack_low, vmas, cwd) = {
+    let (ppid, pgid, sid, ctty, parent_pml4, heap_base, brk, stack_low, vmas, cwd) = {
         let p = pcb();
         (
             p.pid,
+            p.pgid,
+            p.sid,
+            p.ctty,
             p.pml4,
             p.heap_base,
             p.brk,
@@ -1954,7 +2079,9 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     let c = &mut sched().slots[slot];
     c.pid = pid;
     c.ppid = ppid;
-    c.pgid = pcb().pgid;
+    c.pgid = pgid;
+    c.sid = sid;
+    c.ctty = ctty;
     c.exit_code = 0;
     c.stop_sig = 0;
     c.notified_stop = false;
@@ -2055,6 +2182,8 @@ unsafe fn destroy_slot(slot: usize) {
     p.pid = 0;
     p.ppid = 0;
     p.pgid = 0;
+    p.sid = 0;
+    p.ctty = true;
     p.stop_sig = 0;
     p.notified_stop = false;
     p.notified_cont = false;
@@ -2440,7 +2569,7 @@ fn pgrp_has_alive(s: &Sched, pgid: u64) -> bool {
 
 /// The console tty's foreground process group (0 = none).
 pub fn tty_getpgrp() -> u64 {
-    sched().fg_pgrp
+    sched().tty.fg_pgrp()
 }
 
 /// Make `pgid` the console foreground group and wake its stdin waiters (input
@@ -2452,20 +2581,26 @@ pub fn tty_setpgrp(pgid: u64, job_control: bool) -> bool {
     if pgid != 0 && !pgrp_has_alive(s, pgid) {
         return false;
     }
-    s.fg_pgrp = pgid;
-    s.fg_job_control = job_control;
+    s.tty.set_foreground(pgid, job_control);
     wake_stdin_group(s, pgid);
     true
 }
 
-/// Wake the `Wait::Stdin` sleepers of `pgid` (0 = none). Shared by every
-/// keyboard/serial IRQ (`wake_stdin`) and `tty_setpgrp`/`SPAWN_FG` (A5).
+/// Wake the console readers of `pgid` (0 = none): `Wait::Stdin` and a timed
+/// raw `Wait::TtyTimeout`. Shared by every keyboard/serial IRQ (`wake_stdin`)
+/// and `tty_setpgrp`/`SPAWN_FG` (A5). A timed reader re-checks its stored
+/// deadline after the wake, so an early wake only re-blocks.
 fn wake_stdin_group(s: &mut Sched, pgid: u64) {
     if !s.batch_active || pgid == 0 {
         return;
     }
     for p in s.slots.iter_mut() {
-        if p.pgid == pgid && p.state == State::Blocked(Wait::Stdin) {
+        if p.pgid == pgid
+            && matches!(
+                p.state,
+                State::Blocked(Wait::Stdin | Wait::TtyTimeout { .. })
+            )
+        {
             p.state = State::Runnable;
         }
     }
@@ -2500,7 +2635,7 @@ pub fn stdin_gate() -> StdinGate {
     if cur >= MAX_PROCS {
         return StdinGate::Deny;
     }
-    let fg = s.fg_pgrp;
+    let fg = s.tty.fg_pgrp();
     if fg == 0 {
         return StdinGate::Deny;
     }
@@ -2529,7 +2664,7 @@ pub fn tty_access_allowed() -> bool {
     if cur >= MAX_PROCS {
         return false;
     }
-    let fg = s.fg_pgrp;
+    let fg = s.tty.fg_pgrp();
     let my = s.slots[cur].pgid;
     if fg == 0 || my == fg {
         return true;
@@ -2552,13 +2687,13 @@ pub fn tty_access_allowed() -> bool {
 /// member ignores the signal (the `etx` caller then queues 0x03 for Ctrl-C).
 fn ctrl_key(sig: u64, job_control: bool) -> bool {
     let s = sched();
-    if !s.batch_active || s.fg_pgrp == 0 {
+    if !s.batch_active || s.tty.fg_pgrp() == 0 {
         return false;
     }
-    if job_control && !s.fg_job_control {
+    if job_control && !s.tty.job_control() {
         return false;
     }
-    let fg = s.fg_pgrp;
+    let fg = s.tty.fg_pgrp();
     let mut mask = 0u32;
     for i in 0..MAX_PROCS {
         if s.slots[i].state.is_alive() && s.slots[i].pgid == fg {
@@ -2582,6 +2717,11 @@ fn ctrl_key(sig: u64, job_control: bool) -> bool {
             post_signal(s, i, sig);
         }
     }
+    // A claimed Ctrl-C/Ctrl-Z discards the line in the kernel editor too, not
+    // only the bytes still queued in the ring. A partial line must not leak
+    // into a handler or the process that reads next.
+    s.tty.clear_editor();
+    s.tty.clear_raw_deadline();
     crate::keyboard::flush();
     true
 }
@@ -2632,9 +2772,10 @@ pub fn kill_pid(pid: u64, sig: u64) -> bool {
 }
 
 /// `SYS_SETPGID`: move `pid` (0 = caller) into group `pgid` (0 = `pid`). The
-/// target must be the caller or its child, alive (no Zombie/Dead); a group
-/// other than the target's own pid must already exist (a Zombie member
-/// counts). One implicit session, so no session check.
+/// target must be the caller or its child, alive (no Zombie/Dead), not a
+/// session leader, and in the CALLER's session; a group other than the
+/// target's own pid must already exist (a Zombie member counts). A child
+/// that called `setsid` therefore cannot be moved back.
 pub fn setpgid(pid: u64, pgid: u64) -> bool {
     let s = sched();
     let cur = s.current;
@@ -2657,8 +2798,15 @@ pub fn setpgid(pid: u64, pgid: u64) -> bool {
     if target != cur && s.slots[target].ppid != me {
         return false;
     }
-    let newg = if pgid == 0 { s.slots[target].pid } else { pgid };
-    if newg != s.slots[target].pid && !pgrp_exists(s, newg) {
+    let target_pid = s.slots[target].pid;
+    let target_sid = s.slots[target].sid;
+    // POSIX EPERM: a session leader cannot leave its group, and a process in
+    // another session (e.g. a child that called setsid) cannot be moved.
+    if target_sid == target_pid || target_sid != s.slots[cur].sid {
+        return false;
+    }
+    let newg = if pgid == 0 { target_pid } else { pgid };
+    if newg != target_pid && !pgrp_exists(s, newg) {
         return false;
     }
     s.slots[target].pgid = newg;
@@ -2680,6 +2828,45 @@ pub fn getpgid(pid: u64) -> Option<u64> {
         return None;
     }
     Some(s.slots[i].pgid)
+}
+
+/// `SYS_SETSID`: start a new session. Fails when the caller is already a
+/// process-group leader (`pgid == pid`), exactly the POSIX condition: a
+/// leader cannot leave the group it names. On success `sid` and `pgid` become
+/// the caller's pid and the controlling terminal is dropped (`ctty = false`);
+/// `/dev/tty` is gated on this flag and `TIOCSCTTY` can set it again. Returns
+/// true (the syscall layer reports 0) or false (-1).
+pub fn setsid() -> bool {
+    let s = sched();
+    let cur = s.current;
+    if cur >= MAX_PROCS {
+        return false;
+    }
+    let p = &mut s.slots[cur];
+    if p.pgid == p.pid {
+        return false;
+    }
+    p.sid = p.pid;
+    p.pgid = p.pid;
+    p.ctty = false;
+    true
+}
+
+/// `SYS_GETSID`: the session id of `pid` (0 = the caller), live or Zombie;
+/// `None` for an unknown/free pid. A boot-session process reports 0.
+pub fn getsid(pid: u64) -> Option<u64> {
+    let s = sched();
+    let i = if pid == 0 {
+        s.current
+    } else {
+        s.slots
+            .iter()
+            .position(|p| p.pid == pid && (p.state.is_alive() || p.state == State::Zombie))?
+    };
+    if i >= MAX_PROCS {
+        return None;
+    }
+    Some(s.slots[i].sid)
 }
 
 /// `SYS_SIGACTION`: set the caller's disposition of `sig`. False (nothing
@@ -2994,6 +3181,9 @@ pub fn terminate_current(code: u64) -> *mut InterruptFrame {
         cur < MAX_PROCS,
         "process: terminate without a current process"
     );
+    // A dying timed raw reader must not leave a past deadline for the next
+    // reader.
+    sched().tty.clear_raw_deadline();
     // No scheduler borrow may be live across the drop (`wake_pipe` calls
     // `sched()`).
     let fds = core::mem::replace(&mut sched().slots[cur].fds, FdTable::new());
@@ -3046,6 +3236,18 @@ pub fn terminate_current(code: u64) -> *mut InterruptFrame {
                 post_signal(s, pi, SIGCHLD);
             }
             None => s.slots[cur].state = State::Dead,
+        }
+        // A session leader that controlled the console hangs up its
+        // foreground group once it no longer counts as alive. Posting only
+        // sets bits/wakes; delivery is at each target's safe point.
+        let sid = s.slots[cur].sid;
+        let ctty = s.slots[cur].ctty;
+        if sid == pid && ctty {
+            let fg = s.tty.fg_pgrp();
+            post_group(s, fg, SIG_HUP);
+            if s.tty.owner_sid() == sid {
+                s.tty.set_owner_sid(0);
+            }
         }
         // A3: process groups left orphaned (no member has a live parent outside
         // the group) with a stopped member are killed member by member; the
@@ -3376,7 +3578,7 @@ pub fn wake_stdin() {
     if !s.batch_active {
         return; // no scheduler running: nothing can be Blocked
     }
-    let pgid = s.fg_pgrp;
+    let pgid = s.tty.fg_pgrp();
     wake_stdin_group(s, pgid);
 }
 
@@ -3418,8 +3620,9 @@ pub fn wake_udp(sock: usize) {
     }
 }
 
-/// Timer hook of the boot CPU (after the tick is counted): wake sleepers
-/// whose deadline has passed. Runs on every boot-CPU tick, idle or not.
+/// Timer hook of the boot CPU (after the tick is counted): wake sleepers and
+/// timed raw tty reads whose deadline has passed. Runs on every boot-CPU
+/// tick, idle or not.
 pub fn wake_sleepers() {
     let s = sched();
     if !s.batch_active {
@@ -3427,10 +3630,13 @@ pub fn wake_sleepers() {
     }
     let now = crate::timer::ticks();
     for p in s.slots.iter_mut() {
-        if let State::Blocked(Wait::Sleep { until_tick }) = p.state {
-            if until_tick <= now {
+        match p.state {
+            State::Blocked(Wait::Sleep { until_tick } | Wait::TtyTimeout { until_tick })
+                if until_tick <= now =>
+            {
                 p.state = State::Runnable;
             }
+            _ => {}
         }
     }
 }
@@ -3496,8 +3702,7 @@ unsafe extern "sysv64" fn cleanup_all_dead() {
         }
     }
     sched().current = NO_CURRENT;
-    sched().fg_pgrp = 0;
-    sched().fg_job_control = true;
+    sched().tty.reset();
     sched().batch_active = false;
     sched().batch_done = false;
     BATCH_DONE.store(false, Ordering::Relaxed);

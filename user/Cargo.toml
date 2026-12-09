@@ -177,3 +177,7 @@ path = "src/bin/udpsend.rs"
 [[bin]]
 name = "nett"
 path = "src/bin/nett.rs"
+
+[[bin]]
+name = "ttyt"
+path = "src/bin/ttyt.rs"

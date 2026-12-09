@@ -339,6 +339,12 @@ send_text() {
     done
 }
 
+# send_esc: ESC through the PS/2 keyboard (a data byte for a raw tty).
+send_esc() {
+    printf 'sendkey esc\n' >&3
+    sleep "$KEY_DELAY"
+}
+
 # Type a command over COM1, then press Enter (part of the line).
 send_keys() {
     type_serial "$1"
@@ -562,6 +568,100 @@ sh_ps2_echo_session() {
     send_text "ho ps2ok"
     printf 'sendkey ret\n' >&3
     wait_sh_prompt $((before + 1)) "PS/2 echo/backspace"
+}
+
+# sh_tty_termios PREFIX SUFFIX: run `ttyt termios`, wait until it has enabled
+# canonical mode and is blocked in read, then type PREFIX + Backspace +
+# SUFFIX + Enter. The kernel must echo live; wait for the program's line and
+# `ttyt: termios ok`, then for sh's next prompt.
+sh_tty_termios() {
+    before=$(sh_prompt_count)
+    ready_before=$(log_count '^ttyt: termios ready$')
+    ok_before=$(log_count '^ttyt: termios ok$')
+    send_keys "ttyt termios"
+    wait_log_count '^ttyt: termios ready$' $((ready_before + 1)) "ttyt termios to become ready" "$PROMPT_TIMEOUT" || return 1
+    send_text "$1"
+    printf 'sendkey backspace\n' >&3
+    sleep "$KEY_DELAY"
+    send_text "$2"
+    printf 'sendkey ret\n' >&3
+    wait_log_count '^ttyt: termios ok$' $((ok_before + 1)) "ttyt termios to finish" "$PROMPT_TIMEOUT" || return 1
+    wait_sh_prompt $((before + 1)) "ttyt termios" || return 1
+}
+
+# sh_tty_canon PREFIX SUFFIX: the cooked default already has the kernel line
+# editor. Type PREFIX + Backspace + SUFFIX + Enter; the kernel must echo it
+# live, the program must report line <PREFIX><SUFFIX>, then sh prompts again.
+sh_tty_canon() {
+    before=$(sh_prompt_count)
+    ready_before=$(log_count '^ttyt: canon ready$')
+    ok_before=$(log_count '^ttyt: canon ok$')
+    send_keys "ttyt canon"
+    wait_log_count '^ttyt: canon ready$' $((ready_before + 1)) "ttyt canon to become ready" "$PROMPT_TIMEOUT" || return 1
+    send_text "$1"
+    printf 'sendkey backspace\n' >&3
+    sleep "$KEY_DELAY"
+    send_text "$2"
+    printf 'sendkey ret\n' >&3
+    wait_log_count '^ttyt: canon ok$' $((ok_before + 1)) "ttyt canon to finish" "$PROMPT_TIMEOUT" || return 1
+    wait_sh_prompt $((before + 1)) "ttyt canon" || return 1
+}
+
+# sh_tty_raw: raw mode receives `z`, `<`, ESC and serial Ctrl-C as data (the
+# last two are not signals); ECHO=1 makes the fd layer echo them. The program
+# prints each byte and `ttyt: raw ok`, then sh prompts again.
+sh_tty_raw() {
+    before=$(sh_prompt_count)
+    ready_before=$(log_count '^ttyt: raw ready$')
+    ok_before=$(log_count '^ttyt: raw ok$')
+    send_keys "ttyt raw"
+    wait_log_count '^ttyt: raw ready$' $((ready_before + 1)) "ttyt raw to become ready" "$PROMPT_TIMEOUT" || return 1
+    send_text "z<"
+    send_esc
+    send_serial_ctrl_c
+    wait_log_count '^ttyt: raw ok$' $((ok_before + 1)) "ttyt raw to finish" "$PROMPT_TIMEOUT" || return 1
+    wait_sh_prompt $((before + 1)) "ttyt raw" || return 1
+}
+
+# sh_tty_ctty: a new session has no /dev/tty until TIOCSCTTY, then loses it
+# after TIOCNOTTY. No input is typed.
+sh_tty_ctty() {
+    before=$(sh_prompt_count)
+    ready_before=$(log_count '^ttyt: ctty ready$')
+    ok_before=$(log_count '^ttyt: ctty ok$')
+    send_keys "ttyt ctty"
+    wait_log_count '^ttyt: ctty ready$' $((ready_before + 1)) "ttyt ctty to become ready" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^ttyt: ctty ok$' $((ok_before + 1)) "ttyt ctty to finish" "$PROMPT_TIMEOUT" || return 1
+    wait_sh_prompt $((before + 1)) "ttyt ctty" || return 1
+}
+
+# sh_tty_hup: the session leader exits and SIGHUP reaches the foreground
+# grandchild's handler; the parent reports ok.
+sh_tty_hup() {
+    before=$(sh_prompt_count)
+    ready_before=$(log_count '^ttyt: hup ready$')
+    caught_before=$(log_count '^ttyt: hup caught$')
+    ok_before=$(log_count '^ttyt: hup ok$')
+    send_keys "ttyt hup"
+    wait_log_count '^ttyt: hup ready$' $((ready_before + 1)) "ttyt hup to become ready" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^ttyt: hup caught$' $((caught_before + 1)) "the grandchild to catch SIGHUP" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^ttyt: hup ok$' $((ok_before + 1)) "ttyt hup to finish" "$PROMPT_TIMEOUT" || return 1
+    wait_sh_prompt $((before + 1)) "ttyt hup" || return 1
+}
+
+# sh_tty_rawbytes: `VMIN=4` blocks until four PS/2 bytes arrive, then prints
+# `ttyt: rawbytes wxyz` and returns to sh.
+sh_tty_rawbytes() {
+    before=$(sh_prompt_count)
+    ready_before=$(log_count '^ttyt: rawbytes ready$')
+    bytes_before=$(log_count '^ttyt: rawbytes wxyz$')
+    ok_before=$(log_count '^ttyt: rawbytes ok$')
+    send_keys "ttyt rawbytes"
+    wait_log_count '^ttyt: rawbytes ready$' $((ready_before + 1)) "ttyt rawbytes to become ready" "$PROMPT_TIMEOUT" || return 1
+    send_text "wxyz"
+    wait_log_count '^ttyt: rawbytes wxyz$' $((bytes_before + 1)) "ttyt rawbytes to read four bytes" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^ttyt: rawbytes ok$' $((ok_before + 1)) "ttyt rawbytes to finish" "$PROMPT_TIMEOUT" || return 1
+    wait_sh_prompt $((before + 1)) "ttyt rawbytes" || return 1
 }
 
 # sh_exit: type `exit` (status 0), wait for the kernel prompt.
@@ -981,6 +1081,7 @@ drive_shard() {
         # Process-group/tty/stop syscalls (new ELF snapshot) and the
         # self-stopping batch (deadlock breaker).
         run_cmd "run jobt.elf" "$SPIN_TIMEOUT" || return 1
+        run_cmd "run ttyt.elf" "$SPIN_TIMEOUT" || return 1
         run_cmd "run selfstop.elf" "$SPIN_TIMEOUT" || return 1
     fi
 
@@ -1000,6 +1101,14 @@ drive_shard() {
                 sh_sig_session || return 1
                 sh_jobs_session || return 1
                 sh_jobctl_session || return 1
+                sh_cmd "ttyt session" || return 1
+                sh_tty_termios wx y || return 1
+                sh_tty_canon wx y || return 1
+                sh_tty_raw || return 1
+                sh_cmd "ttyt rawtime" || return 1
+                sh_tty_rawbytes || return 1
+                sh_tty_ctty || return 1
+                sh_tty_hup || return 1
                 sh_stdin_script_check || return 1
                 sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
                 ;;
@@ -1081,6 +1190,10 @@ drive_shard() {
     # helper and the (A3-killed) orphan must return their frames.
     run_cmd "run jobt.elf" "$SPIN_TIMEOUT" || return 1
     run_cmd "meminfo" || return 1
+    # Session ledger: the measured run sits between the meminfo after jobt and
+    # the one below (the warm-up above grew the ttyt ELF snapshot).
+    run_cmd "run ttyt.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "meminfo" || return 1
     # A batch whose only process SIGSTOPs itself: nobody can continue it, so
     # the scheduler SIGKILLs it (A1) and `run` reports 137.
     run_cmd "run selfstop.elf" "$SPIN_TIMEOUT" || return 1
@@ -1118,9 +1231,17 @@ drive_shard() {
         sh_ctrl_c_session || return 1
         sh_interrupt "busy | wc" || return 1
         sh_ps2_echo_session || return 1
+        sh_tty_termios ab c || return 1
+        sh_tty_canon ab c || return 1
+        sh_tty_raw || return 1
+        sh_cmd "ttyt rawtime" || return 1
+        sh_tty_rawbytes || return 1
+        sh_tty_ctty || return 1
+        sh_tty_hup || return 1
         sh_sig_session || return 1
         sh_jobs_session || return 1
         sh_jobctl_session || return 1
+        sh_cmd "ttyt session" || return 1
         sh_tty_session || return 1
         # Dead-slot reaping proof. 8 slots - 1 (sh) = 7 usable. spawnt itself
         # needs 1 and, at its peak, one live child (args, panic, then the
@@ -1480,6 +1601,13 @@ fi
 if [ "$SHARD" = kern ]; then
 if ! awk '/^> run echo\.elf$/{cmd=NR; loaded=0} /^run: loaded .echo\.elf./{if (cmd) loaded=NR} /^hello$/{if (loaded && NR > loaded) echoed=NR} /^> /{if (echoed && NR > echoed) prompt=1} END{exit (cmd && loaded && echoed && prompt)?0:1}' "$LOG"; then
     echo "test: FAIL - echo.elf did not print 'hello' and return to the prompt in order"
+    status=1
+fi
+
+# The measured `run echo.elf` must print exactly one hello between its
+# `run: loaded` line and the next prompt (ECHO is cleared for this program).
+if ! awk '/^> run echo\.elf$/{runs++; cmd=(runs==2); loaded=0; hellos=0; done=0} /^run: loaded .echo\.elf./{if (cmd) loaded=NR} /^hello$/{if (cmd && loaded && NR > loaded) hellos++} /^> /{if (cmd && loaded && hellos==1) done=1} END{exit done?0:1}' "$LOG"; then
+    echo "test: FAIL - measured run echo.elf did not print exactly one hello"
     status=1
 fi
 
@@ -1923,6 +2051,42 @@ if ! awk '/^> run jobt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match
     status=1
 fi
 
+# ttyt session: loaded -> one line per check -> `ttyt: session ok` -> prompt,
+# and the measured run (the second) sits between two frames lines.
+if ! awk '/^> run ttyt\.elf$/{runs++; cmd=NR; loaded=0; ok=0; next} /^run: loaded .ttyt\.elf./{if (cmd) loaded=NR} /^ttyt: session ok$/{if (runs==2 && loaded && NR > loaded) ok=1} /^> /{if (runs==2 && ok) done=1} END{exit done?0:1}' "$LOG"; then
+    echo "test: FAIL - kernel 'run ttyt.elf' (session mode) did not print 'ttyt: session ok' after 'run: loaded'"
+    status=1
+fi
+
+if grep -q "ttyt: session FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt session reported a failing check"
+    status=1
+fi
+
+# The measured pair must be exactly jobt -> meminfo/frames -> ttyt ->
+# meminfo/frames; another command or a frames line elsewhere does not count.
+if ! awk '
+    function free_at(s) { match(s, /free [0-9]+/); return substr(s, RSTART+5, RLENGTH-5) }
+    /^> / {
+        if ($0 == "> run jobt.elf" && state == 0) state = 1;
+        else if ($0 == "> meminfo" && state == 1) state = 2;
+        else if ($0 == "> run ttyt.elf" && state == 3) state = 4;
+        else if ($0 == "> meminfo" && state == 4) state = 5;
+        else state = 0;
+        next;
+    }
+    /^frames:/ {
+        v = free_at($0);
+        if (state == 2) { before = v; state = 3 }
+        else if (state == 5) { after = v; state = 6; done = 1 }
+        next;
+    }
+    END { exit (done && before != "" && after != "" && before == after) ? 0 : 1 }
+' "$LOG"; then
+    echo "test: FAIL - free frame count changed in the exact jobt->meminfo->ttyt->meminfo sequence"
+    status=1
+fi
+
 if ! awk '/^> run selfstop\.elf$/{st=1; next} st==1 && /^selfstop: stopping$/{st=2; next} st==2 && /^run: .selfstop\.elf. exited with status 137$/{st=3; next} st==3 && /^> /{ok=1} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - a run batch stopped by its only process did not get SIGKILLed (status 137)"
     status=1
@@ -1976,8 +2140,8 @@ if ! awk '/^> run sh\.elf$/{runs++; ins=(runs==1); next} ins && /^run: .sh\.elf.
     status=1
 fi
 
-if ! awk '/^> run sh\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs>=2 && after=="") after=v} END{exit (before!="" && after!="" && before==after)?0:1}' "$LOG"; then
-    echo "test: FAIL - free frame count changed around the measured sh.elf session"
+if ! awk '/^> run sh\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs>=2 && after=="") after=v} /^ttyt: rawtime ok$/{if (runs==2) rawtime=1} /^ttyt: rawbytes wxyz$/{if (runs==2) rawbytes=1} /^ttyt: ctty ok$/{if (runs==2) ctty=1} /^ttyt: hup ok$/{if (runs==2) hup=1} END{exit (before!="" && after!="" && before==after && rawtime && rawbytes && ctty && hup)?0:1}' "$LOG"; then
+    echo "test: FAIL - free frame count changed (or raw timing was skipped) around the measured sh.elf session"
     status=1
 fi
 
@@ -2017,6 +2181,113 @@ fi
 
 if grep -q "jobt: FAIL" "$LOG"; then
     echo "test: FAIL - jobt reported a failing check"
+    status=1
+fi
+
+# ttyt session from the user shell: the session ledger (setsid/getsid).
+if ! awk "$SHS"' ins && /^\$ ttyt session$/{st=1; next} ins && st==1 && /^ttyt: session ok$/{st=2; next} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ttyt session' did not print 'ttyt: session ok' and return to the prompt"
+    status=1
+fi
+
+if grep -q "ttyt: session FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt session reported a failing check"
+    status=1
+fi
+
+# ttyt termios: live kernel echo of `ab` + Backspace + `c` in the measured
+# section must appear once, read must return `ac\n`, and the program must
+# report ok. Canon has the same sequence below, so scope both by section.
+termios_echoes=$(awk "$SHS"' ins && /^\$ ttyt termios$/{st=1; next} ins && st==1 && /^ttyt: termios ok$/{st=0; next} ins && st==1 {print}' "$LOG" | grep -F -c "$(printf 'ab\b \bc')" || true)
+if [ "$termios_echoes" -ne 1 ]; then
+    echo "test: FAIL - sh: ttyt termios did not echo 'ab' + erase + 'c' exactly once"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ ttyt termios$/{st=1; next} ins && st==1 && /^ttyt: termios ready$/{st=2; next} ins && st==2 && /^ttyt: termios line ac$/{st=3; next} ins && st==3 && /^ttyt: termios ok$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ttyt termios' did not report line ac and ok in order"
+    status=1
+fi
+
+if grep -q "ttyt: termios FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt termios reported a failing check"
+    status=1
+fi
+
+# ttyt canon: the cooked default itself echoes `ab` + Backspace + `c` once
+# in the measured run (the warm-up uses `wx` + Backspace + `y`).
+canon_echoes=$(awk "$SHS"' ins && /^\$ ttyt canon$/{st=1; next} ins && st==1 && /^ttyt: canon ok$/{st=0; next} ins && st==1 {print}' "$LOG" | grep -F -c "$(printf 'ab\b \bc')" || true)
+if [ "$canon_echoes" -ne 1 ]; then
+    echo "test: FAIL - sh: ttyt canon did not echo 'ab' + erase + 'c' exactly once"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ ttyt canon$/{st=1; next} ins && st==1 && /^ttyt: canon ready$/{st=2; next} ins && st==2 && /^ttyt: canon line ac$/{st=3; next} ins && st==3 && /^ttyt: canon ok$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ttyt canon' did not report line ac and ok in order"
+    status=1
+fi
+
+if grep -q "ttyt: canon FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt canon reported a failing check"
+    status=1
+fi
+
+# ttyt raw: ISIG=0 must deliver Ctrl-C as 0x03, not kill the process; ESC is
+# data too. ECHO=1 makes the fd layer echo `z<` before the program's lines.
+# Scope every raw assertion to the measured run so the warm-up cannot satisfy it.
+raw_section=$(awk "$SHS"' ins && /^\$ ttyt raw$/{st=1; next} ins && st==1 && /^ttyt: raw ok$/{st=0; next} ins && st==1 {print}' "$LOG")
+if [ "$(printf '%s\n' "$raw_section" | grep -F -c 'z<' || true)" -ne 1 ]; then
+    echo "test: FAIL - sh: ttyt raw did not echo the typed 'z<' through ECHO exactly once"
+    status=1
+fi
+for v in 122 60 27 3; do
+    if ! printf '%s\n' "$raw_section" | grep -Fq "ttyt: raw byte $v"; then
+        echo "test: FAIL - sh: ttyt raw did not read byte $v as data"
+        status=1
+    fi
+done
+if grep -q "ttyt: raw FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt raw reported a failing check"
+    status=1
+fi
+
+# ttyt rawtime: VMIN=0/VTIME=2 with no input returns 0 after the timeout.
+if ! awk "$SHS"' ins && /^\$ ttyt rawtime$/{st=1; next} ins && st==1 && /^ttyt: rawtime ready$/{st=2; next} ins && st==2 && /^ttyt: timeout$/{st=3; next} ins && st==3 && /^ttyt: rawtime ok$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ttyt rawtime' did not time out with 0 and return to the prompt"
+    status=1
+fi
+if grep -q "ttyt: rawtime FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt rawtime reported a failing check"
+    status=1
+fi
+
+# ttyt rawbytes: VMIN=4 returns exactly after four PS/2 bytes and prints them.
+if ! awk "$SHS"' ins && /^\$ ttyt rawbytes$/{st=1; next} ins && st==1 && /^ttyt: rawbytes ready$/{st=2; next} ins && st==2 && /^ttyt: rawbytes wxyz$/{st=3; next} ins && st==3 && /^ttyt: rawbytes ok$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ttyt rawbytes' did not return after four bytes and finish"
+    status=1
+fi
+if grep -q "ttyt: rawbytes FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt rawbytes reported a failing check"
+    status=1
+fi
+
+# ttyt ctty: /dev/tty is gated on the controlling terminal.
+if ! awk "$SHS"' ins && /^\$ ttyt ctty$/{st=1; next} ins && st==1 && /^ttyt: ctty ready$/{st=2; next} ins && st==2 && /^ttyt: ctty ok$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ttyt ctty' did not attach/detach /dev/tty and finish"
+    status=1
+fi
+if grep -q "ttyt: ctty FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt ctty reported a failing check"
+    status=1
+fi
+
+# ttyt hup: the session leader's exit hangs up the foreground grandchild.
+if ! awk "$SHS"' ins && /^\$ ttyt hup$/{st=1; next} ins && st==1 && /^ttyt: hup ready$/{st=2; next} ins && st==2 && /^ttyt: hup caught$/{st=3; next} ins && st==3 && /^ttyt: hup ok$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ttyt hup' did not deliver SIGHUP and finish"
+    status=1
+fi
+if grep -q "ttyt: hup FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt hup reported a failing check"
     status=1
 fi
 

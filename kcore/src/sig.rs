@@ -34,8 +34,9 @@ pub fn apply(how: u64, current: u32, set: u64, supported: u32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::apply;
-    use common::{SIGCHLD, SIGINT, SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGUSR1};
+    use common::{SIGCHLD, SIGINT, SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGUSR1, SIG_HUP};
 
+    const HUP: u32 = 1 << SIG_HUP as u32;
     const USR1: u32 = 1 << SIGUSR1 as u32;
     const INT: u32 = 1 << SIGINT as u32;
     const TERM: u32 = 1 << SIGTERM as u32;
@@ -43,7 +44,7 @@ mod tests {
     const KILL: u32 = 1 << SIGKILL as u32;
     const STOP: u32 = 1 << SIGSTOP as u32;
     const TSTP: u32 = 1 << SIGTSTP as u32;
-    const SUPPORTED: u32 = USR1 | INT | TERM | CHLD | KILL | STOP | TSTP;
+    const SUPPORTED: u32 = HUP | USR1 | INT | TERM | CHLD | KILL | STOP | TSTP;
 
     #[test]
     fn block_and_unblock_are_set_operations() {
@@ -87,11 +88,13 @@ mod tests {
     fn bad_how_and_unsupported_bits_are_refused() {
         assert_eq!(apply(3, 0, 0, SUPPORTED), None);
         assert_eq!(apply(u64::MAX, 0, 0, SUPPORTED), None);
-        // Bit 1 (SIGHUP) is not a supported signal.
-        assert_eq!(apply(0, 0, 1 << 1, SUPPORTED), None);
+        // Bit 3 (SIGQUIT) is not a supported signal.
+        assert_eq!(apply(0, 0, 1 << 3, SUPPORTED), None);
+        // SIGHUP is supported and blockable.
+        assert_eq!(apply(0, 0, HUP as u64, SUPPORTED), Some(HUP));
         // Bits above 31 must not be truncated into a valid mask.
         assert_eq!(apply(0, 0, 1 << 40, SUPPORTED), None);
         // A refused call computes nothing, so the caller keeps its mask.
-        assert_eq!(apply(0, USR1, 1 << 1, SUPPORTED), None);
+        assert_eq!(apply(0, USR1, 1 << 3, SUPPORTED), None);
     }
 }

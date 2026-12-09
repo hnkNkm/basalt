@@ -62,6 +62,7 @@ cp target/x86_64-user/release/smpt build/esp/smpt.elf
 cp target/x86_64-user/release/udpecho build/esp/udpecho.elf
 cp target/x86_64-user/release/udpsend build/esp/udpsend.elf
 cp target/x86_64-user/release/nett build/esp/nett.elf
+cp target/x86_64-user/release/ttyt build/esp/ttyt.elf
 
 # Install stripped copies: the image carries no debug sections, while
 # build/kernel.debug.elf keeps the kernel's (and its deps') full DWARF for
@@ -147,6 +148,7 @@ mcopy -i build/os.img build/esp/smpt.elf ::SMPT.ELF
 mcopy -i build/os.img build/esp/udpecho.elf ::UDPECHO.ELF
 mcopy -i build/os.img build/esp/udpsend.elf ::UDPSEND.ELF
 mcopy -i build/os.img build/esp/nett.elf ::NETT.ELF
+mcopy -i build/os.img build/esp/ttyt.elf ::TTYT.ELF
 mcopy -i build/os.img build/esp/big.bin ::BIG.BIN
 
 echo "build: OK (build/os.img)"

@@ -49,7 +49,7 @@ impl Ring {
         self.head.store(next, Ordering::Release);
     }
 
-    fn input_ready(&self, len: usize) -> bool {
+    fn input_ready(&self, len: usize, isig: bool) -> bool {
         let t = self.tail.load(Ordering::Relaxed);
         let h = self.head.load(Ordering::Acquire);
         let count = h.wrapping_sub(t) & RING_MASK;
@@ -60,7 +60,10 @@ impl Ring {
             return true;
         }
         let buf = unsafe { &*self.buf.get() };
-        (0..count).any(|i| matches!(buf[(t + i) & RING_MASK], b'\n' | CTRL_C))
+        (0..count).any(|i| {
+            let b = buf[(t + i) & RING_MASK];
+            b == b'\n' || (isig && b == CTRL_C)
+        })
     }
 
     fn flush(&self) {
@@ -93,15 +96,20 @@ pub const CTRL_C: u8 = 0x03;
 /// or queue ETX for stdin when no process claims it (the shells treat ETX
 /// like a cancelled line).
 fn ctrl_c() {
-    if !crate::process::on_ctrl_c() {
+    if !crate::process::console_isig() || !crate::process::on_ctrl_c() {
         RING.push(CTRL_C);
     }
 }
 
 /// Ctrl-Z from any source: SIGTSTP to the console foreground process group.
-/// Nothing is queued when no process claims it.
+/// With `ISIG` clear it is ordinary input (`0x1a`); without a claiming
+/// foreground process nothing is queued, as before.
 fn ctrl_z() {
-    crate::process::on_ctrl_z();
+    if crate::process::console_isig() {
+        crate::process::on_ctrl_z();
+    } else {
+        RING.push(0x1a);
+    }
 }
 
 /// Drop every queued input byte (Ctrl-C/Ctrl-Z discard the partial line).
@@ -119,6 +127,8 @@ pub fn inject_serial(b: u8) {
         0x1a => ctrl_z(),
         0x0d | 0x0a => RING.push(b'\n'),
         0x08 | 0x7f => RING.push(0x08),
+        // ESC is data for a raw tty (and is ignored by both shells).
+        0x1b => RING.push(0x1b),
         b if b == b' ' || b.is_ascii_graphic() => RING.push(b),
         _ => {}
     }
@@ -181,12 +191,13 @@ pub fn on_irq() {
     }
 }
 
-/// Non-consuming readiness query for a blocking line read of up to `len`
-/// bytes: true when the ring holds a newline, at least `len` bytes, or is
-/// full (a full ring drops further input, so waiting longer would never help).
+/// Non-consuming readiness query for a blocking byte-oriented read of up to
+/// `len` bytes: true when the ring holds a newline, at least `len` bytes, or
+/// is full (a full ring drops further input, so waiting longer would never
+/// help). `isig` makes ETX a terminator too; with `ISIG` off it is data.
 /// Consumer side only (IF=0 syscall context).
-pub fn input_ready(len: usize) -> bool {
-    RING.input_ready(len)
+pub fn input_ready(len: usize, isig: bool) -> bool {
+    RING.input_ready(len, isig)
 }
 
 /// Poll for the next translated character (shell side).
@@ -196,6 +207,7 @@ pub fn pop() -> Option<u8> {
 
 fn lookup(sc: u8, shift: bool) -> Option<u8> {
     let (base, upper): (u8, u8) = match sc {
+        0x01 => (0x1b, 0x1b),
         0x02 => (b'1', b'!'),
         0x03 => (b'2', b'@'),
         0x04 => (b'3', b'#'),

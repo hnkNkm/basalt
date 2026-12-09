@@ -21,7 +21,11 @@
 //!     caller that ignores SIGTTOU can take it back though it is not the
 //!     foreground group;
 //! 10. an exit code with the wait tag bits set is masked: `exit(1<<63 | 7)`
-//!     is reaped as status 7 and is not mistaken for a stop report.
+//!     is reaped as status 7 and is not mistaken for a stop report;
+//! 11. the caller is a group leader, so `setsid` is -1; `getsid(0)` and
+//!     `getsid(self)` agree and an unknown pid is -1;
+//! 12. a forked child (not a leader) creates its own session and exits 0
+//!     only when `setsid` returns 0 and `getsid(0)` is its own pid.
 //!
 //! Mode `reader`: print `jobt: reader ready`, read one line from the console
 //! and print `jobt: line <line>`. Run in the background it first stops on
@@ -41,10 +45,10 @@
 
 use core::ffi::c_char;
 use ulib::{
-    arg, exit, fork, getpgid, getpid, kill, kill_group, read, setpgid, sig_ignore, sleep_ms,
-    spawn_flags, tcgetpgrp, tcsetpgrp, wait, wait_flags, wait_nohang, wifcontinued, wifstopped,
-    wstopsig, Line, SIGCONT, SIGKILL, SIGSTOP, SIGTTOU, SPAWN_PGID_INHERIT, SPAWN_PGID_NEW,
-    SPAWN_PGID_NEW_FG, STDIN_FILENO, WCONTINUED, WNOHANG, WUNTRACED,
+    arg, exit, fork, getpgid, getpid, getsid, kill, kill_group, read, setpgid, setsid, sig_ignore,
+    sleep_ms, spawn_flags, tcgetpgrp, tcsetpgrp, wait, wait_flags, wait_nohang, wifcontinued,
+    wifstopped, wstopsig, Line, SIGCONT, SIGKILL, SIGSTOP, SIGTTOU, SPAWN_PGID_INHERIT,
+    SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDIN_FILENO, WCONTINUED, WNOHANG, WUNTRACED,
 };
 
 fn fail(n: u64) -> ! {
@@ -258,6 +262,31 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     check(
         wait(tagged as u64, Some(&mut cst)) == tagged && cst == 7 && !wifstopped(cst),
         10,
+    );
+
+    // (7) Session ledger: the caller is a group leader, so `setsid` fails;
+    // `getsid(0)`/`getsid(self)` agree and an unknown pid is -1.
+    check(setsid() == -1, 11);
+    check(
+        getsid(0) >= 0 && getsid(0) == getsid(me) && getsid(me + 10_000) == -1,
+        11,
+    );
+
+    // (8) A forked child (not a leader) starts its own session; its exit
+    // status proves `sid = pgid = pid` without racing the parent.
+    let sess = fork();
+    if sess == 0 {
+        exit(if setsid() == 0 && getsid(0) == getpid() {
+            0
+        } else {
+            1
+        });
+    }
+    check(sess > 0, 12);
+    let mut sess_st = 0u64;
+    check(
+        wait(sess as u64, Some(&mut sess_st)) == sess && sess_st == 0,
+        12,
     );
 
     Line::new().str("jobt: ok\n").flush();
