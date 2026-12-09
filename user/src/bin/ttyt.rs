@@ -1,0 +1,113 @@
+//! Tty/session regression. P7 starts with the session ledger; later steps
+//! extend this binary with `termios`, `canon`, `raw`, `ctty` and `hup` modes.
+//!
+//! Mode `session`:
+//!  1. `getsid(0)` names the caller's own session (the boot session is 0) and
+//!     `getsid(getpid())` agrees;
+//!  2. an unknown pid is -1;
+//!  3. `setsid` fails for a process-group leader (this program is spawned
+//!     with its own group);
+//!  4. a forked child (not a leader) creates its own session: `setsid` = 0,
+//!     `getsid(0)` = its pid; the parent sees that sid while the child is a
+//!     Zombie and then reaps it.
+//!
+//! Every mode prints one line per check and ends `ttyt: <mode> ok` or
+//! `ttyt: <mode> FAIL <n>` (exit 1). Not-yet-implemented modes print
+//! `ttyt: <mode>: not yet` and exit 2.
+
+#![no_std]
+#![no_main]
+
+use core::ffi::c_char;
+use ulib::{
+    arg, close, exit, fork, getpid, getsid, kill, pipe, read, setsid, wait, write, yield_now, Line,
+};
+
+fn fail(n: u64) -> ! {
+    Line::new()
+        .str("ttyt: session FAIL ")
+        .num(n)
+        .str("\n")
+        .flush();
+    exit(1)
+}
+
+fn check(ok: bool, n: u64) {
+    if !ok {
+        fail(n);
+    }
+}
+
+fn session() -> ! {
+    let me = getpid() as u64;
+    let sid = getsid(0);
+    check(sid >= 0 && sid == getsid(me), 1);
+    Line::new()
+        .str("ttyt: session self ")
+        .num(sid as u64)
+        .str("\n")
+        .flush();
+
+    check(getsid(me + 10_000) == -1, 2);
+    Line::new().str("ttyt: session unknown ok\n").flush();
+
+    check(setsid() == -1, 3);
+    Line::new().str("ttyt: session leader ok\n").flush();
+
+    // The child has the parent's group (pgid = parent pid) but its own pid,
+    // so it is not a leader and may create a session. The pipe proves setsid
+    // ran before the parent inspects the sid; kill(...,0) then waits until
+    // the child is a Zombie (not alive) so getsid still finds it.
+    let (pr, pw) = match pipe() {
+        Some(p) => p,
+        None => fail(4),
+    };
+    let kid = fork();
+    if kid == 0 {
+        close(pr);
+        let ok = setsid() == 0 && getsid(0) == getpid();
+        write(pw, &[ok as u8]);
+        exit(if ok { 0 } else { 1 })
+    }
+    check(kid > 0, 4);
+    close(pw);
+    let kid = kid as u64;
+    let mut ready = [0u8; 1];
+    let n = read(pr, &mut ready);
+    close(pr);
+    check(n == 1 && ready[0] == 1, 4);
+
+    let mut tries = 0;
+    while kill(kid, 0) == 0 && tries < 100_000 {
+        yield_now();
+        tries += 1;
+    }
+    check(kill(kid, 0) == -1, 5);
+    check(getsid(kid) == kid as i64, 5);
+    Line::new()
+        .str("ttyt: session child ")
+        .num(kid)
+        .str("\n")
+        .flush();
+
+    let mut st = 0u64;
+    check(wait(kid, Some(&mut st)) == kid as i64 && st == 0, 6);
+    Line::new().str("ttyt: session ok\n").flush();
+    exit(0)
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
+#[unsafe(no_mangle)]
+pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
+    let mode: &[u8] = if argc >= 2 {
+        unsafe { arg(argv, 1) }.to_bytes()
+    } else {
+        b"session"
+    };
+    if mode == b"session" {
+        session();
+    }
+    let mut out = Line::new();
+    out.str("ttyt: ").bytes(mode).str(": not yet\n").flush();
+    exit(2)
+}

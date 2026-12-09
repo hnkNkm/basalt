@@ -15,7 +15,10 @@
 //! `fcntl` `F_GETFD`/`F_SETFD`, `dup`/`dup2` clearing, `fork` copying; the
 //! exec/spawn behaviour lives in `exect cloexec`), a zero-length `read` on a
 //! closed fd (316: -1, not 0) and invalid flag combinations that `O_CLOEXEC`
-//! must not legitimise (317-318). Leaves no file behind.
+//! must not legitimise (317-318); sessions (319-324: `getsid(0)`/self,
+//! unknown pid, `setsid` refusal for a group leader, and a forked child's
+//! new session visible to the parent while the child is a Zombie). Leaves no
+//! file behind.
 //! Prints `fdtest: ok`, or `fdtest: FAIL <n>` naming the first failed check,
 //! then exits.
 #![no_std]
@@ -23,13 +26,14 @@
 
 use core::arch::asm;
 use ulib::{
-    chdir, close, dup, dup2, exit, fcntl_getfd, fcntl_setfd, fork, getdents, getpid, kill, lseek,
-    mkdir, mmap, munmap, open_cstr, pipe, pipe_flags, raw_syscall, read, rmdir, sigaction_raw,
-    stat, unlink, wait, wait_nohang, write, DirEnt, Stat, FD_CLOEXEC, F_SETFD, KIND_DIR, KIND_FILE,
-    O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, SEEK_CUR,
-    SEEK_END, SEEK_SET, SIGKILL, SIGUSR1, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR,
-    SYS_EXEC, SYS_FCNTL, SYS_GETCWD, SYS_GETDENTS, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ,
-    SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_UNLINK, SYS_WAIT, SYS_WRITE,
+    chdir, close, dup, dup2, exit, fcntl_getfd, fcntl_setfd, fork, getdents, getpid, getsid, kill,
+    lseek, mkdir, mmap, munmap, open_cstr, pipe, pipe_flags, raw_syscall, read, rmdir, setsid,
+    sigaction_raw, stat, unlink, wait, wait_nohang, write, yield_now, DirEnt, Stat, FD_CLOEXEC,
+    F_SETFD, KIND_DIR, KIND_FILE, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
+    PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGUSR1, SOCK_DGRAM,
+    STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_FCNTL, SYS_GETCWD, SYS_GETDENTS,
+    SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT,
+    SYS_UNLINK, SYS_WAIT, SYS_WRITE,
 };
 
 /// A kernel-text pointer and an address no user mapping covers.
@@ -1018,6 +1022,42 @@ pub extern "C" fn _start() -> ! {
         317,
     );
     check(open_cstr(c"demo.txt", O_WRONLY | O_CLOEXEC | 32) == -1, 318);
+
+    // Sessions: the caller is in the boot session (0) and is a group leader
+    // (spawned with its own group), so `setsid` must fail. A forked child is
+    // not a leader: it creates its own session, and the parent can still read
+    // that sid while the child is a Zombie.
+    let me = getpid() as u64;
+    let my_sid = getsid(0);
+    check(my_sid >= 0 && my_sid == getsid(me), 319);
+    check(getsid(me + 10_000) == -1, 320);
+    check(setsid() == -1, 321);
+
+    let (pr, pw) = match pipe() {
+        Some(p) => p,
+        None => fail(322),
+    };
+    let sk = fork();
+    if sk == 0 {
+        close(pr);
+        let ok = setsid() == 0 && getsid(0) == getpid();
+        write(pw, &[ok as u8]);
+        exit(if ok { 0 } else { 1 });
+    }
+    check(sk > 0, 322);
+    close(pw);
+    let mut ready = [0u8; 1];
+    let n = read(pr, &mut ready);
+    close(pr);
+    check(n == 1 && ready[0] == 1, 322);
+    let mut tries = 0;
+    while kill(sk as u64, 0) == 0 && tries < 100_000 {
+        yield_now();
+        tries += 1;
+    }
+    check(kill(sk as u64, 0) == -1 && getsid(sk as u64) == sk, 323);
+    let mut sst = 0u64;
+    check(wait(sk as u64, Some(&mut sst)) == sk && sst == 0, 324);
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)

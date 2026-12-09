@@ -27,11 +27,11 @@ pub use common::{
     SIG_UNBLOCK, SOCK_DGRAM, SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDERR_FILENO,
     STDIN_FILENO, STDOUT_FILENO, STOP_TAG, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP,
     SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS,
-    SYS_GETPGID, SYS_GETPID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP,
-    SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SIGACTION,
-    SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_TCGETPGRP,
-    SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
-    UDP_MAX_PAYLOAD, WCONTINUED, WNOHANG, WUNTRACED,
+    SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT,
+    SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID,
+    SYS_SETSID, SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN,
+    SYS_STAT, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
+    SYS_YIELD, UDP_MAX_PAYLOAD, WCONTINUED, WNOHANG, WUNTRACED,
 };
 
 use core::ffi::{c_char, CStr};
@@ -294,6 +294,17 @@ pub fn setpgid(pid: u64, pgid: u64) -> i64 {
 /// `getpgid(pid)`: the group of `pid` (0 = self), or -1.
 pub fn getpgid(pid: u64) -> i64 {
     unsafe { raw_syscall(SYS_GETPGID, pid, 0, 0) as i64 }
+}
+
+/// `setsid()`: start a new session (`sid = pgid = pid`, controlling terminal
+/// dropped). 0 on success, -1 when the caller is already a group leader.
+pub fn setsid() -> i64 {
+    unsafe { raw_syscall(SYS_SETSID, 0, 0, 0) as i64 }
+}
+
+/// `getsid(pid)`: the session of `pid` (0 = self), or -1 for an unknown pid.
+pub fn getsid(pid: u64) -> i64 {
+    unsafe { raw_syscall(SYS_GETSID, pid, 0, 0) as i64 }
 }
 
 /// `tcsetpgrp(fd, pgid)`: make `pgid` the console foreground group (fd 0).
