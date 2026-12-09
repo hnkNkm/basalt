@@ -556,10 +556,11 @@ impl OpenFile {
                 if crate::process::console_tty().canonical() {
                     return Ok(read_canonical(dst));
                 }
-                if !crate::keyboard::input_ready(dst.len()) {
+                let isig = crate::process::console_isig();
+                if !crate::keyboard::input_ready(dst.len(), isig) {
                     return Ok(Io::Block(Wait::Stdin));
                 }
-                Ok(read_raw(dst))
+                Ok(read_raw(dst, isig))
             }
             FileKind::File { file } => {
                 // A readable `/dev/tty` is the console input behind the same
@@ -569,10 +570,11 @@ impl OpenFile {
                     if crate::process::console_tty().canonical() {
                         return Ok(read_canonical(dst));
                     }
-                    if !crate::keyboard::input_ready(dst.len()) {
+                    let isig = crate::process::console_isig();
+                    if !crate::keyboard::input_ready(dst.len(), isig) {
                         return Ok(Io::Block(Wait::Stdin));
                     }
-                    return Ok(read_raw(dst));
+                    return Ok(read_raw(dst, isig));
                 }
                 match file.read(dst) {
                     Ok(n) => Ok(Io::Done(n)),
@@ -725,8 +727,9 @@ fn read_canonical(dst: &mut [u8]) -> Io {
 
 /// Byte-oriented console read. The caller has checked `input_ready`. A raw
 /// tty with `ECHO` set echoes each consumed byte through the console sink
-/// (the byte-oriented path has no editor to do it).
-fn read_raw(dst: &mut [u8]) -> Io {
+/// (the byte-oriented path has no editor to do it). ETX terminates the read
+/// only when `ISIG` is on; with `ISIG` off it is ordinary data.
+fn read_raw(dst: &mut [u8], isig: bool) -> Io {
     let echo = crate::process::console_tty().termios().lflag & ECHO != 0;
     let mut n = 0;
     while let Some(b) = crate::keyboard::pop() {
@@ -735,7 +738,7 @@ fn read_raw(dst: &mut [u8]) -> Io {
         if echo {
             print_bytes(&[b]);
         }
-        if b == b'\n' || b == crate::keyboard::CTRL_C || n == dst.len() {
+        if b == b'\n' || (isig && b == crate::keyboard::CTRL_C) || n == dst.len() {
             break;
         }
     }

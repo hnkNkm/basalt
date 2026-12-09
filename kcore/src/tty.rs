@@ -228,7 +228,7 @@ impl Default for Editor {
 #[cfg(test)]
 mod tests {
     use super::{validate, Editor, Event, EDITOR_CAP};
-    use common::{Termios, ECHO, ECHOE, ICANON, ISIG, VEOF, VERASE, VKILL, VMIN};
+    use common::{Termios, ECHO, ECHOE, ICANON, ISIG, VEOF, VERASE, VKILL, VMIN, VTIME};
 
     fn canon() -> Termios {
         let mut t = Termios::new();
@@ -358,11 +358,25 @@ mod tests {
 
     #[test]
     fn raw_mode_passes_bytes_through() {
-        let t = Termios::new();
+        let t = Termios::raw();
         let mut e = Editor::new();
         assert_eq!(e.feed(&t, b'x').event, Event::Byte(b'x'));
         assert_eq!(e.feed(&t, 0x03).event, Event::Byte(0x03));
         assert_eq!(e.feed(&t, 0x03).echo_len, 0);
+    }
+
+    #[test]
+    fn default_is_cooked_and_raw_is_inert() {
+        let d = Termios::new();
+        assert_eq!(d.lflag, ISIG | ICANON | ECHO | ECHOE);
+        assert_eq!(d.cc[VERASE], 0x08);
+        assert_eq!(d.cc[VKILL], 0x15);
+        assert_eq!(d.cc[VEOF], 0x04);
+        assert_eq!(d.cc[VMIN], 0);
+        assert_eq!(d.cc[VTIME], 0);
+        let r = Termios::raw();
+        assert_eq!(r.lflag, ISIG);
+        assert_eq!(r.cc, [0; common::TERMIOS_NCCS]);
     }
 
     #[test]

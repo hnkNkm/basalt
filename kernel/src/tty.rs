@@ -7,11 +7,13 @@
 //! `&mut Sched` call paths read and update it without a second borrow; this
 //! module owns the type and its methods.
 //!
-//! Step 2 adds the shared `Termios` and the canonical line editor. The
-//! editor is entered only when `ICANON` is set; otherwise the fd layer keeps
-//! the byte-oriented path, so the default (`ICANON` clear) is behavior-inert.
-//! Echo is generated here, from the `read` context, never from the IRQ path.
-//! VMIN/VTIME are still reserved (0) until the raw-mode step.
+//! The console default is cooked `Termios::new()` (`ISIG|ICANON|ECHO|ECHOE`
+//! with the standard erase/kill/EOF characters). The editor is entered when
+//! `ICANON` is set; otherwise the fd layer keeps the byte-oriented path and
+//! echoes raw bytes when `ECHO` is set. Echo is generated only from the
+//! `read` context, never from the IRQ path. `Termios::raw()` is available for
+//! programs that want the old byte-oriented behavior. VMIN/VTIME are still
+//! reserved (0).
 //!
 //! `fg_pgrp` is a pid (0 = no foreground group). A group with no alive member
 //! may remain named until the next `tty_setpgrp`, but `stdin_gate` never
@@ -62,7 +64,7 @@ impl Tty {
     }
 
     /// End of a batch: no foreground group, Ctrl-Z enabled for the next one,
-    /// and the default (byte-oriented) attributes with an empty editor.
+    /// and the cooked default attributes with an empty editor.
     pub fn reset(&mut self) {
         self.set_foreground(0, true);
         self.termios = Termios::new();

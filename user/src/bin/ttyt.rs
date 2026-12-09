@@ -152,6 +152,51 @@ fn termios() -> ! {
     exit(0)
 }
 
+fn canon_fail(orig: &Termios, n: u64) -> ! {
+    let _ = tcsets(0, orig);
+    Line::new()
+        .str("ttyt: canon FAIL ")
+        .num(n)
+        .str("\n")
+        .flush();
+    exit(1)
+}
+
+/// Step-3 gate: the console default is already cooked, so entering canonical
+/// mode explicitly and reading one line proves the kernel (not sh) echoes.
+fn canon() -> ! {
+    let mut orig = Termios::new();
+    if tcgets(0, &mut orig) != 0 {
+        Line::new().str("ttyt: canon FAIL 1\n").flush();
+        exit(1)
+    }
+    let mut t = orig;
+    t.lflag |= ISIG | ICANON | ECHO | ECHOE;
+    t.cc[VERASE] = 0x08;
+    t.cc[VKILL] = 0x15;
+    t.cc[VEOF] = 0x04;
+    if tcsets(0, &t) != 0 {
+        canon_fail(&orig, 2)
+    }
+    Line::new().str("ttyt: canon ready\n").flush();
+
+    let mut buf = [0u8; 128];
+    let n = read(0, &mut buf);
+    if tcsets(0, &orig) != 0 {
+        canon_fail(&orig, 3)
+    }
+    if n <= 0 || buf[(n - 1) as usize] != b'\n' {
+        canon_fail(&orig, 4)
+    }
+    Line::new()
+        .str("ttyt: canon line ")
+        .bytes(&buf[..(n - 1) as usize])
+        .str("\n")
+        .flush();
+    Line::new().str("ttyt: canon ok\n").flush();
+    exit(0)
+}
+
 fn raw_fail(orig: &Termios, n: u64) -> ! {
     let _ = tcsets(0, orig);
     Line::new().str("ttyt: raw FAIL ").num(n).str("\n").flush();
@@ -212,6 +257,9 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     }
     if mode == b"termios" {
         termios();
+    }
+    if mode == b"canon" {
+        canon();
     }
     if mode == b"raw" {
         raw();

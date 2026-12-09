@@ -36,7 +36,7 @@ use ulib::{
     SIGUSR1, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_FCNTL, SYS_GETCWD,
     SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_SIGRETURN,
     SYS_SOCKET, SYS_STAT, SYS_UNLINK, SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGPGRP, TIOCSPGRP,
-    VMIN,
+    VEOF, VERASE, VKILL, VMIN, VTIME,
 };
 
 /// A kernel-text pointer and an address no user mapping covers.
@@ -1086,11 +1086,17 @@ pub extern "C" fn _start() -> ! {
     let mut gst = 0u64;
     check(wait(sg as u64, Some(&mut gst)) == sg && gst == 0, 325);
 
-    // Default termios is behavior-inert (ISIG only, no canonical/echo) and
-    // TCSETS/TCGETS round-trip.
+    // Default termios is cooked: ISIG|ICANON|ECHO|ECHOE, standard
+    // erase/kill/EOF, no raw timing. TCSETS/TCGETS round-trip.
     let mut t0 = Termios::new();
     check(
-        tcgets(0, &mut t0) == 0 && t0.lflag & ISIG != 0 && t0.lflag & (ICANON | ECHO | ECHOE) == 0,
+        tcgets(0, &mut t0) == 0
+            && t0.lflag & (ISIG | ICANON | ECHO | ECHOE) == ISIG | ICANON | ECHO | ECHOE
+            && t0.cc[VERASE] == 0x08
+            && t0.cc[VKILL] == 0x15
+            && t0.cc[VEOF] == 0x04
+            && t0.cc[VMIN] == 0
+            && t0.cc[VTIME] == 0,
         326,
     );
     check(tcsets(0, &t0) == 0, 326);

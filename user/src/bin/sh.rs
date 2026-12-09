@@ -104,16 +104,13 @@ enum Input {
     Eof,
 }
 
-/// Read one line into `buf`, echoing as typed. Ctrl-C (the kernel delivers
-/// 0x03 while nothing is foreground) prints `^C`, discards the line and ends
-/// the read so the caller re-prompts.
+/// Read one line into `buf`. The kernel console is in cooked mode by default:
+/// it echoes the typed bytes, handles erase/kill/EOF and prints `^C` when an
+/// ignored SIGINT falls back to ETX. The shell only collects the bytes and
+/// prints none of them itself.
 ///
-/// `read(0, 1 byte)` returns as soon as one byte is queued, so editing keys
-/// act immediately. Backspace (0x08, what `keyboard.rs` produces; 0x7f is
-/// accepted too) drops the last byte and prints `\x08 \x08`: the framebuffer
-/// console treats 0x08 as "move left and blank the cell" (the space and the
-/// second 0x08 are then no-ops there), while a serial terminal needs the
-/// space to erase the glyph, so both views stay readable.
+/// `read(0, 1 byte)` returns as soon as one byte is queued, so the 128-byte
+/// line cap and the Ctrl-C/newline paths still work one byte at a time.
 fn read_line(buf: &mut [u8; LINE_BUF]) -> Input {
     let mut len = 0;
     let mut one = [0u8; 1];
@@ -123,24 +120,14 @@ fn read_line(buf: &mut [u8; LINE_BUF]) -> Input {
         }
         let b = one[0];
         match b {
-            0x03 => {
-                write(STDOUT_FILENO, b"^C\n");
-                return Input::Interrupted;
-            }
-            b'\n' => {
-                write(STDOUT_FILENO, b"\n");
-                return Input::Line(len);
-            }
+            0x03 => return Input::Interrupted,
+            b'\n' => return Input::Line(len),
             0x08 | 0x7f => {
-                if len > 0 {
-                    len -= 1;
-                    write(STDOUT_FILENO, b"\x08 \x08");
-                }
+                len = len.saturating_sub(1);
             }
             0x20..=0x7e if len < MAX_LINE => {
                 buf[len] = b;
                 len += 1;
-                write(STDOUT_FILENO, &one);
             }
             _ => {}
         }

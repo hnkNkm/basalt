@@ -554,7 +554,7 @@ pub const ECHOE: u32 = 0x0010;
 pub const TERMIOS_LFLAG_SUPPORTED: u32 = ISIG | ICANON | ECHO | ECHOE;
 
 /// `Termios.cc` indices. 0 disables a control character. `VMIN`/`VTIME` are
-/// reserved until the raw-mode step: `TCSETS` rejects a non-zero value now.
+/// reserved until raw timing is implemented: `TCSETS` rejects non-zero values.
 pub const VERASE: usize = 0;
 pub const VKILL: usize = 1;
 pub const VEOF: usize = 2;
@@ -565,8 +565,8 @@ pub const TERMIOS_NCCS: usize = 8;
 
 /// Console tty attributes copied by `TCGETS`/`TCSETS`: 24 bytes, `repr(C)`,
 /// align 4, no padding. Offsets: `iflag` 0, `oflag` 4, `cflag` 8, `lflag` 12,
-/// `cc` 16. The default is the behavior-inert Step-2 state: `ISIG` only,
-/// `ICANON`/`ECHO`/`ECHOE` clear, every cc slot 0.
+/// `cc` 16. The default is cooked: `ISIG|ICANON|ECHO|ECHOE` with the standard
+/// erase/kill/EOF characters; `raw()` is the old inert `ISIG`-only block.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Termios {
@@ -587,9 +587,26 @@ const _: () = assert!(core::mem::size_of::<Termios>() == 24);
 const _: () = assert!(core::mem::align_of::<Termios>() == 4);
 
 impl Termios {
-    /// The Step-2 default: raw/byte-oriented (`ICANON`/`ECHO`/`ECHOE` clear),
-    /// signals enabled, no control characters, no timing.
+    /// The console default: cooked canonical editing with echo, signals
+    /// enabled, and the standard erase/kill/EOF characters. Raw timing
+    /// (`VMIN`/`VTIME`) remains 0.
     pub const fn new() -> Self {
+        let mut cc = [0; TERMIOS_NCCS];
+        cc[VERASE] = 0x08;
+        cc[VKILL] = 0x15;
+        cc[VEOF] = 0x04;
+        Termios {
+            iflag: 0,
+            oflag: 0,
+            cflag: 0,
+            lflag: ISIG | ICANON | ECHO | ECHOE,
+            cc,
+        }
+    }
+
+    /// The old behavior-inert block: `ISIG` only, canonical/echo clear, every
+    /// control character 0. Emulates a terminal that does no line editing.
+    pub const fn raw() -> Self {
         Termios {
             iflag: 0,
             oflag: 0,

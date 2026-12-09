@@ -49,7 +49,7 @@ impl Ring {
         self.head.store(next, Ordering::Release);
     }
 
-    fn input_ready(&self, len: usize) -> bool {
+    fn input_ready(&self, len: usize, isig: bool) -> bool {
         let t = self.tail.load(Ordering::Relaxed);
         let h = self.head.load(Ordering::Acquire);
         let count = h.wrapping_sub(t) & RING_MASK;
@@ -60,7 +60,10 @@ impl Ring {
             return true;
         }
         let buf = unsafe { &*self.buf.get() };
-        (0..count).any(|i| matches!(buf[(t + i) & RING_MASK], b'\n' | CTRL_C))
+        (0..count).any(|i| {
+            let b = buf[(t + i) & RING_MASK];
+            b == b'\n' || (isig && b == CTRL_C)
+        })
     }
 
     fn flush(&self) {
@@ -188,12 +191,13 @@ pub fn on_irq() {
     }
 }
 
-/// Non-consuming readiness query for a blocking line read of up to `len`
-/// bytes: true when the ring holds a newline, at least `len` bytes, or is
-/// full (a full ring drops further input, so waiting longer would never help).
+/// Non-consuming readiness query for a blocking byte-oriented read of up to
+/// `len` bytes: true when the ring holds a newline, at least `len` bytes, or
+/// is full (a full ring drops further input, so waiting longer would never
+/// help). `isig` makes ETX a terminator too; with `ISIG` off it is data.
 /// Consumer side only (IF=0 syscall context).
-pub fn input_ready(len: usize) -> bool {
-    RING.input_ready(len)
+pub fn input_ready(len: usize, isig: bool) -> bool {
+    RING.input_ready(len, isig)
 }
 
 /// Poll for the next translated character (shell side).

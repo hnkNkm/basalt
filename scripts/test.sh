@@ -589,6 +589,24 @@ sh_tty_termios() {
     wait_sh_prompt $((before + 1)) "ttyt termios" || return 1
 }
 
+# sh_tty_canon PREFIX SUFFIX: the cooked default already has the kernel line
+# editor. Type PREFIX + Backspace + SUFFIX + Enter; the kernel must echo it
+# live, the program must report line <PREFIX><SUFFIX>, then sh prompts again.
+sh_tty_canon() {
+    before=$(sh_prompt_count)
+    ready_before=$(log_count '^ttyt: canon ready$')
+    ok_before=$(log_count '^ttyt: canon ok$')
+    send_keys "ttyt canon"
+    wait_log_count '^ttyt: canon ready$' $((ready_before + 1)) "ttyt canon to become ready" "$PROMPT_TIMEOUT" || return 1
+    send_text "$1"
+    printf 'sendkey backspace\n' >&3
+    sleep "$KEY_DELAY"
+    send_text "$2"
+    printf 'sendkey ret\n' >&3
+    wait_log_count '^ttyt: canon ok$' $((ok_before + 1)) "ttyt canon to finish" "$PROMPT_TIMEOUT" || return 1
+    wait_sh_prompt $((before + 1)) "ttyt canon" || return 1
+}
+
 # sh_tty_raw: raw mode receives `z`, `<`, ESC and serial Ctrl-C as data (the
 # last two are not signals); ECHO=1 makes the fd layer echo them. The program
 # prints each byte and `ttyt: raw ok`, then sh prompts again.
@@ -1044,6 +1062,7 @@ drive_shard() {
                 sh_jobctl_session || return 1
                 sh_cmd "ttyt session" || return 1
                 sh_tty_termios wx y || return 1
+                sh_tty_canon wx y || return 1
                 sh_tty_raw || return 1
                 sh_stdin_script_check || return 1
                 sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
@@ -1168,6 +1187,7 @@ drive_shard() {
         sh_interrupt "busy | wc" || return 1
         sh_ps2_echo_session || return 1
         sh_tty_termios ab c || return 1
+        sh_tty_canon ab c || return 1
         sh_tty_raw || return 1
         sh_sig_session || return 1
         sh_jobs_session || return 1
@@ -2119,9 +2139,11 @@ if grep -q "ttyt: session FAIL" "$LOG"; then
     status=1
 fi
 
-# ttyt termios: live kernel echo of `ab` + Backspace + `c` must appear once,
-# read must return `ac\n`, and the program must report ok.
-if [ "$(grep -F -c "$(printf 'ab\b \bc')" "$LOG" || true)" -ne 1 ]; then
+# ttyt termios: live kernel echo of `ab` + Backspace + `c` in the measured
+# section must appear once, read must return `ac\n`, and the program must
+# report ok. Canon has the same sequence below, so scope both by section.
+termios_echoes=$(awk "$SHS"' ins && /^\$ ttyt termios$/{st=1; next} ins && st==1 && /^ttyt: termios ok$/{st=0; next} ins && st==1 {print}' "$LOG" | grep -F -c "$(printf 'ab\b \bc')" || true)
+if [ "$termios_echoes" -ne 1 ]; then
     echo "test: FAIL - sh: ttyt termios did not echo 'ab' + erase + 'c' exactly once"
     status=1
 fi
@@ -2133,6 +2155,24 @@ fi
 
 if grep -q "ttyt: termios FAIL" "$LOG"; then
     echo "test: FAIL - ttyt termios reported a failing check"
+    status=1
+fi
+
+# ttyt canon: the cooked default itself echoes `ab` + Backspace + `c` once
+# in the measured run (the warm-up uses `wx` + Backspace + `y`).
+canon_echoes=$(awk "$SHS"' ins && /^\$ ttyt canon$/{st=1; next} ins && st==1 && /^ttyt: canon ok$/{st=0; next} ins && st==1 {print}' "$LOG" | grep -F -c "$(printf 'ab\b \bc')" || true)
+if [ "$canon_echoes" -ne 1 ]; then
+    echo "test: FAIL - sh: ttyt canon did not echo 'ab' + erase + 'c' exactly once"
+    status=1
+fi
+
+if ! awk "$SHS"' ins && /^\$ ttyt canon$/{st=1; next} ins && st==1 && /^ttyt: canon ready$/{st=2; next} ins && st==2 && /^ttyt: canon line ac$/{st=3; next} ins && st==3 && /^ttyt: canon ok$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'ttyt canon' did not report line ac and ok in order"
+    status=1
+fi
+
+if grep -q "ttyt: canon FAIL" "$LOG"; then
+    echo "test: FAIL - ttyt canon reported a failing check"
     status=1
 fi
 
