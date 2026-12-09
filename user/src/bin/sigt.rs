@@ -460,7 +460,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     check(sigprocmask(SIG_BLOCK, 0) == 0, 15);
 
     // 19: a bad `how` and a set bit naming no supported signal are -1 and
-    // change nothing (signal 1 = SIGHUP is not implemented).
+    // change nothing (signal 3 = SIGQUIT is not implemented).
     check(sigprocmask(3, 0) == -1, 19);
     check(sigprocmask(SIG_BLOCK, sig_bit(3)) == -1, 19);
     check(sigprocmask(SIG_BLOCK, 0) == 0, 19);

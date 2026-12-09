@@ -208,9 +208,9 @@ struct Process {
     sid: u64,
     /// Whether this process has the console as its controlling terminal.
     /// True for the boot session (kernel `run`/init and everything they
-    /// spawn/fork); `setsid` clears it. The single console means the flag is
-    /// per process for now; P7's later steps use it for `/dev/tty`,
-    /// `tcsetpgrp` and SIGHUP.
+    /// spawn/fork); `setsid` clears it. `/dev/tty` open is gated on it, and a
+    /// session leader that owns the console posts SIGHUP on exit or
+    /// `TIOCNOTTY`.
     ctty: bool,
     /// Exit status recorded when the process dies: the `rdi` passed to
     /// `SYS_EXIT`, or `FAULT_STATUS_BASE + vector` for a ring-3 fault kill.

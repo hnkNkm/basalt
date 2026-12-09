@@ -20,9 +20,9 @@
 //!     `getsid(0)` = its pid; the parent sees that sid while the child is a
 //!     Zombie and then reaps it.
 //!
-//! Every mode prints one line per check and ends `ttyt: <mode> ok` or
-//! `ttyt: <mode> FAIL <n>` (exit 1). Not-yet-implemented modes print
-//! `ttyt: <mode>: not yet` and exit 2.
+//! Every documented mode prints one line per check and ends `ttyt: <mode> ok`
+//! or `ttyt: <mode> FAIL <n>` (exit 1). An unknown argument prints
+//! `ttyt: <mode>: not yet` and exits 2.
 
 #![no_std]
 #![no_main]

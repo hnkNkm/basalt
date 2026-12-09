@@ -303,8 +303,8 @@ pub const SYS_FCNTL: u64 = 38;
 /// BY VALUE as a bitmask (bit n = signal n, i.e. `1 << sig`; `NSIG` is 24, so
 /// it fits in `rdi`/`rsi`). Returns the PREVIOUS mask, or `u64::MAX` for an
 /// unknown `how` or a set bit naming no supported signal (strict: a typo must
-/// not be silently ignored) -- except SIGKILL, which is silently dropped from
-/// the applied set because it can never be blocked. A blocked signal stays
+/// not be silently ignored) -- except SIGKILL and SIGSTOP, which are silently
+/// dropped from the applied set because they can never be blocked. A blocked signal stays
 /// pending and does not wake a process blocked in a wait; unblocking a pending
 /// signal delivers it at THIS syscall's exit, before user code resumes. There
 /// is no pointer argument (nothing for `probe` to check).
@@ -334,9 +334,9 @@ pub const SYS_TCSETPGRP: u64 = 42;
 /// foreground group), or -1 for another fd.
 pub const SYS_TCGETPGRP: u64 = 43;
 /// `setsid()`: start a new session. The caller becomes its session leader and
-/// process-group leader (`sid = pgid = pid`) and clears the `ctty` flag (the
-/// `/dev/tty`/`tcsetpgrp` enforcement arrives in a later P7 step). -1 when the
-/// caller is already a process-group leader
+/// process-group leader (`sid = pgid = pid`) and clears the `ctty` flag
+/// (`/dev/tty` opens require it; `TIOCSCTTY` reattaches a session leader's
+/// whole session). -1 when the caller is already a process-group leader
 /// (`pgid == pid`), 0 on success. The boot session is `sid = 0`; a process
 /// started by the kernel `run`/init path has `sid = 0` and a controlling
 /// terminal.
@@ -560,7 +560,8 @@ pub const ECHOE: u32 = 0x0010;
 pub const TERMIOS_LFLAG_SUPPORTED: u32 = ISIG | ICANON | ECHO | ECHOE;
 
 /// `Termios.cc` indices. 0 disables a control character. `VMIN`/`VTIME` are
-/// reserved until raw timing is implemented: `TCSETS` rejects non-zero values.
+/// consulted only when `ICANON` is clear; `kcore::tty::validate` accepts raw
+/// timing (canonical non-zero and `(>0,>0)` are rejected).
 pub const VERASE: usize = 0;
 pub const VKILL: usize = 1;
 pub const VEOF: usize = 2;

@@ -1,8 +1,9 @@
 //! The console tty ledger: attributes, line editor, foreground group and
 //! Ctrl-Z policy.
 //!
-//! There is ONE console; sessions share it until Step 5. Its state lives in
-//! `Sched.tty` and is touched only under the BKL, like the scheduler slots.
+//! There is ONE console; sessions use `setsid`/`Process.ctty` to attach their
+//! controlling terminal. Its state lives in `Sched.tty` and is touched only
+//! under the BKL, like the scheduler slots.
 //! Keeping it as a field (rather than a second static) lets the existing
 //! `&mut Sched` call paths read and update it without a second borrow; this
 //! module owns the type and its methods.
