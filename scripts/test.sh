@@ -2652,10 +2652,6 @@ if ! grep -Fq ';1Hsaved 10' "$LOG"; then
     echo "test: FAIL - ':w' did not show 'saved 10' on the message line"
     status=1
 fi
-if [ "$(grep -c '^edit: quit$' "$LOG")" -lt 5 ]; then
-    echo "test: FAIL - the editor did not quit cleanly in all runs (warm-up 2 + measured 3)"
-    status=1
-fi
 if ! grep -q 'edit: unsaved changes' "$LOG"; then
     echo "test: FAIL - ':q' with unsaved changes did not report 'edit: unsaved changes'"
     status=1
@@ -2689,30 +2685,54 @@ if ! ESC_2J="$esc_2j" ESC_HIDE="$esc_hide" awk '
         }
         return n
     }
-    BEGIN { two_j = ENVIRON["ESC_2J"]; hide = ENVIRON["ESC_HIDE"] }
-    /^edit: ready / { ins = 1; n2j = 0; nhide = 0; next }
+    BEGIN { two_j = ENVIRON["ESC_2J"]; hide = ENVIRON["ESC_HIDE"]; sessions = 0 }
+    /^edit: ready / {
+        if (ins) bad = 1
+        ins = 1
+        n2j = 0
+        nhide = 0
+        sessions++
+        next
+    }
     ins { n2j += count_lit($0, two_j); nhide += count_lit($0, hide) }
     /^edit: quit$/ {
-        if (ins && (n2j != 1 || nhide != 1)) bad = 1
+        if (!ins) bad = 1
+        else if (n2j != 1 || nhide != 1) bad = 1
         ins = 0
         next
     }
-    END { exit bad ? 1 : 0 }
+    END { if (ins || sessions != 5) bad = 1; exit bad ? 1 : 0 }
 ' "$LOG"; then
-    echo "test: FAIL - an editor session did not emit exactly one ESC[2J and one DECTCEM hide"
+    echo "test: FAIL - editor sessions are not exactly 5 ready/quit windows with one ESC[2J and one DECTCEM hide each"
     status=1
 fi
 
 # The :w marker can scroll the screen; the editor must force an in-place
-# repaint (row 0 starts with text in /tmp/edw) without another ESC[2J.
-esc_row=$(printf '\033[1;1H')
-if ! ESC_ROW="$esc_row" awk '
-    /^edit: saved 10$/ { if (!saved) { saved = 1; hit = 0 } next }
-    saved && index($0, ENVIRON["ESC_ROW"]) { hit = 1 }
-    saved && /^edit: quit$/ { if (hit) ok = 1; saved = 0; hit = 0 }
+# repaint of text rows beyond row 1 plus the status and command rows before
+# the next quit. Require row 1, row 2, status (99) and command (100) CUPs.
+esc_r1=$(printf '\033[1;1H')
+esc_r2=$(printf '\033[2;1H')
+esc_r99=$(printf '\033[99;1H')
+esc_r100=$(printf '\033[100;1H')
+if ! ESC_R1="$esc_r1" ESC_R2="$esc_r2" ESC_R99="$esc_r99" ESC_R100="$esc_r100" awk '
+    /^edit: saved 10$/ {
+        if (!saved) { saved = 1; r1 = 0; r2 = 0; r99 = 0; r100 = 0 }
+        next
+    }
+    saved {
+        if (index($0, ENVIRON["ESC_R1"])) r1 = 1
+        if (index($0, ENVIRON["ESC_R2"])) r2 = 1
+        if (index($0, ENVIRON["ESC_R99"])) r99 = 1
+        if (index($0, ENVIRON["ESC_R100"])) r100 = 1
+    }
+    saved && /^edit: quit$/ {
+        if (r1 && r2 && r99 && r100) ok = 1
+        saved = 0
+        next
+    }
     END { exit ok ? 0 : 1 }
 ' "$LOG"; then
-    echo "test: FAIL - ':w' did not force an in-place repaint (ESC[1;1H) before quit"
+    echo "test: FAIL - ':w' did not repaint rows 1/2 plus status/command (ESC[1/2/99/100;1H) before quit"
     status=1
 fi
 
