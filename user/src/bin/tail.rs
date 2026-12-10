@@ -1,20 +1,22 @@
 //! `tail [-n N] [file]`: print the last N lines (default 10) of a file or
-//! stdin using a bounded in-memory ring (no seek, so pipes work). Lines are
-//! capped at 512 bytes for the ring; the final newline state is preserved.
+//! stdin using a bounded in-memory ring (no seek, so pipes work). The ring is
+//! at most 128 KiB (240 lines of at most 512 bytes); N above that is rejected
+//! with `tail: too large -n`. The final newline state is preserved.
 
 #![no_std]
 #![no_main]
 
 use core::ffi::c_char;
 use ulib::alloc::vec::Vec;
-use ulib::path::Path;
 use ulib::{
     arg, close, exit, open_cstr, parse_num, puts, read, report, stat, write_all, Stat, KIND_DIR,
     O_RDONLY, STDIN_FILENO,
 };
 
 const LINE_MAX: usize = 512;
-const TAIL_MAX_N: usize = 10_000;
+const TAIL_RING_BYTES: usize = 128 * 1024;
+const TAIL_MAX_N: usize = 240;
+const _: () = assert!(TAIL_MAX_N * core::mem::size_of::<Line>() <= TAIL_RING_BYTES);
 
 #[derive(Clone, Copy)]
 struct Line {
@@ -64,12 +66,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if next < argc {
         let name = unsafe { arg(argv, next) };
         input_name = name;
-        let Some(path) = Path::from_cstr(name) else {
-            report("tail", name, "cannot open");
-            exit(1);
-        };
         let mut st = Stat { size: 0, kind: 0 };
-        if stat(path.as_cstr(), &mut st) < 0 {
+        if stat(name, &mut st) < 0 {
             report("tail", name, "not found");
             exit(1);
         }
@@ -77,7 +75,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             report("tail", name, "is a directory");
             exit(1);
         }
-        fd = open_cstr(path.as_cstr(), O_RDONLY) as u64;
+        fd = open_cstr(name, O_RDONLY) as u64;
         if (fd as i64) < 0 {
             report("tail", name, "cannot open");
             exit(1);
@@ -88,7 +86,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         exit(2);
     }
 
-    let mut ring: Vec<Line> = Vec::new();
+    let mut ring: Vec<Line> = Vec::with_capacity(n);
     let mut head = 0usize;
     let mut cur = Line::new();
     let mut buf = [0u8; 4096];
