@@ -10,6 +10,8 @@
 mod heap;
 mod mem;
 
+pub mod path;
+
 /// `alloc` for every program (`Vec`, `String`, `Box`, `format!`): the global
 /// allocator lives in this crate and grows only through `brk`. Programs use
 /// it as `ulib::alloc::...` and need no `extern crate alloc;` of their own.
