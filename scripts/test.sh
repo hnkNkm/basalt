@@ -68,6 +68,7 @@ if [ -z "${P5_SHARD:-}" ]; then
     build_t0=$(date +%s)
     scripts/build.sh
     build_seconds=$(( $(date +%s) - build_t0 ))
+    python3 scripts/manifest_check.py --self-test || exit 1
     python3 scripts/manifest_check.py build/os.img image/manifest || {
         echo "test: FAIL - base image does not match image/manifest" >&2
         exit 1
@@ -3105,6 +3106,27 @@ sh_expect 1 'echo C*.txt' '^Case\.txt$'
 sh_expect 1 'echo c*.txt' '^case\.txt$'
 sh_expect 1 'echo hi > "redir name.txt"'
 sh_expect 1 'cat "redir name.txt"' '^hi$'
+sh_expect 1 'false; X=keep; echo $?' '^1$'
+sh_expect 1 'echo $abcdefghijklmnopqrstuvwxyzabcdefg' '^sh: variable name too long$'
+sh_expect 1 'echo ${}' '^sh: bad variable name$'
+sh_expect 1 'echo "${a b}"' '^sh: bad variable name$'
+if ! grep -q '^s16$' "$LOG"; then
+    echo "test: FAIL - sh: a 16-item list ending in ';' was rejected"
+    status=1
+fi
+if ! grep -q '^a16$' "$LOG"; then
+    echo "test: FAIL - sh: a 16-item list ending in '&' was rejected"
+    status=1
+fi
+if ! awk '/^sh: too many list commands$/{e=1} /^after-list17$/{a=1} END{exit (e && a) ? 0 : 1}' "$LOG"; then
+    echo "test: FAIL - sh: a 17-item list ending in ';' did not report too many list commands"
+    status=1
+fi
+if grep -q '^tail-semi;$' "$LOG" || grep -q '^tail-amp &$' "$LOG"; then
+    echo "test: FAIL - sh: a trailing separator reran the command"
+    status=1
+fi
+sh_expect 1 'echo tail-semi;' '^tail-semi$'
 sh_expect 1 'echo shell: glob/quote ok' '^shell: glob/quote ok$'
 
 fi

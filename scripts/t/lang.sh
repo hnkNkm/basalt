@@ -51,4 +51,15 @@ rm -r /tmp/gtmp
 echo hi > "redir name.txt"
 cat "redir name.txt"
 rm "redir name.txt"
+echo tail-semi;
+echo tail-amp &
+sleep 100
+false; X=keep; echo $?
+echo $abcdefghijklmnopqrstuvwxyzabcdefg
+echo ${}
+echo "${a b}"
+true; true; true; true; true; true; true; true; true; true; true; true; true; true; true; echo s16;
+true; true; true; true; true; true; true; true; true; true; true; true; true; true; true; echo a16 &
+true; true; true; true; true; true; true; true; true; true; true; true; true; true; true; true; echo s17;
+echo after-list17
 echo shell: glob/quote ok
