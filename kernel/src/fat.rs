@@ -1810,17 +1810,23 @@ pub fn rename(src: &str, dst: &str, replace: bool) -> Result<(), &'static str> {
             let mut ent = de;
             ent[11..32].copy_from_slice(&se[11..32]);
             let run = entry_run(&s.slots, si);
-            if run.iter().any(|&k| s.slots[k].lba != d.slots[di].lba) {
-                return Err("fat: rename needs one directory sector");
+            if run.iter().all(|&k| s.slots[k].lba == d.slots[di].lba) {
+                let mut edits = Vec::with_capacity(1 + run.len());
+                edits.push((d.slots[di].off, ent));
+                for k in run {
+                    let mut old = s.slots[k].e;
+                    old[0] = 0xe5;
+                    edits.push((s.slots[k].off, old));
+                }
+                write_rename_sector(d.slots[di].lba, &edits)?;
+            } else {
+                // Slow path across sectors: the target is rewritten first and
+                // the source deleted second. A crash between the two leaves
+                // two names on one chain; recovery resolves that window.
+                write_entry(d.slots[di].lba, d.slots[di].off, &ent)?;
+                device_flush()?;
+                mark_deleted(&s.slots, si)?;
             }
-            let mut edits = Vec::with_capacity(1 + run.len());
-            edits.push((d.slots[di].off, ent));
-            for k in run {
-                let mut old = s.slots[k].e;
-                old[0] = 0xe5;
-                edits.push((s.slots[k].off, old));
-            }
-            write_rename_sector(d.slots[di].lba, &edits)?;
             device_flush()?;
             if valid_cluster(old_first) && old_first != new_first {
                 free_chain(old_first);
@@ -1860,22 +1866,28 @@ pub fn rename(src: &str, dst: &str, replace: bool) -> Result<(), &'static str> {
             }
         }
         if lba == 0 {
-            return Err("fat: rename needs one directory sector");
+            // Slow path across sectors: create the new name first, flush it,
+            // then delete the old name. A crash between the two leaves both
+            // names on one chain; recovery resolves that window.
+            place_entries(&pl, &ents)?;
+            device_flush()?;
+            mark_deleted(&s.slots, si).and_then(|()| device_flush())?;
+        } else {
+            let mut edits = Vec::with_capacity(ents.len() + run.len() + 1);
+            for ((_l, off), e) in pl.pos.iter().zip(&ents) {
+                edits.push((*off, *e));
+            }
+            for k in run {
+                let mut old = s.slots[k].e;
+                old[0] = 0xe5;
+                edits.push((s.slots[k].off, old));
+            }
+            if let Some((_, off)) = pl.zero_next {
+                edits.push((off, [0u8; 32]));
+            }
+            write_rename_sector(lba, &edits)?;
+            device_flush()?;
         }
-        let mut edits = Vec::with_capacity(ents.len() + run.len() + 1);
-        for ((_l, off), e) in pl.pos.iter().zip(&ents) {
-            edits.push((*off, *e));
-        }
-        for k in run {
-            let mut old = s.slots[k].e;
-            old[0] = 0xe5;
-            edits.push((s.slots[k].off, old));
-        }
-        if let Some((_, off)) = pl.zero_next {
-            edits.push((off, [0u8; 32]));
-        }
-        write_rename_sector(lba, &edits)?;
-        device_flush()?;
         let newpos = pl.pos[ents.len() - 1];
         retarget_nodes(s.slots[si].lba, s.slots[si].off, newpos.0, newpos.1);
         Ok(())

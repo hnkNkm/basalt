@@ -7,11 +7,12 @@
 //! The editor puts the console tty in raw mode itself, draws with the P8.0
 //! VT subset (`ESC[2J`, CUP, EL, SGR reverse, DECTCEM), and restores the
 //! original `Termios` for every path after raw mode starts. Files are limited
-//! to 64 KiB and lines to 1024 bytes; saves write `SAVE.TMP` in the same
-//! directory, close it, `sync`, then rename it over the target (P9). A crash
-//! before the rename leaves the old file; after it leaves the new file. A
-//! non-empty buffer is written with a final newline, and a failed save removes
-//! the temp and keeps the buffer.
+//! to 64 KiB and lines to 1024 bytes. A save writes the target's 8.3 alias
+//! `FILE.TMP`, closes/commits it, and `sync`s; if `FILE` exists it moves
+//! `FILE` to `FILE.BAK`, moves `FILE.TMP` to `FILE`, then unlinks `FILE.BAK`
+//! (P9). The startup recovery sweep resolves TMP/BAK after a crash. A
+//! non-empty buffer is written with a final newline; a failed save removes the
+//! temp where possible and keeps the buffer.
 //!
 //! Lines: the empty buffer has one line; otherwise the line count is the
 //! number of newlines plus one if the buffer does not end in a newline. A
@@ -308,34 +309,19 @@ impl Editor {
         self.want_col = 0;
     }
 
-    /// The 8.3-safe temp name beside the target. It is always `SAVE.TMP` (or
-    /// `SAVE2.TMP` when the target itself uses that name), never an LFN.
     fn temp_path<'a>(&self, buf: &'a mut [u8; 256]) -> Option<&'a CStr> {
-        let path = &self.path[..self.path_len];
-        let slash = path.iter().rposition(|&b| b == b'/');
-        let dir_len = slash.map(|i| i + 1).unwrap_or(0);
-        let base = &path[dir_len..];
-        let name: &[u8] = if base.eq_ignore_ascii_case(b"SAVE.TMP") {
-            b"SAVE2.TMP"
-        } else {
-            b"SAVE.TMP"
-        };
-        let len = dir_len + name.len();
-        if len >= buf.len() {
-            return None;
-        }
-        buf[..dir_len].copy_from_slice(&path[..dir_len]);
-        buf[dir_len..len].copy_from_slice(name);
-        buf[len] = 0;
-        CStr::from_bytes_with_nul(&buf[..=len]).ok()
+        alias_path(&self.path[..self.path_len], b".TMP", buf)
+    }
+
+    fn bak_path<'a>(&self, buf: &'a mut [u8; 256]) -> Option<&'a CStr> {
+        alias_path(&self.path[..self.path_len], b".BAK", buf)
     }
 
     /// Test hook used by the crash shard: a root `SAVE.HOLD` makes each save
     /// marker pause long enough for the host to kill QEMU. `marker` is printed
     /// only in that test mode, so a normal save stays quiet.
     fn save_mark(marker: &str) -> bool {
-        let mut st = Stat { size: 0, kind: 0 };
-        if stat(c"/SAVE.HOLD", &mut st) == 0 {
+        if save_test_mode() {
             puts(marker);
             sleep_ms(1000);
             return true;
@@ -345,14 +331,14 @@ impl Editor {
 
     fn save(&self) -> Result<usize, ()> {
         let mut tmpbuf = [0u8; 256];
+        let mut bakbuf = [0u8; 256];
         let tmp = self.temp_path(&mut tmpbuf).ok_or(())?;
-        Self::save_mark("\r\nsave: temp\n");
+        let bak = self.bak_path(&mut bakbuf).ok_or(())?;
         let fd = open_cstr(tmp, O_WRONLY | O_CREAT | O_TRUNC);
         if fd < 0 {
             return Err(());
         }
         let fd = fd as u64;
-        Self::save_mark("\r\nsave: temp-write\n");
         // A non-empty buffer is written with a final newline (vi's rule), so
         // a new file created by `:wq` ends on a complete line. The buffer
         // itself keeps no phantom newline; the marker counts written bytes.
@@ -363,18 +349,37 @@ impl Editor {
             let _ = unlink(tmp);
             return Err(());
         }
-        // The temp is complete and durable; the old target still exists.
-        Self::save_mark("\r\nsave: rename\n");
+        Self::save_mark("\r\nsave: temp-write\n");
+
         let mut st = Stat { size: 0, kind: 0 };
-        let replace = stat(self.cpath(), &mut st) == 0;
-        let flags = if replace { RENAME_REPLACE } else { 0 };
-        if rename(tmp, self.cpath(), flags) != 0 {
+        let target_exists = stat(self.cpath(), &mut st) == 0;
+        // A stale backup cannot be replaced by FAT rename; target existence
+        // decides whether the backup is old data or a leftover.
+        if stat(bak, &mut st) == 0 && unlink(bak) != 0 {
             let _ = unlink(tmp);
             return Err(());
         }
-        if Self::save_mark("\r\nsave: renamed\n") {
-            puts("save: old-or-new\n");
+        if target_exists {
+            if rename(self.cpath(), bak, 0) != 0 {
+                let _ = unlink(tmp);
+                return Err(());
+            }
+            Self::save_mark("\r\nsave: rename\n");
         }
+        if rename(tmp, self.cpath(), 0) != 0 {
+            // Restore the old target when possible. If the restore also fails,
+            // leave TMP and BAK for recovery; never delete the only copy.
+            let _ = rename(bak, self.cpath(), 0);
+            if stat(self.cpath(), &mut st) == 0 {
+                let _ = unlink(tmp);
+            }
+            return Err(());
+        }
+        Self::save_mark("\r\nsave: renamed\n");
+        if stat(bak, &mut st) == 0 && (unlink(bak) != 0 || sync() != 0) {
+            return Err(());
+        }
+        Self::save_mark("\r\nsave: old-or-new\n");
         Ok(self.buf.len() + usize::from(needs_newline))
     }
 
@@ -895,6 +900,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         report("edit", path, "cannot open");
         exit(1)
     }
+    if !recover(path) {
+        exit(1)
+    }
+    let exists = stat(path, &mut st) == 0;
     let buf = match load(path, exists) {
         Ok(b) => b,
         Err(LoadError::TooLarge) => {
