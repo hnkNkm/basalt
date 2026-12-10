@@ -92,81 +92,37 @@ LC_ALL=C awk 'BEGIN { for (i = 0; i < 786432; i++) printf "%c%c%c%c", i % 127 + 
 rm -f build/os.img
 truncate -s $((130 * 16 * 63 * 512)) build/os.img
 mformat -i build/os.img -t 130 -h 16 -s 63 ::
-mmd -i build/os.img ::EFI
-mmd -i build/os.img ::EFI/BOOT
-mcopy -i build/os.img build/esp/EFI/BOOT/BOOTX64.EFI ::EFI/BOOT/BOOTX64.EFI
-mcopy -i build/os.img build/esp/kernel.elf ::kernel.elf
-mcopy -i build/os.img scripts/demo.txt ::demo.txt
-# A long file name: mtools stores LFN entries plus a LONG-F~1.TXT alias.
-mcopy -i build/os.img scripts/demo.txt ::long-file-name.txt
-# Guest-side sh scripts used by test.sh (8.3 names; sh opens tests/<name>.sh).
-mmd -i build/os.img ::TESTS
-mcopy -i build/os.img scripts/t/core.sh ::TESTS/CORE.SH
-mcopy -i build/os.img scripts/t/ext.sh ::TESTS/EXT.SH
-mcopy -i build/os.img scripts/t/kill.sh ::TESTS/KILL.SH
-mcopy -i build/os.img scripts/t/write.sh ::TESTS/WRITE.SH
-mcopy -i build/os.img scripts/t/wcln.sh ::TESTS/WCLN.SH
-mcopy -i build/os.img scripts/t/cwd.sh ::TESTS/CWD.SH
-mcopy -i build/os.img scripts/t/dcln.sh ::TESTS/DCLN.SH
-mcopy -i build/os.img scripts/t/bigw.sh ::TESTS/BIGW.SH
-mcopy -i build/os.img scripts/t/big.sh ::TESTS/BIG.SH
-mcopy -i build/os.img scripts/t/stdin.sh ::TESTS/STDIN.SH
-mcopy -i build/os.img scripts/t/vfs.sh ::TESTS/VFS.SH
-mcopy -i build/os.img scripts/t/tools.sh ::TESTS/TOOLS.SH
-mcopy -i build/os.img scripts/t/toolw.sh ::TESTS/TOOLW.SH
-mcopy -i build/os.img scripts/t/nonl.txt ::TESTS/NONL.TXT
-mcopy -i build/os.img scripts/t/lines.txt ::TESTS/LINES.TXT
-mcopy -i build/os.img build/esp/crash.elf ::CRASH.ELF
-mcopy -i build/os.img build/esp/hello.elf ::HELLO.ELF
-mcopy -i build/os.img build/esp/probe.elf ::PROBE.ELF
-mcopy -i build/os.img build/esp/echo.elf ::ECHO.ELF
-mcopy -i build/os.img build/esp/heap.elf ::HEAP.ELF
-mcopy -i build/os.img build/esp/fdtest.elf ::FDTEST.ELF
-mcopy -i build/os.img build/esp/vfst.elf ::VFST.ELF
-mcopy -i build/os.img build/esp/spin_a.elf ::SPIN_A.ELF
-mcopy -i build/os.img build/esp/spin_b.elf ::SPIN_B.ELF
-mcopy -i build/os.img build/esp/panic.elf ::PANIC.ELF
-mcopy -i build/os.img build/esp/sleep.elf ::SLEEP.ELF
-mcopy -i build/os.img build/esp/args.elf ::ARGS.ELF
-mcopy -i build/os.img build/esp/spawnt.elf ::SPAWNT.ELF
-mcopy -i build/os.img build/esp/pipet.elf ::PIPET.ELF
-mcopy -i build/os.img build/esp/sh.elf ::SH.ELF
-mcopy -i build/os.img build/esp/ls.elf ::LS.ELF
-mcopy -i build/os.img build/esp/cat.elf ::CAT.ELF
-mcopy -i build/os.img build/esp/malloct.elf ::MALLOCT.ELF
-mcopy -i build/os.img build/esp/date.elf ::DATE.ELF
-mcopy -i build/os.img build/esp/uptime.elf ::UPTIME.ELF
-mcopy -i build/os.img build/esp/yieldt.elf ::YIELDT.ELF
-mcopy -i build/os.img build/esp/busy.elf ::BUSY.ELF
-mcopy -i build/os.img build/esp/kill.elf ::KILL.ELF
-mcopy -i build/os.img build/esp/killt.elf ::KILLT.ELF
-mcopy -i build/os.img build/esp/wr.elf ::WR.ELF
-mcopy -i build/os.img build/esp/rm.elf ::RM.ELF
-mcopy -i build/os.img build/esp/mkdir.elf ::MKDIR.ELF
-mcopy -i build/os.img build/esp/rmdir.elf ::RMDIR.ELF
-mcopy -i build/os.img build/esp/cp.elf ::CP.ELF
-mcopy -i build/os.img build/esp/head.elf ::HEAD.ELF
-mcopy -i build/os.img build/esp/tail.elf ::TAIL.ELF
-mcopy -i build/os.img build/esp/sort.elf ::SORT.ELF
-mcopy -i build/os.img build/esp/mv.elf ::MV.ELF
-mcopy -i build/os.img build/esp/wrnc.elf ::WRNC.ELF
-mcopy -i build/os.img build/esp/wc.elf ::WC.ELF
-mcopy -i build/os.img build/esp/grep.elf ::GREP.ELF
-mcopy -i build/os.img build/esp/cpuhard.elf ::CPUHARD.ELF
-mcopy -i build/os.img build/esp/mmapt.elf ::MMAPT.ELF
-mcopy -i build/os.img build/esp/forkt.elf ::FORKT.ELF
-mcopy -i build/os.img build/esp/exect.elf ::EXECT.ELF
-mcopy -i build/os.img build/esp/sigt.elf ::SIGT.ELF
-mcopy -i build/os.img build/esp/jobt.elf ::JOBT.ELF
-mcopy -i build/os.img build/esp/selfstop.elf ::SELFSTOP.ELF
-mcopy -i build/os.img build/esp/smpt.elf ::SMPT.ELF
-mcopy -i build/os.img build/esp/udpecho.elf ::UDPECHO.ELF
-mcopy -i build/os.img build/esp/udpsend.elf ::UDPSEND.ELF
-mcopy -i build/os.img build/esp/nett.elf ::NETT.ELF
-mcopy -i build/os.img build/esp/ttyt.elf ::TTYT.ELF
-mcopy -i build/os.img build/esp/winsz.elf ::WINSZ.ELF
-mcopy -i build/os.img build/esp/edit.elf ::EDIT.ELF
-mcopy -i build/os.img build/esp/pager.elf ::PAGER.ELF
-mcopy -i build/os.img build/esp/big.bin ::BIG.BIN
+
+# The base image contents and their order come from this one file. Each
+# manifest line is `class in-image-name source`; parent directories are
+# created at the first entry that needs them, so the FAT layout is
+# deterministic and swap/class changes are declarative.
+MANIFEST=${MANIFEST:-image/manifest}
+[ -r "$MANIFEST" ] || { echo "build: manifest $MANIFEST is missing" >&2; exit 1; }
+ensure_dir() {
+    [ "$1" = "." ] && return 0
+    parent=${1%/*}
+    [ "$parent" = "$1" ] && parent=.
+    [ "$parent" != "." ] && ensure_dir "$parent"
+    if ! mdir -i build/os.img "::$1" >/dev/null 2>&1; then
+        mmd -i build/os.img "::$1"
+    fi
+}
+while IFS=' ' read -r class name source extra; do
+    case $class in
+        ''|'#'*) continue ;;
+        kernel|app|service|data) ;;
+        *) echo "build: bad manifest class '$class'" >&2; exit 1 ;;
+    esac
+    if [ -z "$name" ] || [ -z "$source" ] || [ -n "$extra" ]; then
+        echo "build: bad manifest line: $class $name $source $extra" >&2
+        exit 1
+    fi
+    [ -f "$source" ] || { echo "build: manifest source $source is missing" >&2; exit 1; }
+    dir=${name%/*}
+    [ "$dir" = "$name" ] && dir=.
+    ensure_dir "$dir"
+    mcopy -i build/os.img "$source" "::$name"
+done < "$MANIFEST"
 
 echo "build: OK (build/os.img)"

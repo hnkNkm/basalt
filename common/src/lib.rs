@@ -452,6 +452,9 @@ pub const MMAP_MAX_BYTES: u64 = 256 << 20;
 
 /// Standard descriptors installed by `process::run`.
 pub const STDIN_FILENO: u64 = 0;
+
+/// Largest descriptor number (0..MAX_FDS) a process fd table can hold.
+pub const MAX_FDS: usize = 64;
 pub const STDOUT_FILENO: u64 = 1;
 pub const STDERR_FILENO: u64 = 2;
 

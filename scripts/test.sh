@@ -68,6 +68,10 @@ if [ -z "${P5_SHARD:-}" ]; then
     build_t0=$(date +%s)
     scripts/build.sh
     build_seconds=$(( $(date +%s) - build_t0 ))
+    python3 scripts/manifest_check.py build/os.img image/manifest || {
+        echo "test: FAIL - base image does not match image/manifest" >&2
+        exit 1
+    }
     : > serial.log
     if [ "$NET" = 1 ]; then
         python3 scripts/udp_host.py ports $((2 * shard_count)) > build/shard-ports.txt
@@ -1003,13 +1007,28 @@ sh_net_session() {
     NET_RECV_OK=1
 }
 
+# sh_jobslots_session: fill the shell job table as far as MAX_PROCS=8 allows
+# (the shell plus 7 live stages). The table itself is 16 entries; job numbers
+# are the lowest free slots, so with an empty table they are 1..7. `fg` is a
+# builtin, so it can wait for the highest job without needing a free process
+# slot; the others finish while it waits and the next prompt reaps them.
+sh_jobslots_session() {
+    i=0
+    while [ "$i" -lt 7 ]; do
+        sh_cmd "sleep 4000 &" || return 1
+        i=$((i + 1))
+    done
+    sh_cmd "jobs" || return 1
+    sh_cmd "fg" "$SPIN_TIMEOUT" || return 1
+}
+
 # sh_jobs_session: background jobs. `sleep 4000 &` must not block the shell
 # (jobs and echo run at once; the job's own output and its `[N] done` line
 # come later), `busy &` is ended with `kill -15 <pid>` (status 143), `fg`
 # waits for a sleeping job (its duration lands in FG_MS).
 sh_jobs_session() {
     ok_before=$(log_count 'sleep: ok$')
-    sh_cmd "sleep 4000 &" || return 1
+    sh_cmd "sleep 4000 & echo bglist" || return 1
     sh_cmd "jobs" || return 1
     sh_cmd "echo still" || return 1
     wait_log_count 'sleep: ok$' $((ok_before + 1)) "the background sleep to finish" "$PROMPT_TIMEOUT" || return 1
@@ -1305,6 +1324,7 @@ drive_shard() {
                 sh_script tests/core.sh || return 1
                 sh_cmd_input "echo.elf" "zz" || return 1
                 sh_script tests/ext.sh || return 1
+                sh_script tests/lang.sh || return 1
                 sh_ctrl_c_session || return 1
                 sh_interrupt "busy | wc" || return 1
                 sh_sig_session || return 1
@@ -1437,10 +1457,12 @@ drive_shard() {
         # stdin, mmap/fork/cpuhard, Ctrl-C, signals, jobs and smpt. The bulk
         # is a guest script; host-driven parts inject Ctrl-C or console stdin.
         sh_start || return 1
+        sh_jobslots_session || return 1
         sh_script tests/kill.sh || return 1
         sh_script tests/core.sh || return 1
         sh_cmd_input_ps2 "echo.elf" "zz" || return 1
         sh_script tests/ext.sh || return 1
+        sh_script tests/lang.sh || return 1
         sh_ctrl_c_session || return 1
         sh_interrupt "busy | wc" || return 1
         sh_ps2_echo_session || return 1
@@ -3042,6 +3064,50 @@ if [ "$NET" = 1 ]; then
 fi
 
 fi
+if [ "$SHARD" = sh ]; then
+# Shell language: quoting, variables, lists, glob (mount-aware case),
+# history, quoted redirection and empty-expansion errors.
+sh_expect 1 "echo one" '^one$'
+sh_expect 1 "history" '^1 echo one$'
+sh_expect 1 "!!" '^one$'
+sh_expect 1 "!1" '^one$'
+sh_expect 1 "echo '!!'" '^!!$'
+sh_expect 1 'echo "!!"' '^!!$'
+sh_expect 1 "echo 'a b'" '^a b$'
+sh_expect 1 'echo "a b"' '^a b$'
+sh_expect 1 'echo a\ b' '^a b$'
+sh_expect 1 'X=hello; echo $X' '^hello$'
+sh_expect 1 'echo ${X}' '^hello$'
+sh_expect 1 'echo $UNSET' '^$'
+sh_expect 1 "echo ''" '^$'
+sh_expect 1 'echo ""' '^$'
+sh_expect 1 'CMD=hello; $CMD' '^hello from user mode$'
+sh_expect 1 '$UNSET' '^sh: empty command$'
+sh_expect 1 'echo hi > $UNSET' '^sh: empty redirection target$'
+sh_expect 1 'true && echo yes' '^yes$'
+sh_expect 1 'false && echo no; echo after' '^after$'
+sh_expect 1 'false || echo alt' '^alt$'
+sh_expect 1 'false; echo $?' '^1$'
+sh_expect 1 'true; echo $?' '^0$'
+sh_expect 1 'echo a; echo b' '^a$' '^b$'
+sh_expect 1 'echo a&&echo b' '^a$' '^b$'
+sh_expect 1 'echo a||echo b' '^a$'
+sh_expect 1 "echo 'a&&b'" '^a&&b$'
+sh_expect 1 'echo nope & && echo bad' '^sh: syntax error$'
+sh_expect 1 'echo m*' '^MIXED\.TXT$'
+sh_expect 1 'echo *.txt' '^NOTE\.TXT MIXED\.TXT$'
+sh_expect 1 'echo a?' '^A1$'
+sh_expect 1 'echo nomatch*.txt' '^nomatch\*\.txt$'
+sh_expect 1 "echo '*.txt'" '^\*\.txt$'
+sh_expect 1 'echo globdir/N*.TXT' '^globdir/NOTE\.TXT$'
+sh_expect 1 'echo g*/N*.TXT' '^GLOBDIR/NOTE\.TXT$'
+sh_expect 1 'echo C*.txt' '^Case\.txt$'
+sh_expect 1 'echo c*.txt' '^case\.txt$'
+sh_expect 1 'echo hi > "redir name.txt"'
+sh_expect 1 'cat "redir name.txt"' '^hi$'
+sh_expect 1 'echo shell: glob/quote ok' '^shell: glob/quote ok$'
+
+fi
 # Signals and background jobs (measured session).
 if [ "$SHARD" = sh ]; then
 if grep -q "sig: FAIL\|sigt: FAIL" "$LOG"; then
@@ -3057,8 +3123,12 @@ if ! awk "$SHS"' ins && /^\$ sigt int$/{st=1; next} ins && st==1 && /^sigt: wait
 fi
 # Background: `[N] <pid>`, jobs lists it, echo runs at once, the finished
 # job is reported at a later prompt.
-sh_expect 1 "sleep 4000 &" '^\[[0-9]+\] [0-9]+$'
-sh_expect 1 "jobs" '^\[[0-9]+\] [0-9]+ running sleep$'
+sh_expect 1 "sleep 4000 & echo bglist" '^\[[0-9]+\] [0-9]+$' '^bglist$'
+if ! grep -q '^\[7\] [0-9]* running sleep$' "$LOG"; then
+    echo "test: FAIL - sh: the empty job table did not number 7 live jobs 1..7 (MAX_PROCS=8 caps live jobs)"
+    status=1
+fi
+sh_expect 2 "jobs" '^\[[0-9]+\] [0-9]+ running sleep$'
 sh_expect 1 "echo still" '^still$'
 if ! awk "$SHS"' ins && /^(\$ )?echo later$/{st=1; next} ins && st==1 && /^later$/{st=2; next} ins && st==2 && /^\[[0-9]+\] done \(status 0\)$/{st=3; next} ins && st==3 && /^\$ /{ok=1; st=0} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - sh: a finished background job was not reported as '[N] done (status 0)' before the next prompt"

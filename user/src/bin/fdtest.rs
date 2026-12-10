@@ -19,8 +19,10 @@
 //! unknown pid, `setsid` refusal for a group leader, a forked child's new
 //! session visible to the parent while the child is a Zombie, and a session
 //! leader that cannot `setpgid` itself or be moved back to the parent's
-//! group), and the console winsize (333-335: `TIOCGWINSZ` on fd 0 reports
-//! 160x100, a non-console/invalid fd and kernel/unmapped pointers are -1).
+//! group), the console winsize (333-335: `TIOCGWINSZ` on fd 0 reports
+//! 160x100, a non-console/invalid fd and kernel/unmapped pointers are -1),
+//! and the 64-slot fd table (336-338: fill 0..63, the next open/dup fails,
+//! closing one slot frees it again; fd 99 stays invalid from 306).
 //! Leaves no file behind.
 //! Prints `fdtest: ok`, or `fdtest: FAIL <n>` naming the first failed check,
 //! then exits.
@@ -1215,6 +1217,35 @@ pub extern "C" fn _start() -> ! {
             && unsafe { raw_syscall(SYS_IOCTL, 0, TIOCGWINSZ, UNMAPPED_PTR) } == ERR,
         335,
     );
+
+    // The table has 64 slots (0..63). Fill every one: 0/1/2 are open, the
+    // first file gets fd 3, and 60 dups fill 4..63. The 65th open/dup fails,
+    // but closing one slot makes it available again.
+    let base = open_cstr(c"demo.txt", O_RDONLY);
+    check(base == 3, 336);
+    let mut fds = [-1i64; 64];
+    fds[0] = base;
+    let mut nfds = 1usize;
+    while nfds < 61 {
+        let d = dup(base as u64);
+        check(d >= 0, 336);
+        fds[nfds] = d;
+        nfds += 1;
+    }
+    check(fcntl_getfd(63) == 0, 337);
+    check(
+        open_cstr(c"demo.txt", O_RDONLY) == -1 && dup(base as u64) == -1,
+        337,
+    );
+    check(close(fds[60] as u64) == 0, 338);
+    let reopened = open_cstr(c"demo.txt", O_RDONLY);
+    check(reopened == 63, 338);
+    fds[60] = reopened;
+    let mut i = 0;
+    while i < nfds {
+        check(close(fds[i] as u64) == 0, 338);
+        i += 1;
+    }
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)

@@ -2,7 +2,8 @@
 //! `run sh.elf`). Prints a one-line greeting, then reads a line from stdin one byte at a
 //! time (echoing it itself, like the kernel shell) and runs it:
 //!
-//! - builtins (`exit`, `echo`, `help`, `pid`, `cd`, `pwd`, `exec`, `jobs`, `fg`, `bg`), or
+//! - builtins (`exit`, `echo`, `help`, `pid`, `cd`, `pwd`, `exec`, `jobs`, `fg`, `bg`,
+//!   `history`, `true`, `false`), or
 //! - a command: a word without `/` is searched as `<word>.elf` (the word
 //!   itself when it already ends in `.elf`) in `/`, then `/bin`; a word with
 //!   `/` is a path used as given (relative to the current directory), with
@@ -15,7 +16,9 @@
 //!   lookup, `SYS_EXEC`; the descriptors 0/1/2 and any other unflagged fd
 //!   stay open in the new image).
 //!
-//! A line is a pipeline of up to 4 stages separated by `|`, with `<` (stdin of
+//! A line is a list of pipelines (`;`, `&&`, `||`; a trailing `&` backgrounds
+//! the preceding pipeline). Each pipeline has up to 4 stages separated by `|`,
+//! with `<` (stdin of
 //! the first stage), `>` and `>>` (stdout of the last stage: create/truncate
 //! or create/append) in any position, with or without surrounding spaces. The
 //! redirections and pipes are made with `dup`-saved copies of the shell's own
@@ -27,6 +30,19 @@
 //! the redirection files and the pipe ends) is marked `FD_CLOEXEC`, so the
 //! `exec` builtin cannot leak it into the new image. Builtins honour `>`/`>>`
 //! the same way but cannot be pipeline stages.
+//!
+//! Language: single quotes are literal; double quotes expand `$NAME`/
+//! `${NAME}`/`$?` and accept backslash escapes for `$`, `"` and `\`;
+//! outside quotes backslash escapes the next byte. `NAME=value` assigns a
+//! shell-only variable (variables are not exported; `exec` has no env block),
+//! undefined variables are empty, and an empty command/redirection target is
+//! an error. Unquoted `*`/`?` expand in every path component with the same
+//! mount-aware case rule as the VFS (FAT ASCII case-insensitive; `/tmp`,
+//! `/proc`, `/dev` exact); quoted pattern characters are literal. A 32-line
+//! history ring records executed non-empty lines (a line consisting solely of
+//! `history` is not recorded); `history`, `!!` and `!N` work outside quotes.
+//! Arrow keys/raw line editing are not part of this shell yet (the kernel
+//! cooked editor handles Backspace/erase/kill/EOF).
 //!
 //! Job control: the shell is its own process group and the console foreground
 //! group while it reads. Each foreground line gets a NEW group (the first
@@ -57,19 +73,22 @@
 //! background job started by the script outlives it at EOF, exactly as with an
 //! interactive shell.
 //!
-//! No allocator: every buffer is a fixed array on the stack.
+//! The job table has 16 entries; MAX_PROCS=8 still caps live stages at 7
+//! beside the shell. No allocator: buffers are fixed arrays on the stack, and
+//! variables/history/jobs live in statics.
 
 #![no_std]
 #![no_main]
 
 use core::ffi::{c_char, CStr};
+use ulib::path::Path;
 use ulib::{
-    arg, chdir, close, dup, dup2, exec, exit, getcwd, getpid, kill_group, open_cstr, pipe_flags,
-    puts, read, set_cloexec, setpgid, sig_default, sig_ignore, spawn_flags, stat, tcgetpgrp,
-    tcsetpgrp, tcsets, wait_flags, wifcontinued, wifstopped, write, write_all, Line, Stat, Termios,
-    CWD_MAX, KIND_FILE, MAX_ARGC, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
-    SIGCONT, SIGINT, SIGKILL, SIGTSTP, SIGTTIN, SIGTTOU, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG,
-    STDIN_FILENO, STDOUT_FILENO, WCONTINUED, WNOHANG, WUNTRACED,
+    arg, chdir, close, dup, dup2, exec, exit, getcwd, getdents, getpid, kill_group, open_cstr,
+    pipe_flags, puts, read, set_cloexec, setpgid, sig_default, sig_ignore, spawn_flags, stat,
+    tcgetpgrp, tcsetpgrp, tcsets, wait_flags, wifcontinued, wifstopped, write, write_all, DirEnt,
+    Line, Stat, Termios, CWD_MAX, KIND_DIR, KIND_FILE, MAX_ARGC, O_APPEND, O_CLOEXEC, O_CREAT,
+    O_RDONLY, O_TRUNC, O_WRONLY, SIGCONT, SIGINT, SIGKILL, SIGTSTP, SIGTTIN, SIGTTOU,
+    SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDIN_FILENO, STDOUT_FILENO, WCONTINUED, WNOHANG, WUNTRACED,
 };
 
 /// Longest input line. The kernel editor accepts 1024 bytes; sh keeps its own
@@ -77,11 +96,22 @@ use ulib::{
 const MAX_LINE: usize = 256;
 /// `MAX_LINE` + NUL for the last word.
 const LINE_BUF: usize = MAX_LINE + 1;
-/// The line with a space on each side of every operator (at most 3x as long)
-/// plus the NUL.
-const EXP_BUF: usize = LINE_BUF * 3 + 1;
-/// Most tokens (words and operators) on a line.
-const MAX_TOK: usize = 40;
+/// Expanded history line buffer.
+const HIST_BUF: usize = 1024;
+/// Most tokens (words and operators) in one command.
+const MAX_TOK: usize = 64;
+/// NUL-terminated token storage for one command.
+const TOK_BUF: usize = 4096;
+/// Longest expanded word.
+const WORD_BUF: usize = 256;
+/// Most list items (`;`/`&&`/`||`/`&`) on a line.
+const MAX_LIST: usize = 16;
+/// Shell variables (not exported; the kernel has no exec environment).
+const VAR_MAX: usize = 16;
+const VAR_NAME_MAX: usize = 32;
+const VAR_VALUE_MAX: usize = 256;
+/// Executed-line history ring and line buffer.
+const HIST_MAX: usize = 32;
 /// Most pipeline stages.
 const MAX_STAGES: usize = 4;
 /// Path buffer for command lookup: `/bin/` + a `MAX_LINE`-byte word + `.elf`
@@ -90,10 +120,12 @@ const PATH_BUF: usize = MAX_LINE + 16;
 /// Directories searched for a command word without `/`, in order.
 const SEARCH_DIRS: [&[u8]; 2] = [b"/", b"/bin/"];
 
-const HELP: &str = "builtins: exit [code], echo <args...>, help, pid, cd [dir], pwd, exec <cmd> [args...], jobs, fg [N], bg [N]\n\
-a command word runs <word>.elf from / or /bin (a word with / is a path; .elf is added when missing)\n\
-cmd1 | cmd2 ..., < file, > file, >> file work for programs; builtins honour > and >>\n\
-a trailing & runs the command in the background ([N] <pid>; jobs, fg [N], bg [N]); Ctrl-Z stops the foreground job; kill [-SIG] <pid> signals a process\n";
+const HELP: &str = "builtins: exit [code], echo <args...>, help, pid, cd [dir], pwd, exec <cmd> [args...], jobs, fg [N], bg [N], history, true, false\n\
+quotes: '...' literal, \"...\" with $NAME/${NAME}/$?, \\ escapes the next byte (inside double quotes for $, \" and \\)\n\
+vars: NAME=value (shell-only, not exported); $NAME/${NAME}/$?; undefined is empty\n\
+lists: cmd1; cmd2, cmd1 && cmd2, cmd1 || cmd2; a trailing & backgrounds the preceding pipeline; $? is the last status\n\
+pipeline/redir: cmd1 | cmd2, <, >, >>; builtins cannot be pipeline stages; glob * and ? use the mount-aware case rule\n\
+history: 32 executed lines (not history itself); history prints numbers; !! repeats the last, !N runs line N (not in quotes)\n";
 
 /// Result of `read_line`.
 enum Input {
@@ -148,66 +180,1046 @@ fn restore_tty() {
     puts("\x1b[?25h");
 }
 
-/// Copy `src[..len]` to `out`, putting a space on each side of `|`, `<`, `>`
-/// and `>>` so they become separate words. Returns the new length.
-fn expand(src: &[u8; LINE_BUF], len: usize, out: &mut [u8; EXP_BUF]) -> usize {
-    let mut o = 0;
+/// One shell variable. Values are shell-only: `spawn`/`exec` have no
+/// environment block, so children never see them.
+#[derive(Clone, Copy)]
+struct Var {
+    used: bool,
+    name_len: u8,
+    name: [u8; VAR_NAME_MAX],
+    value_len: u16,
+    value: [u8; VAR_VALUE_MAX],
+}
+
+const NO_VAR: Var = Var {
+    used: false,
+    name_len: 0,
+    name: [0; VAR_NAME_MAX],
+    value_len: 0,
+    value: [0; VAR_VALUE_MAX],
+};
+
+static mut VARS: [Var; VAR_MAX] = [NO_VAR; VAR_MAX];
+static mut LAST_STATUS: u64 = 0;
+
+#[allow(clippy::deref_addrof)]
+fn vars() -> &'static mut [Var; VAR_MAX] {
+    unsafe { &mut *(&raw mut VARS) }
+}
+
+fn status() -> u64 {
+    unsafe { core::ptr::read(&raw const LAST_STATUS) }
+}
+
+fn set_status(s: u64) {
+    unsafe {
+        core::ptr::write(&raw mut LAST_STATUS, s);
+    }
+}
+
+/// Look up `name` into `out`; returns the value length (0 also for an
+/// undefined variable, which expands to nothing either way).
+fn var_value(name: &[u8], out: &mut [u8; VAR_VALUE_MAX]) -> usize {
     let mut i = 0;
-    while i < len {
-        let c = src[i];
-        if c == b'|' || c == b'<' || c == b'>' {
-            out[o] = b' ';
-            out[o + 1] = c;
-            o += 2;
-            if c == b'>' && i + 1 < len && src[i + 1] == b'>' {
-                out[o] = b'>';
-                o += 1;
-                i += 1;
-            }
-            out[o] = b' ';
-            o += 1;
-        } else {
-            out[o] = c;
-            o += 1;
+    while i < VAR_MAX {
+        let v = &vars()[i];
+        if v.used && &v.name[..v.name_len as usize] == name {
+            let n = v.value_len as usize;
+            out[..n].copy_from_slice(&v.value[..n]);
+            return n;
         }
         i += 1;
     }
-    o
+    0
 }
 
-/// Split `buf[..len]` on spaces in place: every separator becomes a NUL and
-/// each token's `[start, end)` range is stored (`buf[end]` is the NUL).
-/// Returns the token count, or `None` for more than `MAX_TOK` tokens.
-fn split(
-    buf: &mut [u8; EXP_BUF],
-    len: usize,
+fn set_var(name: &[u8], value: &[u8]) -> bool {
+    if name.is_empty() || name.len() > VAR_NAME_MAX || value.len() >= VAR_VALUE_MAX {
+        return false;
+    }
+    let mut free = VAR_MAX;
+    let mut i = 0;
+    while i < VAR_MAX {
+        let v = &mut vars()[i];
+        if v.used && &v.name[..v.name_len as usize] == name {
+            v.value_len = value.len() as u16;
+            v.value[..value.len()].copy_from_slice(value);
+            return true;
+        }
+        if !v.used && free == VAR_MAX {
+            free = i;
+        }
+        i += 1;
+    }
+    if free == VAR_MAX {
+        return false;
+    }
+    let v = &mut vars()[free];
+    *v = NO_VAR;
+    v.used = true;
+    v.name_len = name.len() as u8;
+    v.name[..name.len()].copy_from_slice(name);
+    v.value_len = value.len() as u16;
+    v.value[..value.len()].copy_from_slice(value);
+    true
+}
+
+/// A valid `NAME=value` token: the name is an ASCII identifier and the first
+/// `=` follows it. The value may be empty. This is used both for assignment
+/// detection and to suppress glob expansion on the right-hand side.
+fn assignment_parts(word: &[u8]) -> Option<(&[u8], &[u8])> {
+    if word.is_empty() || !(word[0].is_ascii_alphabetic() || word[0] == b'_') {
+        return None;
+    }
+    let mut i = 1;
+    while i < word.len() && (word[i].is_ascii_alphanumeric() || word[i] == b'_') {
+        i += 1;
+    }
+    if i >= word.len() || word[i] != b'=' {
+        return None;
+    }
+    Some((&word[..i], &word[i + 1..]))
+}
+
+/// Apply assignment tokens at the start of `tokens` (already expanded), then
+/// remove them from the token arrays. Returns `Some(true)` when the command
+/// consisted only of assignments, `Some(false)` when a command remains, or
+/// `None` on a variable-table/name error.
+fn apply_assignments(
+    buf: &[u8; TOK_BUF],
     starts: &mut [usize; MAX_TOK],
     ends: &mut [usize; MAX_TOK],
-) -> Option<usize> {
-    buf[len] = 0;
-    let mut n = 0;
+    ntok: &mut usize,
+) -> Option<bool> {
+    let mut first = 0;
+    while first < *ntok {
+        let w = &buf[starts[first]..ends[first]];
+        let Some((name, value)) = assignment_parts(w) else {
+            break;
+        };
+        if !set_var(name, value) {
+            return None;
+        }
+        first += 1;
+    }
+    if first == 0 {
+        return Some(false);
+    }
+    if first == *ntok {
+        return Some(true);
+    }
+    let mut i = first;
+    while i < *ntok {
+        starts[i - first] = starts[i];
+        ends[i - first] = ends[i];
+        i += 1;
+    }
+    *ntok -= first;
+    Some(false)
+}
+
+#[derive(Clone, Copy)]
+struct HistLine {
+    len: u16,
+    buf: [u8; LINE_BUF],
+}
+
+const NO_HIST: HistLine = HistLine {
+    len: 0,
+    buf: [0; LINE_BUF],
+};
+
+static mut HIST: [HistLine; HIST_MAX] = [NO_HIST; HIST_MAX];
+static mut HIST_TOTAL: u64 = 0;
+
+#[allow(clippy::deref_addrof)]
+fn hist() -> &'static mut [HistLine; HIST_MAX] {
+    unsafe { &mut *(&raw mut HIST) }
+}
+
+fn hist_total() -> u64 {
+    unsafe { core::ptr::read(&raw const HIST_TOTAL) }
+}
+
+fn hist_add(line: &[u8]) {
+    if line.is_empty() || line.len() >= LINE_BUF {
+        return;
+    }
+    let total = hist_total();
+    let slot = (total as usize) % HIST_MAX;
+    let h = &mut hist()[slot];
+    h.len = line.len() as u16;
+    h.buf[..line.len()].copy_from_slice(line);
+    unsafe {
+        core::ptr::write(&raw mut HIST_TOTAL, total + 1);
+    }
+}
+
+/// Absolute history number `n` (1-based) into `out`. Entries older than the
+/// 32-line ring are gone.
+fn hist_get(n: u64, out: &mut [u8; LINE_BUF]) -> Option<usize> {
+    let total = hist_total();
+    if n == 0 || n > total || n + HIST_MAX as u64 <= total {
+        return None;
+    }
+    let slot = ((n - 1) as usize) % HIST_MAX;
+    let h = &hist()[slot];
+    let len = h.len as usize;
+    out[..len].copy_from_slice(&h.buf[..len]);
+    Some(len)
+}
+
+fn is_blank(s: &[u8]) -> bool {
     let mut i = 0;
-    while i < len {
-        if buf[i] == b' ' {
-            buf[i] = 0;
+    while i < s.len() {
+        if s[i] != b' ' && s[i] != b'\t' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn trim(s: &[u8]) -> &[u8] {
+    let mut a = 0;
+    while a < s.len() && (s[a] == b' ' || s[a] == b'\t') {
+        a += 1;
+    }
+    let mut b = s.len();
+    while b > a && (s[b - 1] == b' ' || s[b - 1] == b'\t') {
+        b -= 1;
+    }
+    &s[a..b]
+}
+
+/// Expand `!!`/`!N` outside quotes and after a non-escaped `!`. `!` in a
+/// single or double quoted span and `\!` stay literal. The executed line is
+/// written to `out`; history itself is never re-expanded.
+fn history_expand(input: &[u8], out: &mut [u8; HIST_BUF]) -> Result<usize, &'static str> {
+    let mut o = 0usize;
+    let mut i = 0usize;
+    let mut single = false;
+    let mut double = false;
+    while i < input.len() {
+        let b = input[i];
+        if single {
+            if o == HIST_BUF {
+                return Err("line too long\n");
+            }
+            out[o] = b;
+            o += 1;
+            if b == b'\'' {
+                single = false;
+            }
             i += 1;
             continue;
         }
-        if n == MAX_TOK {
+        if b == b'\'' && !double {
+            if o == HIST_BUF {
+                return Err("line too long\n");
+            }
+            out[o] = b;
+            o += 1;
+            single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            if o == HIST_BUF {
+                return Err("line too long\n");
+            }
+            out[o] = b;
+            o += 1;
+            double = !double;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            if o + 2 > HIST_BUF {
+                return Err("line too long\n");
+            }
+            out[o] = b;
+            o += 1;
+            i += 1;
+            if i < input.len() {
+                out[o] = input[i];
+                o += 1;
+                i += 1;
+            }
+            continue;
+        }
+        if !double && b == b'!' {
+            let mut n = 0u64;
+            let mut j = i + 1;
+            let mut have = false;
+            if j < input.len() && input[j] == b'!' {
+                n = hist_total();
+                j += 1;
+                have = true;
+            } else {
+                while j < input.len() && input[j].is_ascii_digit() {
+                    n = n
+                        .saturating_mul(10)
+                        .saturating_add((input[j] - b'0') as u64);
+                    j += 1;
+                    have = true;
+                }
+            }
+            if have {
+                let mut line = [0u8; LINE_BUF];
+                let Some(len) = hist_get(n, &mut line) else {
+                    return Err("event not found\n");
+                };
+                if o + len > HIST_BUF {
+                    return Err("line too long\n");
+                }
+                out[o..o + len].copy_from_slice(&line[..len]);
+                o += len;
+                i = j;
+                continue;
+            }
+        }
+        if o == HIST_BUF {
+            return Err("line too long\n");
+        }
+        out[o] = b;
+        o += 1;
+        i += 1;
+    }
+    Ok(o)
+}
+
+fn history_only(line: &[u8]) -> bool {
+    trim(line) == b"history"
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sep {
+    End,
+    Semi,
+    And,
+    Or,
+}
+
+#[derive(Clone, Copy)]
+struct ListItem {
+    start: usize,
+    end: usize,
+    background: bool,
+    next: Sep,
+}
+
+/// Split a raw line at unquoted `;`, `&&`, `||` and `&`. The command spans
+/// keep their quotes/escapes for the per-command tokenizer. `&` marks the
+/// preceding command background and otherwise behaves like `;`; it may only
+/// be followed by another command or end of line (`a & && b` is an error).
+fn split_list(line: &[u8], out: &mut [ListItem; MAX_LIST]) -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut single = false;
+    let mut double = false;
+    while i < line.len() {
+        let b = line[i];
+        if single {
+            if b == b'\'' {
+                single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            double = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        let mut sep_len = 1usize;
+        let next: Sep;
+        let background: bool;
+        if b == b';' {
+            next = Sep::Semi;
+            background = false;
+        } else if b == b'&' && i + 1 < line.len() && line[i + 1] == b'&' {
+            sep_len = 2;
+            next = Sep::And;
+            background = false;
+        } else if b == b'|' && i + 1 < line.len() && line[i + 1] == b'|' {
+            sep_len = 2;
+            next = Sep::Or;
+            background = false;
+        } else if b == b'&' {
+            background = true;
+            next = Sep::Semi;
+        } else {
+            i += 1;
+            continue;
+        }
+        let end = i;
+        if is_blank(&line[start..end]) {
+            return Err("syntax error\n");
+        }
+        if n == MAX_LIST {
+            return Err("too many list commands\n");
+        }
+        // Find the next non-space byte for the trailing/separator checks.
+        let mut j = i + sep_len;
+        while j < line.len() && (line[j] == b' ' || line[j] == b'\t') {
+            j += 1;
+        }
+        if background {
+            if j == line.len() {
+                out[n] = ListItem {
+                    start,
+                    end,
+                    background: true,
+                    next: Sep::End,
+                };
+                n += 1;
+                break;
+            }
+            // `&` cannot be followed by another list operator.
+            let bad = line[j] == b';'
+                || line[j] == b'&'
+                || (line[j] == b'|' && j + 1 < line.len() && line[j + 1] == b'|');
+            if bad {
+                return Err("syntax error\n");
+            }
+            out[n] = ListItem {
+                start,
+                end,
+                background: true,
+                next: Sep::Semi,
+            };
+            n += 1;
+            start = j;
+            i = j;
+            continue;
+        }
+        if next == Sep::Semi {
+            if j == line.len() {
+                out[n] = ListItem {
+                    start,
+                    end,
+                    background: false,
+                    next: Sep::End,
+                };
+                n += 1;
+                break;
+            }
+            out[n] = ListItem {
+                start,
+                end,
+                background: false,
+                next: Sep::Semi,
+            };
+            n += 1;
+            start = j;
+            i = j;
+            continue;
+        }
+        // && and || need a following command.
+        if j == line.len() {
+            return Err("syntax error\n");
+        }
+        out[n] = ListItem {
+            start,
+            end,
+            background: false,
+            next,
+        };
+        n += 1;
+        start = j;
+        i = j;
+    }
+    if start < line.len() {
+        if !is_blank(&line[start..]) {
+            if n == MAX_LIST {
+                return Err("too many list commands\n");
+            }
+            out[n] = ListItem {
+                start,
+                end: line.len(),
+                background: false,
+                next: Sep::End,
+            };
+            n += 1;
+        }
+    } else if n == 0 || (n > 0 && out[n - 1].next != Sep::End) {
+        // Only reachable for an empty line or an unterminated `&&`/`||`.
+        if n > 0 {
+            return Err("syntax error\n");
+        }
+    }
+    Ok(n)
+}
+
+fn tok_push(
+    tok_buf: &mut [u8; TOK_BUF],
+    tok_len: &mut usize,
+    starts: &mut [usize; MAX_TOK],
+    ends: &mut [usize; MAX_TOK],
+    n: &mut usize,
+    bytes: &[u8],
+) -> Result<(), &'static str> {
+    if *n == MAX_TOK {
+        return Err("too many words\n");
+    }
+    if *tok_len + bytes.len() + 1 > TOK_BUF {
+        return Err("command too long\n");
+    }
+    let start = *tok_len;
+    tok_buf[start..start + bytes.len()].copy_from_slice(bytes);
+    *tok_len += bytes.len();
+    tok_buf[*tok_len] = 0;
+    starts[*n] = start;
+    ends[*n] = *tok_len;
+    *tok_len += 1;
+    *n += 1;
+    Ok(())
+}
+
+fn word_push(
+    word: &mut [u8; WORD_BUF],
+    mask: &mut [bool; WORD_BUF],
+    len: &mut usize,
+    b: u8,
+    quoted: bool,
+) -> Result<(), &'static str> {
+    if *len == WORD_BUF {
+        return Err("word too long\n");
+    }
+    word[*len] = b;
+    mask[*len] = quoted;
+    *len += 1;
+    Ok(())
+}
+
+fn has_glob(word: &[u8], mask: &[bool]) -> bool {
+    let mut i = 0;
+    while i < word.len() {
+        if (word[i] == b'*' || word[i] == b'?') && !mask[i] {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn glob_match(pat: &[u8], pmask: &[bool], name: &[u8], fold: bool) -> bool {
+    if pat.is_empty() {
+        return name.is_empty();
+    }
+    let c = pat[0];
+    if c == b'*' && !pmask[0] {
+        if glob_match(&pat[1..], &pmask[1..], name, fold) {
+            return true;
+        }
+        return !name.is_empty() && glob_match(pat, pmask, &name[1..], fold);
+    }
+    if name.is_empty() {
+        return false;
+    }
+    if c == b'?' && !pmask[0] {
+        return glob_match(&pat[1..], &pmask[1..], &name[1..], fold);
+    }
+    let eq = if fold {
+        c.eq_ignore_ascii_case(&name[0])
+    } else {
+        c == name[0]
+    };
+    eq && glob_match(&pat[1..], &pmask[1..], &name[1..], fold)
+}
+
+fn build_prefix(
+    base: &[u8],
+    absolute: bool,
+    comp: &[u8],
+    out: &mut [u8; PATH_BUF],
+) -> Option<usize> {
+    let mut n = 0usize;
+    if base.is_empty() {
+        if absolute {
+            out[0] = b'/';
+            n = 1;
+        }
+    } else {
+        if base.len() > PATH_BUF {
             return None;
         }
-        starts[n] = i;
-        while i < len && buf[i] != b' ' {
-            i += 1;
+        out[..base.len()].copy_from_slice(base);
+        n = base.len();
+        if !(n == 1 && out[0] == b'/') {
+            if n == PATH_BUF {
+                return None;
+            }
+            out[n] = b'/';
+            n += 1;
         }
-        ends[n] = i;
-        if i < len {
-            buf[i] = 0;
-            i += 1;
-        }
-        n += 1;
     }
-    Some(n)
+    if n + comp.len() > PATH_BUF {
+        return None;
+    }
+    out[n..n + comp.len()].copy_from_slice(comp);
+    Some(n + comp.len())
+}
+
+/// Recursive path-component glob. `prefix` is the already-matched path;
+/// `pos` points at the raw word. Literal components are kept, wildcard
+/// components list the directory and recurse; the final match is appended as
+/// a token. Returns whether at least one match was appended.
+#[allow(clippy::too_many_arguments)]
+fn glob_walk(
+    word: &[u8],
+    mask: &[bool; WORD_BUF],
+    mut pos: usize,
+    prefix: &[u8],
+    absolute: bool,
+    depth: usize,
+    tok_buf: &mut [u8; TOK_BUF],
+    tok_len: &mut usize,
+    starts: &mut [usize; MAX_TOK],
+    ends: &mut [usize; MAX_TOK],
+    n: &mut usize,
+) -> Result<bool, &'static str> {
+    if depth > 16 {
+        return Err("path too long\n");
+    }
+    while pos < word.len() && word[pos] == b'/' {
+        pos += 1;
+    }
+    if pos >= word.len() {
+        if prefix.is_empty() {
+            return Ok(false);
+        }
+        tok_push(tok_buf, tok_len, starts, ends, n, prefix)?;
+        return Ok(true);
+    }
+    let start = pos;
+    while pos < word.len() && word[pos] != b'/' {
+        pos += 1;
+    }
+    let comp = &word[start..pos];
+    let cmask = &mask[start..pos];
+    let more = pos < word.len();
+    let wild = has_glob(comp, cmask);
+    if !wild {
+        let mut child = [0u8; PATH_BUF];
+        let Some(clen) = build_prefix(prefix, absolute, comp, &mut child) else {
+            return Err("path too long\n");
+        };
+        if more {
+            return glob_walk(
+                word,
+                mask,
+                pos,
+                &child[..clen],
+                absolute,
+                depth + 1,
+                tok_buf,
+                tok_len,
+                starts,
+                ends,
+                n,
+            );
+        }
+        // A final literal after an earlier wildcard must exist.
+        let mut cbuf = [0u8; PATH_BUF + 1];
+        cbuf[..clen].copy_from_slice(&child[..clen]);
+        cbuf[clen] = 0;
+        let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&cbuf[..=clen]) };
+        let mut st = Stat { size: 0, kind: 0 };
+        if stat(cstr, &mut st) == 0 {
+            tok_push(tok_buf, tok_len, starts, ends, n, &child[..clen])?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    let mut dirbuf = [0u8; PATH_BUF + 1];
+    let dir: &[u8] = if prefix.is_empty() {
+        if absolute {
+            b"/"
+        } else {
+            b"."
+        }
+    } else {
+        prefix
+    };
+    if dir.len() > PATH_BUF {
+        return Err("path too long\n");
+    }
+    dirbuf[..dir.len()].copy_from_slice(dir);
+    dirbuf[dir.len()] = 0;
+    let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&dirbuf[..=dir.len()]) };
+    let fold = !Path::resolve(dir)
+        .map(|p| p.is_case_sensitive())
+        .unwrap_or(true);
+    let fd = open_cstr(cstr, O_RDONLY);
+    if fd < 0 {
+        return Ok(false);
+    }
+    let fd = fd as u64;
+    let mut ents = [DirEnt::EMPTY; 4];
+    let mut any = false;
+    loop {
+        let got = getdents(fd, &mut ents);
+        if got <= 0 {
+            break;
+        }
+        let mut k = 0;
+        while k < got as usize {
+            let e = &ents[k];
+            let name = &e.name[..e.name_len as usize];
+            if glob_match(comp, cmask, name, fold) {
+                let mut child = [0u8; PATH_BUF];
+                let Some(clen) = build_prefix(prefix, absolute, name, &mut child) else {
+                    close(fd);
+                    return Err("path too long\n");
+                };
+                if more {
+                    if e.kind == KIND_DIR
+                        && glob_walk(
+                            word,
+                            mask,
+                            pos,
+                            &child[..clen],
+                            absolute,
+                            depth + 1,
+                            tok_buf,
+                            tok_len,
+                            starts,
+                            ends,
+                            n,
+                        )?
+                    {
+                        any = true;
+                    }
+                } else {
+                    tok_push(tok_buf, tok_len, starts, ends, n, &child[..clen])?;
+                    any = true;
+                }
+            }
+            k += 1;
+        }
+    }
+    close(fd);
+    Ok(any)
+}
+
+/// Expand wildcard path components. The literal parts are kept; every
+/// wildcard component lists the corresponding directory. A quoted wildcard
+/// character is literal. The case rule comes from [`Path`] (FAT ASCII
+/// case-insensitive, `/tmp`, `/proc`, `/dev` exact).
+#[allow(clippy::too_many_arguments)]
+fn glob_emit(
+    word: &[u8],
+    mask: &[bool; WORD_BUF],
+    tok_buf: &mut [u8; TOK_BUF],
+    tok_len: &mut usize,
+    starts: &mut [usize; MAX_TOK],
+    ends: &mut [usize; MAX_TOK],
+    n: &mut usize,
+) -> Result<bool, &'static str> {
+    if !has_glob(word, &mask[..word.len()]) {
+        return Ok(false);
+    }
+    let prefix = [0u8; PATH_BUF];
+    let absolute = word.first() == Some(&b'/');
+    glob_walk(
+        word,
+        mask,
+        0,
+        &prefix[..0],
+        absolute,
+        0,
+        tok_buf,
+        tok_len,
+        starts,
+        ends,
+        n,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_word(
+    word: &[u8; WORD_BUF],
+    mask: &[bool; WORD_BUF],
+    wlen: usize,
+    started: &mut bool,
+    tok_buf: &mut [u8; TOK_BUF],
+    tok_len: &mut usize,
+    starts: &mut [usize; MAX_TOK],
+    ends: &mut [usize; MAX_TOK],
+    n: &mut usize,
+) -> Result<(), &'static str> {
+    if !*started {
+        return Ok(());
+    }
+    let w = &word[..wlen];
+    let is_assign = assignment_parts(w).is_some();
+    if !is_assign && has_glob(w, mask) {
+        if !glob_emit(w, mask, tok_buf, tok_len, starts, ends, n)? {
+            tok_push(tok_buf, tok_len, starts, ends, n, w)?;
+        }
+    } else {
+        tok_push(tok_buf, tok_len, starts, ends, n, w)?;
+    }
+    *started = false;
+    Ok(())
+}
+
+fn tokenize(
+    cmd: &[u8],
+    tok_buf: &mut [u8; TOK_BUF],
+    starts: &mut [usize; MAX_TOK],
+    ends: &mut [usize; MAX_TOK],
+) -> Result<usize, &'static str> {
+    let mut word = [0u8; WORD_BUF];
+    let mut mask = [false; WORD_BUF];
+    let mut wlen = 0usize;
+    let mut started = false;
+    let mut tok_len = 0usize;
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < cmd.len() {
+        let b = cmd[i];
+        match b {
+            b' ' | b'\t' => {
+                emit_word(
+                    &word,
+                    &mask,
+                    wlen,
+                    &mut started,
+                    tok_buf,
+                    &mut tok_len,
+                    starts,
+                    ends,
+                    &mut n,
+                )?;
+                wlen = 0;
+                i += 1;
+            }
+            b'\'' => {
+                started = true;
+                i += 1;
+                while i < cmd.len() && cmd[i] != b'\'' {
+                    word_push(&mut word, &mut mask, &mut wlen, cmd[i], true)?;
+                    i += 1;
+                }
+                if i == cmd.len() {
+                    return Err("syntax error\n");
+                }
+                i += 1;
+            }
+            b'"' => {
+                started = true;
+                i += 1;
+                while i < cmd.len() && cmd[i] != b'"' {
+                    if cmd[i] == b'\\' && i + 1 < cmd.len() {
+                        let nx = cmd[i + 1];
+                        if nx == b'$' || nx == b'"' || nx == b'\\' {
+                            word_push(&mut word, &mut mask, &mut wlen, nx, true)?;
+                            i += 2;
+                        } else {
+                            word_push(&mut word, &mut mask, &mut wlen, b'\\', true)?;
+                            i += 1;
+                        }
+                    } else if cmd[i] == b'$' {
+                        i = expand_dollar(
+                            cmd,
+                            i,
+                            &mut word,
+                            &mut mask,
+                            &mut wlen,
+                            true,
+                            &mut started,
+                        )?;
+                    } else {
+                        word_push(&mut word, &mut mask, &mut wlen, cmd[i], true)?;
+                        i += 1;
+                    }
+                }
+                if i == cmd.len() {
+                    return Err("syntax error\n");
+                }
+                i += 1;
+            }
+            b'\\' => {
+                if i + 1 >= cmd.len() {
+                    return Err("syntax error\n");
+                }
+                word_push(&mut word, &mut mask, &mut wlen, cmd[i + 1], true)?;
+                started = true;
+                i += 2;
+            }
+            b'$' => {
+                i = expand_dollar(cmd, i, &mut word, &mut mask, &mut wlen, false, &mut started)?;
+            }
+            b'|' => {
+                emit_word(
+                    &word,
+                    &mask,
+                    wlen,
+                    &mut started,
+                    tok_buf,
+                    &mut tok_len,
+                    starts,
+                    ends,
+                    &mut n,
+                )?;
+                wlen = 0;
+                tok_push(tok_buf, &mut tok_len, starts, ends, &mut n, b"|")?;
+                i += 1;
+            }
+            b'<' => {
+                emit_word(
+                    &word,
+                    &mask,
+                    wlen,
+                    &mut started,
+                    tok_buf,
+                    &mut tok_len,
+                    starts,
+                    ends,
+                    &mut n,
+                )?;
+                wlen = 0;
+                tok_push(tok_buf, &mut tok_len, starts, ends, &mut n, b"<")?;
+                i += 1;
+            }
+            b'>' => {
+                emit_word(
+                    &word,
+                    &mask,
+                    wlen,
+                    &mut started,
+                    tok_buf,
+                    &mut tok_len,
+                    starts,
+                    ends,
+                    &mut n,
+                )?;
+                wlen = 0;
+                if i + 1 < cmd.len() && cmd[i + 1] == b'>' {
+                    tok_push(tok_buf, &mut tok_len, starts, ends, &mut n, b">>")?;
+                    i += 2;
+                } else {
+                    tok_push(tok_buf, &mut tok_len, starts, ends, &mut n, b">")?;
+                    i += 1;
+                }
+            }
+            b'&' | b';' => return Err("syntax error\n"),
+            _ => {
+                word_push(&mut word, &mut mask, &mut wlen, b, false)?;
+                started = true;
+                i += 1;
+            }
+        }
+    }
+    emit_word(
+        &word,
+        &mask,
+        wlen,
+        &mut started,
+        tok_buf,
+        &mut tok_len,
+        starts,
+        ends,
+        &mut n,
+    )?;
+    Ok(n)
+}
+
+/// Expand `$?`, `$NAME`, `${NAME}` at `cmd[i] == b'$'`; returns the new index.
+fn expand_dollar(
+    cmd: &[u8],
+    i: usize,
+    word: &mut [u8; WORD_BUF],
+    mask: &mut [bool; WORD_BUF],
+    wlen: &mut usize,
+    quoted: bool,
+    started: &mut bool,
+) -> Result<usize, &'static str> {
+    let mut j = i + 1;
+    if j < cmd.len() && cmd[j] == b'?' {
+        *started = true;
+        let mut digits = [0u8; 20];
+        let mut v = status();
+        let mut k = digits.len();
+        loop {
+            k -= 1;
+            digits[k] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        while k < digits.len() {
+            word_push(word, mask, wlen, digits[k], quoted)?;
+            k += 1;
+        }
+        return Ok(j + 1);
+    }
+    let mut name = [0u8; VAR_NAME_MAX];
+    let mut nlen = 0usize;
+    if j < cmd.len() && cmd[j] == b'{' {
+        j += 1;
+        while j < cmd.len() && cmd[j] != b'}' {
+            if nlen == VAR_NAME_MAX {
+                return Err("variable name too long\n");
+            }
+            name[nlen] = cmd[j];
+            nlen += 1;
+            j += 1;
+        }
+        if j == cmd.len() {
+            return Err("syntax error\n");
+        }
+        j += 1;
+    } else {
+        if j >= cmd.len() || !(cmd[j].is_ascii_alphabetic() || cmd[j] == b'_') {
+            word_push(word, mask, wlen, b'$', quoted)?;
+            *started = true;
+            return Ok(i + 1);
+        }
+        while j < cmd.len()
+            && (cmd[j].is_ascii_alphanumeric() || cmd[j] == b'_')
+            && nlen < VAR_NAME_MAX
+        {
+            name[nlen] = cmd[j];
+            nlen += 1;
+            j += 1;
+        }
+    }
+    *started = true;
+    let mut value = [0u8; VAR_VALUE_MAX];
+    let n = var_value(&name[..nlen], &mut value);
+    let mut k = 0;
+    while k < n {
+        word_push(word, mask, wlen, value[k], quoted)?;
+        k += 1;
+    }
+    Ok(j)
 }
 
 /// `sh: <word>: <msg>` in one go (the word can be up to `MAX_LINE` bytes, more
@@ -268,7 +1280,7 @@ fn is_op(t: &[u8]) -> bool {
 /// Parse tokens into stages and redirections. `Err` carries the message after
 /// `sh: `.
 fn parse(
-    buf: &[u8; EXP_BUF],
+    buf: &[u8; TOK_BUF],
     starts: &[usize; MAX_TOK],
     ends: &[usize; MAX_TOK],
     ntok: usize,
@@ -302,6 +1314,9 @@ fn parse(
                 return Err("syntax error\n");
             }
             i += 1;
+            if ends[i] == starts[i] {
+                return Err("empty redirection target\n");
+            }
             if t == b"<" {
                 if p.stages != 1 || p.infile.is_some() {
                     return Err("syntax error\n");
@@ -409,12 +1424,12 @@ fn close_opt(fd: i64) {
 /// `sh: <file>: cannot open` and returns `None` on failure; otherwise the fds
 /// (-1 = none).
 fn open_redirs(
-    buf: &[u8; EXP_BUF],
+    buf: &[u8; TOK_BUF],
     starts: &[usize; MAX_TOK],
     ends: &[usize; MAX_TOK],
     p: &Pipeline,
 ) -> Option<(i64, i64)> {
-    // SAFETY (both): `split` wrote a NUL at `ends[i]` and words hold no NUL.
+    // SAFETY (both): tokenization wrote a NUL at `ends[i]` and words hold no NUL.
     let name = |i: usize| unsafe { CStr::from_bytes_with_nul_unchecked(&buf[starts[i]..=ends[i]]) };
     let mut infd = -1;
     if let Some(t) = p.infile {
@@ -437,18 +1452,23 @@ fn open_redirs(
     Some((infd, outfd))
 }
 
-/// Run builtin `argv` (with stdout possibly redirected by the caller).
-fn run_builtin(argv: &[&CStr]) {
+/// Run builtin `argv` (with stdout possibly redirected by the caller) and
+/// return its status for `$?`.
+fn run_builtin(argv: &[&CStr]) -> u64 {
     let cmd = argv[0].to_bytes();
     let argc = argv.len();
+    let mut ret = 0u64;
     if cmd == b"exit" {
         if argc == 1 {
             sh_quit(0);
         }
         match parse_u64(argv[1].to_bytes()) {
             Some(code) if argc == 2 => sh_quit(code),
-            _ => puts("sh: exit: numeric argument required\n"),
-        };
+            _ => {
+                puts("sh: exit: numeric argument required\n");
+                ret = 1;
+            }
+        }
     } else if cmd == b"echo" {
         let mut i = 1;
         while i < argc {
@@ -469,41 +1489,47 @@ fn run_builtin(argv: &[&CStr]) {
         if n >= 0 {
             write_all(STDOUT_FILENO, &buf[..n as usize]);
             write_all(STDOUT_FILENO, b"\n");
+        } else {
+            ret = 1;
         }
     } else if cmd == b"cd" {
         if argc > 2 {
             report(b"cd", "too many arguments\n");
-            return;
-        }
-        let dir = if argc == 2 { argv[1] } else { c"/" };
-        if chdir(dir) < 0 {
-            report_arg(b"cd", dir.to_bytes(), "not found\n");
+            ret = 1;
+        } else {
+            let dir = if argc == 2 { argv[1] } else { c"/" };
+            if chdir(dir) < 0 {
+                report_arg(b"cd", dir.to_bytes(), "not found\n");
+                ret = 1;
+            }
         }
     } else if cmd == b"exec" {
         if argc < 2 {
             puts("usage: exec <cmd> [args...]\n");
-            return;
+            ret = 1;
+        } else {
+            let mut path = [0u8; PATH_BUF];
+            if let Some(n) = find_cmd(argv[1].to_bytes(), &mut path) {
+                // SAFETY: `find_cmd` wrote a NUL at `path[n]`.
+                let p = unsafe { CStr::from_bytes_with_nul_unchecked(&path[..=n]) };
+                // The new image takes over the terminal (the shell is foreground
+                // at the prompt and keeps its pid); restore the default stop and
+                // interrupt dispositions, which the shell ignores.
+                sig_default(SIGINT);
+                sig_default(SIGTSTP);
+                sig_default(SIGTTIN);
+                sig_default(SIGTTOU);
+                exec(p, &argv[1..]);
+                // `exec` returns only on failure: the shell must keep ignoring
+                // the terminal signals, or the next Ctrl-C would kill it.
+                let _ = sig_ignore(SIGINT);
+                let _ = sig_ignore(SIGTSTP);
+                let _ = sig_ignore(SIGTTIN);
+                let _ = sig_ignore(SIGTTOU);
+            }
+            report_arg(b"exec", argv[1].to_bytes(), "not found\n");
+            ret = 1;
         }
-        let mut path = [0u8; PATH_BUF];
-        if let Some(n) = find_cmd(argv[1].to_bytes(), &mut path) {
-            // SAFETY: `find_cmd` wrote a NUL at `path[n]`.
-            let p = unsafe { CStr::from_bytes_with_nul_unchecked(&path[..=n]) };
-            // The new image takes over the terminal (the shell is foreground
-            // at the prompt and keeps its pid); restore the default stop and
-            // interrupt dispositions, which the shell ignores.
-            sig_default(SIGINT);
-            sig_default(SIGTSTP);
-            sig_default(SIGTTIN);
-            sig_default(SIGTTOU);
-            exec(p, &argv[1..]);
-            // `exec` returns only on failure: the shell must keep ignoring
-            // the terminal signals, or the next Ctrl-C would kill it.
-            let _ = sig_ignore(SIGINT);
-            let _ = sig_ignore(SIGTSTP);
-            let _ = sig_ignore(SIGTTIN);
-            let _ = sig_ignore(SIGTTOU);
-        }
-        report_arg(b"exec", argv[1].to_bytes(), "not found\n");
     } else if cmd == b"jobs" {
         reap_jobs();
         let mut i = 0;
@@ -526,7 +1552,32 @@ fn run_builtin(argv: &[&CStr]) {
         run_fg(argv);
     } else if cmd == b"bg" {
         run_bg(argv);
+    } else if cmd == b"history" {
+        if argc > 1 {
+            report(b"history", "too many arguments\n");
+            ret = 1;
+        } else {
+            let total = hist_total();
+            let first = total.saturating_sub(HIST_MAX as u64) + 1;
+            let mut n = first;
+            let mut line = [0u8; LINE_BUF];
+            while n <= total {
+                if let Some(len) = hist_get(n, &mut line) {
+                    Line::new()
+                        .num(n)
+                        .str(" ")
+                        .bytes(&line[..len])
+                        .str("\n")
+                        .flush();
+                }
+                n += 1;
+            }
+        }
+    } else if cmd == b"true" {
+    } else {
+        ret = 1;
     }
+    ret
 }
 
 fn is_builtin(cmd: &[u8]) -> bool {
@@ -540,10 +1591,13 @@ fn is_builtin(cmd: &[u8]) -> bool {
         || cmd == b"jobs"
         || cmd == b"fg"
         || cmd == b"bg"
+        || cmd == b"history"
+        || cmd == b"true"
+        || cmd == b"false"
 }
 
 /// Most background jobs.
-const MAX_JOBS: usize = 8;
+const MAX_JOBS: usize = 16;
 /// Longest command name kept for `jobs`.
 const NAME_MAX: usize = 15;
 
@@ -960,28 +2014,32 @@ fn wait_line(pids: &[u64], n: usize, done: &mut [bool; MAX_STAGES], last: &mut u
     false
 }
 
-/// Run one parsed line.
+/// Run one parsed pipeline and return its status (the last stage).
 fn run_line(
-    buf: &[u8; EXP_BUF],
+    buf: &[u8; TOK_BUF],
     starts: &[usize; MAX_TOK],
     ends: &[usize; MAX_TOK],
     p: &Pipeline,
     background: bool,
-) {
+) -> u64 {
     // argv of every stage as C strings.
     let mut argv = [[c""; MAX_ARGC]; MAX_STAGES];
     let mut s = 0;
     while s < p.stages {
         if p.len[s] > MAX_ARGC {
             puts("sh: too many arguments (max 16)\n");
-            return;
+            return 1;
         }
         let mut k = 0;
         while k < p.len[s] {
             let t = p.words[p.first[s] + k];
-            // SAFETY: `split` wrote a NUL at `ends[t]` and words hold no NUL.
+            // SAFETY: tokenization wrote a NUL at `ends[t]`.
             argv[s][k] = unsafe { CStr::from_bytes_with_nul_unchecked(&buf[starts[t]..=ends[t]]) };
             k += 1;
+        }
+        if argv[s][0].to_bytes().is_empty() {
+            puts("sh: empty command\n");
+            return 1;
         }
         s += 1;
     }
@@ -994,17 +2052,17 @@ fn run_line(
                 argv[s][0].to_bytes(),
                 "builtin cannot be used in a pipeline\n",
             );
-            return;
+            return 1;
         }
         s += 1;
     }
     // A background pipeline needs a free job slot before anything starts.
     if background && !is_builtin(argv[0][0].to_bytes()) && jobs().iter().all(|j| j.used) {
         puts("sh: too many jobs\n");
-        return;
+        return 1;
     }
     let Some((infd, outfd)) = open_redirs(buf, starts, ends, p) else {
-        return;
+        return 1;
     };
     if is_builtin(argv[0][0].to_bytes()) {
         let mut saved = -1;
@@ -1017,12 +2075,12 @@ fn run_line(
         }
         close_opt(outfd);
         close_opt(infd);
-        run_builtin(&argv[0][..p.len[0]]);
+        let st = run_builtin(&argv[0][..p.len[0]]);
         if saved >= 0 {
             dup2(saved as u64, STDOUT_FILENO); // drops the file: flushed here
             close(saved as u64);
         }
-        return;
+        return st;
     }
 
     // Pipeline. `saved_in`/`saved_out` are the shell's own 0 and 1.
@@ -1059,8 +2117,7 @@ fn run_line(
             dup2(out_src as u64, STDOUT_FILENO);
         }
         // Stage 0 starts the job's process group (and makes it foreground
-        // atomically for a foreground line); later stages join that group
-        // (plain pgid values; the sentinels are above every pid).
+        // atomically for a foreground line); later stages join that group.
         let pgid = if s == 0 {
             if background {
                 SPAWN_PGID_NEW
@@ -1105,7 +2162,7 @@ fn run_line(
             tcsetpgrp(STDIN_FILENO, getpid() as u64);
             restore_tty();
         }
-        return;
+        return 1;
     }
     if background {
         // Its own group, not waited for; the prompt reaper reports events.
@@ -1117,8 +2174,9 @@ fn run_line(
                 .num(pids[spawned - 1])
                 .str("\n")
                 .flush();
+            return 0;
         }
-        return;
+        return 1;
     }
     let mut done = [false; MAX_STAGES];
     let mut status = 0u64;
@@ -1131,14 +2189,15 @@ fn run_line(
         if let Some(i) = add_job_at(&pids[..spawned], &done, pids[0], argv[0][0].to_bytes()) {
             jobs()[i].stopped = true;
             print_stopped(i);
+            return 0;
         } else {
             // No table slot: never leave a stopped job unreachable. Kill the
             // group and reap it; A1 terminates the stopped stages themselves.
             puts("sh: too many jobs, killing stopped job\n");
             kill_group(pids[0], SIGKILL);
             wait_line(&pids[..spawned], spawned, &mut done, &mut status);
+            return 1;
         }
-        return;
     }
     // Only a finished job gives the shell its cooked default back; a stopped
     // job keeps the mode it set for the next fg.
@@ -1153,6 +2212,7 @@ fn run_line(
             .str("\n")
             .flush();
     }
+    status
 }
 
 /// Bytes read from the script file per syscall. The script fd is at least 3,
@@ -1256,6 +2316,40 @@ fn script_done(path: &CStr) {
     write_all(STDOUT_FILENO, b" done\n");
 }
 
+/// Tokenize, expand variables/globs and run one list command.
+fn run_command(raw: &[u8], background: bool) -> u64 {
+    let mut tok_buf = [0u8; TOK_BUF];
+    let mut starts = [0usize; MAX_TOK];
+    let mut ends = [0usize; MAX_TOK];
+    let mut ntok = match tokenize(raw, &mut tok_buf, &mut starts, &mut ends) {
+        Ok(n) => n,
+        Err(msg) => {
+            puts("sh: ");
+            puts(msg);
+            return 1;
+        }
+    };
+    if ntok == 0 {
+        return 0;
+    }
+    match apply_assignments(&tok_buf, &mut starts, &mut ends, &mut ntok) {
+        Some(true) => return 0,
+        Some(false) => {}
+        None => {
+            puts("sh: cannot assign variable\n");
+            return 1;
+        }
+    }
+    match parse(&tok_buf, &starts, &ends, ntok) {
+        Ok(p) => run_line(&tok_buf, &starts, &ends, &p, background),
+        Err(msg) => {
+            puts("sh: ");
+            puts(msg);
+            1
+        }
+    }
+}
+
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
@@ -1275,9 +2369,13 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         let _ = tcsetpgrp(STDIN_FILENO, me);
     }
     let mut buf = [0u8; LINE_BUF];
-    let mut exp = [0u8; EXP_BUF];
-    let mut starts = [0usize; MAX_TOK];
-    let mut ends = [0usize; MAX_TOK];
+    let mut expanded = [0u8; HIST_BUF];
+    let mut list = [ListItem {
+        start: 0,
+        end: 0,
+        background: false,
+        next: Sep::End,
+    }; MAX_LIST];
     let script_path = if argc >= 2 {
         Some(unsafe { arg(argv, 1) })
     } else {
@@ -1323,34 +2421,46 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                 }
             }
         };
-        // A trailing `&` (after optional spaces) marks a background command.
-        let mut len = len;
-        let mut background = false;
-        let mut e = len;
-        while e > 0 && buf[e - 1] == b' ' {
-            e -= 1;
-        }
-        if e > 0 && buf[e - 1] == b'&' {
-            background = true;
-            len = e - 1;
-        }
-        let elen = expand(&buf, len, &mut exp);
-        let Some(ntok) = split(&mut exp, elen, &mut starts, &mut ends) else {
-            puts("sh: too many words (max 40)\n");
-            continue;
-        };
-        if ntok == 0 {
-            if background {
-                puts("sh: syntax error\n");
-            }
-            continue;
-        }
-        match parse(&exp, &starts, &ends, ntok) {
-            Ok(p) => run_line(&exp, &starts, &ends, &p, background),
+        let elen = match history_expand(&buf[..len], &mut expanded) {
+            Ok(n) => n,
             Err(msg) => {
                 puts("sh: ");
                 puts(msg);
+                set_status(1);
+                continue;
             }
+        };
+        if !is_blank(&expanded[..elen]) && !history_only(&expanded[..elen]) {
+            hist_add(&expanded[..elen]);
+        }
+        let nlist = match split_list(&expanded[..elen], &mut list) {
+            Ok(n) => n,
+            Err(msg) => {
+                puts("sh: ");
+                puts(msg);
+                set_status(1);
+                continue;
+            }
+        };
+        if nlist == 0 {
+            continue;
+        }
+        let mut st = status();
+        let mut j = 0;
+        while j < nlist {
+            let item = &list[j];
+            let run = j == 0
+                || match list[j - 1].next {
+                    Sep::Semi => true,
+                    Sep::And => st == 0,
+                    Sep::Or => st != 0,
+                    Sep::End => false,
+                };
+            if run {
+                st = run_command(&expanded[item.start..item.end], item.background);
+                set_status(st);
+            }
+            j += 1;
         }
     }
 }
