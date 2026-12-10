@@ -10,7 +10,7 @@ basalt は、作者が日常のテキスト作業を Unix 風 CUI で行え、�
 
 - **(a) 5 日間の dogfood**: 連続 5 日、この OS だけをローカル作業 (ノート、README、ファイル管理、ジョブ) に使い、データ損失がゼロである。毎日の作業ログと、クラッシュなしの通常使用の終了後にホスト側で `fsck.fat -n` を実行し、**完全に clean** であることで確認する。
 - **(b) 5 シャード + ホストテスト**: `scripts/test.sh` の `boot/kern/sh/fs/net` がすべて通り、`scripts/unit.sh` が通り、同じ入力で同じ結果になる。`test: OK` と frames のリークなしを必須とする。
-- **(c) メモリ予算**: 約 1,745 frames ≈6.8 MiB (fb を除く) の現状を基準に、frames は CUI 8 MiB 以下、GUI 16 MiB 以下、net は GUI 後から 1 MiB 以下の増分に収める (frames 総計 17 MiB 以下)。GOP framebuffer は別計上とする。
+- **(c) メモリ予算**: 約 7 MiB（1,800 frames 前後、fb 除く）の実測基準をもとに、frames は CUI 8 MiB 以下、GUI 16 MiB 以下、net は GUI 後から 1 MiB 以下の増分に収める (frames 総計 17 MiB 以下)。この基準は環境ごとの測定値であり、±数十 frames 程度は変動する。GOP framebuffer は別計上とする。
 - **(d) 差し替え可能性**: base image のアプリ/サービス (エディタ、コンポジタ、netd など) を別実装に差し替えても、カーネルを再ビルドせずに起動できる。kernel/ABI 契約の回帰テストは共通に通り、アプリ固有テストは差し替え先の仕様に従う。
 
 予算の基準: `meminfo` の frames (4 KiB 単位) と、`fb_info` の stride × height から計算する fb バイト数を分けて扱う。以下の CUI/GUI/net の MiB は frames を指し、fb を含めない。1024×768 の fb は約 3 MiB、1280×800 は約 4 MiB を別枠とする。
