@@ -759,6 +759,8 @@ sh_edit_warmup() {
     send_text "iwarm"
     send_keys ""
     send_esc
+    send_keys ":w"
+    wait_log_count '^edit: saved 10$' 1 "the :w saved marker" "$PROMPT_TIMEOUT" || return 1
     send_keys ":wq"
     sh_edit_finish "/tmp/edw" || return 1
     sh_cmd "rm /tmp/edw" || return 1
@@ -2586,6 +2588,17 @@ if [ "$(grep -c '^edit: saved 11$' "$LOG")" -ne 1 ]; then
 fi
 if [ "$(grep -c '^edit: saved 4$' "$LOG")" -ne 1 ]; then
     echo "test: FAIL - the editor did not report exactly one 'edit: saved 4' for new.txt"
+    status=1
+fi
+
+# `:w` keeps the editor screen (no extra DECTCEM hide/clear) but still shows
+# its serial marker and the visible `saved N` message line.
+if [ "$(grep -c '^edit: saved 10$' "$LOG")" -ne 2 ]; then
+    echo "test: FAIL - ':w' did not add its own 'edit: saved 10' serial marker"
+    status=1
+fi
+if ! grep -Fq ';1Hsaved 10' "$LOG"; then
+    echo "test: FAIL - ':w' did not show 'saved 10' on the message line"
     status=1
 fi
 if [ "$(grep -c '^edit: quit$' "$LOG")" -lt 5 ]; then

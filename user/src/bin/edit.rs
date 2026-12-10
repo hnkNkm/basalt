@@ -79,6 +79,8 @@ struct Editor {
     shadow: Vec<u8>,
     /// Scratch row expansion, cols bytes.
     rowbuf: Vec<u8>,
+    /// Visible row starts, reused across renders (capacity page).
+    starts: Vec<usize>,
     /// Current/last status text (no escapes), compared to avoid redraws.
     status_buf: Vec<u8>,
     status_shadow: Vec<u8>,
@@ -101,6 +103,7 @@ impl Editor {
         shadow.resize(page * cols, b' ');
         let mut rowbuf = Vec::new();
         rowbuf.resize(cols, b' ');
+        let starts = Vec::with_capacity(page);
         Editor {
             buf,
             pos: 0,
@@ -118,6 +121,7 @@ impl Editor {
             pending_g: false,
             shadow,
             rowbuf,
+            starts,
             status_buf: Vec::new(),
             status_shadow: Vec::new(),
             cmd_buf: Vec::new(),
@@ -336,31 +340,26 @@ impl Editor {
             .flush();
     }
 
-    fn invalidate(&mut self) {
-        self.needs_clear = true;
-    }
-
-    /// Starts of the visible rows (`top..top+page`), found in one pass over
-    /// the buffer rather than one scan per row.
-    fn visible_starts(&self, page: usize) -> Vec<usize> {
+    /// Refill `starts` with the visible row starts (`top..top+page`) in one
+    /// pass over the buffer. The Vec is reused, so a render allocates nothing.
+    fn fill_starts(&mut self, page: usize) {
         let total = self.line_count();
-        let mut starts = Vec::with_capacity(page.min(total));
+        self.starts.clear();
         if self.top == 0 {
-            starts.push(0);
+            self.starts.push(0);
         }
         let mut row = 0;
         for (i, &b) in self.buf.iter().enumerate() {
             if b == b'\n' {
                 row += 1;
-                if row >= self.top && row < total && starts.len() < page {
-                    starts.push(i + 1);
+                if row >= self.top && row < total && self.starts.len() < page {
+                    self.starts.push(i + 1);
                 }
                 if row >= self.top + page {
                     break;
                 }
             }
         }
-        starts
     }
 
     /// Expand one line into `rowbuf` (cols bytes, space-padded, tabs to 4).
@@ -460,12 +459,12 @@ impl Editor {
             self.needs_clear = false;
         }
 
-        let starts = self.visible_starts(page);
+        self.fill_starts(page);
         for i in 0..page {
-            if i < starts.len() {
-                self.expand_row(starts[i]);
-            } else {
-                self.rowbuf.fill(b' ');
+            // Copy the start before the mutable borrow of expand_row.
+            match self.starts.get(i).copied() {
+                Some(start) => self.expand_row(start),
+                None => self.rowbuf.fill(b' '),
             }
             let off = i * self.cols;
             if self.rowbuf[..] == self.shadow[off..off + self.cols] {
@@ -705,7 +704,6 @@ impl Editor {
                     self.msg.extend_from_slice(b"saved ");
                     push_num(&mut self.msg, n);
                     self.announce_saved(n);
-                    self.invalidate();
                     None
                 }
                 Err(()) => {
