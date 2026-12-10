@@ -3136,7 +3136,20 @@ if [ "$SHARD" = fs ]; then
 sh_expect 1 "head -n 2 demo.txt" '^hello from the ESP$' '^FAT read over AHCI polling works\.$'
 sh_expect 1 "tail -n 2 demo.txt" '^FAT read over AHCI polling works\.$' '^This is line three\.$'
 sh_expect 1 "cat demo.txt | head -n 1" '^hello from the ESP$'
+sh_expect 1 "cat demo.txt | tail -n 2" '^FAT read over AHCI polling works\.$' '^This is line three\.$'
 sh_expect 1 "sort demo.txt" '^FAT read over AHCI polling works\.$' '^This is line three\.$' '^hello from the ESP$'
+sh_expect 1 "cat demo.txt | sort" '^FAT read over AHCI polling works\.$' '^This is line three\.$' '^hello from the ESP$'
+sh_expect 1 "head demo.txt" '^hello from the ESP$' '^FAT read over AHCI polling works\.$' '^This is line three\.$'
+sh_expect 1 "tail demo.txt" '^hello from the ESP$' '^FAT read over AHCI polling works\.$' '^This is line three\.$'
+sh_expect 1 "head -n 0 demo.txt"
+sh_expect 1 "tail -n 0 demo.txt"
+sh_expect 1 "tail -n 1000000 big.bin" '^tail: too large -n$' '^sh: tail: exited with status 1$'
+sh_expect 1 "sort efi" '^sort: efi: is a directory$' '^sh: sort: exited with status 1$'
+sh_expect 1 "sort demo.txt extra" '^usage: sort \[file\]$' '^sh: sort: exited with status 2$'
+sh_expect 1 "head -n 10 tests/nonl.txt > /tmp/nonl.head"
+sh_expect 1 "wc < /tmp/nonl.head" '^0 1 16$'
+sh_expect 1 "tail -n 10 tests/nonl.txt > /tmp/nonl.tail"
+sh_expect 1 "wc < /tmp/nonl.tail" '^0 1 16$'
 sh_expect 1 "head nosuch" '^head: nosuch: not found$' '^sh: head: exited with status 1$'
 sh_expect 1 "tail -n 2 efi" '^tail: efi: is a directory$' '^sh: tail: exited with status 1$'
 sh_expect 1 "sort nosuch" '^sort: nosuch: not found$' '^sh: sort: exited with status 1$'
@@ -3154,6 +3167,16 @@ sh_expect 1 "cat /tmp/cpd/cp1.txt" '^alpha$'
 sh_expect 1 "cp -r cpsrc cpr"
 sh_expect 1 "cat cpr/a.txt" '^alpha$'
 sh_expect 1 "cat cpr/sub/b.txt" '^beta$'
+sh_expect 1 "cp case.txt CASE.TXT" '^cp: case.txt: source and destination are the same file$' '^sh: cp: exited with status 1$'
+sh_expect 1 "cat case.txt" '^keep$'
+sh_expect 1 "mv case.txt CASE.TXT" '^mv: copy\+unlink ok$'
+sh_expect 2 "cat case.txt" '^keep$'
+sh_expect 1 "cp -r casedir CASEDIR" '^cp: casedir: cannot copy into itself$' '^sh: cp: exited with status 1$'
+sh_expect 1 "cat casedir/a.txt" '^keep$'
+sh_expect 1 "cp /tmp/case.txt /tmp/CASE.txt"
+sh_expect 1 "cat /tmp/CASE.txt" '^lower$'
+sh_expect 1 "cat /tmp/case.txt" '^lower$'
+sh_expect 2 "cat /tmp/CASE.txt" '^upper$'
 sh_expect 1 "cp -r cpsrc cpd"
 sh_expect 1 "cat cpd/cpsrc/sub/b.txt" '^beta$'
 sh_expect 1 "cp -r cpsrc cpsrc/sub" '^cp: cpsrc: cannot copy into itself$' '^sh: cp: exited with status 1$'
@@ -3184,6 +3207,8 @@ sh_expect 1 "cat /tmp/mvdir2/a.txt" '^dir$'
 sh_expect 1 "mv mvx.txt /tmp/mvx.txt" '^mv: copy\+unlink ok$'
 sh_expect 1 "cat /tmp/mvx.txt" '^cross$'
 sh_expect 1 "ls mvx.txt" '^ls: mvx.txt: not found$' '^sh: ls: exited with status 1$'
+sh_expect 1 "cat abcdefghij" '^x$'
+sh_expect 1 "head abcdefghij" '^head: abcdefghij: not found$' '^sh: head: exited with status 1$'
 
 fi
 if [ "$SHARD" = fs ]; then
@@ -3236,7 +3261,7 @@ for f in NOTE.TXT K2.ELF WRNC.TXT D1 BIG.BIN BIG2.BIN; do
         status=1
     fi
 done
-for f in COPY.TXT SUB LEAK.TXT FDT.TMP FDT.STR FDTD EXD W1.BIN HEAPCHK.BIN; do
+for f in COPY.TXT SUB LEAK.TXT FDT.TMP FDT.STR FDTD EXD W1.BIN HEAPCHK.BIN CASE.TXT CASEDIR; do
     if grep -qiE "^::/$f/?\$" "$HOSTDIR/root.txt"; then
         echo "test: FAIL - host: mdir :: still lists $f"
         status=1

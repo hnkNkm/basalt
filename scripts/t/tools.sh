@@ -12,6 +12,21 @@ wr -a /tmp/s.txt a
 wr -a /tmp/s.txt b
 sort /tmp/s.txt
 rm /tmp/s.txt
+head demo.txt
+tail demo.txt
+cat demo.txt | tail -n 2
+cat demo.txt | sort
+head -n 0 demo.txt
+tail -n 0 demo.txt
+tail -n 1000000 big.bin
+sort efi
+sort demo.txt extra
+head -n 10 tests/nonl.txt > /tmp/nonl.head
+wc < /tmp/nonl.head
+tail -n 10 tests/nonl.txt > /tmp/nonl.tail
+wc < /tmp/nonl.tail
+rm /tmp/nonl.head
+rm /tmp/nonl.tail
 wr /tmp/cp1.txt alpha
 cp /tmp/cp1.txt /tmp/cp2.txt
 cat /tmp/cp2.txt
@@ -71,3 +86,37 @@ ls mvx.txt
 rm /tmp/mvx.txt
 rm -r /tmp/mvdir2
 rm -r /tmp/mvd
+wr case.txt keep
+cp case.txt CASE.TXT
+cat case.txt
+mv case.txt CASE.TXT
+cat case.txt
+rm case.txt
+mkdir casedir
+wr casedir/a.txt keep
+cp -r casedir CASEDIR
+cat casedir/a.txt
+rm -r casedir
+wr /tmp/case.txt lower
+cp /tmp/case.txt /tmp/CASE.txt
+cat /tmp/CASE.txt
+wr /tmp/CASE.txt upper
+cat /tmp/case.txt
+cat /tmp/CASE.txt
+rm /tmp/case.txt
+rm /tmp/CASE.txt
+cd /tmp
+mkdir aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+cd aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+mkdir bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+cd bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+mkdir ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+cd ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+mkdir ddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+cd ddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+wr abcdefghij x
+cat abcdefghij
+head abcdefghij
+rm abcdefghij
+cd /tmp
+rm -r aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

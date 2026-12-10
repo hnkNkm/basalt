@@ -114,6 +114,7 @@ mcopy -i build/os.img scripts/t/stdin.sh ::TESTS/STDIN.SH
 mcopy -i build/os.img scripts/t/vfs.sh ::TESTS/VFS.SH
 mcopy -i build/os.img scripts/t/tools.sh ::TESTS/TOOLS.SH
 mcopy -i build/os.img scripts/t/toolw.sh ::TESTS/TOOLW.SH
+mcopy -i build/os.img scripts/t/nonl.txt ::TESTS/NONL.TXT
 mcopy -i build/os.img build/esp/crash.elf ::CRASH.ELF
 mcopy -i build/os.img build/esp/hello.elf ::HELLO.ELF
 mcopy -i build/os.img build/esp/probe.elf ::PROBE.ELF
