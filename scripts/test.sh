@@ -499,6 +499,24 @@ sh_cmd_input_ps2() {
     wait_sh_prompt $((before + 1)) "'$1' input (PS/2)"
 }
 
+# sh_edit FILE: type `edit FILE` and wait until the editor has entered raw
+# mode and drawn its first frame. The caller types keys (send_text/send_esc
+# for PS/2 Esc, serial lines for `:wq`/`:q!`) and then calls sh_edit_finish.
+SH_EDIT_PROMPT=0
+sh_edit() {
+    SH_EDIT_PROMPT=$(sh_prompt_count)
+    ready_before=$(log_count '^edit: ready ')
+    send_keys "edit $1"
+    wait_log_count '^edit: ready ' $((ready_before + 1)) "edit $1 ready" "$PROMPT_TIMEOUT" || return 1
+}
+
+# sh_edit_finish LABEL [TIMEOUT]: wait for `edit: quit` and the next sh prompt.
+sh_edit_finish() {
+    quit_before=$(log_count '^edit: quit$')
+    wait_log_count '^edit: quit$' $((quit_before + 1)) "edit to quit ($1)" "${2:-$PROMPT_TIMEOUT}" || return 1
+    wait_sh_prompt $((SH_EDIT_PROMPT + 1)) "edit quit ($1)" "${2:-$PROMPT_TIMEOUT}" || return 1
+}
+
 # wait_prompt_after_last_done LABEL [TIMEOUT]: the script child prints a `$ `
 # for the line that hit EOF just before its done marker; the parent's `$ ` is
 # the first prompt after the marker.
@@ -727,6 +745,58 @@ sh_write_warmup() {
 # verify exactly that state on the disk image.
 sh_write_session() {
     sh_script tests/write.sh
+}
+
+# sh_edit_warmup: load edit.elf and exercise raw-mode entry, insert, save and
+# quit on tmpfs scratch files, then remove them. The measured run then starts
+# with the ELF snapshot and the allocator warm; the scratch files never reach
+# the FAT image.
+sh_edit_warmup() {
+    sh_cmd "wr /tmp/edw base" || return 1
+    sh_edit /tmp/edw || return 1
+    send_text "iwarm"
+    send_keys ""
+    send_esc
+    send_keys ":wq"
+    sh_edit_finish "/tmp/edw" || return 1
+    sh_cmd "rm /tmp/edw" || return 1
+    sh_edit /tmp/neww || return 1
+    send_text "iwarm"
+    send_esc
+    send_keys ":wq"
+    sh_edit_finish "/tmp/neww" || return 1
+    sh_cmd "rm /tmp/neww" || return 1
+}
+
+# sh_edit_session: the measured full-screen editor session on FAT files.
+# ed.txt starts as "base\n"; `ihello` + Enter yields "hello\nbase\n" (11
+# bytes). new.txt is created with "abc" (3-byte buffer, 4 bytes with the final
+# newline). The third run modifies ed.txt in memory, proves `:q` refuses, then
+# `:q!` leaves the file untouched.
+sh_edit_session() {
+    sh_cmd "wr ed.txt base" || return 1
+    sh_edit ed.txt || return 1
+    send_text "ihello"
+    send_keys ""
+    send_esc
+    send_keys ":wq"
+    sh_edit_finish "ed.txt save" || return 1
+    sh_cmd "cat ed.txt" || return 1
+
+    sh_edit new.txt || return 1
+    send_text "iabc"
+    send_esc
+    send_keys ":wq"
+    sh_edit_finish "new.txt save" || return 1
+    sh_cmd "cat new.txt" || return 1
+
+    sh_edit ed.txt || return 1
+    send_text "x"
+    send_keys ":q"
+    wait_log_count 'edit: unsaved changes' 1 "the :q refusal" "$PROMPT_TIMEOUT" || return 1
+    send_keys ":q!"
+    sh_edit_finish "ed.txt q!" || return 1
+    sh_cmd "cat ed.txt" || return 1
 }
 
 # sh_vfs_session: `vfst` (devfs/tmpfs/procfs/exec from /tmp) and the short
@@ -1117,6 +1187,7 @@ drive_shard() {
             fs)
                 sh_vfs_session || return 1
                 sh_write_warmup || return 1
+                sh_edit_warmup || return 1
                 sh_interrupt "busy | wc" || return 1
                 sh_cwd_session cleanup || return 1
                 sh_big_warmup || return 1
@@ -1270,6 +1341,7 @@ drive_shard() {
         sh_start || return 1
         sh_vfs_session || return 1
         sh_write_session || return 1
+        sh_edit_session || return 1
         sh_interrupt "busy | wc" || return 1
         sh_cwd_session || return 1
         sh_big_session || return 1
@@ -2476,6 +2548,45 @@ sh_expect 1 "cd /TMP" '^sh: cd: /TMP: not found$'
 sh_expect 2 "cat uptime" '^up [0-9]+\.[0-9][0-9] s$'
 sh_expect 1 "cd /"
 
+# --- Full-screen editor (measured fs sh session). `ed.txt` starts as "base\n";
+# `ihello` + Enter inserts a line and saves "hello\nbase\n" (11 bytes).
+# `new.txt` is created with "abc" (4 bytes with the final newline). The third
+# run modifies ed.txt in memory, `:q` refuses, and `:q!` leaves the file
+# unchanged. The warm-up run uses distinct /tmp files, so the saved byte
+# counts are unambiguous.
+if ! awk "$SHS"' ins && /^\$ cat ed\.txt$/{st=1; next} ins && st==1 && /^hello$/{h=1; next} ins && st==1 && h && /^base$/{st=2; next} ins && st==2 && /^\$ /{ok++; st=0} END{exit (ok>=2)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'cat ed.txt' did not show the editor's 'hello' + 'base' after both runs"
+    status=1
+fi
+if ! awk "$SHS"' ins && /^\$ cat new\.txt$/{st=1; next} ins && st==1 && /^abc$/{st=2; next} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'cat new.txt' did not show 'abc' after the editor created it"
+    status=1
+fi
+if ! grep -q '^edit: ready 160x100$' "$LOG"; then
+    echo "test: FAIL - the editor did not print 'edit: ready 160x100'"
+    status=1
+fi
+if [ "$(grep -c '^edit: saved 11$' "$LOG")" -ne 1 ]; then
+    echo "test: FAIL - the editor did not report exactly one 'edit: saved 11' for ed.txt"
+    status=1
+fi
+if [ "$(grep -c '^edit: saved 4$' "$LOG")" -ne 1 ]; then
+    echo "test: FAIL - the editor did not report exactly one 'edit: saved 4' for new.txt"
+    status=1
+fi
+if [ "$(grep -c '^edit: quit$' "$LOG")" -lt 5 ]; then
+    echo "test: FAIL - the editor did not quit cleanly in all runs (warm-up 2 + measured 3)"
+    status=1
+fi
+if ! grep -q 'edit: unsaved changes' "$LOG"; then
+    echo "test: FAIL - ':q' with unsaved changes did not report 'edit: unsaved changes'"
+    status=1
+fi
+if grep -q 'edit: FAIL\|edit: .*: cannot\|edit: .*: too large' "$LOG"; then
+    echo "test: FAIL - the editor reported an error"
+    status=1
+fi
+
 # --- Write path (measured sh session): sh_expect OCC CMD PATTERN...: the OCC-th
 # prompt line `$ CMD` of the measured session is followed by exactly one line per
 # PATTERN (anchored regexes), then the next prompt line. Patterns travel through
@@ -2762,6 +2873,17 @@ fi
 printf 'hi\n' > "$HOSTDIR/f.exp"
 if ! mtype -i "$IMG" ::D1/F.TXT > "$HOSTDIR/f.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/f.exp" "$HOSTDIR/f.got"; then
     echo "test: FAIL - host: mtype ::D1/F.TXT is not 'hi' (relative create after cd)"
+    status=1
+fi
+
+printf 'hello\nbase\n' > "$HOSTDIR/ed.exp"
+if ! mtype -i "$IMG" ::ED.TXT > "$HOSTDIR/ed.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/ed.exp" "$HOSTDIR/ed.got"; then
+    echo "test: FAIL - host: mtype ::ED.TXT is not the editor's 'hello' + 'base'"
+    status=1
+fi
+printf 'abc\n' > "$HOSTDIR/new.exp"
+if ! mtype -i "$IMG" ::NEW.TXT > "$HOSTDIR/new.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/new.exp" "$HOSTDIR/new.got"; then
+    echo "test: FAIL - host: mtype ::NEW.TXT is not the editor's 'abc'"
     status=1
 fi
 
