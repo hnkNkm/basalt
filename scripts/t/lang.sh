@@ -63,3 +63,4 @@ true; true; true; true; true; true; true; true; true; true; true; true; true; tr
 true; true; true; true; true; true; true; true; true; true; true; true; true; true; true; true; echo s17;
 echo after-list17
 echo shell: glob/quote ok
+echo config: $CONFIG

@@ -73,6 +73,10 @@ if [ -z "${P5_SHARD:-}" ]; then
         echo "test: FAIL - base image does not match image/manifest" >&2
         exit 1
     }
+    # Host -> guest exchange: overwrite the manifest's HOSTIN.TXT with a
+    # fixture the guest must read. This is after the manifest check because
+    # this one file is a test-injected host file.
+    mcopy -o -i build/os.img scripts/t/hostin2.txt ::HOSTIN.TXT
     : > serial.log
     if [ "$NET" = 1 ]; then
         python3 scripts/udp_host.py ports $((2 * shard_count)) > build/shard-ports.txt
@@ -1517,6 +1521,10 @@ drive_shard() {
         sh_interrupt "busy | wc" || return 1
         sh_cwd_session || return 1
         sh_tools_session || return 1
+        sh_cmd "cat HOSTIN.TXT" || return 1
+        sh_cmd "wr HOSTOUT.TXT from os" || return 1
+        sh_cmd "date -s 946684800" || return 1
+        sh_cmd "date" || return 1
         sh_big_session || return 1
         sh_exec_hello || return 1
         run_cmd "meminfo" || return 1
@@ -2769,6 +2777,10 @@ if grep -q 'edit: FAIL' "$LOG"; then
     echo "test: FAIL - the editor reported a failing check"
     status=1
 fi
+if ! grep -q '^save: old-or-new$' "$LOG"; then
+    echo "test: FAIL - the editor atomic save did not report 'save: old-or-new'"
+    status=1
+fi
 
 # The status shows the real two-line file (a trailing newline is not an extra
 # empty line), and the editor clears the screen once per session, not per key.
@@ -3092,6 +3104,7 @@ fi
 if [ "$SHARD" = sh ]; then
 # Shell language: quoting, variables, lists, glob (mount-aware case),
 # history, quoted redirection and empty-expansion errors.
+sh_expect 1 'echo config: $CONFIG' '^config: ok$'
 sh_expect 1 "echo one" '^one$'
 sh_expect 1 "history" '^1 echo one$'
 sh_expect 1 "!!" '^one$'
@@ -3193,6 +3206,23 @@ fi
 
 fi
 if [ "$SHARD" = fs ]; then
+if ! grep -q '^rename: not journaled$' "$LOG" || ! grep -q '^sync: ok$' "$LOG"; then
+    echo "test: FAIL - vfst did not report rename/sync success"
+    status=1
+fi
+
+# Host exchange and P9 time: a host-injected file is readable, the OS-written
+# file is checked on the host below, and date -s is read back in this run.
+sh_expect 1 "cat HOSTIN.TXT" '^host to os$'
+if ! grep -q '^time: set 946684800$' "$LOG"; then
+    echo "test: FAIL - date -s did not print 'time: set 946684800'"
+    status=1
+fi
+if ! grep -Eq '^date: 2000-01-01 00:00:[0-5][0-9]$' "$LOG"; then
+    echo "test: FAIL - date after -s did not read back 2000-01-01"
+    status=1
+fi
+
 # Files over 1 MiB (measured session): BIG.BIN is exactly 3145728 bytes, a pipe
 # carries all of it, the copy has the same size, and `wr -a` appends to a file
 # over 1 MiB (5 more bytes). The kernel shell's `cat` no longer cuts at 1 MiB.
@@ -3385,6 +3415,23 @@ if ! mtype -i "$IMG" ::NEW.TXT > "$HOSTDIR/new.got" 2>> "$HOSTDIR/mtools.err" ||
     status=1
 fi
 
+if ! mtype -i "$IMG" ::CONFIG.TXT > "$HOSTDIR/config.got" 2>> "$HOSTDIR/mtools.err" || ! grep -qx 'CONFIG=ok' "$HOSTDIR/config.got"; then
+    echo "test: FAIL - host: ::CONFIG.TXT is not 'CONFIG=ok'"
+    status=1
+fi
+if ! mtype -i "$IMG" ::HOSTIN.TXT > "$HOSTDIR/hostin.got" 2>> "$HOSTDIR/mtools.err" || ! grep -qx 'host to os' "$HOSTDIR/hostin.got"; then
+    echo "test: FAIL - host: ::HOSTIN.TXT was not the host-injected 'host to os'"
+    status=1
+fi
+if ! mtype -i "$IMG" ::HOSTOUT.TXT > "$HOSTDIR/hostout.got" 2>> "$HOSTDIR/mtools.err" || ! grep -qx 'from os' "$HOSTDIR/hostout.got"; then
+    echo "test: FAIL - host: ::HOSTOUT.TXT was not the OS-written 'from os'"
+    status=1
+fi
+if mdir -b -i "$IMG" :: 2>> "$HOSTDIR/mtools.err" | grep -q '^::/SAVE.TMP$'; then
+    echo "test: FAIL - host: editor left SAVE.TMP behind"
+    status=1
+fi
+echo "host: CONFIG.TXT=CONFIG=ok; HOSTIN.TXT=host to os; HOSTOUT.TXT=from os; editor left no SAVE.TMP"
 mdir -b -i "$IMG" :: > "$HOSTDIR/root.txt" 2>> "$HOSTDIR/mtools.err" || true
 for f in NOTE.TXT K2.ELF WRNC.TXT D1 BIG.BIN BIG2.BIN; do
     if ! grep -qiE "^::/$f/?\$" "$HOSTDIR/root.txt"; then

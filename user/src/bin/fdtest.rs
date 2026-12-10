@@ -39,8 +39,9 @@ use ulib::{
     O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END,
     SEEK_SET, SIGKILL, SIGTTOU, SIGUSR1, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR,
     SYS_EXEC, SYS_FCNTL, SYS_GETCWD, SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN, SYS_PIPE,
-    SYS_READ, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_UNLINK, SYS_WAIT, SYS_WRITE,
-    TCGETS, TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCSPGRP, VEOF, VERASE, VKILL, VMIN, VTIME,
+    SYS_READ, SYS_RENAME, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_SYNC, SYS_UNLINK,
+    SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCSPGRP, VEOF, VERASE, VKILL,
+    VMIN, VTIME,
 };
 
 /// A kernel-text pointer and an address no user mapping covers.
@@ -1246,6 +1247,24 @@ pub extern "C" fn _start() -> ! {
         check(close(fds[i] as u64) == 0, 338);
         i += 1;
     }
+
+    // 339. sync has no arguments and reports success.
+    check(unsafe { raw_syscall(SYS_SYNC, 0, 0, 0) } == 0, 339);
+
+    // 340. rename validates both pointers and flags before touching the FAT.
+    check(
+        unsafe {
+            raw_syscall(SYS_RENAME, KERNEL_PTR, UNMAPPED_PTR, 0) == ERR
+                && raw_syscall(SYS_RENAME, c"demo.txt".as_ptr() as u64, UNMAPPED_PTR, 0) == ERR
+                && raw_syscall(
+                    SYS_RENAME,
+                    c"demo.txt".as_ptr() as u64,
+                    c"demo.txt".as_ptr() as u64,
+                    2,
+                ) == ERR
+        },
+        340,
+    );
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)

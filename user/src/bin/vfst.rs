@@ -14,7 +14,10 @@
 //!   26-30 `/proc`: the listing, `meminfo` parsing, `uptime` monotonicity,
 //!         `ps` containing this pid/pgid, `/proc/<pid>` and a write refusing;
 //!   31-34 exec: `/hello.elf` copied to `/tmp/h.elf`, spawned, status 0 and
-//!         removed; `/tmp` is left empty and the frames are back.
+//!         removed; `/tmp` is left empty and the frames are back;
+//!   35-40 FAT rename/sync: same-directory move, case-alias no-op, destination
+//!         refusal, replace, dirs/cross-directory/mount refusal, an open node
+//!         following its moved entry, and sync.
 //!
 //! Prints `vfst: ok`, or `vfst: FAIL <n>` and exits 1.
 #![no_std]
@@ -22,9 +25,9 @@
 
 use core::ffi::CStr;
 use ulib::{
-    close, exit, getdents, getpgid, getpid, lseek, mkdir, open_cstr, read, rmdir, sleep_ms, spawn,
-    stat, unlink, wait, write, DirEnt, Line, Stat, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT,
-    O_RDONLY, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
+    close, exit, getdents, getpgid, getpid, lseek, mkdir, open_cstr, read, rename, rmdir, sleep_ms,
+    spawn, stat, sync, unlink, wait, write, DirEnt, Line, Stat, KIND_DIR, KIND_FILE, O_APPEND,
+    O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, RENAME_REPLACE, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 
 const ERR: i64 = -1;
@@ -785,6 +788,76 @@ fn exec_from_tmp(buf: &mut Buf) {
     check(dir_count(c"/tmp") == 0, 34);
 }
 
+fn fat_rename(buf: &mut Buf) {
+    // 35. same-directory move keeps the bytes and removes the old name.
+    let fd = open_cstr(c"/REN_A.TXT", O_WRONLY | O_CREAT | O_TRUNC);
+    check(
+        fd >= 0 && write(fd as u64, b"old") == 3 && close(fd as u64) == 0,
+        35,
+    );
+    check(rename(c"/REN_A.TXT", c"/REN_B.TXT", 0) == 0, 35);
+    let mut st = Stat { size: 0, kind: 0 };
+    check(stat(c"/REN_A.TXT", &mut st) == ERR, 35);
+    check(stat(c"/REN_B.TXT", &mut st) == 0 && st.size == 3, 35);
+    let n = read_file(c"/REN_B.TXT", buf);
+    check(n == 3 && &buf[..3] == b"old", 35);
+
+    // 36. FAT case alias resolves to the same entry: no delete+create.
+    check(rename(c"/REN_B.TXT", c"/ren_b.txt", 0) == 0, 36);
+    check(stat(c"/REN_B.TXT", &mut st) == 0 && st.size == 3, 36);
+
+    // 37. destination exists: plain rename is refused and the source stays.
+    let fd = open_cstr(c"/REN_C.TXT", O_WRONLY | O_CREAT | O_TRUNC);
+    check(
+        fd >= 0 && write(fd as u64, b"new") == 3 && close(fd as u64) == 0,
+        37,
+    );
+    check(rename(c"/REN_B.TXT", c"/REN_C.TXT", 0) == ERR, 37);
+    check(
+        stat(c"/REN_B.TXT", &mut st) == 0 && stat(c"/REN_C.TXT", &mut st) == 0,
+        37,
+    );
+    let n = read_file(c"/REN_C.TXT", buf);
+    check(n == 3 && &buf[..3] == b"new", 37);
+
+    // 38. replace is explicit and moves the source bytes over the target.
+    check(
+        rename(c"/REN_B.TXT", c"/REN_C.TXT", RENAME_REPLACE) == 0,
+        38,
+    );
+    check(stat(c"/REN_B.TXT", &mut st) == ERR, 38);
+    let n = read_file(c"/REN_C.TXT", buf);
+    check(n == 3 && &buf[..3] == b"old", 38);
+
+    // 39. directories, cross-directory and mount crossing are refused; the
+    // source remains after each controlled failure.
+    check(mkdir(c"/RENDIR") == 0, 39);
+    check(rename(c"/REN_C.TXT", c"/RENDIR/C.TXT", 0) == ERR, 39);
+    check(stat(c"/REN_C.TXT", &mut st) == 0, 39);
+    check(rename(c"/RENDIR", c"/RENDIR2", 0) == ERR, 39);
+    check(rename(c"/REN_C.TXT", c"/tmp/REN_C.TXT", 0) == ERR, 39);
+    check(stat(c"/REN_C.TXT", &mut st) == 0, 39);
+    check(rmdir(c"/RENDIR") == 0, 39);
+
+    // 40. an open node follows the moved entry; sync flushes it.
+    let fd = open_cstr(c"/NODEA.TXT", O_WRONLY | O_CREAT | O_TRUNC);
+    check(fd >= 0 && write(fd as u64, b"x") == 1, 40);
+    check(rename(c"/NODEA.TXT", c"/NODEB.TXT", 0) == 0, 40);
+    check(write(fd as u64, b"y") == 1 && close(fd as u64) == 0, 40);
+    let n = read_file(c"/NODEB.TXT", buf);
+    check(n == 2 && &buf[..2] == b"xy", 40);
+    // sync commits a dirty open node's entry even before close.
+    let fd = open_cstr(c"/SYNCA.TXT", O_WRONLY | O_CREAT | O_TRUNC);
+    check(fd >= 0 && write(fd as u64, b"abc") == 3, 40);
+    check(sync() == 0, 40);
+    check(stat(c"/SYNCA.TXT", &mut st) == 0 && st.size == 3, 40);
+    check(close(fd as u64) == 0, 40);
+    check(unlink(c"/SYNCA.TXT") == 0, 40);
+    check(unlink(c"/REN_C.TXT") == 0 && unlink(c"/NODEB.TXT") == 0, 40);
+    Line::new().str("rename: not journaled\n").flush();
+    Line::new().str("sync: ok\n").flush();
+}
+
 fn main() -> ! {
     let mut buf: Buf = [0u8; 4096];
     let mut st = Stat { size: 0, kind: 0 };
@@ -798,6 +871,7 @@ fn main() -> ! {
     tmpfs(&mut buf);
     procfs(&mut buf);
     exec_from_tmp(&mut buf);
+    fat_rename(&mut buf);
     Line::new().str("vfst: ok\n").flush();
     exit(0)
 }
