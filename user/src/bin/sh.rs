@@ -2,7 +2,7 @@
 //! `run sh.elf`). Prints a one-line greeting, then reads a line from stdin one byte at a
 //! time (echoing it itself, like the kernel shell) and runs it:
 //!
-//! - builtins (`exit`, `echo`, `help`, `pid`, `cd`, `pwd`, `exec`, `jobs`, `fg`, `bg`,
+//! - builtins (`exit`, `echo`, `clear`, `help`, `pid`, `cd`, `pwd`, `exec`, `jobs`, `fg`, `bg`,
 //!   `history`, `true`, `false`), or
 //! - a command: a word without `/` is searched as `<word>.elf` (the word
 //!   itself when it already ends in `.elf`) in `/`, then `/bin`; a word with
@@ -122,7 +122,7 @@ const PATH_BUF: usize = MAX_LINE + 16;
 /// Directories searched for a command word without `/`, in order.
 const SEARCH_DIRS: [&[u8]; 2] = [b"/", b"/bin/"];
 
-const HELP: &str = "builtins: exit [code], echo <args...>, help, pid, cd [dir], pwd, exec <cmd> [args...], jobs, fg [N], bg [N], history, true, false\n\
+const HELP: &str = "builtins: exit [code], echo <args...>, clear, help, pid, cd [dir], pwd, exec <cmd> [args...], jobs, fg [N], bg [N], history, true, false\n\
 quotes: '...' literal, \"...\" with $NAME/${NAME}/$?, \\ escapes the next byte (inside double quotes for $, \" and \\)\n\
 vars: NAME=value (shell-only, not exported); $NAME/${NAME}/$?; undefined is empty\n\
 lists: cmd1; cmd2, cmd1 && cmd2, cmd1 || cmd2; a trailing & backgrounds the preceding pipeline; $? is the last status\n\
@@ -1501,6 +1501,10 @@ fn run_builtin(argv: &[&CStr]) -> u64 {
             i += 1;
         }
         write_all(STDOUT_FILENO, b"\n");
+    } else if cmd == b"clear" {
+        // ED 2 homes the cursor in the console VT (kcore::vt) and matches the
+        // kernel shell/editor clear; no external clear.elf is needed.
+        write_all(STDOUT_FILENO, b"\x1b[2J");
     } else if cmd == b"help" {
         puts(HELP);
     } else if cmd == b"pid" {
@@ -1605,6 +1609,7 @@ fn run_builtin(argv: &[&CStr]) -> u64 {
 fn is_builtin(cmd: &[u8]) -> bool {
     cmd == b"exit"
         || cmd == b"echo"
+        || cmd == b"clear"
         || cmd == b"help"
         || cmd == b"pid"
         || cmd == b"cd"
