@@ -33,7 +33,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         exit(1);
     };
     let mut st = Stat { size: 0, kind: 0 };
-    if stat(sp.as_cstr(), &mut st) < 0 {
+    if stat(src, &mut st) < 0 {
         report("cp", src, "not found");
         exit(1);
     }
@@ -42,12 +42,14 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         report("cp", src, "is a directory");
         exit(1);
     }
-    if stat(dp.as_cstr(), &mut st) >= 0 && st.kind == KIND_DIR as u64 {
+    let mut dst_open = dst;
+    if stat(dst, &mut st) >= 0 && st.kind == KIND_DIR as u64 {
         let Some(target) = dp.join(sp.basename()) else {
             report("cp", dst, "cannot open");
             exit(1);
         };
         dp = target;
+        dst_open = dp.as_cstr();
     }
     if src_is_dir && (sp.same(&dp) || sp.is_ancestor_of(&dp)) {
         report("cp", src, "cannot copy into itself");
@@ -58,7 +60,15 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         exit(1);
     }
     if src_is_dir {
-        exit(if copy_tree(&sp, &dp, 0, "cp") { 0 } else { 1 })
+        exit(if copy_tree(&sp, src, &dp, dst_open, 0, "cp") {
+            0
+        } else {
+            1
+        })
     }
-    exit(if copy_file(&sp, &dp, "cp") { 0 } else { 1 })
+    exit(if copy_file(&sp, src, &dp, dst_open, "cp") {
+        0
+    } else {
+        1
+    })
 }

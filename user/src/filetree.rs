@@ -5,24 +5,42 @@
 //! fd and no kernel buffer is held across recursion), and cap recursion at
 //! [`MAX_DEPTH`]. They never remove a source on a copy failure, and a failed
 //! traversal leaves a partial destination/source as documented by the tools.
+//!
+//! Each operation takes both a [`Path`] (for comparisons/display) and the
+//! `CStr` actually passed to the syscall. The top-level caller passes the
+//! original user argument (so a short relative path in a cwd longer than 255
+//! bytes still works); recursive children pass their normalized absolute
+//! path and are checked against the kernel's 255-byte input limit.
 
 use crate::alloc::vec::Vec;
-use crate::path::Path;
+use crate::path::{Path, SYSCALL_PATH_MAX};
 use crate::{
     close, getdents, mkdir, open_cstr, read, report, rmdir, stat, unlink, write_all, DirEnt, Stat,
     KIND_DIR, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
 };
+use core::ffi::CStr;
 
 /// Maximum nesting below the tool's root argument (root itself is depth 0).
 pub const MAX_DEPTH: usize = 8;
 
-pub fn copy_file(src: &Path, dst: &Path, prog: &str) -> bool {
-    let from = open_cstr(src.as_cstr(), O_RDONLY);
+fn open_path_ok(p: &CStr, display: &Path, prog: &str) -> bool {
+    if p.to_bytes().len() > SYSCALL_PATH_MAX {
+        report(prog, display.as_cstr(), "path too long");
+        return false;
+    }
+    true
+}
+
+pub fn copy_file(src: &Path, src_open: &CStr, dst: &Path, dst_open: &CStr, prog: &str) -> bool {
+    if !open_path_ok(src_open, src, prog) || !open_path_ok(dst_open, dst, prog) {
+        return false;
+    }
+    let from = open_cstr(src_open, O_RDONLY);
     if from < 0 {
         report(prog, src.as_cstr(), "cannot open");
         return false;
     }
-    let to = open_cstr(dst.as_cstr(), O_WRONLY | O_CREAT | O_TRUNC);
+    let to = open_cstr(dst_open, O_WRONLY | O_CREAT | O_TRUNC);
     if to < 0 {
         report(prog, dst.as_cstr(), "cannot open");
         close(from as u64);
@@ -55,8 +73,8 @@ pub fn copy_file(src: &Path, dst: &Path, prog: &str) -> bool {
     ok
 }
 
-fn snapshot(dir: &Path, prog: &str) -> Option<Vec<DirEnt>> {
-    let fd = open_cstr(dir.as_cstr(), O_RDONLY);
+fn snapshot(dir: &Path, open: &CStr, prog: &str) -> Option<Vec<DirEnt>> {
+    let fd = open_cstr(open, O_RDONLY);
     if fd < 0 {
         report(prog, dir.as_cstr(), "cannot open");
         return None;
@@ -87,13 +105,23 @@ fn snapshot(dir: &Path, prog: &str) -> Option<Vec<DirEnt>> {
     }
 }
 
-pub fn copy_tree(src: &Path, dst: &Path, depth: usize, prog: &str) -> bool {
+pub fn copy_tree(
+    src: &Path,
+    src_open: &CStr,
+    dst: &Path,
+    dst_open: &CStr,
+    depth: usize,
+    prog: &str,
+) -> bool {
     if depth > MAX_DEPTH {
         report(prog, src.as_cstr(), "too deep");
         return false;
     }
+    if !open_path_ok(src_open, src, prog) || !open_path_ok(dst_open, dst, prog) {
+        return false;
+    }
     let mut st = Stat { size: 0, kind: 0 };
-    if stat(src.as_cstr(), &mut st) < 0 {
+    if stat(src_open, &mut st) < 0 {
         report(prog, src.as_cstr(), "not found");
         return false;
     }
@@ -101,8 +129,8 @@ pub fn copy_tree(src: &Path, dst: &Path, depth: usize, prog: &str) -> bool {
         report(prog, src.as_cstr(), "is not a directory");
         return false;
     }
-    if stat(dst.as_cstr(), &mut st) < 0 {
-        if mkdir(dst.as_cstr()) < 0 {
+    if stat(dst_open, &mut st) < 0 {
+        if mkdir(dst_open) < 0 {
             report(prog, dst.as_cstr(), "cannot create");
             return false;
         }
@@ -110,7 +138,7 @@ pub fn copy_tree(src: &Path, dst: &Path, depth: usize, prog: &str) -> bool {
         report(prog, dst.as_cstr(), "is a file");
         return false;
     }
-    let Some(entries) = snapshot(src, prog) else {
+    let Some(entries) = snapshot(src, src_open, prog) else {
         return false;
     };
     let mut ok = true;
@@ -127,34 +155,50 @@ pub fn copy_tree(src: &Path, dst: &Path, depth: usize, prog: &str) -> bool {
             continue;
         };
         if e.kind == KIND_DIR {
-            if !copy_tree(&child_src, &child_dst, depth + 1, prog) {
+            if !copy_tree(
+                &child_src,
+                child_src.as_cstr(),
+                &child_dst,
+                child_dst.as_cstr(),
+                depth + 1,
+                prog,
+            ) {
                 ok = false;
             }
-        } else if !copy_file(&child_src, &child_dst, prog) {
+        } else if !copy_file(
+            &child_src,
+            child_src.as_cstr(),
+            &child_dst,
+            child_dst.as_cstr(),
+            prog,
+        ) {
             ok = false;
         }
     }
     ok
 }
 
-pub fn remove_tree(path: &Path, depth: usize, prog: &str) -> bool {
+pub fn remove_tree(path: &Path, open: &CStr, depth: usize, prog: &str) -> bool {
     if depth > MAX_DEPTH {
         report(prog, path.as_cstr(), "too deep");
         return false;
     }
+    if !open_path_ok(open, path, prog) {
+        return false;
+    }
     let mut st = Stat { size: 0, kind: 0 };
-    if stat(path.as_cstr(), &mut st) < 0 {
+    if stat(open, &mut st) < 0 {
         report(prog, path.as_cstr(), "not found");
         return false;
     }
     if st.kind != KIND_DIR as u64 {
-        if unlink(path.as_cstr()) < 0 {
+        if unlink(open) < 0 {
             report(prog, path.as_cstr(), "cannot remove");
             return false;
         }
         return true;
     }
-    let Some(entries) = snapshot(path, prog) else {
+    let Some(entries) = snapshot(path, open, prog) else {
         return false;
     };
     let mut ok = true;
@@ -165,11 +209,11 @@ pub fn remove_tree(path: &Path, depth: usize, prog: &str) -> bool {
             ok = false;
             continue;
         };
-        if !remove_tree(&child, depth + 1, prog) {
+        if !remove_tree(&child, child.as_cstr(), depth + 1, prog) {
             ok = false;
         }
     }
-    if rmdir(path.as_cstr()) < 0 {
+    if rmdir(open) < 0 {
         report(prog, path.as_cstr(), "cannot remove");
         ok = false;
     }

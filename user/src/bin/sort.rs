@@ -8,7 +8,6 @@
 
 use core::ffi::c_char;
 use ulib::alloc::vec::Vec;
-use ulib::path::Path;
 use ulib::{
     arg, close, exit, open_cstr, puts, read, report, stat, write_all, Stat, KIND_DIR, O_RDONLY,
     STDIN_FILENO,
@@ -30,12 +29,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if argc == 2 {
         let name = unsafe { arg(argv, 1) };
         input_name = name;
-        let Some(path) = Path::from_cstr(name) else {
-            report("sort", name, "cannot open");
-            exit(1);
-        };
         let mut st = Stat { size: 0, kind: 0 };
-        if stat(path.as_cstr(), &mut st) < 0 {
+        if stat(name, &mut st) < 0 {
             report("sort", name, "not found");
             exit(1);
         }
@@ -43,7 +38,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             report("sort", name, "is a directory");
             exit(1);
         }
-        fd = open_cstr(path.as_cstr(), O_RDONLY) as u64;
+        fd = open_cstr(name, O_RDONLY) as u64;
         if (fd as i64) < 0 {
             report("sort", name, "cannot open");
             exit(1);

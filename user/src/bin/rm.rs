@@ -47,7 +47,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             if path.as_bytes() == b"/" {
                 report("rm", f, "refusing to remove the root");
                 status = 1;
-            } else if !remove_tree(&path, 0, "rm") {
+            } else if !remove_tree(&path, f, 0, "rm") {
                 status = 1;
             }
         } else if st.kind == KIND_DIR as u64 {

@@ -27,7 +27,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         exit(1);
     };
     let mut st = Stat { size: 0, kind: 0 };
-    if stat(sp.as_cstr(), &mut st) < 0 {
+    if stat(src, &mut st) < 0 {
         report("mv", src, "not found");
         exit(1);
     }
@@ -36,12 +36,14 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         report("mv", src, "refusing to move the root");
         exit(1);
     }
-    if stat(dp.as_cstr(), &mut st) >= 0 && st.kind == KIND_DIR as u64 {
+    let mut dst_open = dst;
+    if stat(dst, &mut st) >= 0 && st.kind == KIND_DIR as u64 {
         let Some(target) = dp.join(sp.basename()) else {
             report("mv", dst, "cannot open");
             exit(1);
         };
         dp = target;
+        dst_open = dp.as_cstr();
     }
     if sp.same(&dp) {
         puts("mv: copy+unlink ok\n");
@@ -52,17 +54,17 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         exit(1);
     }
     if src_is_dir {
-        if !copy_tree(&sp, &dp, 0, "mv") {
+        if !copy_tree(&sp, src, &dp, dst_open, 0, "mv") {
             exit(1);
         }
-        if !remove_tree(&sp, 0, "mv") {
+        if !remove_tree(&sp, src, 0, "mv") {
             exit(1);
         }
     } else {
-        if !copy_file(&sp, &dp, "mv") {
+        if !copy_file(&sp, src, &dp, dst_open, "mv") {
             exit(1);
         }
-        if unlink(sp.as_cstr()) < 0 {
+        if unlink(src) < 0 {
             report("mv", src, "cannot remove");
             exit(1);
         }

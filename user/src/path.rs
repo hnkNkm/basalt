@@ -23,6 +23,11 @@ use core::ffi::CStr;
 /// "not found"; tools report that instead of crashing.
 pub const PATH_MAX: usize = CWD_MAX + 1 + 255;
 
+/// Maximum user-path input accepted by the kernel syscalls (excluding NUL).
+/// A top-level original argument is always within this; recursive children
+/// are checked before being passed as absolute paths.
+pub const SYSCALL_PATH_MAX: usize = 255;
+
 /// Mounts whose namespaces are case-sensitive. `/` (FAT) is the fallback.
 const CASE_SENSITIVE_MOUNTS: [&[u8]; 3] = [b"/tmp", b"/proc", b"/dev"];
 
