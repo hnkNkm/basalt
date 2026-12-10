@@ -2624,19 +2624,31 @@ if grep -q 'ed\.txt [0-9]*/3 11B' "$LOG"; then
     echo "test: FAIL - the editor counted a phantom line after the trailing newline"
     status=1
 fi
-esc_hide=$(printf '\033[?25l')
-if [ "$(grep -F -o "$esc_hide" "$LOG" | wc -l | tr -d ' ')" -ne 5 ]; then
-    echo "test: FAIL - the editor cleared/redrew the whole screen more than once per session (per-key ESC[2J?)"
-    status=1
-fi
-
-# ESC[2J must appear exactly once per editor session (the initial render).
-# Boot firmware emits its own ESC[2J before the kernel banner; scope the count
-# to the guest kernel output so only the editor sessions remain.
+# Each editor session must clear exactly once (ESC[2J) and hide the cursor
+# once, between `edit: ready` and `edit: quit`. Scope per session so the pager
+# and boot firmware cannot change the count.
 esc_2j=$(printf '\033[2J')
-n_2j=$(awk '/^\[os\] kernel/{seen=1} seen' "$LOG" | grep -F -o "$esc_2j" | wc -l | tr -d ' ')
-if [ "$n_2j" -ne 5 ]; then
-    echo "test: FAIL - the editor emitted ESC[2J $n_2j times after the kernel banner (expected 5, one per session)"
+esc_hide=$(printf '\033[?25l')
+if ! ESC_2J="$esc_2j" ESC_HIDE="$esc_hide" awk '
+    function count_lit(s, lit,   n, i) {
+        n = 0
+        while ((i = index(s, lit)) > 0) {
+            n++
+            s = substr(s, i + length(lit))
+        }
+        return n
+    }
+    BEGIN { two_j = ENVIRON["ESC_2J"]; hide = ENVIRON["ESC_HIDE"] }
+    /^edit: ready / { ins = 1; n2j = 0; nhide = 0; next }
+    ins { n2j += count_lit($0, two_j); nhide += count_lit($0, hide) }
+    /^edit: quit$/ {
+        if (ins && (n2j != 1 || nhide != 1)) bad = 1
+        ins = 0
+        next
+    }
+    END { exit bad ? 1 : 0 }
+' "$LOG"; then
+    echo "test: FAIL - an editor session did not emit exactly one ESC[2J and one DECTCEM hide"
     status=1
 fi
 
