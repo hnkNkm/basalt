@@ -40,7 +40,7 @@ basalt は、作者が日常のテキスト作業を Unix 風 CUI で行え、�
 | 3 | **境界を先に引き、移動は後で** | fs/socket/display/input のインターフェースを先に定義する。実装は当面カーネル内にあってよい。後でユーザ空間へ移しても ABI を変えない。 | provider を差し替えて同じテストが通る。カーネル内実装と将来サービスが同じ ABI を使う。 |
 | 4 | **アプリをコアに入れない** | shell、editor、pager、ファイルツール、ターミナルエミュレータは base image のアプリ。compositor、netd、pty、supervisor はサービス。base-image のアプリ/サービスをカーネル/rt にリンクしない。カーネル内蔵シェルは開発/復旧用の例外とする。 | manifest に列挙する。base-image のアプリ/サービスがカーネル build に含まれない。kernel shell は例外として明示する。アプリを抜いたイメージでも起動して復旧 shell が出る。 |
 | 5 | **base image はマニフェスト** | base image の内容は `image/manifest` で宣言する。build は manifest だけを入力にし、暗黙のファイル列挙をしない。P8 で導入する。 | manifest と image 内容が一致し、ファイル順/レイアウトが決定的である (bit-for-bit の再現性は目標にしない。mformat/mcopy の時刻/volume ID による)。エディタを差し替えても kernel hash が変わらない。 |
-| 6 | **no libc、静的 rt、安定 ABI** | rt は no_std の静的ランタイム。各アプリに静的リンクする。共有 libc、動的リンク、共有ライブラリを持たない。ABI はバージョン化し、既存の番号は意味を変えない。新しい操作は新しい番号を追加する (例: 複数待ちは `wait_any`)。「46 syscall を守る」は既存の意味を壊さないという意味で、追加を禁止しない。 | バイナリに `DYNAMIC`/`INTERP` がない。`rt` 以外の共有ライブラリがない。ABI テストが通る。 |
+| 6 | **no libc、静的 rt、安定 ABI** | rt は no_std の静的ランタイム。各アプリに静的リンクする。共有 libc、動的リンク、共有ライブラリを持たない。ABI はバージョン化し、既存の番号は意味を変えない。新しい操作は新しい番号を追加する (例: 複数待ちは `wait_any`)。「既存 syscall の意味を守る」は既存の意味を壊さないという意味で、追加を禁止しない。 | バイナリに `DYNAMIC`/`INTERP` がない。`rt` 以外の共有ライブラリがない。ABI テストが通る。 |
 | 7 | **軽量** | 静的テーブルを優先し、ページキャッシュを持たない。I/O ごと/フレームごとのヒープ確保をしない。予算を超える変更を入れない。 | `meminfo` の frames と `fb_info` のバイト数を予算と比較する。I/O/フレーム経路にヒープ確保がないことはコードレビューとホストテストで確認する。超過は失敗にする。 |
 | 8 | **決定論的テスト** | 全ての振る舞いに serial 検査を持たせる。ホストテストは純粋ロジックに置く。5 シャード + host tests を必須ゲートにする。ゲストに乱数/ホスト時計を持ち込まない (boot シャードの文書化された sleep/uptime を除く)。 | `scripts/test.sh` の 5 シャードが `test: OK`。`scripts/unit.sh` が通る。frames の free 数がリークなく一致する。CI が同じ順で通る。 |
 | 9 | **故障は隔離し、再起動する** | アプリ/サービスの故障でカーネルを panic させない。supervisor が再起動する。コンポジタが死んだらコンソールへ戻る。ユーザ空間の fault はそのプロセスだけを終了する。 | crash 注入で他プロセスとカーネルが生存する。compositor kill 後に再起動またはコンソール復帰を serial で確認する。 |
@@ -58,7 +58,7 @@ basalt は次の 5 層で構成する。依存方向は **app → rt → kernel*
 | **apps** | shell、editor、pager、ファイルツール、ターミナルエミュレータ。ユーザ空間で動く。 | base image の manifest で差し替える。カーネルを再ビルドしない。 |
 | **image** | manifest とファイル群。base image の内容を宣言し、build の入力になる。 | 差し替え可能。manifest と内容が一致し、ファイル順/レイアウトが決定的である。 |
 
-現状 (2026-12-10): kernel は frames/process/最小 IPC/IRQ/AHCI/virtio/PS2/serial/fb console を持つ。VFS/UDP はカーネル内にある。shm、汎用 input device、pty、compositor、netd、supervisor はまだない。base image は `image/manifest` で宣言し、shell は引用・変数・glob・`;`/`&&`/`||`・履歴を持つ。固定上限は 8 プロセス、64 fd、16 ジョブ、8 UDP ソケット、1 物理コンソール。ABI は `int 0x80`、0–46 の 47 番号のうち 16 は予約で、46 個が定義済み。P11 で procs 16、P12 で sockets 16 にする。
+現状 (2026-12-10): kernel は frames/process/最小 IPC/IRQ/AHCI/virtio/PS2/serial/fb console を持つ。VFS/UDP はカーネル内にある。shm、汎用 input device、pty、compositor、netd、supervisor はまだない。base image は `image/manifest` で宣言し、shell は引用・変数・glob・`;`/`&&`/`||`・履歴を持つ。固定上限は 8 プロセス、64 fd、16 ジョブ、8 UDP ソケット、1 物理コンソール。ABI は `int 0x80`、0–49 の 50 番号のうち 16 は予約で、49 個が定義済み。P11 で procs 16、P12 で sockets 16 にする。
 
 - カーネルはプロセス/メモリ/最小 IPC/IRQ/ブートストラップ用ドライバを**今は保持する**。VFS/UDP は fs/socket インターフェースの裏でカーネル内に置く。実装をユーザ空間へ移す場合も、ABI とアプリのテストを変えない。
 - compositor、netd、pty、editor はサービス/アプリとして扱う。GUI のポリシー (フォーカス、配置、入力ルーティング) をカーネルに置かない。
@@ -85,7 +85,7 @@ basalt は次の 5 層で構成する。依存方向は **app → rt → kernel*
 
 | 決定 | 日付/フェーズ | 却下した代替 | 理由 | 再検討条件 |
 |---|---|---|---|---|
-| 現行 ABI を維持し、capability/handle/namespace への全面書き換えをしない。既存の番号は意味を変えず、追加は新しい番号で行う。 | 2026-12-10 / 基線 | handle/namespace/message への全面移行 | 単一ユーザの個人用。GUI/net/CUI が先。ABI は Linux 依存ではなく、既存 46 syscall (0–46、16 は予約)・61 ホストテスト・シェル・ジョブ制御の意味を守る方が軽量。 | 未信頼アプリを動かす、マルチユーザにする、GUI のサンドボックスが必要になる、fd/プロセスモデルが GUI/net を計測上塞ぐ、のいずれか。 |
+| 現行 ABI を維持し、capability/handle/namespace への全面書き換えをしない。既存の番号は意味を変えず、追加は新しい番号で行う。 | 2026-12-10 / 基線 | handle/namespace/message への全面移行 | 単一ユーザの個人用。GUI/net/CUI が先。ABI は Linux 依存ではなく、既存 49 syscall (0–49、16 は予約)・61 ホストテスト・シェル・ジョブ制御の意味を守る方が軽量。 | 未信頼アプリを動かす、マルチユーザにする、GUI のサンドボックスが必要になる、fd/プロセスモデルが GUI/net を計測上塞ぐ、のいずれか。 |
 | エディタは base image のアプリとし、コア/rt に入れない。 | 2026-12-10 / 基線 | カーネル内蔵エディタ、rt 内蔵エディタ | 差し替え可能、故障隔離、manifest で管理できる。エディタは特権を必要としない。 | エディタが特権機能を要求する場合 (想定しない)。 |
 | コンポジタはユーザ空間サービスとし、GUI ポリシーをカーネルに置かない。 | 2026-12-10 / 基線 | カーネル内コンポジタ、カーネル内フォーカス/配置 | ポリシーをカーネル外に保ち、差し替え/再起動を可能にする。TCG でも damage 描画で軽量にできる見込み。 | ユーザ空間で性能が出ず、kernel assist が必要になった場合。ただしポリシーは移さない。 |
 | GUI ターミナル用に pty を P10 で追加する。 | 2026-12-10 / P10 | パイプのみ、カーネルコンソールのみ | 既存 shell の termios/ジョブ制御/シグナルをそのまま使うには疑似端末が要る。端末ごとのサイズも持てる。 | pty なしで terminal emulator がジョブ制御を満たせる場合 (想定しない)。 |
@@ -112,6 +112,9 @@ basalt は次の 5 層で構成する。依存方向は **app → rt → kernel*
 
 - **P8.0 (端末能力)**: コンソールに VT100/ANSI の最小部分集合 (CUP/ED/EL/SGR 反転/DECTCEM/CR、分割シーケンス対応) と `TIOCGWINSZ` を追加する。全画面アプリ (エディタ、pager) はこの端末能力に依存する。
 - **P8.3 (シェル言語と base image)**: fd を 64、shell のジョブ表を 16 にし、引用・`$NAME`/`${NAME}`/`$?`・`;`/`&&`/`||`・glob・32 行履歴を追加する。FAT の base image は `image/manifest` の class/name/source/順序だけから作り、host staging も source 列から導出し、app を差し替えても kernel class の image バイトが変わらないことをホストで検査する。シェル変数は子へ export しない (exec に env がない)。
+- **P9.0 (rename/sync と atomic save)**: FAT のファイル rename は同一ディレクトリのファイルだけを対象に、新エントリを FLUSH してから旧エントリを削除する (ジャーナルなし。失敗でクラスタを解放しない)。open node は移動先へ追随し、mount 越え・dir・cross-directory は拒否する。tmpfs も editor 用に in-memory rename を持つ。`SYS_SYNC` は dirty node、FAT 全コピー/FSInfo、AHCI FLUSH CACHE を順に確定する。editor の保存は `SAVE.TMP` → close/commit → sync → replace rename とし、失敗時は temp を消してバッファを保持する。
+- **P9.1 (time/config)**: `SYS_SETTIME` は CMOS RTC を UTC で設定し (2000–2099、SET bit、BCD/12h/24h を保存; 任意プロセス)、`date -s <unix>` から読める。`CONFIG.TXT` は sh 起動時に読む 1 行 1 個の `NAME=value` (literal、export なし) とし、manifest の data で配布する。
+- P9 の未実装/限界: FAT のディレクトリ rename・cross-directory move、実際の電源断 kill 注入はゲートに含めない (rename 途中は両名が残りうるという非ジャーナル限界を文書化する)。通常使用の fsck は clean を要求し、P8 の 5 日 dogfood / P10 ゲートは未達のまま。
 - P8 の 5 日 dogfood が失敗したら P10 に進まない。エディタ/pager/shell の摩擦を直す。
 - P9/P14 の `fsck: no structural` は serial ではなく、QEMU 終了後にホストで `fsck.fat -n` を実行するホスト検査である。クラッシュ後は対象ファイルが旧版か新版のどちらかで、cross-link/lost chain/directory corruption がないことを要求する。通常使用 (クラッシュなし) は完全 clean を要求する。ゲストに fsck コマンドは要求しない。
 - P11 の GUI は 1024×768 を既定とする。1280×800 は fb 4 MiB の別枠を許容し、frames は同じ予算に収める。
