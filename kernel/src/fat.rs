@@ -1737,24 +1737,43 @@ fn retarget_nodes(old_lba: u64, old_off: usize, new_lba: u64, new_off: usize) {
     }
 }
 
-/// Best-effort removal of the new entry after a failed create-then-delete
-/// rename. Never frees clusters: the old entry may still be the only owner.
-fn delete_new_entries(pl: &Placement, count: usize) -> Result<(), &'static str> {
-    for p in pl.pos.iter().take(count) {
-        let mut e = read_entry(p.0, p.1)?;
-        e[0] = 0xe5;
-        write_entry(p.0, p.1, &e)?;
+/// The short entry plus its contiguous LFN slots, right before it.
+fn entry_run(slots: &[Slot], i: usize) -> Vec<usize> {
+    let mut run = vec![i];
+    let mut k = i;
+    while k > 0 && is_lfn_entry(&slots[k - 1].e) {
+        k -= 1;
+        run.push(k);
     }
-    device_flush()
+    run
 }
 
-/// Same-directory file rename. `replace` is the editor's controlled
-/// overwrite: the existing target entry is rewritten to the source cluster
-/// first, then the source entry is deleted. Plain rename (flags 0) refuses an
-/// existing destination. This is a directory-entry operation, not a journal:
-/// create-then-delete can leave both names after a crash, but never frees the
-/// source chain or leaves an entry pointing at a freed cluster on a normal
-/// failure. Cross-directory moves and directories are refused.
+/// Read-modify-write exactly one 512-byte directory sector, applying every
+/// 32-byte entry at once. The caller has checked that all positions belong to
+/// `lba`; this is the P9 rename atomicity unit.
+fn write_rename_sector(lba: u64, edits: &[(usize, RawEntry)]) -> Result<(), &'static str> {
+    let b = bounce();
+    if !ahci::read_lba(lba, 1, b) {
+        return Err("fat: directory read failed");
+    }
+    for (off, e) in edits {
+        if *off > 512 - 32 {
+            return Err("fat: bad directory entry offset");
+        }
+        unsafe { alias(b).add(*off).copy_from_nonoverlapping(e.as_ptr(), 32) };
+    }
+    if ahci::write_lba(lba, 1, b) {
+        Ok(())
+    } else {
+        Err("fat: directory write failed")
+    }
+}
+
+/// Same-directory file rename. Both the old source entry and the new/updated
+/// target entry must be in one 512-byte directory sector: one sector write
+/// changes both, so a power loss cannot leave two names sharing one chain.
+/// Other layouts are refused (the editor keeps its buffer). The target's old
+/// chain is freed only after that sector and FLUSH CACHE are durable.
 pub fn rename(src: &str, dst: &str, replace: bool) -> Result<(), &'static str> {
     transaction(|| {
         let s = resolve(src)?;
@@ -1790,15 +1809,18 @@ pub fn rename(src: &str, dst: &str, replace: bool) -> Result<(), &'static str> {
             // replacing the rest with the source file's metadata.
             let mut ent = de;
             ent[11..32].copy_from_slice(&se[11..32]);
-            write_entry(d.slots[di].lba, d.slots[di].off, &ent)?;
-            device_flush()?;
-            if let Err(e) = mark_deleted(&s.slots, si) {
-                // Restore the old target if the source entry could not be
-                // removed; the source and its clusters are still present.
-                let _ = write_entry(d.slots[di].lba, d.slots[di].off, &de);
-                let _ = device_flush();
-                return Err(e);
+            let run = entry_run(&s.slots, si);
+            if run.iter().any(|&k| s.slots[k].lba != d.slots[di].lba) {
+                return Err("fat: rename needs one directory sector");
             }
+            let mut edits = Vec::with_capacity(1 + run.len());
+            edits.push((d.slots[di].off, ent));
+            for k in run {
+                let mut old = s.slots[k].e;
+                old[0] = 0xe5;
+                edits.push((s.slots[k].off, old));
+            }
+            write_rename_sector(d.slots[di].lba, &edits)?;
             device_flush()?;
             if valid_cluster(old_first) && old_first != new_first {
                 free_chain(old_first);
@@ -1808,26 +1830,55 @@ pub fn rename(src: &str, dst: &str, replace: bool) -> Result<(), &'static str> {
             return Ok(());
         }
 
-        // Plain rename: create the new name first, make it durable, then
-        // delete the old name. A failure before the delete removes the new
-        // name again; no cluster is freed on the failure path.
+        // Plain rename has no old target: all new LFN/short slots and the old
+        // name's slots must still be in one sector, so one write creates the
+        // new name and deletes the old one without a shared-chain window.
         let (short, mut ents) = plan_name(&d.name, &s.slots)?;
         let pl = plan_slots(s.parent, &s.slots, ents.len() + 1)?;
         let mut newent = se;
         newent[0..11].copy_from_slice(&short);
         ents.push(newent);
-        place_entries(&pl, &ents)?;
-        let newpos = *pl.pos.last().expect("fat: no new entry slot");
-        if device_flush().is_err() {
-            let _ = delete_new_entries(&pl, ents.len());
-            return Err("fat: flush failed");
+        let run = entry_run(&s.slots, si);
+        let mut lba = run
+            .first()
+            .map(|&k| s.slots[k].lba)
+            .ok_or("fat: bad rename source")?;
+        for &k in &run {
+            if s.slots[k].lba != lba {
+                lba = 0;
+                break;
+            }
         }
-        if let Err(e) = mark_deleted(&s.slots, si) {
-            let _ = delete_new_entries(&pl, ents.len());
-            return Err(e);
+        for &(l, _) in pl.pos.iter().take(ents.len()) {
+            if l != lba {
+                lba = 0;
+            }
         }
+        if let Some((l, _)) = pl.zero_next {
+            if l != lba {
+                lba = 0;
+            }
+        }
+        if lba == 0 {
+            return Err("fat: rename needs one directory sector");
+        }
+        let mut edits = Vec::with_capacity(ents.len() + run.len() + 1);
+        for ((_l, off), e) in pl.pos.iter().zip(&ents) {
+            edits.push((*off, *e));
+        }
+        for k in run {
+            let mut old = s.slots[k].e;
+            old[0] = 0xe5;
+            edits.push((s.slots[k].off, old));
+        }
+        if let Some((_, off)) = pl.zero_next {
+            edits.push((off, [0u8; 32]));
+        }
+        write_rename_sector(lba, &edits)?;
+        device_flush()?;
+        let newpos = pl.pos[ents.len() - 1];
         retarget_nodes(s.slots[si].lba, s.slots[si].off, newpos.0, newpos.1);
-        device_flush()
+        Ok(())
     })
 }
 

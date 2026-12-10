@@ -176,8 +176,17 @@ if [ -z "${P5_SHARD:-}" ]; then
     if [ "$failed" -ne 0 ]; then
         exit 1
     fi
-    printf 'test: total %ss\n' "$(( $(date +%s) - run_t0 ))"
-    echo "test: OK (shards: $SHARD_LIST; boot + kernel shell/runs/leaks + user sh core/Ctrl-C/signals/jobs/SMP + FAT write/read/cwd/exec/big files with host-side mtools verification + networking: virtio-net, ARP/IPv4/UDP, sockets, host echo and receive)"
+    # Deterministic save crash injection: kill QEMU at three editor save
+    # markers on private image copies, fsck each, reboot, and require the old
+    # or the new file (never both). This is one host-side test, not a shard.
+    crash_t0=$(date +%s)
+    if ! python3 scripts/p9_crash.py build/os.img; then
+        echo "test: FAIL - deterministic crash injection failed" >&2
+        exit 1
+    fi
+    crash_seconds=$(( $(date +%s) - crash_t0 ))
+    printf 'test: total %ss (crash %ss)\n' "$(( $(date +%s) - run_t0 ))" "$crash_seconds"
+    echo "test: OK (shards: $SHARD_LIST; boot + kernel shell/runs/leaks + user sh core/Ctrl-C/signals/jobs/SMP + FAT write/read/cwd/exec/big files with host-side mtools verification + save crash injection + networking: virtio-net, ARP/IPv4/UDP, sockets, host echo and receive)"
     exit 0
 fi
 
@@ -852,6 +861,17 @@ sh_edit_warmup() {
     send_keys ":wq"
     sh_edit_finish "/tmp/neww" || return 1
     sh_cmd "rm /tmp/neww" || return 1
+
+    # Warm the FAT temp+rename/editor heap allocations too, in the ROOT
+    # directory (the measured editor saves there; a small temp directory would
+    # not warm the large root directory snapshots).
+    sh_cmd "wr EDITW.TXT base" || return 1
+    sh_edit EDITW.TXT || return 1
+    send_text "izz"
+    send_esc
+    send_keys ":wq"
+    sh_edit_finish "EDITW.TXT" || return 1
+    sh_cmd "rm EDITW.TXT" || return 1
 }
 
 # sh_edit_session: the measured full-screen editor session on FAT files.
@@ -2777,8 +2797,8 @@ if grep -q 'edit: FAIL' "$LOG"; then
     echo "test: FAIL - the editor reported a failing check"
     status=1
 fi
-if ! grep -q '^save: old-or-new$' "$LOG"; then
-    echo "test: FAIL - the editor atomic save did not report 'save: old-or-new'"
+if ! grep -q '^save: renamed$' "$LOG" || ! grep -q '^save: old-or-new$' "$LOG"; then
+    echo "test: FAIL - the editor atomic save did not report 'save: renamed'/'save: old-or-new'"
     status=1
 fi
 
@@ -2822,9 +2842,9 @@ if ! ESC_2J="$esc_2j" ESC_HIDE="$esc_hide" awk '
         ins = 0
         next
     }
-    END { if (ins || sessions != 5) bad = 1; exit bad ? 1 : 0 }
+    END { if (ins || sessions != 6) bad = 1; exit bad ? 1 : 0 }
 ' "$LOG"; then
-    echo "test: FAIL - editor sessions are not exactly 5 ready/quit windows with one ESC[2J and one DECTCEM hide each"
+    echo "test: FAIL - editor sessions are not exactly 6 ready/quit windows with one ESC[2J and one DECTCEM hide each"
     status=1
 fi
 

@@ -28,7 +28,7 @@ use core::ffi::{c_char, CStr};
 
 use ulib::alloc::vec::Vec;
 use ulib::{
-    arg, close, exit, open_cstr, puts, read, rename, report, stat, sync, tcgets, tcsets,
+    arg, close, exit, open_cstr, puts, read, rename, report, sleep_ms, stat, sync, tcgets, tcsets,
     tiocgwinsz, unlink, write_all, Line, Stat, Termios, ECHO, ECHOE, ICANON, ISIG, KIND_DIR,
     O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, RENAME_REPLACE, STDIN_FILENO, VMIN, VTIME,
 };
@@ -330,14 +330,27 @@ impl Editor {
         CStr::from_bytes_with_nul(&buf[..=len]).ok()
     }
 
+    /// Test hook used by the crash shard: a root `SAVE.HOLD` makes each save
+    /// marker pause long enough for the host to kill QEMU.
+    fn save_hold() {
+        let mut st = Stat { size: 0, kind: 0 };
+        if stat(c"/SAVE.HOLD", &mut st) == 0 {
+            sleep_ms(1000);
+        }
+    }
+
     fn save(&self) -> Result<usize, ()> {
         let mut tmpbuf = [0u8; 256];
         let tmp = self.temp_path(&mut tmpbuf).ok_or(())?;
+        puts("\r\nsave: temp\n");
+        Self::save_hold();
         let fd = open_cstr(tmp, O_WRONLY | O_CREAT | O_TRUNC);
         if fd < 0 {
             return Err(());
         }
         let fd = fd as u64;
+        puts("\r\nsave: temp-write\n");
+        Self::save_hold();
         // A non-empty buffer is written with a final newline (vi's rule), so
         // a new file created by `:wq` ends on a complete line. The buffer
         // itself keeps no phantom newline; the marker counts written bytes.
@@ -349,6 +362,8 @@ impl Editor {
             return Err(());
         }
         // The temp is complete and durable; the old target still exists.
+        puts("\r\nsave: rename\n");
+        Self::save_hold();
         let mut st = Stat { size: 0, kind: 0 };
         let replace = stat(self.cpath(), &mut st) == 0;
         let flags = if replace { RENAME_REPLACE } else { 0 };
@@ -356,6 +371,9 @@ impl Editor {
             let _ = unlink(tmp);
             return Err(());
         }
+        puts("\r\nsave: renamed\n");
+        Self::save_hold();
+        puts("save: old-or-new\n");
         Ok(self.buf.len() + usize::from(needs_newline))
     }
 
@@ -743,7 +761,6 @@ impl Editor {
                     self.msg.extend_from_slice(b"saved ");
                     push_num(&mut self.msg, n);
                     self.announce_saved(n);
-                    puts("save: old-or-new\n");
                     // The marker is printed at the cursor (often the bottom
                     // row) and can scroll the screen. Repaint every row and
                     // the status/command lines in place; do not clear.
@@ -760,7 +777,6 @@ impl Editor {
             b"wq" => match self.save() {
                 Ok(n) => {
                     self.dirty = false;
-                    puts("save: old-or-new\n");
                     Some(Outcome::SavedQuit(n))
                 }
                 Err(()) => {

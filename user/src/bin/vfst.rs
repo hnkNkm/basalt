@@ -789,71 +789,82 @@ fn exec_from_tmp(buf: &mut Buf) {
 }
 
 fn fat_rename(buf: &mut Buf) {
-    // 35. same-directory move keeps the bytes and removes the old name.
-    let fd = open_cstr(c"/REN_A.TXT", O_WRONLY | O_CREAT | O_TRUNC);
+    // Keep the rename fixtures in a fresh directory: the same-sector rule must
+    // hold for every case and a fresh directory's first entries share sector 0.
+    check(mkdir(c"/RENDIR") == 0, 35);
+    let fd = open_cstr(c"/RENDIR/A.TXT", O_WRONLY | O_CREAT | O_TRUNC);
     check(
         fd >= 0 && write(fd as u64, b"old") == 3 && close(fd as u64) == 0,
         35,
     );
-    check(rename(c"/REN_A.TXT", c"/REN_B.TXT", 0) == 0, 35);
+    check(rename(c"/RENDIR/A.TXT", c"/RENDIR/B.TXT", 0) == 0, 35);
     let mut st = Stat { size: 0, kind: 0 };
-    check(stat(c"/REN_A.TXT", &mut st) == ERR, 35);
-    check(stat(c"/REN_B.TXT", &mut st) == 0 && st.size == 3, 35);
-    let n = read_file(c"/REN_B.TXT", buf);
+    check(stat(c"/RENDIR/A.TXT", &mut st) == ERR, 35);
+    check(stat(c"/RENDIR/B.TXT", &mut st) == 0 && st.size == 3, 35);
+    let n = read_file(c"/RENDIR/B.TXT", buf);
     check(n == 3 && &buf[..3] == b"old", 35);
 
     // 36. FAT case alias resolves to the same entry: no delete+create.
-    check(rename(c"/REN_B.TXT", c"/ren_b.txt", 0) == 0, 36);
-    check(stat(c"/REN_B.TXT", &mut st) == 0 && st.size == 3, 36);
+    check(rename(c"/RENDIR/B.TXT", c"/RENDIR/b.txt", 0) == 0, 36);
+    check(stat(c"/RENDIR/B.TXT", &mut st) == 0 && st.size == 3, 36);
 
     // 37. destination exists: plain rename is refused and the source stays.
-    let fd = open_cstr(c"/REN_C.TXT", O_WRONLY | O_CREAT | O_TRUNC);
+    let fd = open_cstr(c"/RENDIR/C.TXT", O_WRONLY | O_CREAT | O_TRUNC);
     check(
         fd >= 0 && write(fd as u64, b"new") == 3 && close(fd as u64) == 0,
         37,
     );
-    check(rename(c"/REN_B.TXT", c"/REN_C.TXT", 0) == ERR, 37);
+    check(rename(c"/RENDIR/B.TXT", c"/RENDIR/C.TXT", 0) == ERR, 37);
     check(
-        stat(c"/REN_B.TXT", &mut st) == 0 && stat(c"/REN_C.TXT", &mut st) == 0,
+        stat(c"/RENDIR/B.TXT", &mut st) == 0 && stat(c"/RENDIR/C.TXT", &mut st) == 0,
         37,
     );
-    let n = read_file(c"/REN_C.TXT", buf);
+    let n = read_file(c"/RENDIR/C.TXT", buf);
     check(n == 3 && &buf[..3] == b"new", 37);
 
     // 38. replace is explicit and moves the source bytes over the target.
     check(
-        rename(c"/REN_B.TXT", c"/REN_C.TXT", RENAME_REPLACE) == 0,
+        rename(c"/RENDIR/B.TXT", c"/RENDIR/C.TXT", RENAME_REPLACE) == 0,
         38,
     );
-    check(stat(c"/REN_B.TXT", &mut st) == ERR, 38);
-    let n = read_file(c"/REN_C.TXT", buf);
+    check(stat(c"/RENDIR/B.TXT", &mut st) == ERR, 38);
+    let n = read_file(c"/RENDIR/C.TXT", buf);
     check(n == 3 && &buf[..3] == b"old", 38);
 
     // 39. directories, cross-directory and mount crossing are refused; the
     // source remains after each controlled failure.
-    check(mkdir(c"/RENDIR") == 0, 39);
-    check(rename(c"/REN_C.TXT", c"/RENDIR/C.TXT", 0) == ERR, 39);
-    check(stat(c"/REN_C.TXT", &mut st) == 0, 39);
-    check(rename(c"/RENDIR", c"/RENDIR2", 0) == ERR, 39);
-    check(rename(c"/REN_C.TXT", c"/tmp/REN_C.TXT", 0) == ERR, 39);
-    check(stat(c"/REN_C.TXT", &mut st) == 0, 39);
-    check(rmdir(c"/RENDIR") == 0, 39);
+    check(mkdir(c"/RENDIR/SUB") == 0, 39);
+    check(rename(c"/RENDIR/C.TXT", c"/RENDIR/SUB/C.TXT", 0) == ERR, 39);
+    check(stat(c"/RENDIR/C.TXT", &mut st) == 0, 39);
+    check(rename(c"/RENDIR/SUB", c"/RENDIR/SUB2", 0) == ERR, 39);
+    check(mkdir(c"/RENDIR2") == 0, 39);
+    check(rename(c"/RENDIR/C.TXT", c"/RENDIR2/C.TXT", 0) == ERR, 39);
+    check(rename(c"/RENDIR/C.TXT", c"/tmp/REN_C.TXT", 0) == ERR, 39);
+    check(stat(c"/RENDIR/C.TXT", &mut st) == 0, 39);
+    check(rmdir(c"/RENDIR/SUB") == 0, 39);
+    check(rmdir(c"/RENDIR2") == 0, 39);
 
-    // 40. an open node follows the moved entry; sync flushes it.
-    let fd = open_cstr(c"/NODEA.TXT", O_WRONLY | O_CREAT | O_TRUNC);
+    // 40. an open node follows the moved entry; sync commits a dirty node.
+    let fd = open_cstr(c"/RENDIR/NODEA.TXT", O_WRONLY | O_CREAT | O_TRUNC);
     check(fd >= 0 && write(fd as u64, b"x") == 1, 40);
-    check(rename(c"/NODEA.TXT", c"/NODEB.TXT", 0) == 0, 40);
+    check(
+        rename(c"/RENDIR/NODEA.TXT", c"/RENDIR/NODEB.TXT", 0) == 0,
+        40,
+    );
     check(write(fd as u64, b"y") == 1 && close(fd as u64) == 0, 40);
-    let n = read_file(c"/NODEB.TXT", buf);
+    let n = read_file(c"/RENDIR/NODEB.TXT", buf);
     check(n == 2 && &buf[..2] == b"xy", 40);
-    // sync commits a dirty open node's entry even before close.
-    let fd = open_cstr(c"/SYNCA.TXT", O_WRONLY | O_CREAT | O_TRUNC);
+    let fd = open_cstr(c"/RENDIR/SYNCA.TXT", O_WRONLY | O_CREAT | O_TRUNC);
     check(fd >= 0 && write(fd as u64, b"abc") == 3, 40);
     check(sync() == 0, 40);
-    check(stat(c"/SYNCA.TXT", &mut st) == 0 && st.size == 3, 40);
+    check(stat(c"/RENDIR/SYNCA.TXT", &mut st) == 0 && st.size == 3, 40);
     check(close(fd as u64) == 0, 40);
-    check(unlink(c"/SYNCA.TXT") == 0, 40);
-    check(unlink(c"/REN_C.TXT") == 0 && unlink(c"/NODEB.TXT") == 0, 40);
+    check(unlink(c"/RENDIR/SYNCA.TXT") == 0, 40);
+    check(
+        unlink(c"/RENDIR/C.TXT") == 0 && unlink(c"/RENDIR/NODEB.TXT") == 0,
+        40,
+    );
+    check(rmdir(c"/RENDIR") == 0, 40);
     Line::new().str("rename: not journaled\n").flush();
     Line::new().str("sync: ok\n").flush();
 }
