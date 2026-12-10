@@ -182,6 +182,8 @@ QEMU_LOG=$D/qemu.log
 MONITOR=$D/monitor.fifo
 SERIAL_IN=$D/serial.in
 SERIAL_OUT=$D/serial.out
+SERIAL_RAW=$D/serial.raw
+ESC_SHOW=$(printf '\033[?25h')
 IMG=$D/os.img
 VARS=$D/VARS.fd
 BOOT_TIMEOUT=120   # seconds to reach the kernel banner + shell prompt
@@ -209,7 +211,7 @@ else
     NETARGS="-nic none"
 fi
 
-rm -f "$LOG" "$QEMU_LOG" "$MONITOR" "$SERIAL_IN" "$SERIAL_OUT"
+rm -f "$LOG" "$SERIAL_RAW" "$QEMU_LOG" "$MONITOR" "$SERIAL_IN" "$SERIAL_OUT"
 mkfifo "$MONITOR" "$SERIAL_IN" "$SERIAL_OUT"
 qemu_pid=
 serial_pid=
@@ -238,12 +240,13 @@ exec 3<>"$MONITOR"
 exec 4<>"$SERIAL_IN"
 exec 5<>"$SERIAL_OUT"
 : > "$LOG"
-# Remove the shell's ESC[?25h cursor-show (emitted by restore_tty after a
-# foreground child) while capturing. It is a control sequence, not text; the
-# byte-oriented filter keeps `$ ` prompts at column 0 for the live helpers and
-# assertions, without line buffering. One process owns the FIFO and log, so
-# cleanup kills it directly (no orphaned `cat` holding the write end).
-python3 -u scripts/serial_filter.py "$SERIAL_OUT" "$LOG" &
+# serial.log is the filtered view used by line-anchored assertions;
+# serial.raw is the authoritative raw serial. The only bytes dropped from the
+# filtered view are ESC[?25h cursor-show sequences (the shell's restore_tty
+# and full-screen app renders). The byte filter keeps `$ ` prompts at column 0
+# without line buffering; one process owns the FIFO and both logs, so cleanup
+# kills it directly (no orphaned `cat` holding the write end).
+python3 -u scripts/serial_filter.py "$SERIAL_OUT" "$LOG" "$SERIAL_RAW" &
 serial_pid=$!
 exec 5>&-
 
@@ -276,6 +279,33 @@ now_ms() {
 log_count() {
     n=$(grep -c "$1" "$LOG" 2>/dev/null) || n=0
     printf '%s\n' "${n:-0}"
+}
+
+# Number of literal occurrences (not lines): pager/editor renders place all
+# status text on one long serial line.
+log_occ() {
+    n=$(grep -F -o -- "$1" "$LOG" 2>/dev/null | wc -l | tr -d ' ') || n=0
+    printf '%s\n' "${n:-0}"
+}
+
+# wait_log_occ PATTERN WANT LABEL TIMEOUT: bounded poll for literal occurrences.
+wait_log_occ() {
+    pattern=$1
+    want=$2
+    label=$3
+    limit=$4
+    deadline=$(( $(date +%s) + limit ))
+    while [ "$(log_occ "$pattern")" -lt "$want" ]; do
+        if ! qemu_alive; then
+            echo "test: FAIL - QEMU exited while waiting for $label" >&2
+            return 1
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            echo "test: FAIL - timed out after ${limit}s waiting for $label" >&2
+            return 1
+        fi
+        sleep "$POLL"
+    done
 }
 
 # Number of shell prompts emitted so far. The prompt is a partial line while
@@ -322,6 +352,7 @@ key_for() {
         '>') printf 'shift-dot\n' ;;
         '<') printf 'shift-comma\n' ;;
         '&') printf 'shift-7\n' ;;
+        'G') printf 'shift-g\n' ;;
         *) printf '%s\n' "$1" ;;
     esac
 }
@@ -836,6 +867,19 @@ sh_edit_session() {
     sh_cmd "edit efi" || return 1
 }
 
+# sh_hello_cursor: a plain child (`hello`) must make the shell's restore_tty
+# append ESC[?25h to the authoritative raw serial. serial.log is filtered and
+# cannot be used for this count.
+sh_hello_cursor() {
+    before=$(grep -F -o "$ESC_SHOW" "$SERIAL_RAW" 2>/dev/null | wc -l | tr -d ' ')
+    sh_cmd "hello" || return 1
+    after=$(grep -F -o "$ESC_SHOW" "$SERIAL_RAW" 2>/dev/null | wc -l | tr -d ' ')
+    if [ "$after" -le "$before" ]; then
+        echo "test: FAIL - the shell did not emit ESC[?25h after a plain child (raw $before -> $after)" >&2
+        return 1
+    fi
+}
+
 # sh_pager_warmup: load pager.elf and exercise the demo page and the truncated
 # 3 MiB file before the measured session (the ELF snapshot and buffer pages
 # are warm for frame equality).
@@ -854,11 +898,30 @@ sh_pager_session() {
     sh_pager demo.txt || return 1
     send_text "fbjkgq"
     sh_pager_finish "demo.txt" || return 1
+
+    # The 3 MiB file has 513 lines; page/line moves change the status text.
+    # Rendering has no newline per key, so count literal occurrences rather
+    # than log lines. The warm-up's initial 1/513 is the baseline.
+    base1=$(log_occ 'big.bin 1/513')
     sh_pager big.bin || return 1
+    wait_log_occ 'big.bin 1/513' $((base1 + 1)) "big.bin initial status" "$PROMPT_TIMEOUT" || return 1
+    send_text "f"
+    wait_log_occ 'big.bin 100/513' 1 "big.bin f -> 100/513" "$PROMPT_TIMEOUT" || return 1
+    send_text " "
+    wait_log_occ 'big.bin 199/513' 1 "big.bin space -> 199/513" "$PROMPT_TIMEOUT" || return 1
+    send_text "b"
+    wait_log_occ 'big.bin 100/513' 2 "big.bin b -> 100/513 (second)" "$PROMPT_TIMEOUT" || return 1
+    send_text "G"
+    wait_log_occ 'big.bin 415/513' 1 "big.bin G -> 415/513" "$PROMPT_TIMEOUT" || return 1
+    send_text "g"
+    wait_log_occ 'big.bin 1/513' $((base1 + 2)) "big.bin g -> 1/513 (second)" "$PROMPT_TIMEOUT" || return 1
     send_text "q"
     sh_pager_finish "big.bin" || return 1
+
     sh_cmd "pager nosuch" || return 1
     sh_cmd "pager efi" || return 1
+    sh_cmd "pager demo.txt < demo.txt" || return 1
+    sh_hello_cursor || return 1
 }
 
 # sh_vfs_session: `vfst` (devfs/tmpfs/procfs/exec from /tmp) and the short
@@ -2740,6 +2803,7 @@ fi
 # driven through f/b/j/k/g/q; big.bin is capped at 131072 bytes.
 sh_expect 1 "pager nosuch" '^pager: nosuch: not found$' '^sh: pager: exited with status 1$'
 sh_expect 1 "pager efi" '^pager: efi: is a directory$' '^sh: pager: exited with status 1$'
+sh_expect 1 "pager demo.txt < demo.txt" '^pager: demo\.txt: not a tty$' '^sh: pager: exited with status 1$'
 if [ "$(grep -c '^pager: ready 160x100$' "$LOG")" -ne 4 ]; then
     echo "test: FAIL - pager did not print one ready marker for each of the 4 sessions"
     status=1
@@ -2760,8 +2824,9 @@ if grep -q 'pager: FAIL' "$LOG"; then
     echo "test: FAIL - pager reported a failing check"
     status=1
 fi
-# One ESC[2J per pager session (first render only); later keys use CUP+EL.
-if ! ESC_2J="$esc_2j" awk '
+# Exactly 4 ready->ok pager windows, each with one ESC[2J and one DECTCEM
+# hide; no unclosed window and no ok without a ready.
+if ! ESC_2J="$esc_2j" ESC_HIDE="$esc_hide" awk '
     function count_lit(s, lit,   n, i) {
         n = 0
         while ((i = index(s, lit)) > 0) {
@@ -2770,17 +2835,25 @@ if ! ESC_2J="$esc_2j" awk '
         }
         return n
     }
-    BEGIN { two_j = ENVIRON["ESC_2J"] }
-    /^pager: ready / { ins = 1; n = 0; next }
-    ins { n += count_lit($0, two_j) }
+    BEGIN { two_j = ENVIRON["ESC_2J"]; hide = ENVIRON["ESC_HIDE"]; sessions = 0 }
+    /^pager: ready / {
+        if (ins) bad = 1
+        ins = 1
+        n2j = 0
+        nhide = 0
+        sessions++
+        next
+    }
+    ins { n2j += count_lit($0, two_j); nhide += count_lit($0, hide) }
     /^pager: ok$/ {
-        if (ins && n != 1) bad = 1
+        if (!ins) bad = 1
+        else if (n2j != 1 || nhide != 1) bad = 1
         ins = 0
         next
     }
-    END { exit bad ? 1 : 0 }
+    END { if (ins || sessions != 4) bad = 1; exit bad ? 1 : 0 }
 ' "$LOG"; then
-    echo "test: FAIL - a pager session did not emit exactly one ESC[2J"
+    echo "test: FAIL - pager sessions are not exactly 4 ready/ok windows with one ESC[2J and one DECTCEM hide each"
     status=1
 fi
 
