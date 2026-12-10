@@ -10,7 +10,7 @@ basalt は、作者が日常のテキスト作業を Unix 風 CUI で行え、�
 
 - **(a) 5 日間の dogfood**: 連続 5 日、この OS だけをローカル作業 (ノート、README、ファイル管理、ジョブ) に使い、データ損失がゼロである。毎日の作業ログと、クラッシュなしの通常使用の終了後にホスト側で `fsck.fat -n` を実行し、**完全に clean** であることで確認する。
 - **(b) 5 シャード + ホストテスト**: `scripts/test.sh` の `boot/kern/sh/fs/net` がすべて通り、`scripts/unit.sh` が通り、同じ入力で同じ結果になる。`test: OK` と frames のリークなしを必須とする。
-- **(c) メモリ予算**: 約 1,745 frames ≈6.8 MiB (fb を除く) の現状を基準に、frames は CUI 8 MiB 以下、GUI 16 MiB 以下、net は GUI 後から 1 MiB 以下の増分に収める (frames 総計 17 MiB 以下)。GOP framebuffer は別計上とする。
+- **(c) メモリ予算**: 約 7 MiB（1,800 frames 前後、fb 除く）の実測基準をもとに、frames は CUI 8 MiB 以下、GUI 16 MiB 以下、net は GUI 後から 1 MiB 以下の増分に収める (frames 総計 17 MiB 以下)。この基準は環境ごとの測定値であり、±数十 frames 程度は変動する。GOP framebuffer は別計上とする。
 - **(d) 差し替え可能性**: base image のアプリ/サービス (エディタ、コンポジタ、netd など) を別実装に差し替えても、カーネルを再ビルドせずに起動できる。kernel/ABI 契約の回帰テストは共通に通り、アプリ固有テストは差し替え先の仕様に従う。
 
 予算の基準: `meminfo` の frames (4 KiB 単位) と、`fb_info` の stride × height から計算する fb バイト数を分けて扱う。以下の CUI/GUI/net の MiB は frames を指し、fb を含めない。1024×768 の fb は約 3 MiB、1280×800 は約 4 MiB を別枠とする。
@@ -58,7 +58,7 @@ basalt は次の 5 層で構成する。依存方向は **app → rt → kernel*
 | **apps** | shell、editor、pager、ファイルツール、ターミナルエミュレータ。ユーザ空間で動く。 | base image の manifest で差し替える。カーネルを再ビルドしない。 |
 | **image** | manifest とファイル群。base image の内容を宣言し、build の入力になる。 | 差し替え可能。manifest と内容が一致し、ファイル順/レイアウトが決定的である。 |
 
-現状 (2026-12-10): kernel は frames/process/最小 IPC/IRQ/AHCI/virtio/PS2/serial/fb console を持つ。VFS/UDP はカーネル内にある。shm、汎用 input device、pty、compositor、netd、supervisor、manifest はまだない。固定上限は 8 プロセス、16 fd、8 ジョブ、8 UDP ソケット、1 物理コンソール。ABI は `int 0x80`、0–46 の 47 番号のうち 16 は予約で、46 個が定義済み。P8 で fd 64/jobs 16、P11 で procs 16、P12 で sockets 16 にする。
+現状 (2026-12-10): kernel は frames/process/最小 IPC/IRQ/AHCI/virtio/PS2/serial/fb console を持つ。VFS/UDP はカーネル内にある。shm、汎用 input device、pty、compositor、netd、supervisor はまだない。base image は `image/manifest` で宣言し、shell は引用・変数・glob・`;`/`&&`/`||`・履歴を持つ。固定上限は 8 プロセス、64 fd、16 ジョブ、8 UDP ソケット、1 物理コンソール。ABI は `int 0x80`、0–46 の 47 番号のうち 16 は予約で、46 個が定義済み。P11 で procs 16、P12 で sockets 16 にする。
 
 - カーネルはプロセス/メモリ/最小 IPC/IRQ/ブートストラップ用ドライバを**今は保持する**。VFS/UDP は fs/socket インターフェースの裏でカーネル内に置く。実装をユーザ空間へ移す場合も、ABI とアプリのテストを変えない。
 - compositor、netd、pty、editor はサービス/アプリとして扱う。GUI のポリシー (フォーカス、配置、入力ルーティング) をカーネルに置かない。
@@ -102,7 +102,7 @@ basalt は次の 5 層で構成する。依存方向は **app → rt → kernel*
 
 | Phase | 主題 | Demo | Serial / host assertion | メモリ予算 | やらないこと |
 |---|---|---|---|---|---|
-| **P8 CUI I** | エディタ、pager、`mv`（copy+unlink、非原子的）、`cp -r`、`rm -r`、`head/tail/sort`、shell の引用/glob/変数/`&&`/`;`、履歴、winsize、fd 64、jobs 16、base image manifest | 5 日間の dogfood。ノート編集、README 閲覧、ファイル整理、ジョブ操作。 | `edit: saved N`、`pager: ok`、`shell: glob/quote ok`、`winsize`、`mv: copy+unlink ok`、`meminfo ≤8 MiB (frames)`、`manifest: 内容一致/レイアウト決定`。 | ユーザバッファ ≤128 KiB、fd/jobs の増分 ≤8 KiB。CUI frames ≤8 MiB。 | GUI、net、procs>8、pty、TCP、temp+rename の all-or-nothing 保存 (P9)。 |
+| **P8 CUI I** | エディタ (vi 風、64 KiB、VT/winsize 使用、保存は in-place で P9 まで atomic でない)、pager、`mv`（copy+unlink、非原子的）、`cp -r`、`rm -r`、`head/tail/sort`、shell の引用/glob/変数/`&&`/`;`、履歴、winsize、fd 64、jobs 16、base image manifest | 5 日間の dogfood。ノート編集、README 閲覧、ファイル整理、ジョブ操作。 | `edit: saved N`、`pager: ok`、`shell: glob/quote ok`、`winsize`、`mv: copy+unlink ok`、`meminfo ≤8 MiB (frames)`、`manifest: 内容一致/レイアウト決定`。 | ユーザバッファ ≤128 KiB、fd/jobs の増分 ≤8 KiB。CUI frames ≤8 MiB。 | GUI、net、procs>8、pty、TCP、temp+rename の all-or-nothing 保存 (P9)。 |
 | **P9 CUI II** | `sync`、`rename`（FAT のディレクトリエントリ書き換え。ジャーナルなし）、アプリの all-or-nothing 保存（temp+rename）、クラッシュ整合性、故障注入、ホスト交換、時刻設定、設定ファイル | 保存中に QEMU を kill → 再起動 → 対象ファイルが旧版か新版のどちらか（混在しない）。ホストの `fsck.fat -n` は cross-link/lost chain/directory corruption なし（許容: FSInfo hint、`*.tmp` の残骸）。ホストとファイル交換。`date -s` と config。 | `rename: not journaled`、`save: old-or-new`、`fsck: no structural (host)`、`time: set`、`config: ok`、`meminfo ≤8 MiB (frames)`。 | 追加 ≤64 KiB。CUI frames ≤8 MiB。 | GUI、net、TCP。 |
 | **P10 継ぎ目** | `shm`、`fb_info/map`、`input` + PS/2 マウス、`wait_any`（複数待ち。既存 `SYS_WAIT=10` とは別）、`pty`、STREAM socket の予約 | `fbtest` が矩形を描く。`mousetest` が座標を出す。`waitt` が入力/ソケット/子/timeout を `wait_any` で待つ。`sock: stream enotsup`。pty で shell。 | `fb: 1024x768`、`input: mouse`、`wait_any: ok`、`pty: ok`、`sock: stream enotsup`。 | カーネル +≤64 KiB、イベントリング 2 KiB、pty 16 KiB (2 ペア; P11 の 2 端末用)、shm テスト 256 KiB (ユーザ)。CUI frames ≤8 MiB。 | compositor、DHCP/DNS、TCP。 |
 | **P11 GUI** | compositor、shm サーフェス、damage、pty ターミナル、タイリング、フォーカス、procs 16 | GUI で shell/エディタ。2 枚のタイル端末。クリックでフォーカス。 | `gfx: up`、`surface 640x400 ×2`、`damage N`、`focus term1`、`term: ready`、`procs: 16`、`meminfo ≤16 MiB (frames; fb 別)`、`fb: 3 MiB`。 | サーフェス 2.0 MiB (640×400×4 ×2)、compositor 64 KiB + terminal 64 KiB = 128 KiB のユーザスタック、procs +256 KiB。frames ≤16 MiB。fb 3 MiB (1024×768) は別。 | ツールキット、GPU、アニメーション、重なりウィンドウ、クリップボード、X11/Wayland。 |
@@ -110,6 +110,8 @@ basalt は次の 5 層で構成する。依存方向は **app → rt → kernel*
 | **P13 TCP** | STREAM ソケット、再送/ウィンドウ、ホストプロキシ | ホストへ TCP echo、小さな HTTP GET。 | `tcp: connect`、`tcp: echo`、`tcp: close`、host `tcp: ok`。 | +≤512 KiB (16 ストリーム)。frames の net 増分 ≤1 MiB。 | TLS、HTTP サーバ、IPv6、ゼロコピー、ユーザ空間 TCP。 |
 | **P14 堅牢化** | 電源断、バックアップ、性能、予算固定、1 週間運用 | GUI+net+CUI で 1 週間。保存中に電源断 → 再起動 → 対象ファイルが旧版か新版のどちらか。ホストの `fsck.fat -n` は構造破壊なし（許容: FSInfo hint、`*.tmp` の残骸）。 | `meminfo` 予算 (frames)、`save: old-or-new`、`fsck: no structural (host)`、`gfx: fps`、`procs: 16`、全シャード `OK`。 | 増やさない。frames ≤17 MiB; fb は別。 | capability 全面書き換え、マルチユーザ、32 procs (必要時のみ)、X11/Wayland。 |
 
+- **P8.0 (端末能力)**: コンソールに VT100/ANSI の最小部分集合 (CUP/ED/EL/SGR 反転/DECTCEM/CR、分割シーケンス対応) と `TIOCGWINSZ` を追加する。全画面アプリ (エディタ、pager) はこの端末能力に依存する。
+- **P8.3 (シェル言語と base image)**: fd を 64、shell のジョブ表を 16 にし、引用・`$NAME`/`${NAME}`/`$?`・`;`/`&&`/`||`・glob・32 行履歴を追加する。FAT の base image は `image/manifest` の class/name/source/順序だけから作り、host staging も source 列から導出し、app を差し替えても kernel class の image バイトが変わらないことをホストで検査する。シェル変数は子へ export しない (exec に env がない)。
 - P8 の 5 日 dogfood が失敗したら P10 に進まない。エディタ/pager/shell の摩擦を直す。
 - P9/P14 の `fsck: no structural` は serial ではなく、QEMU 終了後にホストで `fsck.fat -n` を実行するホスト検査である。クラッシュ後は対象ファイルが旧版か新版のどちらかで、cross-link/lost chain/directory corruption がないことを要求する。通常使用 (クラッシュなし) は完全 clean を要求する。ゲストに fsck コマンドは要求しない。
 - P11 の GUI は 1024×768 を既定とする。1280×800 は fb 4 MiB の別枠を許容し、frames は同じ予算に収める。
@@ -120,7 +122,7 @@ basalt は次の 5 層で構成する。依存方向は **app → rt → kernel*
 コミット/マージは次をすべて満たす。
 
 - **lint**: `scripts/lint.sh` が通る (`cargo fmt --all --check` と全クレートの clippy `-D warnings`)。
-- **host tests**: `scripts/unit.sh` が通る。現在は 61 テスト。純粋ロジックは `kcore` に置き、ホストで検査する。
+- **host tests**: `scripts/unit.sh` が通る。現在は 71 テスト。純粋ロジックは `kcore` に置き、ホストで検査する。
 - **5 シャード**: `scripts/test.sh` の `boot/kern/sh/fs/net` がすべて `test: OK`。TCG で決定的に通る。
 - **frames**: 各シャードの `frames:` 行の free 数がリークなく一致する。クラッシュ/例外は文書化されたトリガ以外で出さない。
 - **CI**: `.github/workflows/ci.yml` が lint → unit → test の順で通る。
@@ -146,7 +148,7 @@ basalt は次の 5 層で構成する。依存方向は **app → rt → kernel*
 |---|---|
 | **rt** | 各アプリに静的リンクする no_std ランタイム。syscall ラッパー、アロケータ、argv、I/O を持つ。現行 `ulib` を発展させる。 |
 | **ABI** | `common` にある syscall 番号/型。独立した層ではなく、app/rt と kernel の境界。 |
-| **handle** | この文書では fd や将来の shm/surface を指す総称。現行 ABI は fd 0–15 と、socket fd が内部で指す socket table index だけで、統一オブジェクト ID や shm はない。capability モデルではない。 |
+| **handle** | この文書では fd や将来の shm/surface を指す総称。現行 ABI は fd 0–63 と、socket fd が内部で指す socket table index だけで、統一オブジェクト ID や shm はない。capability モデルではない。 |
 | **service** | ユーザ空間で動く常駐プロセス。compositor、netd、pty、supervisor。 |
 | **app** | ユーザ空間のプログラム。shell、editor、pager、ファイルツール、ターミナルエミュレータ。 |
 | **surface** | shm 上に置くクライアント所有のピクセルバッファ (P11)。 |

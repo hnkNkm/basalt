@@ -10,6 +10,9 @@
 mod heap;
 mod mem;
 
+pub mod filetree;
+pub mod path;
+
 /// `alloc` for every program (`Vec`, `String`, `Box`, `format!`): the global
 /// allocator lives in this crate and grows only through `brk`. Programs use
 /// it as `ulib::alloc::...` and need no `extern crate alloc;` of their own.
@@ -19,7 +22,7 @@ use core::arch::asm;
 
 pub use common::{
     civil_from_days, civil_from_epoch, days_from_civil, epoch_from_civil, wifcontinued, wifstopped,
-    wstopsig, DirEnt, SigFrame, SockAddr, Stat, Termios, CONT_TAG, CWD_MAX, ECHO, ECHOE,
+    wstopsig, DirEnt, SigFrame, SockAddr, Stat, Termios, Winsize, CONT_TAG, CWD_MAX, ECHO, ECHOE,
     FD_CLOEXEC, F_GETFD, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, MMAP_BASE, MMAP_END,
     MMAP_MAX_BYTES, MSG_DONTWAIT, NSIG, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
     PROT_EXEC, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGCHLD, SIGCONT,
@@ -32,8 +35,8 @@ pub use common::{
     SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SETSID,
     SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT,
     SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD,
-    TCGETS, TCSETS, TIOCGPGRP, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, UDP_MAX_PAYLOAD, VEOF, VERASE,
-    VKILL, VMIN, VTIME, WCONTINUED, WNOHANG, WUNTRACED,
+    TCGETS, TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, UDP_MAX_PAYLOAD, VEOF,
+    VERASE, VKILL, VMIN, VTIME, WCONTINUED, WNOHANG, WUNTRACED,
 };
 
 use core::ffi::{c_char, CStr};
@@ -309,9 +312,9 @@ pub fn getsid(pid: u64) -> i64 {
     unsafe { raw_syscall(SYS_GETSID, pid, 0, 0) as i64 }
 }
 
-/// Raw `ioctl(fd, request, arg)`. `arg` is a user pointer for the termios and
-/// process-group requests; see [`tcgets`], [`tcsets`], [`tiocgpgrp`] and
-/// [`tiocspgrp`].
+/// Raw `ioctl(fd, request, arg)`. `arg` is a user pointer for the termios,
+/// winsize and process-group requests; see [`tcgets`], [`tcsets`],
+/// [`tiocgwinsz`], [`tiocgpgrp`] and [`tiocspgrp`].
 pub fn ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     unsafe { raw_syscall(SYS_IOCTL, fd, request, arg) as i64 }
 }
@@ -319,6 +322,12 @@ pub fn ioctl(fd: u64, request: u64, arg: u64) -> i64 {
 /// `TCGETS`: read the console tty attributes, 0 or -1.
 pub fn tcgets(fd: u64, out: &mut Termios) -> i64 {
     ioctl(fd, TCGETS, out as *mut Termios as u64)
+}
+
+/// `TIOCGWINSZ`: read the console text size (rows/cols; xpixel/ypixel are
+/// 0), 0 or -1.
+pub fn tiocgwinsz(fd: u64, out: &mut Winsize) -> i64 {
+    ioctl(fd, TIOCGWINSZ, out as *mut Winsize as u64)
 }
 
 /// `TCSETS`: replace the console tty attributes (whole-block validation), 0

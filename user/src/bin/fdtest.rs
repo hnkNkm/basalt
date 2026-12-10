@@ -19,7 +19,11 @@
 //! unknown pid, `setsid` refusal for a group leader, a forked child's new
 //! session visible to the parent while the child is a Zombie, and a session
 //! leader that cannot `setpgid` itself or be moved back to the parent's
-//! group). Leaves no file behind.
+//! group), the console winsize (333-335: `TIOCGWINSZ` on fd 0 reports
+//! 160x100, a non-console/invalid fd and kernel/unmapped pointers are -1),
+//! and the 64-slot fd table (336-338: fill 0..63, the next open/dup fails,
+//! closing one slot frees it again; fd 99 stays invalid from 306).
+//! Leaves no file behind.
 //! Prints `fdtest: ok`, or `fdtest: FAIL <n>` naming the first failed check,
 //! then exits.
 #![no_std]
@@ -30,13 +34,13 @@ use ulib::{
     chdir, close, dup, dup2, exit, fcntl_getfd, fcntl_setfd, fork, getdents, getpgid, getpid,
     getsid, kill, lseek, mkdir, mmap, munmap, open_cstr, pipe, pipe_flags, raw_syscall, read,
     rmdir, setpgid, setsid, sig_ignore, sigaction_raw, stat, tcgetpgrp, tcgets, tcsets, tiocgpgrp,
-    tiocspgrp, unlink, wait, wait_nohang, write, yield_now, DirEnt, Stat, Termios, ECHO, ECHOE,
-    FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY,
-    O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGTTOU,
-    SIGUSR1, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_FCNTL, SYS_GETCWD,
-    SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RMDIR, SYS_SIGRETURN,
-    SYS_SOCKET, SYS_STAT, SYS_UNLINK, SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGPGRP, TIOCSPGRP,
-    VEOF, VERASE, VKILL, VMIN, VTIME,
+    tiocgwinsz, tiocspgrp, unlink, wait, wait_nohang, write, yield_now, DirEnt, Stat, Termios,
+    Winsize, ECHO, ECHOE, FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, O_APPEND,
+    O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END,
+    SEEK_SET, SIGKILL, SIGTTOU, SIGUSR1, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR,
+    SYS_EXEC, SYS_FCNTL, SYS_GETCWD, SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN, SYS_PIPE,
+    SYS_READ, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_UNLINK, SYS_WAIT, SYS_WRITE,
+    TCGETS, TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCSPGRP, VEOF, VERASE, VKILL, VMIN, VTIME,
 };
 
 /// A kernel-text pointer and an address no user mapping covers.
@@ -1193,6 +1197,55 @@ pub extern "C" fn _start() -> ! {
     // index dst[0]).
     let mut empty = [0u8; 0];
     check(read(0, &mut empty) == 0, 332);
+
+    // Console text size: the 1280x800 framebuffer is 160x100 8x8 cells.
+    let mut ws = Winsize::default();
+    check(
+        tiocgwinsz(0, &mut ws) == 0
+            && ws.cols == 160
+            && ws.rows == 100
+            && ws.xpixel == 0
+            && ws.ypixel == 0,
+        333,
+    );
+    check(
+        tiocgwinsz(1, &mut ws) == -1 && tiocgwinsz(99, &mut ws) == -1,
+        334,
+    );
+    check(
+        unsafe { raw_syscall(SYS_IOCTL, 0, TIOCGWINSZ, KERNEL_PTR) } == ERR
+            && unsafe { raw_syscall(SYS_IOCTL, 0, TIOCGWINSZ, UNMAPPED_PTR) } == ERR,
+        335,
+    );
+
+    // The table has 64 slots (0..63). Fill every one: 0/1/2 are open, the
+    // first file gets fd 3, and 60 dups fill 4..63. The 65th open/dup fails,
+    // but closing one slot makes it available again.
+    let base = open_cstr(c"demo.txt", O_RDONLY);
+    check(base == 3, 336);
+    let mut fds = [-1i64; 64];
+    fds[0] = base;
+    let mut nfds = 1usize;
+    while nfds < 61 {
+        let d = dup(base as u64);
+        check(d >= 0, 336);
+        fds[nfds] = d;
+        nfds += 1;
+    }
+    check(fcntl_getfd(63) == 0, 337);
+    check(
+        open_cstr(c"demo.txt", O_RDONLY) == -1 && dup(base as u64) == -1,
+        337,
+    );
+    check(close(fds[60] as u64) == 0, 338);
+    let reopened = open_cstr(c"demo.txt", O_RDONLY);
+    check(reopened == 63, 338);
+    fds[60] = reopened;
+    let mut i = 0;
+    while i < nfds {
+        check(close(fds[i] as u64) == 0, 338);
+        i += 1;
+    }
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)

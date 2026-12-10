@@ -17,15 +17,16 @@ use crate::process::{self, Wait, WaitResult};
 use alloc::string::String;
 use alloc::vec::Vec;
 use common::{
-    DirEnt, SockAddr, Stat, Termios, CWD_MAX, F_GETFD, F_SETFD, KIND_DIR, KIND_FILE, MSG_DONTWAIT,
-    O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGFRAME_STATUS, SOCK_DGRAM,
-    SPAWN_PGID_NEW_FG, STDIN_FILENO, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP, SYS_DUP2,
-    SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID,
-    SYS_GETPID, SYS_GETSID, SYS_IOCTL, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT,
-    SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID,
-    SYS_SETSID, SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN,
-    SYS_STAT, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
-    SYS_YIELD, TCGETS, TCSETS, TIOCGPGRP, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, UDP_MAX_PAYLOAD,
+    DirEnt, SockAddr, Stat, Termios, Winsize, CWD_MAX, F_GETFD, F_SETFD, KIND_DIR, KIND_FILE,
+    MSG_DONTWAIT, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGFRAME_STATUS,
+    SOCK_DGRAM, SPAWN_PGID_NEW_FG, STDIN_FILENO, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP,
+    SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS,
+    SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_IOCTL, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
+    SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO,
+    SYS_SETPGID, SYS_SETSID, SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET,
+    SYS_SPAWN, SYS_STAT, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT,
+    SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP,
+    UDP_MAX_PAYLOAD,
 };
 use kcore::path::{self, Cwd};
 
@@ -403,6 +404,17 @@ fn termios_to_user(ptr: u64, t: &Termios) -> bool {
     process::copy_to_user(ptr, bytes).is_ok()
 }
 
+fn winsize_to_user(ptr: u64, w: &Winsize) -> bool {
+    let n = core::mem::size_of::<Winsize>() as u64;
+    if process::validate_user_range(ptr, n, true).is_err() {
+        return false;
+    }
+    // SAFETY: `w` is a live Winsize; the byte slice is exactly its size.
+    let bytes =
+        unsafe { core::slice::from_raw_parts(w as *const Winsize as *const u8, n as usize) };
+    process::copy_to_user(ptr, bytes).is_ok()
+}
+
 fn u64_from_user(ptr: u64) -> Option<u64> {
     if process::validate_user_range(ptr, 8, false).is_err() {
         return None;
@@ -420,8 +432,8 @@ fn u64_to_user(ptr: u64, v: u64) -> bool {
 }
 
 /// `ioctl(fd, request, arg)`: `TCGETS`/`TCSETS` copy one `Termios`;
-/// `TIOCGPGRP`/`TIOCSPGRP` copy one `u64` pgrp; `TIOCSCTTY`/`TIOCNOTTY`
-/// attach/detach the controlling terminal. TCSETS validates the WHOLE block
+/// `TIOCGWINSZ` copies one `Winsize`; `TIOCGPGRP`/`TIOCSPGRP` copy one `u64`
+/// pgrp; `TIOCSCTTY`/`TIOCNOTTY` attach/detach the controlling terminal. TCSETS validates the WHOLE block
 /// before committing anything. TIOCSPGRP follows `tcsetpgrp` exactly:
 /// pgrp 0 and a group with no alive member are -1, and a caller outside the
 /// foreground group gets SIGTTOU and restarts unless it blocks/ignores it.
@@ -459,6 +471,25 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> IoctlResult {
         } else {
             SYSCALL_ERR
         }),
+        TIOCGWINSZ => {
+            // The framebuffer may be absent (serial-only boot); then there is
+            // no character grid to report.
+            let Some((cols, rows)) = crate::console::size() else {
+                return IoctlResult::Done(SYSCALL_ERR);
+            };
+            let ws = Winsize {
+                rows,
+                cols,
+                xpixel: 0,
+                ypixel: 0,
+            };
+            let v = if winsize_to_user(arg, &ws) {
+                0
+            } else {
+                SYSCALL_ERR
+            };
+            IoctlResult::Done(v)
+        }
         TIOCGPGRP => {
             let pgid = process::tty_getpgrp();
             let v = if u64_to_user(arg, pgid) {

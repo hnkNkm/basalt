@@ -68,6 +68,11 @@ if [ -z "${P5_SHARD:-}" ]; then
     build_t0=$(date +%s)
     scripts/build.sh
     build_seconds=$(( $(date +%s) - build_t0 ))
+    python3 scripts/manifest_check.py --self-test || exit 1
+    python3 scripts/manifest_check.py build/os.img image/manifest || {
+        echo "test: FAIL - base image does not match image/manifest" >&2
+        exit 1
+    }
     : > serial.log
     if [ "$NET" = 1 ]; then
         python3 scripts/udp_host.py ports $((2 * shard_count)) > build/shard-ports.txt
@@ -182,6 +187,8 @@ QEMU_LOG=$D/qemu.log
 MONITOR=$D/monitor.fifo
 SERIAL_IN=$D/serial.in
 SERIAL_OUT=$D/serial.out
+SERIAL_RAW=$D/serial.raw
+ESC_SHOW=$(printf '\033[?25h')
 IMG=$D/os.img
 VARS=$D/VARS.fd
 BOOT_TIMEOUT=120   # seconds to reach the kernel banner + shell prompt
@@ -209,7 +216,7 @@ else
     NETARGS="-nic none"
 fi
 
-rm -f "$LOG" "$QEMU_LOG" "$MONITOR" "$SERIAL_IN" "$SERIAL_OUT"
+rm -f "$LOG" "$SERIAL_RAW" "$QEMU_LOG" "$MONITOR" "$SERIAL_IN" "$SERIAL_OUT"
 mkfifo "$MONITOR" "$SERIAL_IN" "$SERIAL_OUT"
 qemu_pid=
 serial_pid=
@@ -238,7 +245,13 @@ exec 3<>"$MONITOR"
 exec 4<>"$SERIAL_IN"
 exec 5<>"$SERIAL_OUT"
 : > "$LOG"
-cat "$SERIAL_OUT" > "$LOG" &
+# serial.log is the filtered view used by line-anchored assertions;
+# serial.raw is the authoritative raw serial. The only bytes dropped from the
+# filtered view are ESC[?25h cursor-show sequences (the shell's restore_tty
+# and full-screen app renders). The byte filter keeps `$ ` prompts at column 0
+# without line buffering; one process owns the FIFO and both logs, so cleanup
+# kills it directly (no orphaned `cat` holding the write end).
+python3 -u scripts/serial_filter.py "$SERIAL_OUT" "$LOG" "$SERIAL_RAW" &
 serial_pid=$!
 exec 5>&-
 
@@ -271,6 +284,33 @@ now_ms() {
 log_count() {
     n=$(grep -c "$1" "$LOG" 2>/dev/null) || n=0
     printf '%s\n' "${n:-0}"
+}
+
+# Number of literal occurrences (not lines): pager/editor renders place all
+# status text on one long serial line.
+log_occ() {
+    n=$(grep -F -o -- "$1" "$LOG" 2>/dev/null | wc -l | tr -d ' ') || n=0
+    printf '%s\n' "${n:-0}"
+}
+
+# wait_log_occ PATTERN WANT LABEL TIMEOUT: bounded poll for literal occurrences.
+wait_log_occ() {
+    pattern=$1
+    want=$2
+    label=$3
+    limit=$4
+    deadline=$(( $(date +%s) + limit ))
+    while [ "$(log_occ "$pattern")" -lt "$want" ]; do
+        if ! qemu_alive; then
+            echo "test: FAIL - QEMU exited while waiting for $label" >&2
+            return 1
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            echo "test: FAIL - timed out after ${limit}s waiting for $label" >&2
+            return 1
+        fi
+        sleep "$POLL"
+    done
 }
 
 # Number of shell prompts emitted so far. The prompt is a partial line while
@@ -317,6 +357,7 @@ key_for() {
         '>') printf 'shift-dot\n' ;;
         '<') printf 'shift-comma\n' ;;
         '&') printf 'shift-7\n' ;;
+        'G') printf 'shift-g\n' ;;
         *) printf '%s\n' "$1" ;;
     esac
 }
@@ -421,7 +462,8 @@ run_interactive() {
 # --- User-space shell (sh.elf) helpers -------------------------------------
 # Inside sh the kernel's `^> ` prompt is gone; sh prints `$ ` instead. Every
 # prompt line starts with `$ ` (the typed command follows on the same line),
-# so counting `^\$ ` lines counts prompts.
+# so counting `^\$ ` lines counts prompts. The serial capture strips the
+# shell's ESC[?25h cursor-show sequence, so it can never prefix a prompt.
 sh_prompt_count() {
     log_count '^\$ '
 }
@@ -497,6 +539,43 @@ sh_cmd_input_ps2() {
     send_keys_ps2 "$1"
     send_keys_ps2 "$2"
     wait_sh_prompt $((before + 1)) "'$1' input (PS/2)"
+}
+
+# sh_edit FILE: type `edit FILE` and wait until the editor has entered raw
+# mode and drawn its first frame. The caller types keys (send_text/send_esc
+# for PS/2 Esc, serial lines for `:wq`/`:q!`) and then calls sh_edit_finish.
+SH_EDIT_PROMPT=0
+SH_EDIT_QUIT=0
+sh_edit() {
+    SH_EDIT_PROMPT=$(sh_prompt_count)
+    SH_EDIT_QUIT=$(log_count '^edit: quit$')
+    ready_before=$(log_count '^edit: ready ')
+    send_keys "edit $1"
+    wait_log_count '^edit: ready ' $((ready_before + 1)) "edit $1 ready" "$PROMPT_TIMEOUT" || return 1
+}
+
+# sh_edit_finish LABEL [TIMEOUT]: wait for `edit: quit` and the next sh prompt.
+sh_edit_finish() {
+    wait_log_count '^edit: quit$' $((SH_EDIT_QUIT + 1)) "edit to quit ($1)" "${2:-$PROMPT_TIMEOUT}" || return 1
+    wait_sh_prompt $((SH_EDIT_PROMPT + 1)) "edit quit ($1)" "${2:-$PROMPT_TIMEOUT}" || return 1
+}
+
+# sh_pager FILE: run `pager FILE`, wait for the ready marker. The caller sends
+# keys with send_text (PS/2) and then calls sh_pager_finish.
+SH_PAGER_PROMPT=0
+SH_PAGER_OK=0
+sh_pager() {
+    SH_PAGER_PROMPT=$(sh_prompt_count)
+    SH_PAGER_OK=$(log_count '^pager: ok$')
+    ready_before=$(log_count '^pager: ready ')
+    send_keys "pager $1"
+    wait_log_count '^pager: ready ' $((ready_before + 1)) "pager $1 ready" "$PROMPT_TIMEOUT" || return 1
+}
+
+# sh_pager_finish LABEL [TIMEOUT]: wait for `pager: ok` and the next prompt.
+sh_pager_finish() {
+    wait_log_count '^pager: ok$' $((SH_PAGER_OK + 1)) "pager to finish ($1)" "${2:-$PROMPT_TIMEOUT}" || return 1
+    wait_sh_prompt $((SH_PAGER_PROMPT + 1)) "pager quit ($1)" "${2:-$PROMPT_TIMEOUT}" || return 1
 }
 
 # wait_prompt_after_last_done LABEL [TIMEOUT]: the script child prints a `$ `
@@ -729,6 +808,140 @@ sh_write_session() {
     sh_script tests/write.sh
 }
 
+# sh_tools_warmup: load the new file tools and exercise head/tail/sort/cp -r/
+# mv/rm -r once on /tmp scratch, then clean it all up for the measured run.
+sh_tools_warmup() {
+    sh_script tests/toolw.sh
+}
+
+# sh_tools_session: the measured tools session. It leaves only CPR (the
+# recursive copy host-side mtools verifies and then removes from the image);
+# every /tmp scratch tree and the FAT source are cleaned up by the script.
+sh_tools_session() {
+    sh_script tests/tools.sh
+}
+
+# sh_edit_warmup: load edit.elf and exercise raw-mode entry, insert, save and
+# quit on tmpfs scratch files, then remove them. The measured run then starts
+# with the ELF snapshot and the allocator warm; the scratch files never reach
+# the FAT image.
+sh_edit_warmup() {
+    sh_cmd "rm /tmp/neww" || return 1
+    sh_cmd "wr /tmp/edw base" || return 1
+    sh_edit /tmp/edw || return 1
+    send_text "iwarm"
+    send_keys ""
+    send_esc
+    send_keys ":w"
+    wait_log_count '^edit: saved 10$' 1 "the :w saved marker" "$PROMPT_TIMEOUT" || return 1
+    send_keys ":wq"
+    sh_edit_finish "/tmp/edw" || return 1
+    sh_cmd "rm /tmp/edw" || return 1
+    sh_edit /tmp/neww || return 1
+    send_text "iwarm"
+    send_esc
+    send_keys ":wq"
+    sh_edit_finish "/tmp/neww" || return 1
+    sh_cmd "rm /tmp/neww" || return 1
+}
+
+# sh_edit_session: the measured full-screen editor session on FAT files.
+# ed.txt starts as "base\n"; `ihello` + Enter yields "hello\nbase\n" (11
+# bytes). new.txt is created with "abc" (3-byte buffer, 4 bytes with the final
+# newline). The third run modifies ed.txt in memory, proves `:q` refuses, then
+# `:q!` leaves the file untouched.
+sh_edit_session() {
+    # The measured save counts must not depend on a leftover from an earlier
+    # run. `rm` prints an error for a missing file but sh_cmd still returns to
+    # the prompt, so this does not fail the script.
+    sh_cmd "rm new.txt" || return 1
+    sh_cmd "wr ed.txt base" || return 1
+    sh_edit ed.txt || return 1
+    send_text "ihello"
+    send_keys ""
+    send_esc
+    send_keys ":wq"
+    sh_edit_finish "ed.txt save" || return 1
+    sh_cmd "cat ed.txt" || return 1
+
+    sh_edit new.txt || return 1
+    send_text "iabc"
+    send_esc
+    send_keys ":wq"
+    sh_edit_finish "new.txt save" || return 1
+    sh_cmd "cat new.txt" || return 1
+
+    sh_edit ed.txt || return 1
+    send_text "x"
+    send_keys ":q"
+    wait_log_count 'edit: unsaved changes' 1 "the :q refusal" "$PROMPT_TIMEOUT" || return 1
+    send_keys ":q!"
+    sh_edit_finish "ed.txt q!" || return 1
+    sh_cmd "cat ed.txt" || return 1
+
+    # A non-tty stdin and an existing directory are refused before raw mode;
+    # neither may silently become an empty buffer.
+    sh_cmd "edit ed.txt < demo.txt" || return 1
+    sh_cmd "edit efi" || return 1
+}
+
+# sh_hello_cursor: a plain child (`hello`) must make the shell's restore_tty
+# append ESC[?25h to the authoritative raw serial. serial.log is filtered and
+# cannot be used for this count.
+sh_hello_cursor() {
+    before=$(grep -F -o "$ESC_SHOW" "$SERIAL_RAW" 2>/dev/null | wc -l | tr -d ' ')
+    sh_cmd "hello" || return 1
+    after=$(grep -F -o "$ESC_SHOW" "$SERIAL_RAW" 2>/dev/null | wc -l | tr -d ' ')
+    if [ "$after" -le "$before" ]; then
+        echo "test: FAIL - the shell did not emit ESC[?25h after a plain child (raw $before -> $after)" >&2
+        return 1
+    fi
+}
+
+# sh_pager_warmup: load pager.elf and exercise the demo page and the truncated
+# 3 MiB file before the measured session (the ELF snapshot and buffer pages
+# are warm for frame equality).
+sh_pager_warmup() {
+    sh_pager demo.txt || return 1
+    send_text "fbjkgq"
+    sh_pager_finish "demo.txt warmup" || return 1
+    sh_pager big.bin || return 1
+    send_text "q"
+    sh_pager_finish "big.bin warmup" || return 1
+}
+
+# sh_pager_session: the measured pager runs plus the missing-file/directory
+# error paths. The pager is read-only, so the FAT image is unchanged.
+sh_pager_session() {
+    sh_pager demo.txt || return 1
+    send_text "fbjkgq"
+    sh_pager_finish "demo.txt" || return 1
+
+    # The 3 MiB file has 513 lines; page/line moves change the status text.
+    # Rendering has no newline per key, so count literal occurrences rather
+    # than log lines. The warm-up's initial 1/513 is the baseline.
+    base1=$(log_occ 'big.bin 1/513')
+    sh_pager big.bin || return 1
+    wait_log_occ 'big.bin 1/513' $((base1 + 1)) "big.bin initial status" "$PROMPT_TIMEOUT" || return 1
+    send_text "f"
+    wait_log_occ 'big.bin 100/513' 1 "big.bin f -> 100/513" "$PROMPT_TIMEOUT" || return 1
+    send_text " "
+    wait_log_occ 'big.bin 199/513' 1 "big.bin space -> 199/513" "$PROMPT_TIMEOUT" || return 1
+    send_text "b"
+    wait_log_occ 'big.bin 100/513' 2 "big.bin b -> 100/513 (second)" "$PROMPT_TIMEOUT" || return 1
+    send_text "G"
+    wait_log_occ 'big.bin 415/513' 1 "big.bin G -> 415/513" "$PROMPT_TIMEOUT" || return 1
+    send_text "g"
+    wait_log_occ 'big.bin 1/513' $((base1 + 2)) "big.bin g -> 1/513 (second)" "$PROMPT_TIMEOUT" || return 1
+    send_text "q"
+    sh_pager_finish "big.bin" || return 1
+
+    sh_cmd "pager nosuch" || return 1
+    sh_cmd "pager efi" || return 1
+    sh_cmd "pager demo.txt < demo.txt" || return 1
+    sh_hello_cursor || return 1
+}
+
 # sh_vfs_session: `vfst` (devfs/tmpfs/procfs/exec from /tmp) and the short
 # mount transcript; run in both the warm-up and the measured fs session.
 sh_vfs_session() {
@@ -795,13 +1008,28 @@ sh_net_session() {
     NET_RECV_OK=1
 }
 
+# sh_jobslots_session: fill the shell job table as far as MAX_PROCS=8 allows
+# (the shell plus 7 live stages). The table itself is 16 entries; job numbers
+# are the lowest free slots, so with an empty table they are 1..7. `fg` is a
+# builtin, so it can wait for the highest job without needing a free process
+# slot; the others finish while it waits and the next prompt reaps them.
+sh_jobslots_session() {
+    i=0
+    while [ "$i" -lt 7 ]; do
+        sh_cmd "sleep 4000 &" || return 1
+        i=$((i + 1))
+    done
+    sh_cmd "jobs" || return 1
+    sh_cmd "fg" "$SPIN_TIMEOUT" || return 1
+}
+
 # sh_jobs_session: background jobs. `sleep 4000 &` must not block the shell
 # (jobs and echo run at once; the job's own output and its `[N] done` line
 # come later), `busy &` is ended with `kill -15 <pid>` (status 143), `fg`
 # waits for a sleeping job (its duration lands in FG_MS).
 sh_jobs_session() {
     ok_before=$(log_count 'sleep: ok$')
-    sh_cmd "sleep 4000 &" || return 1
+    sh_cmd "sleep 4000 & echo bglist" || return 1
     sh_cmd "jobs" || return 1
     sh_cmd "echo still" || return 1
     wait_log_count 'sleep: ok$' $((ok_before + 1)) "the background sleep to finish" "$PROMPT_TIMEOUT" || return 1
@@ -1082,6 +1310,7 @@ drive_shard() {
         # self-stopping batch (deadlock breaker).
         run_cmd "run jobt.elf" "$SPIN_TIMEOUT" || return 1
         run_cmd "run ttyt.elf" "$SPIN_TIMEOUT" || return 1
+        run_cmd "run winsz.elf" || return 1
         run_cmd "run selfstop.elf" "$SPIN_TIMEOUT" || return 1
     fi
 
@@ -1096,12 +1325,14 @@ drive_shard() {
                 sh_script tests/core.sh || return 1
                 sh_cmd_input "echo.elf" "zz" || return 1
                 sh_script tests/ext.sh || return 1
+                sh_script tests/lang.sh || return 1
                 sh_ctrl_c_session || return 1
                 sh_interrupt "busy | wc" || return 1
                 sh_sig_session || return 1
                 sh_jobs_session || return 1
                 sh_jobctl_session || return 1
                 sh_cmd "ttyt session" || return 1
+                sh_cmd "winsz" || return 1
                 sh_tty_termios wx y || return 1
                 sh_tty_canon wx y || return 1
                 sh_tty_raw || return 1
@@ -1115,6 +1346,9 @@ drive_shard() {
             fs)
                 sh_vfs_session || return 1
                 sh_write_warmup || return 1
+                sh_tools_warmup || return 1
+                sh_edit_warmup || return 1
+                sh_pager_warmup || return 1
                 sh_interrupt "busy | wc" || return 1
                 sh_cwd_session cleanup || return 1
                 sh_big_warmup || return 1
@@ -1224,10 +1458,12 @@ drive_shard() {
         # stdin, mmap/fork/cpuhard, Ctrl-C, signals, jobs and smpt. The bulk
         # is a guest script; host-driven parts inject Ctrl-C or console stdin.
         sh_start || return 1
+        sh_jobslots_session || return 1
         sh_script tests/kill.sh || return 1
         sh_script tests/core.sh || return 1
         sh_cmd_input_ps2 "echo.elf" "zz" || return 1
         sh_script tests/ext.sh || return 1
+        sh_script tests/lang.sh || return 1
         sh_ctrl_c_session || return 1
         sh_interrupt "busy | wc" || return 1
         sh_ps2_echo_session || return 1
@@ -1242,6 +1478,7 @@ drive_shard() {
         sh_jobs_session || return 1
         sh_jobctl_session || return 1
         sh_cmd "ttyt session" || return 1
+        sh_cmd "winsz" || return 1
         sh_tty_session || return 1
         # Dead-slot reaping proof. 8 slots - 1 (sh) = 7 usable. spawnt itself
         # needs 1 and, at its peak, one live child (args, panic, then the
@@ -1267,8 +1504,11 @@ drive_shard() {
         sh_start || return 1
         sh_vfs_session || return 1
         sh_write_session || return 1
+        sh_edit_session || return 1
+        sh_pager_session || return 1
         sh_interrupt "busy | wc" || return 1
         sh_cwd_session || return 1
+        sh_tools_session || return 1
         sh_big_session || return 1
         sh_exec_hello || return 1
         run_cmd "meminfo" || return 1
@@ -1633,6 +1873,18 @@ fi
 
 if ! awk '/^> run fdtest\.elf$/{cmd=NR; loaded=0; runs++} /^run: loaded .fdtest\.elf./{if (cmd) loaded=NR} /^fdtest: ok$/{if (loaded && runs>=2) done_ok=NR} /^> /{if (done_ok && NR > done_ok) done=NR} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); if (!done) before=v; else if (!after) after=v} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
     echo "test: FAIL - free frame count changed around the measured fdtest.elf run"
+    status=1
+fi
+
+# winsz: TIOCGWINSZ reports the 160x100 cell grid, then the VT subset draws a
+# box (its escape bytes stay in the serial log) and prints the ready line.
+if ! awk '/^> run winsz\.elf$/{cmd=NR; loaded=0; size=0; ok=0} /^run: loaded .winsz\.elf./{if (cmd) loaded=NR} /^winsz: 160x100$/{if (loaded && NR > loaded) size=NR} /^winsz: vt ok$/{if (size && NR > size) ok=NR} /^> /{if (ok && NR > ok) done=1} END{exit done?0:1}' "$LOG"; then
+    echo "test: FAIL - winsz.elf did not report 160x100, draw its box and print 'winsz: vt ok' in order"
+    status=1
+fi
+
+if grep -q "winsz: FAIL" "$LOG"; then
+    echo "test: FAIL - winsz reported a failing check"
     status=1
 fi
 
@@ -2195,6 +2447,17 @@ if grep -q "ttyt: session FAIL" "$LOG"; then
     status=1
 fi
 
+# winsz through the user shell: 160x100, the VT demo, then the next prompt.
+if ! awk "$SHS"' ins && /^\$ winsz$/{st=1; next} ins && st==1 && /^winsz: 160x100$/{st=2; next} ins && st==2 && /^winsz: vt ok$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'winsz' did not report 160x100, print 'winsz: vt ok' and return to the prompt"
+    status=1
+fi
+
+if grep -q "winsz: FAIL" "$LOG"; then
+    echo "test: FAIL - winsz reported a failing check"
+    status=1
+fi
+
 # ttyt termios: live kernel echo of `ab` + Backspace + `c` in the measured
 # section must appear once, read must return `ac\n`, and the program must
 # report ok. Canon has the same sequence below, so scope both by section.
@@ -2450,6 +2713,188 @@ sh_expect 1 "cd /TMP" '^sh: cd: /TMP: not found$'
 sh_expect 2 "cat uptime" '^up [0-9]+\.[0-9][0-9] s$'
 sh_expect 1 "cd /"
 
+sh_expect 1 "edit ed.txt < demo.txt" '^edit: ed\.txt: not a tty$' '^sh: edit: exited with status 1$'
+sh_expect 1 "edit efi" '^edit: efi: cannot open$' '^sh: edit: exited with status 1$'
+
+# --- Full-screen editor (measured fs sh session). `ed.txt` starts as "base\n";
+# `ihello` + Enter inserts a line and saves "hello\nbase\n" (11 bytes).
+# `new.txt` is created with "abc" (4 bytes with the final newline). The third
+# run modifies ed.txt in memory, `:q` refuses, and `:q!` leaves the file
+# unchanged. The warm-up run uses distinct /tmp files, so the saved byte
+# counts are unambiguous.
+if ! awk "$SHS"' ins && /^\$ cat ed\.txt$/{st=1; next} ins && st==1 && /^hello$/{h=1; next} ins && st==1 && h && /^base$/{st=2; next} ins && st==2 && /^\$ /{ok++; st=0} END{exit (ok>=2)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'cat ed.txt' did not show the editor's 'hello' + 'base' after both runs"
+    status=1
+fi
+if ! awk "$SHS"' ins && /^\$ cat new\.txt$/{st=1; next} ins && st==1 && /^abc$/{st=2; next} ins && st==2 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'cat new.txt' did not show 'abc' after the editor created it"
+    status=1
+fi
+if ! grep -q '^edit: ready 160x100$' "$LOG"; then
+    echo "test: FAIL - the editor did not print 'edit: ready 160x100'"
+    status=1
+fi
+if [ "$(grep -c '^edit: saved 11$' "$LOG")" -ne 1 ]; then
+    echo "test: FAIL - the editor did not report exactly one 'edit: saved 11' for ed.txt"
+    status=1
+fi
+if [ "$(grep -c '^edit: saved 4$' "$LOG")" -ne 1 ]; then
+    echo "test: FAIL - the editor did not report exactly one 'edit: saved 4' for new.txt"
+    status=1
+fi
+
+# `:w` keeps the editor screen (no extra DECTCEM hide/clear) but still shows
+# its serial marker and the visible `saved N` message line.
+if [ "$(grep -c '^edit: saved 10$' "$LOG")" -ne 2 ]; then
+    echo "test: FAIL - ':w' did not add its own 'edit: saved 10' serial marker"
+    status=1
+fi
+if ! grep -Fq ';1Hsaved 10' "$LOG"; then
+    echo "test: FAIL - ':w' did not show 'saved 10' on the message line"
+    status=1
+fi
+if ! grep -q 'edit: unsaved changes' "$LOG"; then
+    echo "test: FAIL - ':q' with unsaved changes did not report 'edit: unsaved changes'"
+    status=1
+fi
+if grep -q 'edit: FAIL' "$LOG"; then
+    echo "test: FAIL - the editor reported a failing check"
+    status=1
+fi
+
+# The status shows the real two-line file (a trailing newline is not an extra
+# empty line), and the editor clears the screen once per session, not per key.
+if ! grep -q 'ed\.txt 2/2 11B' "$LOG"; then
+    echo "test: FAIL - the editor status did not show ed.txt as a 2-line, 11-byte file"
+    status=1
+fi
+if grep -q 'ed\.txt [0-9]*/3 11B' "$LOG"; then
+    echo "test: FAIL - the editor counted a phantom line after the trailing newline"
+    status=1
+fi
+# Each editor session must clear exactly once (ESC[2J) and hide the cursor
+# once, between `edit: ready` and `edit: quit`. Scope per session so the pager
+# and boot firmware cannot change the count.
+esc_2j=$(printf '\033[2J')
+esc_hide=$(printf '\033[?25l')
+if ! ESC_2J="$esc_2j" ESC_HIDE="$esc_hide" awk '
+    function count_lit(s, lit,   n, i) {
+        n = 0
+        while ((i = index(s, lit)) > 0) {
+            n++
+            s = substr(s, i + length(lit))
+        }
+        return n
+    }
+    BEGIN { two_j = ENVIRON["ESC_2J"]; hide = ENVIRON["ESC_HIDE"]; sessions = 0 }
+    /^edit: ready / {
+        if (ins) bad = 1
+        ins = 1
+        n2j = 0
+        nhide = 0
+        sessions++
+        next
+    }
+    ins { n2j += count_lit($0, two_j); nhide += count_lit($0, hide) }
+    /^edit: quit$/ {
+        if (!ins) bad = 1
+        else if (n2j != 1 || nhide != 1) bad = 1
+        ins = 0
+        next
+    }
+    END { if (ins || sessions != 5) bad = 1; exit bad ? 1 : 0 }
+' "$LOG"; then
+    echo "test: FAIL - editor sessions are not exactly 5 ready/quit windows with one ESC[2J and one DECTCEM hide each"
+    status=1
+fi
+
+# The :w marker can scroll the screen; the editor must force an in-place
+# repaint of text rows beyond row 1 plus the status and command rows before
+# the next quit. Require row 1, row 2, status (99) and command (100) CUPs.
+esc_r1=$(printf '\033[1;1H')
+esc_r2=$(printf '\033[2;1H')
+esc_r99=$(printf '\033[99;1H')
+esc_r100=$(printf '\033[100;1H')
+if ! ESC_R1="$esc_r1" ESC_R2="$esc_r2" ESC_R99="$esc_r99" ESC_R100="$esc_r100" awk '
+    /^edit: saved 10$/ {
+        if (!saved) { saved = 1; r1 = 0; r2 = 0; r99 = 0; r100 = 0 }
+        next
+    }
+    saved {
+        if (index($0, ENVIRON["ESC_R1"])) r1 = 1
+        if (index($0, ENVIRON["ESC_R2"])) r2 = 1
+        if (index($0, ENVIRON["ESC_R99"])) r99 = 1
+        if (index($0, ENVIRON["ESC_R100"])) r100 = 1
+    }
+    saved && /^edit: quit$/ {
+        if (r1 && r2 && r99 && r100) ok = 1
+        saved = 0
+        next
+    }
+    END { exit ok ? 0 : 1 }
+' "$LOG"; then
+    echo "test: FAIL - ':w' did not repaint rows 1/2 plus status/command (ESC[1/2/99/100;1H) before quit"
+    status=1
+fi
+
+# --- Read-only pager (warm-up + measured fs sessions). The demo page is
+# driven through f/b/j/k/g/q; big.bin is capped at 131072 bytes.
+sh_expect 1 "pager nosuch" '^pager: nosuch: not found$' '^sh: pager: exited with status 1$'
+sh_expect 1 "pager efi" '^pager: efi: is a directory$' '^sh: pager: exited with status 1$'
+sh_expect 1 "pager demo.txt < demo.txt" '^pager: demo\.txt: not a tty$' '^sh: pager: exited with status 1$'
+if [ "$(grep -c '^pager: ready 160x100$' "$LOG")" -ne 4 ]; then
+    echo "test: FAIL - pager did not print one ready marker for each of the 4 sessions"
+    status=1
+fi
+if [ "$(grep -c '^pager: ok$' "$LOG")" -ne 4 ]; then
+    echo "test: FAIL - pager did not finish cleanly in all 4 sessions"
+    status=1
+fi
+if [ "$(grep -c '^pager: truncated 131072/3145728$' "$LOG")" -ne 2 ]; then
+    echo "test: FAIL - pager did not report the big.bin truncation exactly twice"
+    status=1
+fi
+if ! grep -q 'big\.bin [0-9]*/[0-9]* truncated' "$LOG"; then
+    echo "test: FAIL - the pager status line did not say 'truncated' for big.bin"
+    status=1
+fi
+if grep -q 'pager: FAIL' "$LOG"; then
+    echo "test: FAIL - pager reported a failing check"
+    status=1
+fi
+# Exactly 4 ready->ok pager windows, each with one ESC[2J and one DECTCEM
+# hide; no unclosed window and no ok without a ready.
+if ! ESC_2J="$esc_2j" ESC_HIDE="$esc_hide" awk '
+    function count_lit(s, lit,   n, i) {
+        n = 0
+        while ((i = index(s, lit)) > 0) {
+            n++
+            s = substr(s, i + length(lit))
+        }
+        return n
+    }
+    BEGIN { two_j = ENVIRON["ESC_2J"]; hide = ENVIRON["ESC_HIDE"]; sessions = 0 }
+    /^pager: ready / {
+        if (ins) bad = 1
+        ins = 1
+        n2j = 0
+        nhide = 0
+        sessions++
+        next
+    }
+    ins { n2j += count_lit($0, two_j); nhide += count_lit($0, hide) }
+    /^pager: ok$/ {
+        if (!ins) bad = 1
+        else if (n2j != 1 || nhide != 1) bad = 1
+        ins = 0
+        next
+    }
+    END { if (ins || sessions != 4) bad = 1; exit bad ? 1 : 0 }
+' "$LOG"; then
+    echo "test: FAIL - pager sessions are not exactly 4 ready/ok windows with one ESC[2J and one DECTCEM hide each"
+    status=1
+fi
+
 # --- Write path (measured sh session): sh_expect OCC CMD PATTERN...: the OCC-th
 # prompt line `$ CMD` of the measured session is followed by exactly one line per
 # PATTERN (anchored regexes), then the next prompt line. Patterns travel through
@@ -2620,6 +3065,71 @@ if [ "$NET" = 1 ]; then
 fi
 
 fi
+if [ "$SHARD" = sh ]; then
+# Shell language: quoting, variables, lists, glob (mount-aware case),
+# history, quoted redirection and empty-expansion errors.
+sh_expect 1 "echo one" '^one$'
+sh_expect 1 "history" '^1 echo one$'
+sh_expect 1 "!!" '^one$'
+sh_expect 1 "!1" '^one$'
+sh_expect 1 "echo '!!'" '^!!$'
+sh_expect 1 'echo "!!"' '^!!$'
+sh_expect 1 "echo 'a b'" '^a b$'
+sh_expect 1 'echo "a b"' '^a b$'
+sh_expect 1 'echo a\ b' '^a b$'
+sh_expect 1 'X=hello; echo $X' '^hello$'
+sh_expect 1 'echo ${X}' '^hello$'
+sh_expect 1 'echo $UNSET' '^$'
+sh_expect 1 "echo ''" '^$'
+sh_expect 1 'echo ""' '^$'
+sh_expect 1 'CMD=hello; $CMD' '^hello from user mode$'
+sh_expect 1 '$UNSET' '^sh: empty command$'
+sh_expect 1 'echo hi > $UNSET' '^sh: empty redirection target$'
+sh_expect 1 'true && echo yes' '^yes$'
+sh_expect 1 'false && echo no; echo after' '^after$'
+sh_expect 1 'false || echo alt' '^alt$'
+sh_expect 1 'false; echo $?' '^1$'
+sh_expect 1 'true; echo $?' '^0$'
+sh_expect 1 'echo a; echo b' '^a$' '^b$'
+sh_expect 1 'echo a&&echo b' '^a$' '^b$'
+sh_expect 1 'echo a||echo b' '^a$'
+sh_expect 1 "echo 'a&&b'" '^a&&b$'
+sh_expect 1 'echo nope & && echo bad' '^sh: syntax error$'
+sh_expect 1 'echo m*' '^MIXED\.TXT$'
+sh_expect 1 'echo *.txt' '^NOTE\.TXT MIXED\.TXT$'
+sh_expect 1 'echo a?' '^A1$'
+sh_expect 1 'echo nomatch*.txt' '^nomatch\*\.txt$'
+sh_expect 1 "echo '*.txt'" '^\*\.txt$'
+sh_expect 1 'echo globdir/N*.TXT' '^globdir/NOTE\.TXT$'
+sh_expect 1 'echo g*/N*.TXT' '^GLOBDIR/NOTE\.TXT$'
+sh_expect 1 'echo C*.txt' '^Case\.txt$'
+sh_expect 1 'echo c*.txt' '^case\.txt$'
+sh_expect 1 'echo hi > "redir name.txt"'
+sh_expect 1 'cat "redir name.txt"' '^hi$'
+sh_expect 1 'false; X=keep; echo $?' '^1$'
+sh_expect 1 'echo $abcdefghijklmnopqrstuvwxyzabcdefg' '^sh: variable name too long$'
+sh_expect 1 'echo ${}' '^sh: bad variable name$'
+sh_expect 1 'echo "${a b}"' '^sh: bad variable name$'
+if ! grep -q '^s16$' "$LOG"; then
+    echo "test: FAIL - sh: a 16-item list ending in ';' was rejected"
+    status=1
+fi
+if ! grep -q '^a16$' "$LOG"; then
+    echo "test: FAIL - sh: a 16-item list ending in '&' was rejected"
+    status=1
+fi
+if ! awk '/^sh: too many list commands$/{e=1} /^after-list17$/{a=1} END{exit (e && a) ? 0 : 1}' "$LOG"; then
+    echo "test: FAIL - sh: a 17-item list ending in ';' did not report too many list commands"
+    status=1
+fi
+if grep -q '^tail-semi;$' "$LOG" || grep -q '^tail-amp &$' "$LOG"; then
+    echo "test: FAIL - sh: a trailing separator reran the command"
+    status=1
+fi
+sh_expect 1 'echo tail-semi;' '^tail-semi$'
+sh_expect 1 'echo shell: glob/quote ok' '^shell: glob/quote ok$'
+
+fi
 # Signals and background jobs (measured session).
 if [ "$SHARD" = sh ]; then
 if grep -q "sig: FAIL\|sigt: FAIL" "$LOG"; then
@@ -2635,8 +3145,12 @@ if ! awk "$SHS"' ins && /^\$ sigt int$/{st=1; next} ins && st==1 && /^sigt: wait
 fi
 # Background: `[N] <pid>`, jobs lists it, echo runs at once, the finished
 # job is reported at a later prompt.
-sh_expect 1 "sleep 4000 &" '^\[[0-9]+\] [0-9]+$'
-sh_expect 1 "jobs" '^\[[0-9]+\] [0-9]+ running sleep$'
+sh_expect 1 "sleep 4000 & echo bglist" '^\[[0-9]+\] [0-9]+$' '^bglist$'
+if ! grep -q '^\[7\] [0-9]* running sleep$' "$LOG"; then
+    echo "test: FAIL - sh: the empty job table did not number 7 live jobs 1..7 (MAX_PROCS=8 caps live jobs)"
+    status=1
+fi
+sh_expect 2 "jobs" '^\[[0-9]+\] [0-9]+ running sleep$'
 sh_expect 1 "echo still" '^still$'
 if ! awk "$SHS"' ins && /^(\$ )?echo later$/{st=1; next} ins && st==1 && /^later$/{st=2; next} ins && st==2 && /^\[[0-9]+\] done \(status 0\)$/{st=3; next} ins && st==3 && /^\$ /{ok=1; st=0} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - sh: a finished background job was not reported as '[N] done (status 0)' before the next prompt"
@@ -2708,6 +3222,103 @@ if ! awk '/^> run wrnc\.elf$/{st=1; next} st==1 && /^run: loaded .wrnc\.elf./{st
 fi
 
 if [ "$SHARD" = fs ]; then
+# --- File tools (measured tools session). head/tail/sort stream; cp opens the
+# source before truncating the destination; cp -r/rm -r recurse and clean up;
+# mv is copy + unlink. CPR is left for the host-side mtools check below.
+sh_expect 1 "head -n 2 demo.txt" '^hello from the ESP$' '^FAT read over AHCI polling works\.$'
+sh_expect 1 "tail -n 2 demo.txt" '^FAT read over AHCI polling works\.$' '^This is line three\.$'
+sh_expect 1 "cat demo.txt | head -n 1" '^hello from the ESP$'
+sh_expect 1 "cat demo.txt | tail -n 2" '^FAT read over AHCI polling works\.$' '^This is line three\.$'
+sh_expect 1 "sort demo.txt" '^FAT read over AHCI polling works\.$' '^This is line three\.$' '^hello from the ESP$'
+sh_expect 1 "cat demo.txt | sort" '^FAT read over AHCI polling works\.$' '^This is line three\.$' '^hello from the ESP$'
+sh_expect 1 "head demo.txt" '^hello from the ESP$' '^FAT read over AHCI polling works\.$' '^This is line three\.$'
+sh_expect 1 "tail demo.txt" '^hello from the ESP$' '^FAT read over AHCI polling works\.$' '^This is line three\.$'
+sh_expect 1 "head -n 0 demo.txt"
+sh_expect 1 "tail -n 0 demo.txt"
+sh_expect 1 "tail -n 1000000 big.bin" '^tail: too large -n$' '^sh: tail: exited with status 1$'
+sh_expect 1 "tail -n 240 tests/lines.txt | wc" '^240 [0-9]+ [0-9]+$'
+sh_expect 1 "tail -n 240 tests/lines.txt | head -n 1" '^line 61$'
+sh_expect 1 "tail -n 240 tests/lines.txt | tail -n 1" '^line 300$'
+sh_expect 1 "tail -n 241 big.bin" '^tail: too large -n$' '^sh: tail: exited with status 1$'
+sh_expect 1 "sort efi" '^sort: efi: is a directory$' '^sh: sort: exited with status 1$'
+sh_expect 1 "sort demo.txt extra" '^usage: sort \[file\]$' '^sh: sort: exited with status 2$'
+sh_expect 1 "head -n 10 tests/nonl.txt > /tmp/nonl.head"
+sh_expect 1 "wc < /tmp/nonl.head" '^0 1 16$'
+sh_expect 1 "tail -n 10 tests/nonl.txt > /tmp/nonl.tail"
+sh_expect 1 "wc < /tmp/nonl.tail" '^0 1 16$'
+sh_expect 1 "head nosuch" '^head: nosuch: not found$' '^sh: head: exited with status 1$'
+sh_expect 1 "tail -n 2 efi" '^tail: efi: is a directory$' '^sh: tail: exited with status 1$'
+sh_expect 1 "sort nosuch" '^sort: nosuch: not found$' '^sh: sort: exited with status 1$'
+sh_expect 1 "head -n" '^usage: head \[-n N\] \[file\]$' '^sh: head: exited with status 2$'
+sh_expect 1 "sort big.bin" '^sort: too large$' '^sh: sort: exited with status 1$'
+sh_expect 1 "sort /tmp/s.txt" '^a$' '^b$' '^b$'
+
+sh_expect 1 "cp /tmp/cp1.txt /tmp/cp2.txt"
+sh_expect 1 "cat /tmp/cp2.txt" '^alpha$'
+sh_expect 1 "cp /tmp/cp1.txt /tmp/cp1.txt" '^cp: /tmp/cp1.txt: source and destination are the same file$' '^sh: cp: exited with status 1$'
+sh_expect 1 "cat /tmp/cp1.txt" '^alpha$'
+sh_expect 1 "cp /tmp/cp1.txt /tmp/cpd"
+sh_expect 1 "cat /tmp/cpd/cp1.txt" '^alpha$'
+
+sh_expect 1 "cp -r cpsrc cpr"
+sh_expect 1 "cat cpr/a.txt" '^alpha$'
+sh_expect 1 "cat cpr/sub/b.txt" '^beta$'
+sh_expect 1 "cp case.txt CASE.TXT" '^cp: case.txt: source and destination are the same file$' '^sh: cp: exited with status 1$'
+sh_expect 1 "cat case.txt" '^keep$'
+sh_expect 1 "mv case.txt CASE.TXT" '^mv: copy\+unlink ok$'
+sh_expect 2 "cat case.txt" '^keep$'
+sh_expect 1 "cp -r casedir CASEDIR" '^cp: casedir: cannot copy into itself$' '^sh: cp: exited with status 1$'
+sh_expect 1 "cat casedir/a.txt" '^keep$'
+sh_expect 1 "cp /tmp/case.txt /tmp/CASE.txt"
+sh_expect 1 "cat /tmp/CASE.txt" '^lower$'
+sh_expect 1 "cat /tmp/case.txt" '^lower$'
+sh_expect 2 "cat /tmp/CASE.txt" '^upper$'
+sh_expect 1 "cp -r cpsrc cpd"
+sh_expect 1 "cat cpd/cpsrc/sub/b.txt" '^beta$'
+sh_expect 1 "cp -r cpsrc cpsrc/sub" '^cp: cpsrc: cannot copy into itself$' '^sh: cp: exited with status 1$'
+sh_expect 1 "cat cpsrc/a.txt" '^alpha$'
+sh_expect 1 "cp -r cpsrc cpsrc" '^cp: cpsrc: cannot copy into itself$' '^sh: cp: exited with status 1$'
+sh_expect 1 "cp -r cpsrc cpd/cpsrc"
+sh_expect 1 "rm -r cpsrc"
+sh_expect 1 "ls cpsrc" '^ls: cpsrc: not found$' '^sh: ls: exited with status 1$'
+sh_expect 1 "rm -r cpd"
+sh_expect 1 "rm -r /" '^rm: /: refusing to remove the root$' '^sh: rm: exited with status 1$'
+sh_expect 1 "rm -r nosuch" '^rm: nosuch: not found$' '^sh: rm: exited with status 1$'
+sh_expect 1 "rm -r /tmp/rms"
+sh_expect 1 "ls /tmp/rms" '^ls: /tmp/rms: not found$' '^sh: ls: exited with status 1$'
+
+sh_expect 1 "mv /tmp/mv1.txt /tmp/mv2.txt" '^mv: copy\+unlink ok$'
+sh_expect 1 "cat /tmp/mv2.txt" '^one$'
+sh_expect 1 "ls /tmp/mv1.txt" '^ls: /tmp/mv1.txt: not found$' '^sh: ls: exited with status 1$'
+sh_expect 1 "mv /tmp/mv2.txt /tmp/mv2.txt" '^mv: copy\+unlink ok$'
+sh_expect 1 "cat /tmp/mv2.txt" '^one$'
+sh_expect 1 "mv /tmp/mv2.txt /tmp/mvd" '^mv: copy\+unlink ok$'
+sh_expect 1 "cat /tmp/mvd/mv2.txt" '^one$'
+sh_expect 1 "mv /tmp/mvdir /tmp/mvdir2" '^mv: copy\+unlink ok$'
+sh_expect 1 "cat /tmp/mvdir2/a.txt" '^dir$'
+sh_expect 1 "mv /tmp/mvdir2 /tmp/mvdir2/inside" '^mv: /tmp/mvdir2: cannot move into itself$' '^sh: mv: exited with status 1$'
+sh_expect 1 "cat /tmp/mvdir2/a.txt" '^dir$'
+sh_expect 1 "mv /tmp/mvdir2 /tmp/mvbad/nosuch" '^mv: /tmp/mvbad/nosuch: cannot create$' '^sh: mv: exited with status 1$'
+sh_expect 1 "cat /tmp/mvdir2/a.txt" '^dir$'
+sh_expect 1 "mv mvx.txt /tmp/mvx.txt" '^mv: copy\+unlink ok$'
+sh_expect 1 "cat /tmp/mvx.txt" '^cross$'
+sh_expect 1 "ls mvx.txt" '^ls: mvx.txt: not found$' '^sh: ls: exited with status 1$'
+sh_expect 1 "cat abcdefghij" '^x$'
+sh_expect 1 "head abcdefghij" '^x$'
+sh_expect 1 "tail abcdefghij" '^x$'
+sh_expect 1 "sort abcdefghij" '^x$'
+sh_expect 1 "cp abcdefghij copyfile"
+sh_expect 1 "cat copyfile" '^x$'
+sh_expect 1 "mv copyfile movedfile" '^mv: copy\+unlink ok$'
+sh_expect 1 "cat movedfile" '^x$'
+sh_expect 1 "cp abcdefghij dir"
+sh_expect 1 "cat dir/abcdefghij" '^x$'
+sh_expect 1 "mv abcdefghij dir" '^mv: copy\+unlink ok$'
+sh_expect 2 "cat dir/abcdefghij" '^x$'
+sh_expect 1 "rm -r src" '^rm: .*: path too long$' '^rm: .*: cannot remove$' '^sh: rm: exited with status 1$'
+
+fi
+if [ "$SHARD" = fs ]; then
 # --- Host-side verification of build/os.img after QEMU exited (mtools from
 # the devShell). Everything the guest wrote must be visible to an independent
 # FAT implementation, and both FAT copies must agree.
@@ -2739,6 +3350,17 @@ if ! mtype -i "$IMG" ::D1/F.TXT > "$HOSTDIR/f.got" 2>> "$HOSTDIR/mtools.err" || 
     status=1
 fi
 
+printf 'hello\nbase\n' > "$HOSTDIR/ed.exp"
+if ! mtype -i "$IMG" ::ED.TXT > "$HOSTDIR/ed.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/ed.exp" "$HOSTDIR/ed.got"; then
+    echo "test: FAIL - host: mtype ::ED.TXT is not the editor's 'hello' + 'base'"
+    status=1
+fi
+printf 'abc\n' > "$HOSTDIR/new.exp"
+if ! mtype -i "$IMG" ::NEW.TXT > "$HOSTDIR/new.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/new.exp" "$HOSTDIR/new.got"; then
+    echo "test: FAIL - host: mtype ::NEW.TXT is not the editor's 'abc'"
+    status=1
+fi
+
 mdir -b -i "$IMG" :: > "$HOSTDIR/root.txt" 2>> "$HOSTDIR/mtools.err" || true
 for f in NOTE.TXT K2.ELF WRNC.TXT D1 BIG.BIN BIG2.BIN; do
     if ! grep -qiE "^::/$f/?\$" "$HOSTDIR/root.txt"; then
@@ -2746,7 +3368,7 @@ for f in NOTE.TXT K2.ELF WRNC.TXT D1 BIG.BIN BIG2.BIN; do
         status=1
     fi
 done
-for f in COPY.TXT SUB LEAK.TXT FDT.TMP FDT.STR FDTD EXD W1.BIN HEAPCHK.BIN; do
+for f in COPY.TXT SUB LEAK.TXT FDT.TMP FDT.STR FDTD EXD W1.BIN HEAPCHK.BIN CASE.TXT CASEDIR; do
     if grep -qiE "^::/$f/?\$" "$HOSTDIR/root.txt"; then
         echo "test: FAIL - host: mdir :: still lists $f"
         status=1
@@ -2795,6 +3417,30 @@ cat build/esp/big.bin > "$HOSTDIR/big.exp"
 printf 'tail\n' >> "$HOSTDIR/big.exp"
 if ! mcopy -n -i "$IMG" ::BIG.BIN "$HOSTDIR/big.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/big.got" "$HOSTDIR/big.exp"; then
     echo "test: FAIL - host: ::BIG.BIN is not the generated file plus 'tail'"
+    status=1
+fi
+
+# cp -r (measured tools session): the guest copied cpsrc/a.txt and
+# cpsrc/sub/b.txt to CPR, then removed the source; mtools must see both
+# copies byte for byte. The tree is removed from the image here so the final
+# image has no new root entries (the guest intentionally left it for this
+# independent check).
+printf 'alpha\n' > "$HOSTDIR/cpr_a.exp"
+printf 'beta\n' > "$HOSTDIR/cpr_b.exp"
+if ! mtype -i "$IMG" ::CPR/A.TXT > "$HOSTDIR/cpr_a.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/cpr_a.exp" "$HOSTDIR/cpr_a.got"; then
+    echo "test: FAIL - host: mtype ::CPR/A.TXT is not 'alpha' (cp -r file content)"
+    status=1
+fi
+if ! mtype -i "$IMG" ::CPR/SUB/B.TXT > "$HOSTDIR/cpr_b.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/cpr_b.exp" "$HOSTDIR/cpr_b.got"; then
+    echo "test: FAIL - host: mtype ::CPR/SUB/B.TXT is not 'beta' (cp -r nested file content)"
+    status=1
+fi
+if ! mdeltree -i "$IMG" ::CPR >> "$HOSTDIR/mtools.err" 2>&1; then
+    echo "test: FAIL - host: mdeltree ::CPR failed (cp -r tree cleanup)"
+    status=1
+fi
+if mdir -i "$IMG" ::CPR > /dev/null 2>> "$HOSTDIR/mtools.err"; then
+    echo "test: FAIL - host: ::CPR still exists after mdeltree"
     status=1
 fi
 

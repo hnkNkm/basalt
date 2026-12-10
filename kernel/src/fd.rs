@@ -85,14 +85,11 @@ use crate::process::Wait;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use common::{
-    DirEnt, DIRENT_NAME_MAX, ECHO, FD_CLOEXEC, ISIG, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT,
-    O_TRUNC, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, VMIN, VTIME,
+    DirEnt, DIRENT_NAME_MAX, ECHO, FD_CLOEXEC, ISIG, KIND_DIR, KIND_FILE, MAX_FDS, O_APPEND,
+    O_CREAT, O_TRUNC, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, VMIN, VTIME,
 };
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
-
-/// Largest descriptor number the table can hold (0..MAX_FDS).
-pub const MAX_FDS: usize = 16;
 
 /// First descriptor handed out by `open_path` (0/1/2 are the std fds).
 const FIRST_FILE_FD: usize = STDERR_FILENO as usize + 1;
@@ -209,9 +206,9 @@ pub fn release(f: FileRef) -> Result<(), &'static str> {
 pub struct FdTable {
     slots: [Option<FileRef>; MAX_FDS],
     /// `FD_CLOEXEC` per descriptor SLOT (POSIX: the flag belongs to the
-    /// descriptor, not to the shared open-file object). Meaningful only while
-    /// the slot is occupied; every install path sets it explicitly.
-    cloexec: [bool; MAX_FDS],
+    /// descriptor, not to the shared open-file object), one bit each.
+    /// Meaningful only while the slot is occupied; every install path sets it.
+    cloexec: u64,
 }
 
 impl FdTable {
@@ -220,7 +217,7 @@ impl FdTable {
     pub const fn new() -> Self {
         FdTable {
             slots: [const { None }; MAX_FDS],
-            cloexec: [false; MAX_FDS],
+            cloexec: 0,
         }
     }
 
@@ -230,7 +227,7 @@ impl FdTable {
     pub fn install_std(&mut self, std: [Option<FileRef>; 3]) {
         for (i, f) in std.into_iter().enumerate() {
             self.slots[i] = f;
-            self.cloexec[i] = false;
+            self.cloexec &= !(1u64 << i);
         }
     }
 
@@ -244,7 +241,7 @@ impl FdTable {
             STDERR_FILENO as usize,
         ]
         .map(|i| {
-            if self.cloexec[i] {
+            if self.cloexec & (1 << i) != 0 {
                 None
             } else {
                 self.slots[i].clone()
@@ -277,7 +274,7 @@ impl FdTable {
         match self.slots.get_mut(fd as usize) {
             Some(slot) => {
                 let f = slot.take().ok_or("fd: closed descriptor")?;
-                self.cloexec[fd as usize] = false;
+                self.cloexec &= !(1u64 << fd);
                 Ok(f)
             }
             None => Err("fd: bad descriptor"),
@@ -291,7 +288,7 @@ impl FdTable {
         for i in 0..MAX_FDS {
             if self.slots[i].is_none() {
                 self.slots[i] = Some(f);
-                self.cloexec[i] = false;
+                self.cloexec &= !(1u64 << i);
                 return Ok(i as u64);
             }
         }
@@ -310,7 +307,7 @@ impl FdTable {
             return Ok((new, None));
         }
         let displaced = self.slots[new as usize].replace(f);
-        self.cloexec[new as usize] = false;
+        self.cloexec &= !(1u64 << new);
         Ok((new, displaced))
     }
 
@@ -319,7 +316,11 @@ impl FdTable {
         for i in FIRST_FILE_FD..MAX_FDS {
             if self.slots[i].is_none() {
                 self.slots[i] = Some(f);
-                self.cloexec[i] = cloexec;
+                self.cloexec = if cloexec {
+                    self.cloexec | (1u64 << i)
+                } else {
+                    self.cloexec & !(1u64 << i)
+                };
                 return Ok(i as u64);
             }
         }
@@ -334,7 +335,11 @@ impl FdTable {
         match slot {
             Some(i) => {
                 self.slots[i] = Some(f);
-                self.cloexec[i] = cloexec;
+                self.cloexec = if cloexec {
+                    self.cloexec | (1u64 << i)
+                } else {
+                    self.cloexec & !(1u64 << i)
+                };
                 Ok(i as u64)
             }
             None => Err(f),
@@ -359,8 +364,13 @@ impl FdTable {
         };
         self.slots[a] = Some(r);
         self.slots[b] = Some(w);
-        self.cloexec[a] = cloexec;
-        self.cloexec[b] = cloexec;
+        for i in [a, b] {
+            self.cloexec = if cloexec {
+                self.cloexec | (1u64 << i)
+            } else {
+                self.cloexec & !(1u64 << i)
+            };
+        }
         Ok((a as u64, b as u64))
     }
 
@@ -368,7 +378,7 @@ impl FdTable {
     /// or out-of-range descriptor (`fcntl` `F_GETFD`).
     pub fn get_flags(&self, fd: u64) -> Result<u64, &'static str> {
         match self.slots.get(fd as usize) {
-            Some(Some(_)) => Ok(if self.cloexec[fd as usize] {
+            Some(Some(_)) => Ok(if self.cloexec & (1u64 << fd) != 0 {
                 FD_CLOEXEC
             } else {
                 0
@@ -387,7 +397,11 @@ impl FdTable {
         }
         match self.slots.get(fd as usize) {
             Some(Some(_)) => {
-                self.cloexec[fd as usize] = flags & FD_CLOEXEC != 0;
+                self.cloexec = if flags & FD_CLOEXEC != 0 {
+                    self.cloexec | (1u64 << fd)
+                } else {
+                    self.cloexec & !(1u64 << fd)
+                };
                 Ok(())
             }
             Some(None) => Err("fd: closed descriptor"),
@@ -401,11 +415,11 @@ impl FdTable {
     pub fn take_cloexec(&mut self) -> [Option<FileRef>; MAX_FDS] {
         let mut taken: [Option<FileRef>; MAX_FDS] = [const { None }; MAX_FDS];
         for i in 0..MAX_FDS {
-            if self.cloexec[i] {
+            if self.cloexec & (1u64 << i) != 0 {
                 taken[i] = self.slots[i].take();
-                self.cloexec[i] = false;
             }
         }
+        self.cloexec = 0;
         taken
     }
 

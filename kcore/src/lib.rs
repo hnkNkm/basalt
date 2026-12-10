@@ -21,6 +21,7 @@ pub mod tmpfs;
 pub mod tty;
 pub mod vfs;
 pub mod vma;
+pub mod vt;
 
 #[cfg(test)]
 mod common_tests;

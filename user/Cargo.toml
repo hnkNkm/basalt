@@ -123,6 +123,22 @@ name = "cp"
 path = "src/bin/cp.rs"
 
 [[bin]]
+name = "head"
+path = "src/bin/head.rs"
+
+[[bin]]
+name = "tail"
+path = "src/bin/tail.rs"
+
+[[bin]]
+name = "sort"
+path = "src/bin/sort.rs"
+
+[[bin]]
+name = "mv"
+path = "src/bin/mv.rs"
+
+[[bin]]
 name = "wrnc"
 path = "src/bin/wrnc.rs"
 
@@ -181,3 +197,15 @@ path = "src/bin/nett.rs"
 [[bin]]
 name = "ttyt"
 path = "src/bin/ttyt.rs"
+
+[[bin]]
+name = "winsz"
+path = "src/bin/winsz.rs"
+
+[[bin]]
+name = "edit"
+path = "src/bin/edit.rs"
+
+[[bin]]
+name = "pager"
+path = "src/bin/pager.rs"

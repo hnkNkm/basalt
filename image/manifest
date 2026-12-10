@@ -1,0 +1,80 @@
+# basalt base image manifest (P8.3)
+# class    in-image name              source
+# Classes: kernel (boot loader/kernel) | app (ring-3 programs) |
+#          service | data (scripts/fixtures/generated test data).
+# Order is the FAT creation order. Generated inputs: BIG.BIN is
+# build/esp/big.bin from build.sh; DEMO.TXT/long-file-name.txt use
+# scripts/demo.txt. Sources are staged by scripts/build.sh before this list.
+
+kernel    EFI/BOOT/BOOTX64.EFI         build/esp/EFI/BOOT/BOOTX64.EFI
+kernel    kernel.elf                   build/esp/kernel.elf
+data      demo.txt                     scripts/demo.txt
+data      long-file-name.txt           scripts/demo.txt
+data      TESTS/CORE.SH                scripts/t/core.sh
+data      TESTS/EXT.SH                 scripts/t/ext.sh
+data      TESTS/KILL.SH                scripts/t/kill.sh
+data      TESTS/WRITE.SH               scripts/t/write.sh
+data      TESTS/WCLN.SH                scripts/t/wcln.sh
+data      TESTS/CWD.SH                 scripts/t/cwd.sh
+data      TESTS/DCLN.SH                scripts/t/dcln.sh
+data      TESTS/BIGW.SH                scripts/t/bigw.sh
+data      TESTS/BIG.SH                 scripts/t/big.sh
+data      TESTS/STDIN.SH               scripts/t/stdin.sh
+data      TESTS/VFS.SH                 scripts/t/vfs.sh
+data      TESTS/TOOLS.SH               scripts/t/tools.sh
+data      TESTS/TOOLW.SH               scripts/t/toolw.sh
+data      TESTS/NONL.TXT               scripts/t/nonl.txt
+data      TESTS/LINES.TXT              scripts/t/lines.txt
+data      TESTS/LANG.SH                scripts/t/lang.sh
+app       CRASH.ELF                    build/esp/crash.elf
+app       HELLO.ELF                    build/esp/hello.elf
+app       PROBE.ELF                    build/esp/probe.elf
+app       ECHO.ELF                     build/esp/echo.elf
+app       HEAP.ELF                     build/esp/heap.elf
+app       FDTEST.ELF                   build/esp/fdtest.elf
+app       VFST.ELF                     build/esp/vfst.elf
+app       SPIN_A.ELF                   build/esp/spin_a.elf
+app       SPIN_B.ELF                   build/esp/spin_b.elf
+app       PANIC.ELF                    build/esp/panic.elf
+app       SLEEP.ELF                    build/esp/sleep.elf
+app       ARGS.ELF                     build/esp/args.elf
+app       SPAWNT.ELF                   build/esp/spawnt.elf
+app       PIPET.ELF                    build/esp/pipet.elf
+app       SH.ELF                       build/esp/sh.elf
+app       LS.ELF                       build/esp/ls.elf
+app       CAT.ELF                      build/esp/cat.elf
+app       MALLOCT.ELF                  build/esp/malloct.elf
+app       DATE.ELF                     build/esp/date.elf
+app       UPTIME.ELF                   build/esp/uptime.elf
+app       YIELDT.ELF                   build/esp/yieldt.elf
+app       BUSY.ELF                     build/esp/busy.elf
+app       KILL.ELF                     build/esp/kill.elf
+app       KILLT.ELF                    build/esp/killt.elf
+app       WR.ELF                       build/esp/wr.elf
+app       RM.ELF                       build/esp/rm.elf
+app       MKDIR.ELF                    build/esp/mkdir.elf
+app       RMDIR.ELF                    build/esp/rmdir.elf
+app       CP.ELF                       build/esp/cp.elf
+app       HEAD.ELF                     build/esp/head.elf
+app       TAIL.ELF                     build/esp/tail.elf
+app       SORT.ELF                     build/esp/sort.elf
+app       MV.ELF                       build/esp/mv.elf
+app       WRNC.ELF                     build/esp/wrnc.elf
+app       WC.ELF                       build/esp/wc.elf
+app       GREP.ELF                     build/esp/grep.elf
+app       CPUHARD.ELF                  build/esp/cpuhard.elf
+app       MMAPT.ELF                    build/esp/mmapt.elf
+app       FORKT.ELF                    build/esp/forkt.elf
+app       EXECT.ELF                    build/esp/exect.elf
+app       SIGT.ELF                     build/esp/sigt.elf
+app       JOBT.ELF                     build/esp/jobt.elf
+app       SELFSTOP.ELF                 build/esp/selfstop.elf
+app       SMPT.ELF                     build/esp/smpt.elf
+app       UDPECHO.ELF                  build/esp/udpecho.elf
+app       UDPSEND.ELF                  build/esp/udpsend.elf
+app       NETT.ELF                     build/esp/nett.elf
+app       TTYT.ELF                     build/esp/ttyt.elf
+app       WINSZ.ELF                    build/esp/winsz.elf
+app       EDIT.ELF                     build/esp/edit.elf
+app       PAGER.ELF                    build/esp/pager.elf
+data      BIG.BIN                      build/esp/big.bin
