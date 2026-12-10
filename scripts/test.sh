@@ -176,9 +176,10 @@ if [ -z "${P5_SHARD:-}" ]; then
     if [ "$failed" -ne 0 ]; then
         exit 1
     fi
-    # Deterministic save crash injection: kill QEMU at three editor save
-    # markers on private image copies, fsck each, reboot, and require the old
-    # or the new file (never both). This is one host-side test, not a shard.
+    # Deterministic save crash injection: kill QEMU at four editor save
+    # markers on private image copies, fsck the raw image, reboot and run the
+    # editor's recovery, then require old-or-new and a clean post-recovery
+    # fsck. This is one host-side test, not a shard.
     crash_t0=$(date +%s)
     if ! python3 scripts/p9_crash.py build/os.img > build/p9-crash.log 2>&1; then
         echo "test: FAIL - deterministic crash injection failed" >&2
@@ -3448,11 +3449,11 @@ if ! mtype -i "$IMG" ::HOSTOUT.TXT > "$HOSTDIR/hostout.got" 2>> "$HOSTDIR/mtools
     echo "test: FAIL - host: ::HOSTOUT.TXT was not the OS-written 'from os'"
     status=1
 fi
-if mdir -b -i "$IMG" :: 2>> "$HOSTDIR/mtools.err" | grep -q '^::/SAVE.TMP$'; then
-    echo "test: FAIL - host: editor left SAVE.TMP behind"
+if mdir -b -i "$IMG" :: 2>> "$HOSTDIR/mtools.err" | grep -Eqi '^::/.*\.(TMP|BAK)$'; then
+    echo "test: FAIL - host: editor left a TMP/BAK alias behind"
     status=1
 fi
-echo "host: CONFIG.TXT=CONFIG=ok; HOSTIN.TXT=host to os; HOSTOUT.TXT=from os; editor left no SAVE.TMP"
+echo "host: CONFIG.TXT=CONFIG=ok; HOSTIN.TXT=host to os; HOSTOUT.TXT=from os; editor left no TMP/BAK alias"
 mdir -b -i "$IMG" :: > "$HOSTDIR/root.txt" 2>> "$HOSTDIR/mtools.err" || true
 for f in NOTE.TXT K2.ELF WRNC.TXT D1 BIG.BIN BIG2.BIN; do
     if ! grep -qiE "^::/$f/?\$" "$HOSTDIR/root.txt"; then
@@ -3460,7 +3461,7 @@ for f in NOTE.TXT K2.ELF WRNC.TXT D1 BIG.BIN BIG2.BIN; do
         status=1
     fi
 done
-for f in COPY.TXT SUB LEAK.TXT FDT.TMP FDT.STR FDTD EXD W1.BIN HEAPCHK.BIN CASE.TXT CASEDIR; do
+for f in COPY.TXT SUB LEAK.TXT FDT.TMP FDT.STR FDTD EXD W1.BIN HEAPCHK.BIN CASE.TXT CASEDIR RENDIR RENDIR2 SAVE.HOLD; do
     if grep -qiE "^::/$f/?\$" "$HOSTDIR/root.txt"; then
         echo "test: FAIL - host: mdir :: still lists $f"
         status=1
