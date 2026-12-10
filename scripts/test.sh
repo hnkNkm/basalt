@@ -503,8 +503,10 @@ sh_cmd_input_ps2() {
 # mode and drawn its first frame. The caller types keys (send_text/send_esc
 # for PS/2 Esc, serial lines for `:wq`/`:q!`) and then calls sh_edit_finish.
 SH_EDIT_PROMPT=0
+SH_EDIT_QUIT=0
 sh_edit() {
     SH_EDIT_PROMPT=$(sh_prompt_count)
+    SH_EDIT_QUIT=$(log_count '^edit: quit$')
     ready_before=$(log_count '^edit: ready ')
     send_keys "edit $1"
     wait_log_count '^edit: ready ' $((ready_before + 1)) "edit $1 ready" "$PROMPT_TIMEOUT" || return 1
@@ -512,8 +514,7 @@ sh_edit() {
 
 # sh_edit_finish LABEL [TIMEOUT]: wait for `edit: quit` and the next sh prompt.
 sh_edit_finish() {
-    quit_before=$(log_count '^edit: quit$')
-    wait_log_count '^edit: quit$' $((quit_before + 1)) "edit to quit ($1)" "${2:-$PROMPT_TIMEOUT}" || return 1
+    wait_log_count '^edit: quit$' $((SH_EDIT_QUIT + 1)) "edit to quit ($1)" "${2:-$PROMPT_TIMEOUT}" || return 1
     wait_sh_prompt $((SH_EDIT_PROMPT + 1)) "edit quit ($1)" "${2:-$PROMPT_TIMEOUT}" || return 1
 }
 
@@ -752,6 +753,7 @@ sh_write_session() {
 # with the ELF snapshot and the allocator warm; the scratch files never reach
 # the FAT image.
 sh_edit_warmup() {
+    sh_cmd "rm /tmp/neww" || return 1
     sh_cmd "wr /tmp/edw base" || return 1
     sh_edit /tmp/edw || return 1
     send_text "iwarm"
@@ -774,6 +776,10 @@ sh_edit_warmup() {
 # newline). The third run modifies ed.txt in memory, proves `:q` refuses, then
 # `:q!` leaves the file untouched.
 sh_edit_session() {
+    # The measured save counts must not depend on a leftover from an earlier
+    # run. `rm` prints an error for a missing file but sh_cmd still returns to
+    # the prompt, so this does not fail the script.
+    sh_cmd "rm new.txt" || return 1
     sh_cmd "wr ed.txt base" || return 1
     sh_edit ed.txt || return 1
     send_text "ihello"
@@ -797,6 +803,11 @@ sh_edit_session() {
     send_keys ":q!"
     sh_edit_finish "ed.txt q!" || return 1
     sh_cmd "cat ed.txt" || return 1
+
+    # A non-tty stdin and an existing directory are refused before raw mode;
+    # neither may silently become an empty buffer.
+    sh_cmd "edit ed.txt < demo.txt" || return 1
+    sh_cmd "edit efi" || return 1
 }
 
 # sh_vfs_session: `vfst` (devfs/tmpfs/procfs/exec from /tmp) and the short
@@ -2548,6 +2559,9 @@ sh_expect 1 "cd /TMP" '^sh: cd: /TMP: not found$'
 sh_expect 2 "cat uptime" '^up [0-9]+\.[0-9][0-9] s$'
 sh_expect 1 "cd /"
 
+sh_expect 1 "edit ed.txt < demo.txt" '^edit: ed\.txt: not a tty$' '^sh: edit: exited with status 1$'
+sh_expect 1 "edit efi" '^edit: efi: cannot open$' '^sh: edit: exited with status 1$'
+
 # --- Full-screen editor (measured fs sh session). `ed.txt` starts as "base\n";
 # `ihello` + Enter inserts a line and saves "hello\nbase\n" (11 bytes).
 # `new.txt` is created with "abc" (4 bytes with the final newline). The third
@@ -2582,8 +2596,24 @@ if ! grep -q 'edit: unsaved changes' "$LOG"; then
     echo "test: FAIL - ':q' with unsaved changes did not report 'edit: unsaved changes'"
     status=1
 fi
-if grep -q 'edit: FAIL\|edit: .*: cannot\|edit: .*: too large' "$LOG"; then
-    echo "test: FAIL - the editor reported an error"
+if grep -q 'edit: FAIL' "$LOG"; then
+    echo "test: FAIL - the editor reported a failing check"
+    status=1
+fi
+
+# The status shows the real two-line file (a trailing newline is not an extra
+# empty line), and the editor clears the screen once per session, not per key.
+if ! grep -q 'ed\.txt 2/2 11B' "$LOG"; then
+    echo "test: FAIL - the editor status did not show ed.txt as a 2-line, 11-byte file"
+    status=1
+fi
+if grep -q 'ed\.txt [0-9]*/3 11B' "$LOG"; then
+    echo "test: FAIL - the editor counted a phantom line after the trailing newline"
+    status=1
+fi
+esc_hide=$(printf '\033[?25l')
+if [ "$(grep -F -o "$esc_hide" "$LOG" | wc -l | tr -d ' ')" -ne 5 ]; then
+    echo "test: FAIL - the editor cleared/redrew the whole screen more than once per session (per-key ESC[2J?)"
     status=1
 fi
 
