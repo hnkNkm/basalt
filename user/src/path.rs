@@ -7,16 +7,34 @@
 //! `getcwd`, so a missing component still resolves. It is the same rule the
 //! kernel applies to syscall paths, but kept in `ulib` (no `kcore` dependency).
 //!
-//! Paths are compared byte-for-byte (case is preserved, as the kernel keeps
-//! it); this is enough for the "same file" and "dst inside src" checks the
-//! tools need without an inode/stat identity API.
+//! Comparisons are mount-aware. The FAT root is case-insensitive, so two
+//! paths outside the case-sensitive mounts `/tmp`, `/proc` and `/dev` are
+//! compared with ASCII case folding; a path under any of those mounts (or a
+//! pair where either side is) is compared byte-exactly. This catches
+//! `cp a A` on FAT without rejecting the distinct `/tmp/a` and `/tmp/A`.
+//! The check is still lexical (no inode/stat identity API).
 
 use common::CWD_MAX;
 use core::ffi::CStr;
 
 /// Longest normalized result: a `CWD_MAX` cwd, `/`, and a 255-byte relative
-/// path (the kernel's syscall path limit is 256 bytes including the NUL).
+/// path. The kernel's syscall path input is 256 bytes including the NUL, so
+/// a normalized result longer than 255 bytes is rejected by the syscall as
+/// "not found"; tools report that instead of crashing.
 pub const PATH_MAX: usize = CWD_MAX + 1 + 255;
+
+/// Mounts whose namespaces are case-sensitive. `/` (FAT) is the fallback.
+const CASE_SENSITIVE_MOUNTS: [&[u8]; 3] = [b"/tmp", b"/proc", b"/dev"];
+
+fn eq_ascii(a: &[u8], b: &[u8], fold_case: bool) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if !fold_case {
+        return a == b;
+    }
+    a.iter().zip(b).all(|(&x, &y)| x.eq_ignore_ascii_case(&y))
+}
 
 /// A normalized absolute path, NUL-terminated for the syscall APIs.
 #[derive(Clone, Copy)]
@@ -145,14 +163,33 @@ impl Path {
         &self.buf[i..self.len]
     }
 
+    /// True when this path is `mount` or below it at a component boundary.
+    pub fn is_under(&self, mount: &[u8]) -> bool {
+        let p = self.as_bytes();
+        p == mount || (p.len() > mount.len() && p.starts_with(mount) && p[mount.len()] == b'/')
+    }
+
+    /// True when this path lives in a case-sensitive mount namespace.
+    pub fn is_case_sensitive(&self) -> bool {
+        CASE_SENSITIVE_MOUNTS
+            .iter()
+            .any(|mount| self.is_under(mount))
+    }
+
+    /// Same filesystem entry under the lexical/mount-aware rule.
     pub fn same(&self, other: &Path) -> bool {
-        self.as_bytes() == other.as_bytes()
+        let fold_case = !self.is_case_sensitive() && !other.is_case_sensitive();
+        eq_ascii(self.as_bytes(), other.as_bytes(), fold_case)
     }
 
     /// True when `other` is strictly below this path at a component boundary.
     pub fn is_ancestor_of(&self, other: &Path) -> bool {
         let a = self.as_bytes();
         let b = other.as_bytes();
-        a.len() > 1 && b.len() > a.len() && b.starts_with(a) && b[a.len()] == b'/'
+        if a.len() <= 1 || b.len() <= a.len() || b[a.len()] != b'/' {
+            return false;
+        }
+        let fold_case = !self.is_case_sensitive() && !other.is_case_sensitive();
+        eq_ascii(a, &b[..a.len()], fold_case)
     }
 }

@@ -49,12 +49,12 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         };
         dp = target;
     }
-    if sp.same(&dp) {
-        report("cp", src, "source and destination are the same file");
+    if src_is_dir && (sp.same(&dp) || sp.is_ancestor_of(&dp)) {
+        report("cp", src, "cannot copy into itself");
         exit(1);
     }
-    if src_is_dir && sp.is_ancestor_of(&dp) {
-        report("cp", src, "cannot copy into itself");
+    if sp.same(&dp) {
+        report("cp", src, "source and destination are the same file");
         exit(1);
     }
     if src_is_dir {
