@@ -8,7 +8,7 @@
 use ulib::{
     exit, puts, raw_syscall, MMAP_BASE, MMAP_END, PROT_READ, PROT_WRITE, SIGUSR1, STDOUT_FILENO,
     SYS_CHDIR, SYS_EXEC, SYS_GETCWD, SYS_IOCTL, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_SIGACTION,
-    SYS_WRITE, TCGETS, TCSETS, TIOCGPGRP, TIOCSPGRP,
+    SYS_WRITE, TCGETS, TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCSPGRP,
 };
 
 static PROBE_OK: &str = "probe: no leak\n";
@@ -69,13 +69,14 @@ pub extern "C" fn _start() -> ! {
         puts("probe: path FAIL\n");
         exit(1);
     }
-    // `ioctl` termios/pgrp requests validate their user pointer before any
-    // state change (fd 0 is the console input).
+    // `ioctl` termios/pgrp/winsize requests validate their user pointer before
+    // any state change (fd 0 is the console input).
     let mut ioctl_bad = false;
     for &ptr in &bad {
         ioctl_bad |= unsafe { raw_syscall(SYS_IOCTL, 0, TCGETS, ptr) } != u64::MAX;
         ioctl_bad |= unsafe { raw_syscall(SYS_IOCTL, 0, TCSETS, ptr) } != u64::MAX;
         ioctl_bad |= unsafe { raw_syscall(SYS_IOCTL, 0, TIOCGPGRP, ptr) } != u64::MAX;
+        ioctl_bad |= unsafe { raw_syscall(SYS_IOCTL, 0, TIOCGWINSZ, ptr) } != u64::MAX;
         ioctl_bad |= unsafe { raw_syscall(SYS_IOCTL, 0, TIOCSPGRP, ptr) } != u64::MAX;
     }
     if ioctl_bad {

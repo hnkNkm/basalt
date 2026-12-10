@@ -1082,6 +1082,7 @@ drive_shard() {
         # self-stopping batch (deadlock breaker).
         run_cmd "run jobt.elf" "$SPIN_TIMEOUT" || return 1
         run_cmd "run ttyt.elf" "$SPIN_TIMEOUT" || return 1
+        run_cmd "run winsz.elf" || return 1
         run_cmd "run selfstop.elf" "$SPIN_TIMEOUT" || return 1
     fi
 
@@ -1102,6 +1103,7 @@ drive_shard() {
                 sh_jobs_session || return 1
                 sh_jobctl_session || return 1
                 sh_cmd "ttyt session" || return 1
+                sh_cmd "winsz" || return 1
                 sh_tty_termios wx y || return 1
                 sh_tty_canon wx y || return 1
                 sh_tty_raw || return 1
@@ -1242,6 +1244,7 @@ drive_shard() {
         sh_jobs_session || return 1
         sh_jobctl_session || return 1
         sh_cmd "ttyt session" || return 1
+        sh_cmd "winsz" || return 1
         sh_tty_session || return 1
         # Dead-slot reaping proof. 8 slots - 1 (sh) = 7 usable. spawnt itself
         # needs 1 and, at its peak, one live child (args, panic, then the
@@ -1633,6 +1636,18 @@ fi
 
 if ! awk '/^> run fdtest\.elf$/{cmd=NR; loaded=0; runs++} /^run: loaded .fdtest\.elf./{if (cmd) loaded=NR} /^fdtest: ok$/{if (loaded && runs>=2) done_ok=NR} /^> /{if (done_ok && NR > done_ok) done=NR} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); if (!done) before=v; else if (!after) after=v} END{exit (done && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
     echo "test: FAIL - free frame count changed around the measured fdtest.elf run"
+    status=1
+fi
+
+# winsz: TIOCGWINSZ reports the 160x100 cell grid, then the VT subset draws a
+# box (its escape bytes stay in the serial log) and prints the ready line.
+if ! awk '/^> run winsz\.elf$/{cmd=NR; loaded=0; size=0; ok=0} /^run: loaded .winsz\.elf./{if (cmd) loaded=NR} /^winsz: 160x100$/{if (loaded && NR > loaded) size=NR} /^winsz: vt ok$/{if (size && NR > size) ok=NR} /^> /{if (ok && NR > ok) done=1} END{exit done?0:1}' "$LOG"; then
+    echo "test: FAIL - winsz.elf did not report 160x100, draw its box and print 'winsz: vt ok' in order"
+    status=1
+fi
+
+if grep -q "winsz: FAIL" "$LOG"; then
+    echo "test: FAIL - winsz reported a failing check"
     status=1
 fi
 
@@ -2192,6 +2207,17 @@ fi
 
 if grep -q "ttyt: session FAIL" "$LOG"; then
     echo "test: FAIL - ttyt session reported a failing check"
+    status=1
+fi
+
+# winsz through the user shell: 160x100, the VT demo, then the next prompt.
+if ! awk "$SHS"' ins && /^\$ winsz$/{st=1; next} ins && st==1 && /^winsz: 160x100$/{st=2; next} ins && st==2 && /^winsz: vt ok$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'winsz' did not report 160x100, print 'winsz: vt ok' and return to the prompt"
+    status=1
+fi
+
+if grep -q "winsz: FAIL" "$LOG"; then
+    echo "test: FAIL - winsz reported a failing check"
     status=1
 fi
 
