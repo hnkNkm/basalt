@@ -238,7 +238,12 @@ exec 3<>"$MONITOR"
 exec 4<>"$SERIAL_IN"
 exec 5<>"$SERIAL_OUT"
 : > "$LOG"
-cat "$SERIAL_OUT" > "$LOG" &
+# Remove the shell's ESC[?25h cursor-show (emitted by restore_tty after a
+# foreground child) while capturing. It is a control sequence, not text; the
+# byte-oriented filter keeps `$ ` prompts at column 0 for the live helpers and
+# assertions, without line buffering. One process owns the FIFO and log, so
+# cleanup kills it directly (no orphaned `cat` holding the write end).
+python3 -u scripts/serial_filter.py "$SERIAL_OUT" "$LOG" &
 serial_pid=$!
 exec 5>&-
 
@@ -421,7 +426,8 @@ run_interactive() {
 # --- User-space shell (sh.elf) helpers -------------------------------------
 # Inside sh the kernel's `^> ` prompt is gone; sh prints `$ ` instead. Every
 # prompt line starts with `$ ` (the typed command follows on the same line),
-# so counting `^\$ ` lines counts prompts.
+# so counting `^\$ ` lines counts prompts. The serial capture strips the
+# shell's ESC[?25h cursor-show sequence, so it can never prefix a prompt.
 sh_prompt_count() {
     log_count '^\$ '
 }

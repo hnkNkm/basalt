@@ -140,9 +140,12 @@ fn read_line(buf: &mut [u8; LINE_BUF]) -> Input {
 
 /// Restore the console's cooked default when the shell takes the tty back. A
 /// foreground job that changed (or was killed while changing) termios must
-/// not leave the shell with echo off or raw input.
+/// not leave the shell with echo off or raw input. Full-screen children also
+/// hide the hardware cursor; show it again so a `kill -9` cannot leave it
+/// hidden for the shell.
 fn restore_tty() {
     let _ = tcsets(STDIN_FILENO, &Termios::new());
+    puts("\x1b[?25h");
 }
 
 /// Copy `src[..len]` to `out`, putting a space on each side of `|`, `<`, `>`
