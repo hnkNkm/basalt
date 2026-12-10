@@ -803,6 +803,19 @@ sh_write_session() {
     sh_script tests/write.sh
 }
 
+# sh_tools_warmup: load the new file tools and exercise head/tail/sort/cp -r/
+# mv/rm -r once on /tmp scratch, then clean it all up for the measured run.
+sh_tools_warmup() {
+    sh_script tests/toolw.sh
+}
+
+# sh_tools_session: the measured tools session. It leaves only CPR (the
+# recursive copy host-side mtools verifies and then removes from the image);
+# every /tmp scratch tree and the FAT source are cleaned up by the script.
+sh_tools_session() {
+    sh_script tests/tools.sh
+}
+
 # sh_edit_warmup: load edit.elf and exercise raw-mode entry, insert, save and
 # quit on tmpfs scratch files, then remove them. The measured run then starts
 # with the ELF snapshot and the allocator warm; the scratch files never reach
@@ -1312,6 +1325,7 @@ drive_shard() {
             fs)
                 sh_vfs_session || return 1
                 sh_write_warmup || return 1
+                sh_tools_warmup || return 1
                 sh_edit_warmup || return 1
                 sh_pager_warmup || return 1
                 sh_interrupt "busy | wc" || return 1
@@ -1471,6 +1485,7 @@ drive_shard() {
         sh_pager_session || return 1
         sh_interrupt "busy | wc" || return 1
         sh_cwd_session || return 1
+        sh_tools_session || return 1
         sh_big_session || return 1
         sh_exec_hello || return 1
         run_cmd "meminfo" || return 1
@@ -3115,6 +3130,63 @@ if ! awk '/^> run wrnc\.elf$/{st=1; next} st==1 && /^run: loaded .wrnc\.elf./{st
 fi
 
 if [ "$SHARD" = fs ]; then
+# --- File tools (measured tools session). head/tail/sort stream; cp opens the
+# source before truncating the destination; cp -r/rm -r recurse and clean up;
+# mv is copy + unlink. CPR is left for the host-side mtools check below.
+sh_expect 1 "head -n 2 demo.txt" '^hello from the ESP$' '^FAT read over AHCI polling works\.$'
+sh_expect 1 "tail -n 2 demo.txt" '^FAT read over AHCI polling works\.$' '^This is line three\.$'
+sh_expect 1 "cat demo.txt | head -n 1" '^hello from the ESP$'
+sh_expect 1 "sort demo.txt" '^FAT read over AHCI polling works\.$' '^This is line three\.$' '^hello from the ESP$'
+sh_expect 1 "head nosuch" '^head: nosuch: not found$' '^sh: head: exited with status 1$'
+sh_expect 1 "tail -n 2 efi" '^tail: efi: is a directory$' '^sh: tail: exited with status 1$'
+sh_expect 1 "sort nosuch" '^sort: nosuch: not found$' '^sh: sort: exited with status 1$'
+sh_expect 1 "head -n" '^usage: head \[-n N\] \[file\]$' '^sh: head: exited with status 2$'
+sh_expect 1 "sort big.bin" '^sort: too large$' '^sh: sort: exited with status 1$'
+sh_expect 1 "sort /tmp/s.txt" '^a$' '^b$' '^b$'
+
+sh_expect 1 "cp /tmp/cp1.txt /tmp/cp2.txt"
+sh_expect 1 "cat /tmp/cp2.txt" '^alpha$'
+sh_expect 1 "cp /tmp/cp1.txt /tmp/cp1.txt" '^cp: /tmp/cp1.txt: source and destination are the same file$' '^sh: cp: exited with status 1$'
+sh_expect 1 "cat /tmp/cp1.txt" '^alpha$'
+sh_expect 1 "cp /tmp/cp1.txt /tmp/cpd"
+sh_expect 1 "cat /tmp/cpd/cp1.txt" '^alpha$'
+
+sh_expect 1 "cp -r cpsrc cpr"
+sh_expect 1 "cat cpr/a.txt" '^alpha$'
+sh_expect 1 "cat cpr/sub/b.txt" '^beta$'
+sh_expect 1 "cp -r cpsrc cpd"
+sh_expect 1 "cat cpd/cpsrc/sub/b.txt" '^beta$'
+sh_expect 1 "cp -r cpsrc cpsrc/sub" '^cp: cpsrc: cannot copy into itself$' '^sh: cp: exited with status 1$'
+sh_expect 1 "cat cpsrc/a.txt" '^alpha$'
+sh_expect 1 "cp -r cpsrc cpsrc" '^cp: cpsrc: cannot copy into itself$' '^sh: cp: exited with status 1$'
+sh_expect 1 "cp -r cpsrc cpd/cpsrc"
+sh_expect 1 "rm -r cpsrc"
+sh_expect 1 "ls cpsrc" '^ls: cpsrc: not found$' '^sh: ls: exited with status 1$'
+sh_expect 1 "rm -r cpd"
+sh_expect 1 "rm -r /" '^rm: /: refusing to remove the root$' '^sh: rm: exited with status 1$'
+sh_expect 1 "rm -r nosuch" '^rm: nosuch: not found$' '^sh: rm: exited with status 1$'
+sh_expect 1 "rm -r /tmp/rms"
+sh_expect 1 "ls /tmp/rms" '^ls: /tmp/rms: not found$' '^sh: ls: exited with status 1$'
+
+sh_expect 1 "mv /tmp/mv1.txt /tmp/mv2.txt" '^mv: copy\+unlink ok$'
+sh_expect 1 "cat /tmp/mv2.txt" '^one$'
+sh_expect 1 "ls /tmp/mv1.txt" '^ls: /tmp/mv1.txt: not found$' '^sh: ls: exited with status 1$'
+sh_expect 1 "mv /tmp/mv2.txt /tmp/mv2.txt" '^mv: copy\+unlink ok$'
+sh_expect 1 "cat /tmp/mv2.txt" '^one$'
+sh_expect 1 "mv /tmp/mv2.txt /tmp/mvd" '^mv: copy\+unlink ok$'
+sh_expect 1 "cat /tmp/mvd/mv2.txt" '^one$'
+sh_expect 1 "mv /tmp/mvdir /tmp/mvdir2" '^mv: copy\+unlink ok$'
+sh_expect 1 "cat /tmp/mvdir2/a.txt" '^dir$'
+sh_expect 1 "mv /tmp/mvdir2 /tmp/mvdir2/inside" '^mv: /tmp/mvdir2: cannot move into itself$' '^sh: mv: exited with status 1$'
+sh_expect 1 "cat /tmp/mvdir2/a.txt" '^dir$'
+sh_expect 1 "mv /tmp/mvdir2 /tmp/mvbad/nosuch" '^mv: /tmp/mvbad/nosuch: cannot create$' '^sh: mv: exited with status 1$'
+sh_expect 1 "cat /tmp/mvdir2/a.txt" '^dir$'
+sh_expect 1 "mv mvx.txt /tmp/mvx.txt" '^mv: copy\+unlink ok$'
+sh_expect 1 "cat /tmp/mvx.txt" '^cross$'
+sh_expect 1 "ls mvx.txt" '^ls: mvx.txt: not found$' '^sh: ls: exited with status 1$'
+
+fi
+if [ "$SHARD" = fs ]; then
 # --- Host-side verification of build/os.img after QEMU exited (mtools from
 # the devShell). Everything the guest wrote must be visible to an independent
 # FAT implementation, and both FAT copies must agree.
@@ -3213,6 +3285,30 @@ cat build/esp/big.bin > "$HOSTDIR/big.exp"
 printf 'tail\n' >> "$HOSTDIR/big.exp"
 if ! mcopy -n -i "$IMG" ::BIG.BIN "$HOSTDIR/big.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/big.got" "$HOSTDIR/big.exp"; then
     echo "test: FAIL - host: ::BIG.BIN is not the generated file plus 'tail'"
+    status=1
+fi
+
+# cp -r (measured tools session): the guest copied cpsrc/a.txt and
+# cpsrc/sub/b.txt to CPR, then removed the source; mtools must see both
+# copies byte for byte. The tree is removed from the image here so the final
+# image has no new root entries (the guest intentionally left it for this
+# independent check).
+printf 'alpha\n' > "$HOSTDIR/cpr_a.exp"
+printf 'beta\n' > "$HOSTDIR/cpr_b.exp"
+if ! mtype -i "$IMG" ::CPR/A.TXT > "$HOSTDIR/cpr_a.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/cpr_a.exp" "$HOSTDIR/cpr_a.got"; then
+    echo "test: FAIL - host: mtype ::CPR/A.TXT is not 'alpha' (cp -r file content)"
+    status=1
+fi
+if ! mtype -i "$IMG" ::CPR/SUB/B.TXT > "$HOSTDIR/cpr_b.got" 2>> "$HOSTDIR/mtools.err" || ! cmp -s "$HOSTDIR/cpr_b.exp" "$HOSTDIR/cpr_b.got"; then
+    echo "test: FAIL - host: mtype ::CPR/SUB/B.TXT is not 'beta' (cp -r nested file content)"
+    status=1
+fi
+if ! mdeltree -i "$IMG" ::CPR >> "$HOSTDIR/mtools.err" 2>&1; then
+    echo "test: FAIL - host: mdeltree ::CPR failed (cp -r tree cleanup)"
+    status=1
+fi
+if mdir -i "$IMG" ::CPR > /dev/null 2>> "$HOSTDIR/mtools.err"; then
+    echo "test: FAIL - host: ::CPR still exists after mdeltree"
     status=1
 fi
 
