@@ -181,3 +181,7 @@ path = "src/bin/nett.rs"
 [[bin]]
 name = "ttyt"
 path = "src/bin/ttyt.rs"
+
+[[bin]]
+name = "winsz"
+path = "src/bin/winsz.rs"
