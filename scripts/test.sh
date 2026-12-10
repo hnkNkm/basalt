@@ -518,6 +518,24 @@ sh_edit_finish() {
     wait_sh_prompt $((SH_EDIT_PROMPT + 1)) "edit quit ($1)" "${2:-$PROMPT_TIMEOUT}" || return 1
 }
 
+# sh_pager FILE: run `pager FILE`, wait for the ready marker. The caller sends
+# keys with send_text (PS/2) and then calls sh_pager_finish.
+SH_PAGER_PROMPT=0
+SH_PAGER_OK=0
+sh_pager() {
+    SH_PAGER_PROMPT=$(sh_prompt_count)
+    SH_PAGER_OK=$(log_count '^pager: ok$')
+    ready_before=$(log_count '^pager: ready ')
+    send_keys "pager $1"
+    wait_log_count '^pager: ready ' $((ready_before + 1)) "pager $1 ready" "$PROMPT_TIMEOUT" || return 1
+}
+
+# sh_pager_finish LABEL [TIMEOUT]: wait for `pager: ok` and the next prompt.
+sh_pager_finish() {
+    wait_log_count '^pager: ok$' $((SH_PAGER_OK + 1)) "pager to finish ($1)" "${2:-$PROMPT_TIMEOUT}" || return 1
+    wait_sh_prompt $((SH_PAGER_PROMPT + 1)) "pager quit ($1)" "${2:-$PROMPT_TIMEOUT}" || return 1
+}
+
 # wait_prompt_after_last_done LABEL [TIMEOUT]: the script child prints a `$ `
 # for the line that hit EOF just before its done marker; the parent's `$ ` is
 # the first prompt after the marker.
@@ -810,6 +828,31 @@ sh_edit_session() {
     # neither may silently become an empty buffer.
     sh_cmd "edit ed.txt < demo.txt" || return 1
     sh_cmd "edit efi" || return 1
+}
+
+# sh_pager_warmup: load pager.elf and exercise the demo page and the truncated
+# 3 MiB file before the measured session (the ELF snapshot and buffer pages
+# are warm for frame equality).
+sh_pager_warmup() {
+    sh_pager demo.txt || return 1
+    send_text "fbjkgq"
+    sh_pager_finish "demo.txt warmup" || return 1
+    sh_pager big.bin || return 1
+    send_text "q"
+    sh_pager_finish "big.bin warmup" || return 1
+}
+
+# sh_pager_session: the measured pager runs plus the missing-file/directory
+# error paths. The pager is read-only, so the FAT image is unchanged.
+sh_pager_session() {
+    sh_pager demo.txt || return 1
+    send_text "fbjkgq"
+    sh_pager_finish "demo.txt" || return 1
+    sh_pager big.bin || return 1
+    send_text "q"
+    sh_pager_finish "big.bin" || return 1
+    sh_cmd "pager nosuch" || return 1
+    sh_cmd "pager efi" || return 1
 }
 
 # sh_vfs_session: `vfst` (devfs/tmpfs/procfs/exec from /tmp) and the short
@@ -1201,6 +1244,7 @@ drive_shard() {
                 sh_vfs_session || return 1
                 sh_write_warmup || return 1
                 sh_edit_warmup || return 1
+                sh_pager_warmup || return 1
                 sh_interrupt "busy | wc" || return 1
                 sh_cwd_session cleanup || return 1
                 sh_big_warmup || return 1
@@ -1355,6 +1399,7 @@ drive_shard() {
         sh_vfs_session || return 1
         sh_write_session || return 1
         sh_edit_session || return 1
+        sh_pager_session || return 1
         sh_interrupt "busy | wc" || return 1
         sh_cwd_session || return 1
         sh_big_session || return 1
@@ -2662,6 +2707,54 @@ if ! ESC_ROW="$esc_row" awk '
     END { exit ok ? 0 : 1 }
 ' "$LOG"; then
     echo "test: FAIL - ':w' did not force an in-place repaint (ESC[1;1H) before quit"
+    status=1
+fi
+
+# --- Read-only pager (warm-up + measured fs sessions). The demo page is
+# driven through f/b/j/k/g/q; big.bin is capped at 131072 bytes.
+sh_expect 1 "pager nosuch" '^pager: nosuch: not found$' '^sh: pager: exited with status 1$'
+sh_expect 1 "pager efi" '^pager: efi: is a directory$' '^sh: pager: exited with status 1$'
+if [ "$(grep -c '^pager: ready 160x100$' "$LOG")" -ne 4 ]; then
+    echo "test: FAIL - pager did not print one ready marker for each of the 4 sessions"
+    status=1
+fi
+if [ "$(grep -c '^pager: ok$' "$LOG")" -ne 4 ]; then
+    echo "test: FAIL - pager did not finish cleanly in all 4 sessions"
+    status=1
+fi
+if [ "$(grep -c '^pager: truncated 131072/3145728$' "$LOG")" -ne 2 ]; then
+    echo "test: FAIL - pager did not report the big.bin truncation exactly twice"
+    status=1
+fi
+if ! grep -q 'big\.bin [0-9]*/[0-9]* truncated' "$LOG"; then
+    echo "test: FAIL - the pager status line did not say 'truncated' for big.bin"
+    status=1
+fi
+if grep -q 'pager: FAIL' "$LOG"; then
+    echo "test: FAIL - pager reported a failing check"
+    status=1
+fi
+# One ESC[2J per pager session (first render only); later keys use CUP+EL.
+if ! ESC_2J="$esc_2j" awk '
+    function count_lit(s, lit,   n, i) {
+        n = 0
+        while ((i = index(s, lit)) > 0) {
+            n++
+            s = substr(s, i + length(lit))
+        }
+        return n
+    }
+    BEGIN { two_j = ENVIRON["ESC_2J"] }
+    /^pager: ready / { ins = 1; n = 0; next }
+    ins { n += count_lit($0, two_j) }
+    /^pager: ok$/ {
+        if (ins && n != 1) bad = 1
+        ins = 0
+        next
+    }
+    END { exit bad ? 1 : 0 }
+' "$LOG"; then
+    echo "test: FAIL - a pager session did not emit exactly one ESC[2J"
     status=1
 fi
 
