@@ -185,3 +185,7 @@ path = "src/bin/ttyt.rs"
 [[bin]]
 name = "winsz"
 path = "src/bin/winsz.rs"
+
+[[bin]]
+name = "edit"
+path = "src/bin/edit.rs"
