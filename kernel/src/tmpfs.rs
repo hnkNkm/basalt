@@ -386,6 +386,51 @@ pub fn unlink(path: &str) -> Result<(), VfsError> {
     Ok(())
 }
 
+/// Rename a file within tmpfs. Plain rename refuses an existing target;
+/// `replace` overwrites it (both files must be closed). Directories are
+/// refused. This is an in-memory inode move, so the editor's temp+rename save
+/// also works under `/tmp`.
+pub fn rename(src: &str, dst: &str, replace: bool) -> Result<(), VfsError> {
+    let si = resolve(src).ok_or(VfsError::NotFound)?;
+    if nodes()[si].kind != Kind::File {
+        return Err(VfsError::Io);
+    }
+    let (dparent, dname) = parent_and_name(dst).ok_or(VfsError::NotFound)?;
+    if !valid_name(dname.as_bytes()) {
+        return Err(VfsError::Io);
+    }
+    let ddir = resolve_dir(dparent).ok_or(VfsError::NotFound)?;
+    let di = find_child(ddir, dname.as_bytes());
+    if di == Some(si) {
+        return Ok(());
+    }
+    if let Some(di) = di {
+        if !replace || nodes()[di].kind != Kind::File {
+            return Err(VfsError::Io);
+        }
+        if nodes()[si].opens > 0 || nodes()[di].opens > 0 {
+            return Err(VfsError::Io);
+        }
+        free_pages(di);
+        let mut moved = nodes()[si];
+        moved.parent = ddir as u8;
+        moved.name = [0; NAME_MAX];
+        moved.name[..dname.len()].copy_from_slice(dname.as_bytes());
+        moved.name_len = dname.len() as u8;
+        moved.opens = 0;
+        moved.unlinked = false;
+        nodes()[di] = moved;
+        nodes()[si] = EMPTY;
+    } else {
+        let n = &mut nodes()[si];
+        n.parent = ddir as u8;
+        n.name = [0; NAME_MAX];
+        n.name[..dname.len()].copy_from_slice(dname.as_bytes());
+        n.name_len = dname.len() as u8;
+    }
+    Ok(())
+}
+
 pub fn mkdir(path: &str) -> Result<(), VfsError> {
     let (parent, name) = parent_and_name(path).ok_or(VfsError::NotFound)?;
     if !valid_name(name.as_bytes()) {

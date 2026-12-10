@@ -352,6 +352,19 @@ pub const SYS_GETSID: u64 = 45;
 /// pointer is -1. `TIOCSPGRP` can restart (SIGTTOU), exactly like
 /// `SYS_TCSETPGRP`.
 pub const SYS_IOCTL: u64 = 46;
+/// `rename(src, dst, flags)`: FAT only, one mount; same-directory files. Flags
+/// 0 refuses an existing destination; [`RENAME_REPLACE`] replaces it for the
+/// editor's temp+rename save. Returns 0 or -1; never frees a cluster of the
+/// source on failure.
+pub const SYS_RENAME: u64 = 47;
+/// `sync()`: commit live FAT nodes, flush every dirty FAT copy/FSInfo sector,
+/// then AHCI FLUSH CACHE. Returns 0 or -1.
+pub const SYS_SYNC: u64 = 48;
+/// `settime(unix_seconds)`: set the CMOS RTC (UTC, BCD) in one operation.
+/// Any process may call it (single-user OS; no capability model).
+pub const SYS_SETTIME: u64 = 49;
+/// `SYS_RENAME` flag: replace an existing file at the destination.
+pub const RENAME_REPLACE: u64 = 1;
 /// `fcntl` command: get the descriptor flags.
 pub const F_GETFD: u64 = 1;
 /// `fcntl` command: set the descriptor flags (`arg` = 0 or `FD_CLOEXEC`).

@@ -18,15 +18,15 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use common::{
     DirEnt, SockAddr, Stat, Termios, Winsize, CWD_MAX, F_GETFD, F_SETFD, KIND_DIR, KIND_FILE,
-    MSG_DONTWAIT, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGFRAME_STATUS,
-    SOCK_DGRAM, SPAWN_PGID_NEW_FG, STDIN_FILENO, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP,
-    SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS,
-    SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_IOCTL, SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
-    SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RMDIR, SYS_SENDTO,
-    SYS_SETPGID, SYS_SETSID, SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET,
-    SYS_SPAWN, SYS_STAT, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT,
-    SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP,
-    UDP_MAX_PAYLOAD,
+    MSG_DONTWAIT, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, RENAME_REPLACE,
+    SIGFRAME_STATUS, SOCK_DGRAM, SPAWN_PGID_NEW_FG, STDIN_FILENO, SYS_BIND, SYS_BRK, SYS_CHDIR,
+    SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD,
+    SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_IOCTL, SYS_KILL, SYS_LSEEK, SYS_MKDIR,
+    SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RENAME,
+    SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME, SYS_SIGACTION, SYS_SIGPROCMASK,
+    SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_SYNC, SYS_TCGETPGRP,
+    SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD, TCGETS,
+    TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, UDP_MAX_PAYLOAD,
 };
 use kcore::path::{self, Cwd};
 
@@ -243,6 +243,15 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
                 return Flow::Block(wait);
             }
         },
+        SYS_RENAME => regs.rax = sys_rename(regs.rdi, regs.rsi, regs.rdx),
+        SYS_SYNC => regs.rax = sys_sync(),
+        SYS_SETTIME => {
+            regs.rax = if crate::rtc::set_unix_time(regs.rdi) {
+                0
+            } else {
+                SYSCALL_ERR
+            }
+        }
         SYS_UNLINK => regs.rax = sys_path_op(regs.rdi, PathOp::Unlink),
         SYS_MKDIR => regs.rax = sys_path_op(regs.rdi, PathOp::Mkdir),
         SYS_RMDIR => regs.rax = sys_path_op(regs.rdi, PathOp::Rmdir),
@@ -801,6 +810,33 @@ fn sys_path_op(ptr: u64, op: PathOp) -> u64 {
         PathOp::Rmdir => crate::vfs::rmdir(path),
     };
     match r {
+        Ok(()) => 0,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `rename(src, dst, flags)`: both path pointers are copied and normalized
+/// before any filesystem work. Only `RENAME_REPLACE` is known; any other flag
+/// or a bad pointer is -1.
+fn sys_rename(src: u64, dst: u64, flags: u64) -> u64 {
+    if flags & !RENAME_REPLACE != 0 {
+        return SYSCALL_ERR;
+    }
+    let Some(src) = user_path(src) else {
+        return SYSCALL_ERR;
+    };
+    let Some(dst) = user_path(dst) else {
+        return SYSCALL_ERR;
+    };
+    match crate::vfs::rename(src.as_str(), dst.as_str(), flags & RENAME_REPLACE != 0) {
+        Ok(()) => 0,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `sync()`: flush live FAT nodes, the FAT copies and the AHCI write cache.
+fn sys_sync() -> u64 {
+    match crate::vfs::sync() {
         Ok(()) => 0,
         Err(_) => SYSCALL_ERR,
     }

@@ -24,6 +24,12 @@ fn read_reg(reg: u8) -> u8 {
     CMOS_DATA.inb()
 }
 
+fn write_reg(reg: u8, val: u8) {
+    CMOS_ADDR.outb(reg & 0x7f);
+    io_wait();
+    CMOS_DATA.outb(val);
+}
+
 /// Update-in-progress: register A bit 7.
 #[inline]
 fn update_in_progress() -> bool {
@@ -86,4 +92,42 @@ pub fn now() -> (u32, u32, u32, u32, u32, u32) {
         }
         a = b;
     }
+}
+
+fn encode(val: u32, bcd: bool) -> u8 {
+    if bcd {
+        ((val / 10) << 4 | (val % 10)) as u8
+    } else {
+        val as u8
+    }
+}
+
+/// Set the CMOS RTC from Unix epoch seconds. The RTC is UTC (no timezone
+/// conversion). The SET bit (register B, 0x80) freezes updates while all
+/// registers are written, then the original mode (BCD/binary, 12/24-hour) is
+/// restored. Years outside 2000..=2099 are refused; false means no write.
+pub fn set_unix_time(t: u64) -> bool {
+    let (y, mo, d, h, mi, s) = common::civil_from_epoch(t);
+    if !(2000..=2099).contains(&y) {
+        return false;
+    }
+    let b = read_reg(REG_B);
+    let bcd = b & 0x04 == 0;
+    let hour24 = b & 0x02 != 0;
+    while update_in_progress() {}
+    write_reg(REG_B, b | 0x80);
+    write_reg(REG_SEC, encode(s, bcd));
+    write_reg(REG_MIN, encode(mi, bcd));
+    let hour = if hour24 {
+        encode(h, bcd)
+    } else {
+        let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+        encode(h12, bcd) | if h >= 12 { 0x80 } else { 0 }
+    };
+    write_reg(REG_HOUR, hour);
+    write_reg(REG_DAY, encode(d, bcd));
+    write_reg(REG_MON, encode(mo, bcd));
+    write_reg(REG_YEAR, encode((y - 2000) as u32, bcd));
+    write_reg(REG_B, b);
+    true
 }

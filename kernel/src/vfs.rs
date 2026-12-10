@@ -561,3 +561,36 @@ pub fn mkdir(path: &str) -> Result<(), VfsError> {
 pub fn rmdir(path: &str) -> Result<(), VfsError> {
     path_op(path, PathOp::Rmdir)
 }
+
+/// Rename a file in one FAT mount. The two paths must resolve to the FAT
+/// backend (no mount crossing or pseudo-filesystem); the FAT layer enforces
+/// same-directory files and the `replace` flag. Mount points never rename.
+pub fn rename(src: &str, dst: &str, replace: bool) -> Result<(), VfsError> {
+    if mount_at(src).is_some() || mount_at(dst).is_some() {
+        return Err(VfsError::MountPoint);
+    }
+    let mut ib = [0u8; RESOLVED_MAX];
+    let mut ob = [0u8; RESOLVED_MAX];
+    let abs_src = abs_path(src, &mut ib).ok_or(VfsError::NotFound)?;
+    let abs_dst = abs_path(dst, &mut ob).ok_or(VfsError::NotFound)?;
+    let mut sb = [0u8; RESOLVED_MAX];
+    let mut db = [0u8; RESOLVED_MAX];
+    let Some((sfs, srel, false)) = resolve(abs_src, &mut sb) else {
+        return Err(VfsError::NotFound);
+    };
+    let Some((dfs, drel, false)) = resolve(abs_dst, &mut db) else {
+        return Err(VfsError::NotFound);
+    };
+    match (sfs, dfs) {
+        (Fs::Fat, Fs::Fat) => fat::rename(srel, drel, replace).map_err(|_| VfsError::Io),
+        (Fs::Tmp, Fs::Tmp) => tmpfs::rename(srel, drel, replace),
+        // Mount/pseudo-filesystem crossings are not renames.
+        _ => Err(VfsError::Io),
+    }
+}
+
+/// Flush the FAT cache and every dirty open FAT node, then the AHCI cache.
+/// Other backends have no delayed write metadata.
+pub fn sync() -> Result<(), VfsError> {
+    fat::sync().map_err(|_| VfsError::Io)
+}

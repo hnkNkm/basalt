@@ -1725,6 +1725,135 @@ fn lfn_owned(slots: &[Slot], live: usize, k: usize) -> bool {
     matches!(long_name_run(slots, j), Some((_, n)) if j - n <= k)
 }
 
+/// Move every open node keyed by an entry position after a rename. The
+/// directory entry identity is the (lba, offset) pair, so an open file must
+/// follow its slot or later `commit`/`find_node` would look at the old one.
+fn retarget_nodes(old_lba: u64, old_off: usize, new_lba: u64, new_off: usize) {
+    for n in nodes().iter_mut().flatten() {
+        if !n.unlinked && n.lba == old_lba && n.off == old_off {
+            n.lba = new_lba;
+            n.off = new_off;
+        }
+    }
+}
+
+/// Best-effort removal of the new entry after a failed create-then-delete
+/// rename. Never frees clusters: the old entry may still be the only owner.
+fn delete_new_entries(pl: &Placement, count: usize) -> Result<(), &'static str> {
+    for p in pl.pos.iter().take(count) {
+        let mut e = read_entry(p.0, p.1)?;
+        e[0] = 0xe5;
+        write_entry(p.0, p.1, &e)?;
+    }
+    device_flush()
+}
+
+/// Same-directory file rename. `replace` is the editor's controlled
+/// overwrite: the existing target entry is rewritten to the source cluster
+/// first, then the source entry is deleted. Plain rename (flags 0) refuses an
+/// existing destination. This is a directory-entry operation, not a journal:
+/// create-then-delete can leave both names after a crash, but never frees the
+/// source chain or leaves an entry pointing at a freed cluster on a normal
+/// failure. Cross-directory moves and directories are refused.
+pub fn rename(src: &str, dst: &str, replace: bool) -> Result<(), &'static str> {
+    transaction(|| {
+        let s = resolve(src)?;
+        let si = s.idx.ok_or("fat: no such file")?;
+        let se = s.slots[si].e;
+        if se[11] & ATTR_DIRECTORY != 0 {
+            return Err("fat: is a directory");
+        }
+        let d = resolve(dst)?;
+        if s.parent != d.parent {
+            return Err("fat: cross-directory rename not supported");
+        }
+        if d.idx == Some(si) {
+            // FAT is case-insensitive: `rename a A` resolves to the same entry.
+            return Ok(());
+        }
+        if let Some(di) = d.idx {
+            if !replace {
+                return Err("fat: already exists");
+            }
+            let de = d.slots[di].e;
+            if de[11] & ATTR_DIRECTORY != 0 {
+                return Err("fat: is a directory");
+            }
+            if find_node(s.slots[si].lba, s.slots[si].off).is_some()
+                || find_node(d.slots[di].lba, d.slots[di].off).is_some()
+            {
+                return Err("fat: file is open");
+            }
+            let old_first = entry_cluster(&de);
+            let new_first = entry_cluster(&se);
+            // Keep the target's short name (and therefore its LFN checksum),
+            // replacing the rest with the source file's metadata.
+            let mut ent = de;
+            ent[11..32].copy_from_slice(&se[11..32]);
+            write_entry(d.slots[di].lba, d.slots[di].off, &ent)?;
+            device_flush()?;
+            if let Err(e) = mark_deleted(&s.slots, si) {
+                // Restore the old target if the source entry could not be
+                // removed; the source and its clusters are still present.
+                let _ = write_entry(d.slots[di].lba, d.slots[di].off, &de);
+                let _ = device_flush();
+                return Err(e);
+            }
+            device_flush()?;
+            if valid_cluster(old_first) && old_first != new_first {
+                free_chain(old_first);
+                flush_fat()?;
+                device_flush()?;
+            }
+            return Ok(());
+        }
+
+        // Plain rename: create the new name first, make it durable, then
+        // delete the old name. A failure before the delete removes the new
+        // name again; no cluster is freed on the failure path.
+        let (short, mut ents) = plan_name(&d.name, &s.slots)?;
+        let pl = plan_slots(s.parent, &s.slots, ents.len() + 1)?;
+        let mut newent = se;
+        newent[0..11].copy_from_slice(&short);
+        ents.push(newent);
+        place_entries(&pl, &ents)?;
+        let newpos = *pl.pos.last().expect("fat: no new entry slot");
+        if device_flush().is_err() {
+            let _ = delete_new_entries(&pl, ents.len());
+            return Err("fat: flush failed");
+        }
+        if let Err(e) = mark_deleted(&s.slots, si) {
+            let _ = delete_new_entries(&pl, ents.len());
+            return Err(e);
+        }
+        retarget_nodes(s.slots[si].lba, s.slots[si].off, newpos.0, newpos.1);
+        device_flush()
+    })
+}
+
+/// Flush every live dirty file node, then remaining FAT cache sectors and the
+/// AHCI write cache. A failed node commit remains dirty for a retry.
+pub fn sync() -> Result<(), &'static str> {
+    if !mounted() || !ahci::present() {
+        return Ok(());
+    }
+    let mut ids = Vec::new();
+    for (i, n) in nodes().iter().enumerate() {
+        if let Some(n) = n {
+            if n.dirty {
+                ids.push(FileId(i));
+            }
+        }
+    }
+    for id in ids {
+        commit(id)?;
+    }
+    transaction(|| {
+        flush_fat()?;
+        device_flush()
+    })
+}
+
 /// Remove an empty directory (only `.`/`..`/deleted slots, plus orphaned LFN
 /// slots). The entry is marked deleted first, then the chain freed (see
 /// `unlink`). The root is not removable.
