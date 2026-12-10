@@ -14,6 +14,7 @@ use ulib::{
 };
 
 const LINE_MAX: usize = 512;
+const TAIL_MAX_N: usize = 10_000;
 
 #[derive(Clone, Copy)]
 struct Line {
@@ -47,6 +48,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             exit(2);
         };
         n = v as usize;
+        if n > TAIL_MAX_N {
+            puts("tail: too large -n\n");
+            exit(1);
+        }
         next = 3;
     }
     if next < argc && next + 1 != argc {
@@ -55,8 +60,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     }
     let mut fd = STDIN_FILENO;
     let mut close_fd = false;
+    let mut input_name = c"stdin";
     if next < argc {
         let name = unsafe { arg(argv, next) };
+        input_name = name;
         let Some(path) = Path::from_cstr(name) else {
             report("tail", name, "cannot open");
             exit(1);
@@ -82,13 +89,14 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     }
 
     let mut ring: Vec<Line> = Vec::new();
+    let mut head = 0usize;
     let mut cur = Line::new();
     let mut buf = [0u8; 4096];
     let mut ok = true;
     loop {
         let got = read(fd, &mut buf);
         if got < 0 {
-            report("tail", c"", "read error");
+            report("tail", input_name, "read error");
             ok = false;
             break;
         }
@@ -99,10 +107,12 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             if b == b'\n' {
                 cur.newline = true;
                 if n > 0 {
-                    if ring.len() == n {
-                        ring.remove(0);
+                    if ring.len() < n {
+                        ring.push(cur);
+                    } else {
+                        ring[head] = cur;
+                        head = (head + 1) % n;
                     }
-                    ring.push(cur);
                 }
                 cur = Line::new();
             } else if cur.len < LINE_MAX {
@@ -114,17 +124,23 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if ok && cur.len > 0 {
         cur.newline = false;
         if n > 0 {
-            if ring.len() == n {
-                ring.remove(0);
+            if ring.len() < n {
+                ring.push(cur);
+            } else {
+                ring[head] = cur;
+                head = (head + 1) % n;
             }
-            ring.push(cur);
         }
     }
     if close_fd {
         close(fd);
     }
-    if ok {
-        for line in &ring {
+    if ok && n > 0 {
+        let count = ring.len();
+        let ordered = count == n;
+        for k in 0..count {
+            let idx = if ordered { (head + k) % n } else { k };
+            let line = &ring[idx];
             if !write_all(1, &line.buf[..line.len]) {
                 ok = false;
                 break;

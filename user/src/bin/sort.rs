@@ -26,8 +26,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     }
     let mut fd = STDIN_FILENO;
     let mut close_fd = false;
+    let mut input_name = c"stdin";
     if argc == 2 {
         let name = unsafe { arg(argv, 1) };
+        input_name = name;
         let Some(path) = Path::from_cstr(name) else {
             report("sort", name, "cannot open");
             exit(1);
@@ -55,7 +57,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     loop {
         let got = read(fd, &mut buf);
         if got < 0 {
-            report("sort", c"", "read error");
+            report("sort", input_name, "read error");
             ok = false;
             break;
         }
