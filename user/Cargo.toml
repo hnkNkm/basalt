@@ -189,3 +189,7 @@ path = "src/bin/winsz.rs"
 [[bin]]
 name = "edit"
 path = "src/bin/edit.rs"
+
+[[bin]]
+name = "pager"
+path = "src/bin/pager.rs"
