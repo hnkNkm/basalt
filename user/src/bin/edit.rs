@@ -6,9 +6,18 @@
 //!
 //! The editor puts the console tty in raw mode itself, draws with the P8.0
 //! VT subset (`ESC[2J`, CUP, EL, SGR reverse, DECTCEM), and restores the
-//! original `Termios` on every exit path. Files are limited to 64 KiB and
-//! lines to 1024 bytes; saves are in place (`O_WRONLY|O_CREAT|O_TRUNC`), not
-//! atomic temp+rename (that is P9).
+//! original `Termios` for every path after raw mode starts. Files are limited
+//! to 64 KiB and lines to 1024 bytes; saves are in place
+//! (`O_WRONLY|O_CREAT|O_TRUNC`), not atomic temp+rename (that is P9). A
+//! non-empty buffer is written with a final newline.
+//!
+//! Lines: the empty buffer has one line; otherwise the line count is the
+//! number of newlines plus one if the buffer does not end in a newline. A
+//! trailing newline terminates the last line and does not add an empty line.
+//!
+//! Rendering keeps a page x cols shadow of the visible text rows and rewrites
+//! only rows that changed. After the first clear, a keystroke that only moves
+//! the cursor emits just CUP + DECTCEM show.
 
 #![no_std]
 #![no_main]
@@ -17,14 +26,14 @@ use core::ffi::{c_char, CStr};
 
 use ulib::alloc::vec::Vec;
 use ulib::{
-    arg, close, exit, open_cstr, puts, read, report, tcgets, tcsets, tiocgwinsz, write_all, Line,
-    Termios, ECHO, ECHOE, ICANON, ISIG, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, STDIN_FILENO, VMIN,
-    VTIME,
+    arg, close, exit, open_cstr, puts, read, report, stat, tcgets, tcsets, tiocgwinsz, write_all,
+    Line, Stat, Termios, ECHO, ECHOE, ICANON, ISIG, KIND_DIR, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
+    STDIN_FILENO, VMIN, VTIME,
 };
 
 /// Largest file the editor accepts, and the capacity reserved for it.
 const MAX_BUF: usize = 64 * 1024;
-/// Longest line accepted from an insert.
+/// Longest line accepted from an insert or a join.
 const MAX_LINE: usize = 1024;
 /// `winsize` fallback when the console cannot report a size.
 const DEFAULT_COLS: usize = 80;
@@ -46,7 +55,6 @@ enum LoadError {
 enum Outcome {
     Quit,
     SavedQuit(usize),
-    Fatal(&'static str),
 }
 
 struct Editor {
@@ -54,6 +62,8 @@ struct Editor {
     /// Byte offset of the cursor (a character in normal mode, an insertion
     /// point in insert mode).
     pos: usize,
+    /// Desired display column for `j`/`k`, with tabs expanded to 4.
+    want_col: usize,
     mode: Mode,
     path: [u8; 256],
     path_len: usize,
@@ -65,6 +75,17 @@ struct Editor {
     cmd: Vec<u8>,
     msg: Vec<u8>,
     pending_g: bool,
+    /// Last rendered text rows, page x cols, space-filled.
+    shadow: Vec<u8>,
+    /// Scratch row expansion, cols bytes.
+    rowbuf: Vec<u8>,
+    /// Current/last status text (no escapes), compared to avoid redraws.
+    status_buf: Vec<u8>,
+    status_shadow: Vec<u8>,
+    /// Current/last command/message-line text.
+    cmd_buf: Vec<u8>,
+    cmd_shadow: Vec<u8>,
+    needs_clear: bool,
 }
 
 impl Editor {
@@ -73,21 +94,40 @@ impl Editor {
         let mut p = [0u8; 256];
         let n = bytes.len().min(255);
         p[..n].copy_from_slice(&bytes[..n]);
+        let cols = cols.max(1);
+        let rows = rows.max(3);
+        let page = rows - 2;
+        let mut shadow = Vec::new();
+        shadow.resize(page * cols, b' ');
+        let mut rowbuf = Vec::new();
+        rowbuf.resize(cols, b' ');
         Editor {
             buf,
             pos: 0,
+            want_col: 0,
             mode: Mode::Normal,
             path: p,
             path_len: n,
-            cols: cols.max(1),
-            rows: rows.max(3),
+            cols,
+            rows,
             top: 0,
             left: 0,
             dirty: false,
             cmd: Vec::new(),
             msg: Vec::new(),
             pending_g: false,
+            shadow,
+            rowbuf,
+            status_buf: Vec::new(),
+            status_shadow: Vec::new(),
+            cmd_buf: Vec::new(),
+            cmd_shadow: Vec::new(),
+            needs_clear: true,
         }
+    }
+
+    fn page(&self) -> usize {
+        self.rows.saturating_sub(2).max(1)
     }
 
     fn cpath(&self) -> &CStr {
@@ -95,15 +135,21 @@ impl Editor {
     }
 
     fn line_count(&self) -> usize {
-        // Every newline opens a following line; the empty buffer is one line.
-        1 + self.buf.iter().filter(|&&b| b == b'\n').count()
+        if self.buf.is_empty() {
+            return 1;
+        }
+        let newlines = self.buf.iter().filter(|&&b| b == b'\n').count();
+        if self.buf.ends_with(b"\n") {
+            newlines
+        } else {
+            newlines + 1
+        }
     }
 
     fn row_of(&self, pos: usize) -> usize {
-        self.buf[..pos.min(self.buf.len())]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count()
+        let end = pos.min(self.buf.len());
+        let newlines = self.buf[..end].iter().filter(|&&b| b == b'\n').count();
+        newlines.min(self.line_count() - 1)
     }
 
     fn line_start(&self, pos: usize) -> usize {
@@ -114,8 +160,8 @@ impl Editor {
         }
     }
 
-    fn line_end(&self, pos: usize) -> usize {
-        let start = pos.min(self.buf.len());
+    fn line_end(&self, start: usize) -> usize {
+        let start = start.min(self.buf.len());
         match self.buf[start..].iter().position(|&b| b == b'\n') {
             Some(i) => start + i,
             None => self.buf.len(),
@@ -123,23 +169,24 @@ impl Editor {
     }
 
     fn row_start(&self, row: usize) -> usize {
+        if row == 0 {
+            return 0;
+        }
         let mut r = 0;
-        let mut i = 0;
-        while i < self.buf.len() {
-            if r == row {
-                return i;
-            }
-            if self.buf[i] == b'\n' {
+        for (i, &b) in self.buf.iter().enumerate() {
+            if b == b'\n' {
                 r += 1;
+                if r == row {
+                    return i + 1;
+                }
             }
-            i += 1;
         }
         self.buf.len()
     }
 
     fn clamp_normal(&mut self) {
         let start = self.line_start(self.pos);
-        let end = self.line_end(self.pos);
+        let end = self.line_end(start);
         if end > start {
             self.pos = self.pos.min(end - 1).max(start);
         } else {
@@ -149,12 +196,36 @@ impl Editor {
 
     fn display_col(&self, pos: usize) -> usize {
         let start = self.line_start(pos);
-        let end = pos.min(self.buf.len());
+        let end = self.line_end(start).min(pos);
         let mut col = 0;
         for &b in &self.buf[start..end] {
             col += if b == b'\t' { 4 } else { 1 };
         }
         col
+    }
+
+    /// Map a display column on the line starting at `start` to a byte offset.
+    /// A column inside a tab maps to the tab; a past-the-end column maps to
+    /// the last byte (or the start of an empty line).
+    fn pos_for_display_col(&self, start: usize, want: usize) -> usize {
+        let end = self.line_end(start);
+        if end == start {
+            return start;
+        }
+        let mut col = 0;
+        let mut i = start;
+        while i < end {
+            let w = if self.buf[i] == b'\t' { 4 } else { 1 };
+            if want < col + w {
+                return i;
+            }
+            col += w;
+            i += 1;
+            if col == want && i < end {
+                return i;
+            }
+        }
+        end - 1
     }
 
     fn move_vertical(&mut self, down: bool) {
@@ -171,22 +242,20 @@ impl Editor {
             }
             row - 1
         };
-        let old_col = self.pos - self.line_start(self.pos);
         let start = self.row_start(want);
-        let end = self.line_end(start);
-        let len = end - start;
-        self.pos = start + old_col.min(len.saturating_sub(1));
+        self.pos = self.pos_for_display_col(start, self.want_col);
     }
 
     fn insert_byte(&mut self, b: u8) {
         let start = self.line_start(self.pos);
-        let end = self.line_end(self.pos);
+        let end = self.line_end(start);
         if end - start >= MAX_LINE || self.buf.len() >= MAX_BUF {
             return;
         }
         self.buf.insert(self.pos, b);
         self.pos += 1;
         self.dirty = true;
+        self.want_col = self.display_col(self.pos);
     }
 
     fn delete_char(&mut self) {
@@ -196,13 +265,37 @@ impl Editor {
         }
         self.buf.remove(self.pos);
         let start = self.line_start(self.pos);
-        let end = self.line_end(self.pos);
+        let end = self.line_end(start);
         if end > start {
             self.pos = self.pos.min(end - 1).max(start);
         } else {
             self.pos = start;
         }
         self.dirty = true;
+        self.want_col = self.display_col(self.pos);
+    }
+
+    fn open_below(&mut self) {
+        let end = self.line_end(self.pos);
+        if self.buf.len() >= MAX_BUF {
+            return;
+        }
+        if end == self.buf.len() && !self.buf.ends_with(b"\n") {
+            // Two newlines: the first terminates the last content line, the
+            // second creates the new empty line (a single trailing newline
+            // is not an extra line).
+            if self.buf.len() + 2 > MAX_BUF {
+                return;
+            }
+            self.buf.extend_from_slice(b"\n\n");
+        } else {
+            self.buf.insert(end, b'\n');
+        }
+        self.pos = end + 1;
+        self.dirty = true;
+        self.mode = Mode::Insert;
+        self.msg.clear();
+        self.want_col = 0;
     }
 
     fn save(&self) -> Result<usize, ()> {
@@ -211,11 +304,10 @@ impl Editor {
             return Err(());
         }
         let fd = fd as u64;
-        // A non-empty buffer is written with a final newline (vi's rule), so a
-        // new file created by `:wq` ends on a complete line and `cat` leaves
-        // the shell prompt at column 0. The buffer itself keeps no phantom
-        // newline; the marker counts the bytes actually written.
-        let needs_newline = !self.buf.is_empty() && self.buf.last() != Some(&b'\n');
+        // A non-empty buffer is written with a final newline (vi's rule), so
+        // a new file created by `:wq` ends on a complete line. The buffer
+        // itself keeps no phantom newline; the marker counts written bytes.
+        let needs_newline = !self.buf.is_empty() && !self.buf.ends_with(b"\n");
         let ok = write_all(fd, &self.buf) && (!needs_newline || write_all(fd, b"\n"));
         let closed = close(fd) == 0;
         if ok && closed {
@@ -244,83 +336,107 @@ impl Editor {
             .flush();
     }
 
-    fn draw_line(&self, row: usize, screen_row: usize) {
-        let start = self.row_start(row);
+    fn invalidate(&mut self) {
+        self.needs_clear = true;
+    }
+
+    /// Starts of the visible rows (`top..top+page`), found in one pass over
+    /// the buffer rather than one scan per row.
+    fn visible_starts(&self, page: usize) -> Vec<usize> {
+        let total = self.line_count();
+        let mut starts = Vec::with_capacity(page.min(total));
+        if self.top == 0 {
+            starts.push(0);
+        }
+        let mut row = 0;
+        for (i, &b) in self.buf.iter().enumerate() {
+            if b == b'\n' {
+                row += 1;
+                if row >= self.top && row < total && starts.len() < page {
+                    starts.push(i + 1);
+                }
+                if row >= self.top + page {
+                    break;
+                }
+            }
+        }
+        starts
+    }
+
+    /// Expand one line into `rowbuf` (cols bytes, space-padded, tabs to 4).
+    fn expand_row(&mut self, start: usize) {
+        self.rowbuf.fill(b' ');
         if start >= self.buf.len() {
             return;
         }
         let end = self.line_end(start);
-        let mut line = Line::new();
-        line.str("\x1b[").num(screen_row as u64).str(";1H");
+        let left = self.left;
+        let cols = self.cols;
         let mut col = 0usize;
-        let mut emitted = 0usize;
+        let mut out = 0usize;
         for &b in &self.buf[start..end] {
-            let width = if b == b'\t' { 4 } else { 1 };
-            if width == 4 {
+            if b == b'\t' {
                 for _ in 0..4 {
-                    if col >= self.left && emitted < self.cols {
-                        line.bytes(b" ");
-                        emitted += 1;
+                    if col >= left && out < cols {
+                        self.rowbuf[out] = b' ';
+                        out += 1;
                     }
                     col += 1;
                 }
             } else {
-                if col >= self.left && emitted < self.cols {
-                    let ch = if b.is_ascii_graphic() || b == b' ' {
+                if col >= left && out < cols {
+                    self.rowbuf[out] = if b.is_ascii_graphic() || b == b' ' {
                         b
                     } else {
                         b'?'
                     };
-                    line.bytes(&[ch]);
-                    emitted += 1;
+                    out += 1;
                 }
                 col += 1;
             }
-            if emitted >= self.cols {
+            if out >= cols {
                 break;
             }
         }
-        line.str("\x1b[K").flush();
     }
 
-    fn draw_status(&self, row: usize, col: usize, lines: usize, bytes: usize) {
+    fn build_status(&mut self, row: usize, lines: usize, bytes: usize) {
         let mode = match self.mode {
             Mode::Normal => "normal",
             Mode::Insert => "insert",
             Mode::Command => "command",
         };
-        let mut line = Line::new();
-        line.str("\x1b[").num(row as u64).str(";1H\x1b[7m");
+        self.status_buf.clear();
         let max_path = self.cols.saturating_sub(32);
         let n = self.path_len.min(max_path);
-        line.bytes(&self.path[..n])
-            .str(" ")
-            .num(col as u64)
-            .str("/")
-            .num(lines as u64)
-            .str(" ")
-            .num(bytes as u64)
-            .str("B ")
-            .str(mode)
-            .str("\x1b[0m\x1b[K")
-            .flush();
+        self.status_buf.extend_from_slice(&self.path[..n]);
+        self.status_buf.push(b' ');
+        push_num(&mut self.status_buf, row);
+        self.status_buf.push(b'/');
+        push_num(&mut self.status_buf, lines);
+        self.status_buf.push(b' ');
+        push_num(&mut self.status_buf, bytes);
+        self.status_buf.extend_from_slice(b"B ");
+        self.status_buf.extend_from_slice(mode.as_bytes());
     }
 
-    fn draw_command(&self, row: usize) {
-        let mut line = Line::new();
-        line.str("\x1b[").num(row as u64).str(";1H");
+    fn build_command(&mut self) {
+        self.cmd_buf.clear();
         if self.mode == Mode::Command {
-            line.str(":").bytes(&self.cmd);
+            self.cmd_buf.push(b':');
+            self.cmd_buf.extend_from_slice(&self.cmd);
         } else {
-            line.bytes(&self.msg);
+            self.cmd_buf.extend_from_slice(&self.msg);
         }
-        line.str("\x1b[K").flush();
     }
 
     fn render(&mut self) {
-        let row = self.row_of(self.pos);
         let lines = self.line_count();
-        let page = self.rows.saturating_sub(2).max(1);
+        if self.top >= lines {
+            self.top = lines - 1;
+        }
+        let row = self.row_of(self.pos);
+        let page = self.page();
         if row < self.top {
             self.top = row;
         }
@@ -335,17 +451,65 @@ impl Editor {
             self.left = dcol + 1 - self.cols;
         }
 
-        let mut out = Line::new();
-        out.str("\x1b[?25l\x1b[2J").flush();
-        for i in 0..page {
-            let r = self.top + i;
-            if r >= lines {
-                break;
-            }
-            self.draw_line(r, i + 1);
+        if self.needs_clear {
+            let mut out = Line::new();
+            out.str("\x1b[?25l\x1b[2J").flush();
+            self.shadow.fill(b' ');
+            self.status_shadow.clear();
+            self.cmd_shadow.clear();
+            self.needs_clear = false;
         }
-        self.draw_status(self.rows - 1, row + 1, lines, self.buf.len());
-        self.draw_command(self.rows);
+
+        let starts = self.visible_starts(page);
+        for i in 0..page {
+            if i < starts.len() {
+                self.expand_row(starts[i]);
+            } else {
+                self.rowbuf.fill(b' ');
+            }
+            let off = i * self.cols;
+            if self.rowbuf[..] == self.shadow[off..off + self.cols] {
+                continue;
+            }
+            let mut n = self.rowbuf.len();
+            while n > 0 && self.rowbuf[n - 1] == b' ' {
+                n -= 1;
+            }
+            let mut out = Line::new();
+            out.str("\x1b[")
+                .num((i + 1) as u64)
+                .str(";1H")
+                .bytes(&self.rowbuf[..n])
+                .str("\x1b[K")
+                .flush();
+            self.shadow[off..off + self.cols].copy_from_slice(&self.rowbuf);
+        }
+
+        self.build_status(row + 1, lines, self.buf.len());
+        if self.status_buf != self.status_shadow {
+            let mut out = Line::new();
+            out.str("\x1b[")
+                .num((self.rows - 1) as u64)
+                .str(";1H\x1b[7m")
+                .bytes(&self.status_buf)
+                .str("\x1b[0m\x1b[K")
+                .flush();
+            self.status_shadow.clear();
+            self.status_shadow.extend_from_slice(&self.status_buf);
+        }
+
+        self.build_command();
+        if self.cmd_buf != self.cmd_shadow {
+            let mut out = Line::new();
+            out.str("\x1b[")
+                .num(self.rows as u64)
+                .str(";1H")
+                .bytes(&self.cmd_buf)
+                .str("\x1b[K")
+                .flush();
+            self.cmd_shadow.clear();
+            self.cmd_shadow.extend_from_slice(&self.cmd_buf);
+        }
 
         let (crow, ccol) = if self.mode == Mode::Command {
             (self.rows, (2 + self.cmd.len()).min(self.cols))
@@ -354,11 +518,11 @@ impl Editor {
         };
         let mut cursor = Line::new();
         cursor
-            .str("\x1b[?25h\x1b[")
+            .str("\x1b[")
             .num(crow as u64)
             .str(";")
             .num(ccol as u64)
-            .str("H")
+            .str("H\x1b[?25h")
             .flush();
     }
 
@@ -379,6 +543,7 @@ impl Editor {
                 self.pos = 0;
                 self.top = 0;
                 self.left = 0;
+                self.want_col = 0;
             }
             return None;
         }
@@ -388,48 +553,46 @@ impl Editor {
                 if self.pos > start {
                     self.pos -= 1;
                 }
+                self.want_col = self.display_col(self.pos);
             }
             b'l' => {
-                let end = self.line_end(self.pos);
+                let end = self.line_end(self.line_start(self.pos));
                 if self.pos + 1 < end {
                     self.pos += 1;
                 }
+                self.want_col = self.display_col(self.pos);
             }
             b'j' => self.move_vertical(true),
             b'k' => self.move_vertical(false),
-            b'0' => self.pos = self.line_start(self.pos),
+            b'0' => {
+                self.pos = self.line_start(self.pos);
+                self.want_col = 0;
+            }
             b'$' => {
                 let start = self.line_start(self.pos);
-                let end = self.line_end(self.pos);
+                let end = self.line_end(start);
                 self.pos = if end > start { end - 1 } else { start };
+                self.want_col = self.display_col(self.pos);
             }
             b'g' => self.pending_g = true,
             b'G' => {
                 self.pos = self.row_start(self.line_count() - 1);
-                self.top = self.row_of(self.pos);
+                self.want_col = self.display_col(self.pos);
             }
             b'x' => self.delete_char(),
             b'i' => {
                 self.mode = Mode::Insert;
-                self.msg.clear();
+                self.want_col = self.display_col(self.pos);
             }
             b'a' => {
-                if self.pos < self.line_end(self.pos) {
+                let end = self.line_end(self.line_start(self.pos));
+                if self.pos < end {
                     self.pos += 1;
                 }
                 self.mode = Mode::Insert;
-                self.msg.clear();
+                self.want_col = self.display_col(self.pos);
             }
-            b'o' => {
-                if self.buf.len() < MAX_BUF {
-                    let end = self.line_end(self.pos);
-                    self.buf.insert(end, b'\n');
-                    self.pos = end + 1;
-                    self.dirty = true;
-                    self.mode = Mode::Insert;
-                    self.msg.clear();
-                }
-            }
+            b'o' => self.open_below(),
             b'O' => {
                 if self.buf.len() < MAX_BUF {
                     let start = self.line_start(self.pos);
@@ -438,6 +601,7 @@ impl Editor {
                     self.dirty = true;
                     self.mode = Mode::Insert;
                     self.msg.clear();
+                    self.want_col = 0;
                 }
             }
             b':' => {
@@ -456,20 +620,49 @@ impl Editor {
             0x1b => {
                 self.mode = Mode::Normal;
                 self.clamp_normal();
+                self.want_col = self.display_col(self.pos);
             }
             b'\r' | b'\n' => {
-                if self.buf.len() < MAX_BUF {
+                if self.buf.len() >= MAX_BUF {
+                    return None;
+                }
+                if self.pos == self.buf.len() && self.buf.ends_with(b"\n") {
+                    // After a trailing newline: insert the separator for the
+                    // new line and keep the cursor at its start (old len).
+                    self.buf.insert(self.pos, b'\n');
+                } else if self.pos == self.buf.len() {
+                    // End of a line with no trailing newline: the first
+                    // newline terminates it, the second starts the new line.
+                    if self.buf.len() + 2 > MAX_BUF {
+                        return None;
+                    }
+                    self.buf.extend_from_slice(b"\n\n");
+                    self.pos += 1;
+                } else {
                     self.buf.insert(self.pos, b'\n');
                     self.pos += 1;
-                    self.dirty = true;
                 }
+                self.dirty = true;
+                self.want_col = 0;
             }
             0x7f | 0x08 => {
-                if self.pos > 0 {
-                    self.buf.remove(self.pos - 1);
-                    self.pos -= 1;
-                    self.dirty = true;
+                if self.pos == 0 {
+                    return None;
                 }
+                if self.buf[self.pos - 1] == b'\n' {
+                    let prev_start = self.line_start(self.pos - 1);
+                    let prev_len = (self.pos - 1) - prev_start;
+                    let cur_len = self.line_end(self.pos) - self.pos;
+                    if prev_len + cur_len > MAX_LINE {
+                        // Refuse the join rather than create a line that can
+                        // no longer accept inserts.
+                        return None;
+                    }
+                }
+                self.buf.remove(self.pos - 1);
+                self.pos -= 1;
+                self.dirty = true;
+                self.want_col = self.display_col(self.pos);
             }
             b'\t' => self.insert_byte(b'\t'),
             b if (0x20..=0x7e).contains(&b) => self.insert_byte(b),
@@ -508,22 +701,31 @@ impl Editor {
             b"w" => match self.save() {
                 Ok(n) => {
                     self.dirty = false;
+                    self.msg.clear();
+                    self.msg.extend_from_slice(b"saved ");
+                    push_num(&mut self.msg, n);
                     self.announce_saved(n);
+                    self.invalidate();
                     None
                 }
-                Err(()) => Some(Outcome::Fatal("cannot write")),
+                Err(()) => {
+                    self.show_error("edit: cannot write");
+                    None
+                }
             },
             b"wq" => match self.save() {
                 Ok(n) => {
                     self.dirty = false;
                     Some(Outcome::SavedQuit(n))
                 }
-                Err(()) => Some(Outcome::Fatal("cannot write")),
+                Err(()) => {
+                    self.show_error("edit: cannot write");
+                    None
+                }
             },
             b"q" => {
                 if self.dirty {
-                    self.msg.clear();
-                    self.msg.extend_from_slice(b"edit: unsaved changes");
+                    self.show_error("edit: unsaved changes");
                     None
                 } else {
                     Some(Outcome::Quit)
@@ -531,18 +733,42 @@ impl Editor {
             }
             b"q!" => Some(Outcome::Quit),
             _ => {
-                self.msg.clear();
-                self.msg.extend_from_slice(b"edit: unknown command");
+                self.show_error("edit: unknown command");
                 None
             }
         }
     }
+
+    fn show_error(&mut self, text: &str) {
+        self.msg.clear();
+        self.msg.extend_from_slice(text.as_bytes());
+    }
 }
 
-fn load(path: &CStr) -> Result<Vec<u8>, LoadError> {
+fn push_num(out: &mut Vec<u8>, mut v: usize) {
+    let mut digits = [0u8; 20];
+    let mut n = 0;
+    loop {
+        digits[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while n > 0 {
+        n -= 1;
+        out.push(digits[n]);
+    }
+}
+
+fn load(path: &CStr, exists: bool) -> Result<Vec<u8>, LoadError> {
     let fd = open_cstr(path, O_RDONLY);
     if fd < 0 {
-        // A missing file is an empty buffer.
+        if exists {
+            return Err(LoadError::CannotOpen);
+        }
+        // A path that does not exist starts as an empty buffer.
         return Ok(Vec::with_capacity(MAX_BUF));
     }
     let fd = fd as u64;
@@ -590,7 +816,24 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         exit(1)
     }
 
-    let buf = match load(path) {
+    // Raw mode needs a real tty. Check before reading the file so a pipe or a
+    // regular file on stdin is never parsed as keystrokes.
+    let mut orig = Termios::new();
+    if tcgets(STDIN_FILENO, &mut orig) != 0 {
+        report("edit", path, "not a tty");
+        exit(1)
+    }
+
+    // stat distinguishes a missing path (new buffer) from an existing path
+    // that open/read refuses (for example a directory); the latter must not
+    // silently become an empty buffer that a later :wq would truncate.
+    let mut st = Stat { size: 0, kind: 0 };
+    let exists = stat(path, &mut st) == 0;
+    if exists && st.kind == KIND_DIR as u64 {
+        report("edit", path, "cannot open");
+        exit(1)
+    }
+    let buf = match load(path, exists) {
         Ok(b) => b,
         Err(LoadError::TooLarge) => {
             report("edit", path, "too large");
@@ -602,14 +845,13 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         }
     };
 
-    let mut orig = Termios::new();
-    let saved_termios = tcgets(STDIN_FILENO, &mut orig) == 0;
-    if saved_termios {
-        let mut raw = orig;
-        raw.lflag &= !(ICANON | ECHO | ECHOE | ISIG);
-        raw.cc[VMIN] = 1;
-        raw.cc[VTIME] = 0;
-        let _ = tcsets(STDIN_FILENO, &raw);
+    let mut raw = orig;
+    raw.lflag &= !(ICANON | ECHO | ECHOE | ISIG);
+    raw.cc[VMIN] = 1;
+    raw.cc[VTIME] = 0;
+    if tcsets(STDIN_FILENO, &raw) != 0 {
+        report("edit", path, "not a tty");
+        exit(1)
     }
 
     let mut ws = ulib::Winsize::default();
@@ -623,7 +865,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     };
 
     let mut ed = Editor::new(buf, path, cols, rows);
-    ed.render();
+    // `edit: ready` is a serial/test marker; the first render below clears
+    // the screen and draws the editor.
     ed.ready_marker();
     ed.render();
     let outcome = loop {
@@ -636,9 +879,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         ed.render();
     };
 
-    if saved_termios {
-        let _ = tcsets(STDIN_FILENO, &orig);
-    }
+    let _ = tcsets(STDIN_FILENO, &orig);
     puts("\r\n");
     match outcome {
         Outcome::Quit => {
@@ -653,10 +894,6 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                 .flush();
             puts("edit: quit\n");
             exit(0)
-        }
-        Outcome::Fatal(reason) => {
-            report("edit", path, reason);
-            exit(1)
         }
     }
 }
