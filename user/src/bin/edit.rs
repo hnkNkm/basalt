@@ -88,6 +88,9 @@ struct Editor {
     cmd_buf: Vec<u8>,
     cmd_shadow: Vec<u8>,
     needs_clear: bool,
+    /// Set after `:w` writes its marker (which can scroll the screen): force
+    /// every text/status/command row to be rewritten in place, no ESC[2J.
+    repaint: bool,
 }
 
 impl Editor {
@@ -127,6 +130,7 @@ impl Editor {
             cmd_buf: Vec::new(),
             cmd_shadow: Vec::new(),
             needs_clear: true,
+            repaint: false,
         }
     }
 
@@ -467,7 +471,7 @@ impl Editor {
                 None => self.rowbuf.fill(b' '),
             }
             let off = i * self.cols;
-            if self.rowbuf[..] == self.shadow[off..off + self.cols] {
+            if !self.repaint && self.rowbuf[..] == self.shadow[off..off + self.cols] {
                 continue;
             }
             let mut n = self.rowbuf.len();
@@ -483,6 +487,7 @@ impl Editor {
                 .flush();
             self.shadow[off..off + self.cols].copy_from_slice(&self.rowbuf);
         }
+        self.repaint = false;
 
         self.build_status(row + 1, lines, self.buf.len());
         if self.status_buf != self.status_shadow {
@@ -704,6 +709,12 @@ impl Editor {
                     self.msg.extend_from_slice(b"saved ");
                     push_num(&mut self.msg, n);
                     self.announce_saved(n);
+                    // The marker is printed at the cursor (often the bottom
+                    // row) and can scroll the screen. Repaint every row and
+                    // the status/command lines in place; do not clear.
+                    self.repaint = true;
+                    self.status_shadow.clear();
+                    self.cmd_shadow.clear();
                     None
                 }
                 Err(()) => {

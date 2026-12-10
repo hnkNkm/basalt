@@ -2630,6 +2630,29 @@ if [ "$(grep -F -o "$esc_hide" "$LOG" | wc -l | tr -d ' ')" -ne 5 ]; then
     status=1
 fi
 
+# ESC[2J must appear exactly once per editor session (the initial render).
+# Boot firmware emits its own ESC[2J before the kernel banner; scope the count
+# to the guest kernel output so only the editor sessions remain.
+esc_2j=$(printf '\033[2J')
+n_2j=$(awk '/^\[os\] kernel/{seen=1} seen' "$LOG" | grep -F -o "$esc_2j" | wc -l | tr -d ' ')
+if [ "$n_2j" -ne 5 ]; then
+    echo "test: FAIL - the editor emitted ESC[2J $n_2j times after the kernel banner (expected 5, one per session)"
+    status=1
+fi
+
+# The :w marker can scroll the screen; the editor must force an in-place
+# repaint (row 0 starts with text in /tmp/edw) without another ESC[2J.
+esc_row=$(printf '\033[1;1H')
+if ! ESC_ROW="$esc_row" awk '
+    /^edit: saved 10$/ { if (!saved) { saved = 1; hit = 0 } next }
+    saved && index($0, ENVIRON["ESC_ROW"]) { hit = 1 }
+    saved && /^edit: quit$/ { if (hit) ok = 1; saved = 0; hit = 0 }
+    END { exit ok ? 0 : 1 }
+' "$LOG"; then
+    echo "test: FAIL - ':w' did not force an in-place repaint (ESC[1;1H) before quit"
+    status=1
+fi
+
 # --- Write path (measured sh session): sh_expect OCC CMD PATTERN...: the OCC-th
 # prompt line `$ CMD` of the measured session is followed by exactly one line per
 # PATTERN (anchored regexes), then the next prompt line. Patterns travel through
