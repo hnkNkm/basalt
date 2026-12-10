@@ -48,6 +48,9 @@ cp target/x86_64-user/release/rm build/esp/rm.elf
 cp target/x86_64-user/release/mkdir build/esp/mkdir.elf
 cp target/x86_64-user/release/rmdir build/esp/rmdir.elf
 cp target/x86_64-user/release/cp build/esp/cp.elf
+cp target/x86_64-user/release/head build/esp/head.elf
+cp target/x86_64-user/release/tail build/esp/tail.elf
+cp target/x86_64-user/release/sort build/esp/sort.elf
 cp target/x86_64-user/release/wrnc build/esp/wrnc.elf
 cp target/x86_64-user/release/wc build/esp/wc.elf
 cp target/x86_64-user/release/grep build/esp/grep.elf
@@ -137,6 +140,9 @@ mcopy -i build/os.img build/esp/rm.elf ::RM.ELF
 mcopy -i build/os.img build/esp/mkdir.elf ::MKDIR.ELF
 mcopy -i build/os.img build/esp/rmdir.elf ::RMDIR.ELF
 mcopy -i build/os.img build/esp/cp.elf ::CP.ELF
+mcopy -i build/os.img build/esp/head.elf ::HEAD.ELF
+mcopy -i build/os.img build/esp/tail.elf ::TAIL.ELF
+mcopy -i build/os.img build/esp/sort.elf ::SORT.ELF
 mcopy -i build/os.img build/esp/wrnc.elf ::WRNC.ELF
 mcopy -i build/os.img build/esp/wc.elf ::WC.ELF
 mcopy -i build/os.img build/esp/grep.elf ::GREP.ELF

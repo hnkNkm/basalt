@@ -123,6 +123,18 @@ name = "cp"
 path = "src/bin/cp.rs"
 
 [[bin]]
+name = "head"
+path = "src/bin/head.rs"
+
+[[bin]]
+name = "tail"
+path = "src/bin/tail.rs"
+
+[[bin]]
+name = "sort"
+path = "src/bin/sort.rs"
+
+[[bin]]
 name = "wrnc"
 path = "src/bin/wrnc.rs"
 
