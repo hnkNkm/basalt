@@ -8,7 +8,7 @@ basalt は、作者が日常のテキスト作業を Unix 風 CUI で行え、�
 
 成功条件は次の 4 つとする。
 
-- **(a) 5 日間の dogfood**: 連続 5 日、この OS だけをローカル作業 (ノート、README、ファイル管理、ジョブ) に使い、データ損失がゼロである。毎日の作業ログと、QEMU 終了後にホスト側で `fsck.fat -n` を実行した結果 (clean) で確認する。
+- **(a) 5 日間の dogfood**: 連続 5 日、この OS だけをローカル作業 (ノート、README、ファイル管理、ジョブ) に使い、データ損失がゼロである。毎日の作業ログと、クラッシュなしの通常使用の終了後にホスト側で `fsck.fat -n` を実行し、**完全に clean** であることで確認する。
 - **(b) 5 シャード + ホストテスト**: `scripts/test.sh` の `boot/kern/sh/fs/net` がすべて通り、`scripts/unit.sh` が通り、同じ入力で同じ結果になる。`test: OK` と frames のリークなしを必須とする。
 - **(c) メモリ予算**: 約 1,745 frames ≈6.8 MiB (fb を除く) の現状を基準に、frames は CUI 8 MiB 以下、GUI 16 MiB 以下、net は GUI 後から 1 MiB 以下の増分に収める (frames 総計 17 MiB 以下)。GOP framebuffer は別計上とする。
 - **(d) 差し替え可能性**: base image のアプリ/サービス (エディタ、コンポジタ、netd など) を別実装に差し替えても、カーネルを再ビルドせずに起動できる。kernel/ABI 契約の回帰テストは共通に通り、アプリ固有テストは差し替え先の仕様に従う。
@@ -89,7 +89,7 @@ basalt は次の 5 層で構成する。依存方向は **app → rt → kernel*
 | エディタは base image のアプリとし、コア/rt に入れない。 | 2026-12-10 / 基線 | カーネル内蔵エディタ、rt 内蔵エディタ | 差し替え可能、故障隔離、manifest で管理できる。エディタは特権を必要としない。 | エディタが特権機能を要求する場合 (想定しない)。 |
 | コンポジタはユーザ空間サービスとし、GUI ポリシーをカーネルに置かない。 | 2026-12-10 / 基線 | カーネル内コンポジタ、カーネル内フォーカス/配置 | ポリシーをカーネル外に保ち、差し替え/再起動を可能にする。TCG でも damage 描画で軽量にできる見込み。 | ユーザ空間で性能が出ず、kernel assist が必要になった場合。ただしポリシーは移さない。 |
 | GUI ターミナル用に pty を P10 で追加する。 | 2026-12-10 / P10 | パイプのみ、カーネルコンソールのみ | 既存 shell の termios/ジョブ制御/シグナルをそのまま使うには疑似端末が要る。端末ごとのサイズも持てる。 | pty なしで terminal emulator がジョブ制御を満たせる場合 (想定しない)。 |
-| FAT write を維持し、object store を今作らない。 | 2026-12-10 / 基線 | native log store、FAT read-only | ホストとの交換と日常データに FAT write が必要。既にテスト済み。object store は書き換えであり、GUI/net を遅らせる。 | クラッシュ整合性・容量・名前で日常利用が破綻したとき。その場合も小さな journaled store に限定する。 |
+| FAT write を維持し、object store を今作らない。クラッシュ整合性はアプリの temp+rename 保存とホスト fsck 検査で運用する。 | 2026-12-10 / 基線 | native log store、FAT read-only、FAT rename の journal 化 | ホストとの交換と日常データに FAT write が必要。既にテスト済み。FAT の `rename` はジャーナルされないため、kernel の atomicity は主張せず、保存を temp+rename の all-or-nothing にする。object store は書き換えであり、GUI/net を遅らせる。 | 構造破壊/データ損失/容量/名前で日常利用が破綻したとき。その場合も小さな journaled store に限定する。 |
 | TCP は P13 で STREAM socket ABI の裏に追加する。 | 2026-12-10 / P13 | TCP を今作る、UDP only を続ける、ユーザ空間 TCP を先に作る | アプリの ABI を変えない。UDP/virtio の投資を保つ。TCP の状態機械とテストを独立に育てる。 | 外部ネットワークが最優先になったとき。P13 を前倒しする。 |
 | rt は静的とし、共有 libc/動的リンクを持たない。 | 2026-12-10 / 基線 | libc、共有ライブラリ、動的リンカ | no libc の制約、決定性、小メモリ、単純ブート。 | アプリのサイズ/再ビルドコストが支配的になったとき。それでも静的リンクを先に検討する。 |
 | ドライバはまずカーネルに置き、後でインターフェースの裏でユーザ空間へ移せるようにする。 | 2026-12-10 / 基線 | 今すぐユーザ空間ドライバ、マイクロカーネル | 現行 AHCI/virtio/PS2 が動いている。DMA/IRQ grant の risk を後回しにし、GUI/net を優先する。 | ドライバ故障の隔離やハードウェア拡張が必要になったとき。ABI を変えずに移す。 |
@@ -100,18 +100,18 @@ basalt は次の 5 層で構成する。依存方向は **app → rt → kernel*
 
 基準は current `main`。各フェーズは前フェーズの品質ゲートを満たしてから開始する。CUI を先にし、GUI は継ぎ目の後、ネットは最後に置く。
 
-| Phase | 主題 | Demo | Serial assertion | メモリ予算 | やらないこと |
+| Phase | 主題 | Demo | Serial / host assertion | メモリ予算 | やらないこと |
 |---|---|---|---|---|---|
-| **P8 CUI I** | エディタ、pager、`mv`（copy+unlink、非原子的）、`cp -r`、`rm -r`、`head/tail/sort`、shell の引用/glob/変数/`&&`/`;`、履歴、winsize、fd 64、jobs 16、base image manifest | 5 日間の dogfood。ノート編集、README 閲覧、ファイル整理、ジョブ操作。 | `edit: saved N`、`pager: ok`、`shell: glob/quote ok`、`winsize`、`mv: copy+unlink ok`、`meminfo ≤8 MiB (frames)`、`manifest: 内容一致/レイアウト決定`。 | ユーザバッファ ≤128 KiB、fd/jobs の増分 ≤8 KiB。CUI frames ≤8 MiB。 | GUI、net、procs>8、pty、TCP、原子的 rename (P9)。 |
-| **P9 CUI II** | `sync`、原子的 `rename`（P8 の copy+unlink `mv` を置き換える）、クラッシュ整合性、故障注入、ホスト交換、時刻設定、設定ファイル | 書き込み中に QEMU を kill → 再起動 → ホストで `fsck.fat -n` clean。temp+rename で保存。ホストとファイル交換。`date -s` と config。 | `rename: atomic`、`time: set`、`config: ok`、`meminfo ≤8 MiB (frames)`。fsck はホスト側。 | 追加 ≤64 KiB。CUI frames ≤8 MiB。 | GUI、net、TCP。 |
+| **P8 CUI I** | エディタ、pager、`mv`（copy+unlink、非原子的）、`cp -r`、`rm -r`、`head/tail/sort`、shell の引用/glob/変数/`&&`/`;`、履歴、winsize、fd 64、jobs 16、base image manifest | 5 日間の dogfood。ノート編集、README 閲覧、ファイル整理、ジョブ操作。 | `edit: saved N`、`pager: ok`、`shell: glob/quote ok`、`winsize`、`mv: copy+unlink ok`、`meminfo ≤8 MiB (frames)`、`manifest: 内容一致/レイアウト決定`。 | ユーザバッファ ≤128 KiB、fd/jobs の増分 ≤8 KiB。CUI frames ≤8 MiB。 | GUI、net、procs>8、pty、TCP、temp+rename の all-or-nothing 保存 (P9)。 |
+| **P9 CUI II** | `sync`、`rename`（FAT のディレクトリエントリ書き換え。ジャーナルなし）、アプリの all-or-nothing 保存（temp+rename）、クラッシュ整合性、故障注入、ホスト交換、時刻設定、設定ファイル | 保存中に QEMU を kill → 再起動 → 対象ファイルが旧版か新版のどちらか（混在しない）。ホストの `fsck.fat -n` は cross-link/lost chain/directory corruption なし（許容: FSInfo hint、`*.tmp` の残骸）。ホストとファイル交換。`date -s` と config。 | `rename: not journaled`、`save: old-or-new`、`fsck: no structural (host)`、`time: set`、`config: ok`、`meminfo ≤8 MiB (frames)`。 | 追加 ≤64 KiB。CUI frames ≤8 MiB。 | GUI、net、TCP。 |
 | **P10 継ぎ目** | `shm`、`fb_info/map`、`input` + PS/2 マウス、`wait_any`（複数待ち。既存 `SYS_WAIT=10` とは別）、`pty`、STREAM socket の予約 | `fbtest` が矩形を描く。`mousetest` が座標を出す。`waitt` が入力/ソケット/子/timeout を `wait_any` で待つ。`sock: stream enotsup`。pty で shell。 | `fb: 1024x768`、`input: mouse`、`wait_any: ok`、`pty: ok`、`sock: stream enotsup`。 | カーネル +≤64 KiB、イベントリング 2 KiB、pty 16 KiB (2 ペア; P11 の 2 端末用)、shm テスト 256 KiB (ユーザ)。CUI frames ≤8 MiB。 | compositor、DHCP/DNS、TCP。 |
 | **P11 GUI** | compositor、shm サーフェス、damage、pty ターミナル、タイリング、フォーカス、procs 16 | GUI で shell/エディタ。2 枚のタイル端末。クリックでフォーカス。 | `gfx: up`、`surface 640x400 ×2`、`damage N`、`focus term1`、`term: ready`、`procs: 16`、`meminfo ≤16 MiB (frames; fb 別)`、`fb: 3 MiB`。 | サーフェス 2.0 MiB (640×400×4 ×2)、compositor 64 KiB + terminal 64 KiB = 128 KiB のユーザスタック、procs +256 KiB。frames ≤16 MiB。fb 3 MiB (1024×768) は別。 | ツールキット、GPU、アニメーション、重なりウィンドウ、クリップボード、X11/Wayland。 |
 | **P12 net** | netd、DHCP、DNS、外部 UDP、broadcast、ソケット 8→16 | DHCP で IP、DNS 解決、ホストと UDP echo。 | `netd: dhcp`、`dns: ok`、`udp: echo`、`wait_any: sock`。 | +≤256 KiB (ソケット 8→16 で +約94 KiB、netd/DNS)。frames の増分 ≤1 MiB。 | TCP、TLS、IPv6、実機 NIC の網羅。 |
 | **P13 TCP** | STREAM ソケット、再送/ウィンドウ、ホストプロキシ | ホストへ TCP echo、小さな HTTP GET。 | `tcp: connect`、`tcp: echo`、`tcp: close`、host `tcp: ok`。 | +≤512 KiB (16 ストリーム)。frames の net 増分 ≤1 MiB。 | TLS、HTTP サーバ、IPv6、ゼロコピー、ユーザ空間 TCP。 |
-| **P14 堅牢化** | 電源断、バックアップ、性能、予算固定、1 週間運用 | GUI+net+CUI で 1 週間。電源断 → ホストで `fsck.fat -n` clean。 | `meminfo` 予算 (frames)、`gfx: fps`、`procs: 16`、全シャード `OK`。fsck はホスト側。 | 増やさない。frames ≤17 MiB; fb は別。 | capability 全面書き換え、マルチユーザ、32 procs (必要時のみ)、X11/Wayland。 |
+| **P14 堅牢化** | 電源断、バックアップ、性能、予算固定、1 週間運用 | GUI+net+CUI で 1 週間。保存中に電源断 → 再起動 → 対象ファイルが旧版か新版のどちらか。ホストの `fsck.fat -n` は構造破壊なし（許容: FSInfo hint、`*.tmp` の残骸）。 | `meminfo` 予算 (frames)、`save: old-or-new`、`fsck: no structural (host)`、`gfx: fps`、`procs: 16`、全シャード `OK`。 | 増やさない。frames ≤17 MiB; fb は別。 | capability 全面書き換え、マルチユーザ、32 procs (必要時のみ)、X11/Wayland。 |
 
 - P8 の 5 日 dogfood が失敗したら P10 に進まない。エディタ/pager/shell の摩擦を直す。
-- P9/P14 の fsck は serial ではなく、QEMU 終了後にホストで `fsck.fat -n` を実行する。ゲストに fsck コマンドは要求しない。
+- P9/P14 の `fsck: no structural` は serial ではなく、QEMU 終了後にホストで `fsck.fat -n` を実行するホスト検査である。クラッシュ後は対象ファイルが旧版か新版のどちらかで、cross-link/lost chain/directory corruption がないことを要求する。通常使用 (クラッシュなし) は完全 clean を要求する。ゲストに fsck コマンドは要求しない。
 - P11 の GUI は 1024×768 を既定とする。1280×800 は fb 4 MiB の別枠を許容し、frames は同じ予算に収める。
 - P12/P13 のネットは、可能なら P11 の GUI と独立にテストできるよう、netd をコマンドラインからも起動できるようにする。
 
@@ -125,7 +125,7 @@ basalt は次の 5 層で構成する。依存方向は **app → rt → kernel*
 - **frames**: 各シャードの `frames:` 行の free 数がリークなく一致する。クラッシュ/例外は文書化されたトリガ以外で出さない。
 - **CI**: `.github/workflows/ci.yml` が lint → unit → test の順で通る。
 - **メモリ**: `meminfo` の frames を各フェーズで測定する。frames は CUI ≤8 MiB、GUI ≤16 MiB、net +≤1 MiB (frames 総計 ≤17 MiB) を検査する。fb は P10 以降に `fb_info` の stride×height から計算し、1024×768 ≤3 MiB、1280×800 ≤4 MiB を別枠で検査する。超過は失敗にする。
-- **ホスト fsck**: P9/P14 の故障注入/電源断シャードは、QEMU 終了後にホストで `fsck.fat -n` を実行し、clean を確認する。ゲストに fsck コマンドは要求しない。
+- **ホスト fsck**: 通常使用 (クラッシュなし) は `fsck.fat -n` が完全に clean であることを要求する。P9/P14 の故障注入/電源断シャードは、QEMU 終了後にホストで `fsck.fat -n` を実行し、cross-link・lost chain・directory corruption がないことを確認する。許容するのは FSInfo hint (`Free cluster summary uninitialized` など) と `*.tmp` の残骸だけで、テストに明示列挙する。ゲストに fsck コマンドは要求しない。
 - **文書**: 振る舞いを変えたコミットは `README.md`、`AGENTS.md`、この文書を同じコミットで更新する。設計判断は決定ログに残す。
 - **弱体化の禁止**: テストの削除、スキップ、条件緩和で通さない。意図的な仕様変更はテストと文書を同時に更新し、決定ログに理由を残す。
 - **ハードウェア経路のテスト専用コマンド禁止**: ハードウェア経路のためにカーネルシェルへテスト専用コマンドを追加しない。既存コマンド、serial、ホスト側の検査で確認する。既存の `crash panic`/`crash fault` は `test.sh` が使う文書化済みの例外とする。新しい例外はこの文書と `test.sh` を同時に更新する。
@@ -152,6 +152,7 @@ basalt は次の 5 層で構成する。依存方向は **app → rt → kernel*
 | **surface** | shm 上に置くクライアント所有のピクセルバッファ (P11)。 |
 | **damage** | サーフェスの更新矩形リスト。コンポジタは damage だけを fb に反映する。 |
 | **manifest** | base image の内容を宣言するリスト。`image/manifest` を build の入力にする (P8)。 |
+| **rename / save** | FAT の `rename` はディレクトリエントリの書き換えで、ジャーナルされず crash-atomic ではない。アプリの保存は `*.tmp` に書いて `sync`/close 後に `rename` する all-or-nothing 手順とし、クラッシュ後は旧版か新版のどちらか (混在しない) を目標にする。 |
 | **shm** | 複数プロセスで共有するメモリオブジェクト (P10)。 |
 | **pty** | master/slave の疑似端末。GUI のターミナルエミュレータと shell の間に置く (P10)。 |
 | **STREAM** | TCP 用の信頼性あるバイトストリーム socket 種別。P13 までは未実装。 |
