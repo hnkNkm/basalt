@@ -344,9 +344,10 @@ pub const SYS_SETSID: u64 = 44;
 /// `getsid(pid)`: the session id of `pid` (0 = the caller), live or Zombie;
 /// -1 for an unknown/free pid.
 pub const SYS_GETSID: u64 = 45;
-/// `ioctl(fd, request, arg)`: console tty attributes and foreground group.
-/// Only a readable console handle (fd 0 with the console stdin object, or a
-/// readable `/dev/tty`) is accepted for the termios requests. `arg` is a user
+/// `ioctl(fd, request, arg)`: console tty attributes, foreground group and
+/// text size. Only a readable console handle (fd 0 with the console stdin
+/// object, or a readable `/dev/tty`) is accepted for the termios and winsize
+/// requests. `arg` is a user
 /// pointer except where the request says otherwise; a bad fd, request or
 /// pointer is -1. `TIOCSPGRP` can restart (SIGTTOU), exactly like
 /// `SYS_TCSETPGRP`.
@@ -543,6 +544,10 @@ const _: () = assert!(core::mem::size_of::<Stat>() == 16);
 /// `TIOCGPGRP`/`TIOCSPGRP` copy one `u64` process-group id through `arg`.
 pub const TCGETS: u64 = 0x5401;
 pub const TCSETS: u64 = 0x5402;
+/// Read the console text size into one [`Winsize`]. The framebuffer console
+/// reports its 8x8 cell counts (`1280x800` -> 160x100); `xpixel`/`ypixel`
+/// are 0 because only the text grid is part of this console's contract.
+pub const TIOCGWINSZ: u64 = 0x5413;
 pub const TIOCGPGRP: u64 = 0x540f;
 pub const TIOCSPGRP: u64 = 0x5410;
 /// Attach the caller's session to the console as its controlling terminal.
@@ -629,6 +634,21 @@ impl Default for Termios {
         Self::new()
     }
 }
+
+/// Console text size copied by [`TIOCGWINSZ`]: 8 bytes, `repr(C)`, align 2,
+/// no padding. `rows`/`cols` are the 8x8 character-cell counts; `xpixel`/
+/// `ypixel` are 0 (this console exposes no pixel geometry).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Winsize {
+    pub rows: u16,
+    pub cols: u16,
+    pub xpixel: u16,
+    pub ypixel: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<Winsize>() == 8);
+const _: () = assert!(core::mem::align_of::<Winsize>() == 2);
 
 /// Days since 1970-01-01 of the proleptic Gregorian date `y-m-d` (`m` 1..=12,
 /// `d` 1..=31). Howard Hinnant's `days_from_civil`; shared by the kernel
