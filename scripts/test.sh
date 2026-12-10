@@ -180,8 +180,9 @@ if [ -z "${P5_SHARD:-}" ]; then
     # markers on private image copies, fsck each, reboot, and require the old
     # or the new file (never both). This is one host-side test, not a shard.
     crash_t0=$(date +%s)
-    if ! python3 scripts/p9_crash.py build/os.img; then
+    if ! python3 scripts/p9_crash.py build/os.img > build/p9-crash.log 2>&1; then
         echo "test: FAIL - deterministic crash injection failed" >&2
+        cat build/p9-crash.log >&2
         exit 1
     fi
     crash_seconds=$(( $(date +%s) - crash_t0 ))
@@ -2797,8 +2798,8 @@ if grep -q 'edit: FAIL' "$LOG"; then
     echo "test: FAIL - the editor reported a failing check"
     status=1
 fi
-if ! grep -q '^save: renamed$' "$LOG" || ! grep -q '^save: old-or-new$' "$LOG"; then
-    echo "test: FAIL - the editor atomic save did not report 'save: renamed'/'save: old-or-new'"
+if grep -q '^save: ' "$LOG"; then
+    echo "test: FAIL - test-only save markers leaked into a normal editor session"
     status=1
 fi
 

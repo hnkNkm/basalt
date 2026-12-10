@@ -16,7 +16,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 
 QEMU = os.environ.get("QEMU", "qemu-system-x86_64")
@@ -184,24 +183,36 @@ def case(base, root, marker, want):
     vars1 = os.path.join(d, "vars1.fd")
     shutil.copyfile(VARS, vars1)
     q = boot(image, vars1)
-    q.send(b"edit CRASHDIR/CRASH.TXT\n")
-    q.wait(b"edit: ready", BOOT_TIMEOUT)
-    q.send(b"i")
-    time.sleep(0.1)
-    q.send(b"new")
-    time.sleep(0.1)
-    q.send(b"\x1b")
-    time.sleep(0.1)
-    q.send(b":wq\n")
-    q.wait(b"\r\n" + marker.encode() + b"\n", MARK_TIMEOUT)
-    q.kill()
+    try:
+        q.send(b"edit CRASHDIR/CRASH.TXT\n")
+        q.wait(b"edit: ready", BOOT_TIMEOUT)
+        q.send(b"i")
+        time.sleep(0.1)
+        q.send(b"new")
+        time.sleep(0.1)
+        q.send(b"\x1b")
+        time.sleep(0.1)
+        q.send(b":wq\n")
+        q.wait(b"\r\n" + marker.encode() + b"\n", MARK_TIMEOUT)
+    finally:
+        serial = q.buf
+        q.kill()
+    with open(os.path.join(d, "serial-before-kill.log"), "wb") as f:
+        f.write(serial)
     f = fsck(image)
+    with open(os.path.join(d, "fsck.txt"), "w") as out:
+        out.write(f + "\n")
     # Reboot the same copy with fresh firmware variables.
     vars2 = os.path.join(d, "vars2.fd")
     shutil.copyfile(VARS, vars2)
     q2 = boot(image, vars2)
-    got = read_target(q2)
-    q2.kill()
+    try:
+        got = read_target(q2)
+    finally:
+        serial = q2.buf
+        q2.kill()
+    with open(os.path.join(d, "serial-after-reboot.log"), "wb") as out:
+        out.write(serial)
     if got != want:
         fail(f"{marker}: CRASH.TXT is {got}, expected {want}")
     print(f"crash: {marker} -> {got}; fsck clean (allowed temp/FSInfo)")
@@ -215,14 +226,17 @@ def main():
     base = sys.argv[1]
     if not os.path.isfile(base):
         fail(f"image {base} is missing")
-    with tempfile.TemporaryDirectory(prefix="basalt-p9-crash-") as td:
-        for marker, want in (
-            ("save: temp-write", "old"),
-            ("save: rename", "old"),
-            ("save: renamed", "new"),
-        ):
-            case(base, td, marker, want)
+    artifacts = os.path.join(os.path.dirname(os.path.abspath(base)), "p9-crash")
+    shutil.rmtree(artifacts, ignore_errors=True)
+    os.makedirs(artifacts)
+    for marker, want in (
+        ("save: temp-write", "old"),
+        ("save: rename", "old"),
+        ("save: renamed", "new"),
+    ):
+        case(base, artifacts, marker, want)
     print("crash: ok (old-or-new, no structural fsck damage)")
+    print(f"crash: artifacts {os.path.relpath(artifacts)}")
 
 
 if __name__ == "__main__":

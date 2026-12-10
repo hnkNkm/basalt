@@ -331,26 +331,28 @@ impl Editor {
     }
 
     /// Test hook used by the crash shard: a root `SAVE.HOLD` makes each save
-    /// marker pause long enough for the host to kill QEMU.
-    fn save_hold() {
+    /// marker pause long enough for the host to kill QEMU. `marker` is printed
+    /// only in that test mode, so a normal save stays quiet.
+    fn save_mark(marker: &str) -> bool {
         let mut st = Stat { size: 0, kind: 0 };
         if stat(c"/SAVE.HOLD", &mut st) == 0 {
+            puts(marker);
             sleep_ms(1000);
+            return true;
         }
+        false
     }
 
     fn save(&self) -> Result<usize, ()> {
         let mut tmpbuf = [0u8; 256];
         let tmp = self.temp_path(&mut tmpbuf).ok_or(())?;
-        puts("\r\nsave: temp\n");
-        Self::save_hold();
+        Self::save_mark("\r\nsave: temp\n");
         let fd = open_cstr(tmp, O_WRONLY | O_CREAT | O_TRUNC);
         if fd < 0 {
             return Err(());
         }
         let fd = fd as u64;
-        puts("\r\nsave: temp-write\n");
-        Self::save_hold();
+        Self::save_mark("\r\nsave: temp-write\n");
         // A non-empty buffer is written with a final newline (vi's rule), so
         // a new file created by `:wq` ends on a complete line. The buffer
         // itself keeps no phantom newline; the marker counts written bytes.
@@ -362,8 +364,7 @@ impl Editor {
             return Err(());
         }
         // The temp is complete and durable; the old target still exists.
-        puts("\r\nsave: rename\n");
-        Self::save_hold();
+        Self::save_mark("\r\nsave: rename\n");
         let mut st = Stat { size: 0, kind: 0 };
         let replace = stat(self.cpath(), &mut st) == 0;
         let flags = if replace { RENAME_REPLACE } else { 0 };
@@ -371,9 +372,9 @@ impl Editor {
             let _ = unlink(tmp);
             return Err(());
         }
-        puts("\r\nsave: renamed\n");
-        Self::save_hold();
-        puts("save: old-or-new\n");
+        if Self::save_mark("\r\nsave: renamed\n") {
+            puts("save: old-or-new\n");
+        }
         Ok(self.buf.len() + usize::from(needs_newline))
     }
 
