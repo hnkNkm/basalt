@@ -3145,6 +3145,8 @@ sh_expect 1 "head -n 0 demo.txt"
 sh_expect 1 "tail -n 0 demo.txt"
 sh_expect 1 "tail -n 1000000 big.bin" '^tail: too large -n$' '^sh: tail: exited with status 1$'
 sh_expect 1 "tail -n 240 tests/lines.txt | wc" '^240 [0-9]+ [0-9]+$'
+sh_expect 1 "tail -n 240 tests/lines.txt | head -n 1" '^line 61$'
+sh_expect 1 "tail -n 240 tests/lines.txt | tail -n 1" '^line 300$'
 sh_expect 1 "tail -n 241 big.bin" '^tail: too large -n$' '^sh: tail: exited with status 1$'
 sh_expect 1 "sort efi" '^sort: efi: is a directory$' '^sh: sort: exited with status 1$'
 sh_expect 1 "sort demo.txt extra" '^usage: sort \[file\]$' '^sh: sort: exited with status 2$'
@@ -3217,6 +3219,10 @@ sh_expect 1 "cp abcdefghij copyfile"
 sh_expect 1 "cat copyfile" '^x$'
 sh_expect 1 "mv copyfile movedfile" '^mv: copy\+unlink ok$'
 sh_expect 1 "cat movedfile" '^x$'
+sh_expect 1 "cp abcdefghij dir"
+sh_expect 1 "cat dir/abcdefghij" '^x$'
+sh_expect 1 "mv abcdefghij dir" '^mv: copy\+unlink ok$'
+sh_expect 2 "cat dir/abcdefghij" '^x$'
 sh_expect 1 "rm -r src" '^rm: .*: path too long$' '^rm: .*: cannot remove$' '^sh: rm: exited with status 1$'
 
 fi

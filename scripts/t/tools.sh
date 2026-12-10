@@ -20,6 +20,8 @@ head -n 0 demo.txt
 tail -n 0 demo.txt
 tail -n 1000000 big.bin
 tail -n 240 tests/lines.txt | wc
+tail -n 240 tests/lines.txt | head -n 1
+tail -n 240 tests/lines.txt | tail -n 1
 tail -n 241 big.bin
 sort efi
 sort demo.txt extra
@@ -126,7 +128,13 @@ cat copyfile
 mv copyfile movedfile
 cat movedfile
 rm movedfile
-rm abcdefghij
+mkdir dir
+cp abcdefghij dir
+cat dir/abcdefghij
+mv abcdefghij dir
+cat dir/abcdefghij
+rm dir/abcdefghij
+rmdir dir
 mkdir src
 wr src/a y
 rm -r src

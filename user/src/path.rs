@@ -48,6 +48,30 @@ pub struct Path {
     len: usize,
 }
 
+/// Join an existing user destination argument with `name` without normalizing
+/// the user's string: the kernel resolves the result against its cwd. This
+/// keeps `cp file dir`/`mv file dir` working when the cwd is deeper than
+/// the 255-byte syscall input; returns `None` when the result is too long.
+pub fn join_user_arg<'a>(
+    dst: &CStr,
+    name: &[u8],
+    buf: &'a mut [u8; SYSCALL_PATH_MAX + 1],
+) -> Option<&'a CStr> {
+    if name.is_empty() {
+        return None;
+    }
+    let d = dst.to_bytes();
+    let total = d.len() + 1 + name.len();
+    if total > SYSCALL_PATH_MAX {
+        return None;
+    }
+    buf[..d.len()].copy_from_slice(d);
+    buf[d.len()] = b'/';
+    buf[d.len() + 1..total].copy_from_slice(name);
+    buf[total] = 0;
+    CStr::from_bytes_with_nul(&buf[..=total]).ok()
+}
+
 impl Path {
     /// Resolve `input` against the current directory. `None` when `getcwd`
     /// fails or the normalized path exceeds [`PATH_MAX`].

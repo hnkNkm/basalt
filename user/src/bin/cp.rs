@@ -8,9 +8,9 @@
 #![no_std]
 #![no_main]
 
-use core::ffi::c_char;
+use core::ffi::{c_char, CStr};
 use ulib::filetree::{copy_file, copy_tree};
-use ulib::path::Path;
+use ulib::path::{join_user_arg, Path, SYSCALL_PATH_MAX};
 use ulib::{arg, exit, puts, report, stat, Stat, KIND_DIR};
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
@@ -42,14 +42,19 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         report("cp", src, "is a directory");
         exit(1);
     }
-    let mut dst_open = dst;
+    let mut dst_buf = [0u8; SYSCALL_PATH_MAX + 1];
+    let mut dst_open: &CStr = dst;
     if stat(dst, &mut st) >= 0 && st.kind == KIND_DIR as u64 {
         let Some(target) = dp.join(sp.basename()) else {
             report("cp", dst, "cannot open");
             exit(1);
         };
         dp = target;
-        dst_open = dp.as_cstr();
+        let Some(user_target) = join_user_arg(dst, sp.basename(), &mut dst_buf) else {
+            report("cp", dst, "path too long");
+            exit(1);
+        };
+        dst_open = user_target;
     }
     if src_is_dir && (sp.same(&dp) || sp.is_ancestor_of(&dp)) {
         report("cp", src, "cannot copy into itself");
