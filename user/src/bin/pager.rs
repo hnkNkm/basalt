@@ -172,6 +172,10 @@ impl Pager {
     }
 
     fn render(&mut self) {
+        let max_top = self.lines.saturating_sub(self.text_rows);
+        if self.top > max_top {
+            self.top = max_top;
+        }
         if self.first {
             let mut out = Line::new();
             out.str("\x1b[?25l\x1b[2J").flush();
