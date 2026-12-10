@@ -96,6 +96,172 @@ struct Editor {
     repaint: bool,
 }
 
+/// A save alias stem derived from the target: `NOTE` for an 8.3 target, or a
+/// deterministic 8.3-safe `E` + 7 hex digits for an LFN. The same stem is used
+/// for `.TMP` and `.BAK`, and it never equals the target's own name.
+fn alias_stem(path: &[u8], out: &mut [u8; 8]) -> usize {
+    let slash = path.iter().rposition(|&b| b == b'/');
+    let dir_len = slash.map(|i| i + 1).unwrap_or(0);
+    let base = &path[dir_len..];
+    let dot = base.iter().rposition(|&b| b == b'.');
+    let (stem, ext) = match dot {
+        Some(i) => (&base[..i], &base[i + 1..]),
+        None => (base, &[][..]),
+    };
+    let valid = !stem.is_empty()
+        && stem.len() <= 8
+        && ext.len() <= 3
+        && stem
+            .iter()
+            .chain(ext)
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    if valid {
+        for (i, &b) in stem.iter().enumerate() {
+            out[i] = b.to_ascii_uppercase();
+        }
+        let mut candidate = [0u8; 12];
+        candidate[..stem.len()].copy_from_slice(&out[..stem.len()]);
+        candidate[stem.len()..stem.len() + 4].copy_from_slice(b".TMP");
+        let tmp_len = stem.len() + 4;
+        let tmp_collides = candidate[..tmp_len].eq_ignore_ascii_case(base);
+        candidate[stem.len()..stem.len() + 4].copy_from_slice(b".BAK");
+        let bak_len = stem.len() + 4;
+        let bak_collides = candidate[..bak_len].eq_ignore_ascii_case(base);
+        if !tmp_collides && !bak_collides {
+            return stem.len();
+        }
+    }
+    let mut h = 0x811c9dc5u32;
+    for &b in base {
+        h ^= b.to_ascii_uppercase() as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    out[0] = b'E';
+    for (i, slot) in out[1..].iter_mut().enumerate() {
+        *slot = b"0123456789ABCDEF"[((h >> (24 - i * 4)) & 0xf) as usize];
+    }
+    8
+}
+
+/// Build `<dir>/<stem><ext>` where `ext` is `.TMP` or `.BAK`.
+fn alias_path<'a>(path: &[u8], ext: &[u8], out: &'a mut [u8; 256]) -> Option<&'a CStr> {
+    let slash = path.iter().rposition(|&b| b == b'/');
+    let dir_len = slash.map(|i| i + 1).unwrap_or(0);
+    let mut stem = [0u8; 8];
+    let stem_len = alias_stem(path, &mut stem);
+    let len = dir_len + stem_len + ext.len();
+    if len >= out.len() {
+        return None;
+    }
+    out[..dir_len].copy_from_slice(&path[..dir_len]);
+    out[dir_len..dir_len + stem_len].copy_from_slice(&stem[..stem_len]);
+    out[dir_len + stem_len..len].copy_from_slice(ext);
+    out[len] = 0;
+    CStr::from_bytes_with_nul(&out[..=len]).ok()
+}
+
+fn save_test_mode() -> bool {
+    let mut st = Stat { size: 0, kind: 0 };
+    stat(c"/SAVE.HOLD", &mut st) == 0
+}
+
+fn same_contents(a: &CStr, b: &CStr) -> bool {
+    let fa = open_cstr(a, O_RDONLY);
+    if fa < 0 {
+        return false;
+    }
+    let fb = open_cstr(b, O_RDONLY);
+    if fb < 0 {
+        let _ = close(fa as u64);
+        return false;
+    }
+    let (fa, fb) = (fa as u64, fb as u64);
+    let mut ba = [0u8; 512];
+    let mut bb = [0u8; 512];
+    loop {
+        let na = read(fa, &mut ba);
+        let nb = read(fb, &mut bb);
+        if na < 0 || nb < 0 || na != nb {
+            let _ = close(fa);
+            let _ = close(fb);
+            return false;
+        }
+        if na == 0 {
+            let _ = close(fa);
+            let _ = close(fb);
+            return true;
+        }
+        let n = na as usize;
+        if ba[..n] != bb[..n] {
+            let _ = close(fa);
+            let _ = close(fb);
+            return false;
+        }
+    }
+}
+
+fn recovery_unresolved(path: &CStr) {
+    if save_test_mode() {
+        puts("recovery: unresolved ");
+        let _ = write_all(1, path.to_bytes());
+        puts("\n");
+    } else {
+        report("edit", path, "recovery unresolved");
+    }
+}
+
+/// Apply the target's TMP/BAK recovery rules before loading it. Returns false
+/// when a same-sector rename or unlink fails; the files are left in place.
+fn recover(path: &CStr) -> bool {
+    let pb = path.to_bytes();
+    let mut tmpbuf = [0u8; 256];
+    let mut bakbuf = [0u8; 256];
+    let (Some(tmp), Some(bak)) = (
+        alias_path(pb, b".TMP", &mut tmpbuf),
+        alias_path(pb, b".BAK", &mut bakbuf),
+    ) else {
+        recovery_unresolved(path);
+        return false;
+    };
+    let mut st = Stat { size: 0, kind: 0 };
+    let file = stat(path, &mut st) == 0;
+    let tmp_exists = stat(tmp, &mut st) == 0;
+    let bak_exists = stat(bak, &mut st) == 0;
+    let mut ok = true;
+    if file {
+        if bak_exists {
+            // Same bytes means the crash left two names on one chain: replace
+            // through rename so no chain is freed under the survivor.
+            if same_contents(path, bak) {
+                if rename(bak, path, RENAME_REPLACE) != 0 {
+                    ok = false;
+                }
+            } else if unlink(bak) != 0 {
+                ok = false;
+            }
+        }
+        if ok && tmp_exists {
+            if same_contents(path, tmp) {
+                if rename(tmp, path, RENAME_REPLACE) != 0 {
+                    ok = false;
+                }
+            } else if unlink(tmp) != 0 {
+                ok = false;
+            }
+        }
+    } else if tmp_exists {
+        if rename(tmp, path, 0) != 0 || (bak_exists && unlink(bak) != 0) {
+            ok = false;
+        }
+    } else if bak_exists && rename(bak, path, 0) != 0 {
+        ok = false;
+    }
+    if !ok {
+        recovery_unresolved(path);
+    }
+    ok
+}
+
 impl Editor {
     fn new(buf: Vec<u8>, path: &CStr, cols: usize, rows: usize) -> Editor {
         let bytes = path.to_bytes();
