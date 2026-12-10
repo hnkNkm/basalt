@@ -10,5 +10,7 @@ cd ..
 pwd
 cat d1/f.txt
 cd nosuch
+cd home
+pwd
 exect
 exect cloexec

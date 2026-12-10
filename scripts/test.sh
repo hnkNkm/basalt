@@ -462,10 +462,15 @@ run_interactive() {
 # --- User-space shell (sh.elf) helpers -------------------------------------
 # Inside sh the kernel's `^> ` prompt is gone; sh prints `$ ` instead. Every
 # prompt line starts with `$ ` (the typed command follows on the same line),
-# so counting `^\$ ` lines counts prompts. The serial capture strips the
-# shell's ESC[?25h cursor-show sequence, so it can never prefix a prompt.
+# except the prompt after `clear`: its line starts with ESC[2J. The serial
+# capture strips ESC[?25h, so that sequence can never prefix a prompt.
 sh_prompt_count() {
-    log_count '^\$ '
+    # A clear builtin emits ESC[2J and the next prompt follows on the same
+    # serial line (the console homes the cursor without inserting a newline).
+    # Count that prompt too, but do not treat arbitrary control output as one.
+    n=$(log_count '^\$ ')
+    m=$(log_count "$(printf '^\033\\[2J.*\\$ ')")
+    printf '%s\n' "$((n + m))"
 }
 
 # wait_sh_prompt WANT LABEL [TIMEOUT]: bounded wait until at least WANT sh
@@ -956,6 +961,9 @@ sh_cwd_session() {
     sh_script tests/cwd.sh || return 1
     if [ "${1:-}" = cleanup ]; then
         sh_script tests/dcln.sh || return 1
+    else
+        sh_cmd "clear" || return 1
+        sh_cmd "help" || return 1
     fi
 }
 
@@ -2978,6 +2986,22 @@ sh_expect 1 "cd .."
 sh_expect 3 "pwd" '^/$'
 sh_expect 1 "cat d1/f.txt" '^hi$'
 sh_expect 1 "cd nosuch" '^sh: cd: nosuch: not found$'
+sh_expect 1 "cd home" '^sh: cd: home: not found$'
+sh_expect 4 "pwd" '^/$'
+esc_2j=$(printf '\033[2J')
+if ! ESC_2J="$esc_2j" awk '
+    BEGIN { want = ENVIRON["ESC_2J"] }
+    /^\$ clear$/ { st = 1; next }
+    st && index($0, want) { n++; st = 0 }
+    st && /^\$ / { st = 0 }
+    END { exit n == 1 ? 0 : 1 }' "$LOG"; then
+    echo "test: FAIL - sh: clear did not emit exactly one ESC[2J for its command"
+    status=1
+fi
+if ! grep -q '^builtins: .*clear' "$LOG"; then
+    echo "test: FAIL - sh: help does not list clear"
+    status=1
+fi
 sh_expect 1 "exect" '^args: pid=[0-9]+ argc=3$' '^args\.elf$' '^p$' '^q$' '^exec: ok$'
 # Close-on-exec across exec and spawn: the warm-up pass (run 1) and the
 # measured pass (`sh_expect` scopes to run 2) must both print the ok line.
