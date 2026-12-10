@@ -10,6 +10,7 @@
 mod heap;
 mod mem;
 
+pub mod filetree;
 pub mod path;
 
 /// `alloc` for every program (`Vec`, `String`, `Box`, `format!`): the global
