@@ -19,6 +19,8 @@ cat demo.txt | sort
 head -n 0 demo.txt
 tail -n 0 demo.txt
 tail -n 1000000 big.bin
+tail -n 240 tests/lines.txt | wc
+tail -n 241 big.bin
 sort efi
 sort demo.txt extra
 head -n 10 tests/nonl.txt > /tmp/nonl.head
@@ -117,6 +119,18 @@ cd ddddddddddddddddddddddddddddddddddddddddddddddddddddddd
 wr abcdefghij x
 cat abcdefghij
 head abcdefghij
+tail abcdefghij
+sort abcdefghij
+cp abcdefghij copyfile
+cat copyfile
+mv copyfile movedfile
+cat movedfile
+rm movedfile
 rm abcdefghij
+mkdir src
+wr src/a y
+rm -r src
+rm src/a
+rmdir src
 cd /tmp
 rm -r aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

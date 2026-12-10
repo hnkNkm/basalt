@@ -3144,6 +3144,8 @@ sh_expect 1 "tail demo.txt" '^hello from the ESP$' '^FAT read over AHCI polling 
 sh_expect 1 "head -n 0 demo.txt"
 sh_expect 1 "tail -n 0 demo.txt"
 sh_expect 1 "tail -n 1000000 big.bin" '^tail: too large -n$' '^sh: tail: exited with status 1$'
+sh_expect 1 "tail -n 240 tests/lines.txt | wc" '^240 [0-9]+ [0-9]+$'
+sh_expect 1 "tail -n 241 big.bin" '^tail: too large -n$' '^sh: tail: exited with status 1$'
 sh_expect 1 "sort efi" '^sort: efi: is a directory$' '^sh: sort: exited with status 1$'
 sh_expect 1 "sort demo.txt extra" '^usage: sort \[file\]$' '^sh: sort: exited with status 2$'
 sh_expect 1 "head -n 10 tests/nonl.txt > /tmp/nonl.head"
@@ -3208,7 +3210,14 @@ sh_expect 1 "mv mvx.txt /tmp/mvx.txt" '^mv: copy\+unlink ok$'
 sh_expect 1 "cat /tmp/mvx.txt" '^cross$'
 sh_expect 1 "ls mvx.txt" '^ls: mvx.txt: not found$' '^sh: ls: exited with status 1$'
 sh_expect 1 "cat abcdefghij" '^x$'
-sh_expect 1 "head abcdefghij" '^head: abcdefghij: not found$' '^sh: head: exited with status 1$'
+sh_expect 1 "head abcdefghij" '^x$'
+sh_expect 1 "tail abcdefghij" '^x$'
+sh_expect 1 "sort abcdefghij" '^x$'
+sh_expect 1 "cp abcdefghij copyfile"
+sh_expect 1 "cat copyfile" '^x$'
+sh_expect 1 "mv copyfile movedfile" '^mv: copy\+unlink ok$'
+sh_expect 1 "cat movedfile" '^x$'
+sh_expect 1 "rm -r src" '^rm: .*: path too long$' '^rm: .*: cannot remove$' '^sh: rm: exited with status 1$'
 
 fi
 if [ "$SHARD" = fs ]; then
