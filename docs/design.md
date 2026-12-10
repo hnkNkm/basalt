@@ -111,7 +111,7 @@ basalt は次の 5 層で構成する。依存方向は **app → rt → kernel*
 | **P14 堅牢化** | 電源断、バックアップ、性能、予算固定、1 週間運用 | GUI+net+CUI で 1 週間。保存中に電源断 → 再起動 → 対象ファイルが旧版か新版のどちらか。ホストの `fsck.fat -n` は構造破壊なし（許容: FSInfo hint、`*.tmp` の残骸）。 | `meminfo` 予算 (frames)、`save: old-or-new`、`fsck: no structural (host)`、`gfx: fps`、`procs: 16`、全シャード `OK`。 | 増やさない。frames ≤17 MiB; fb は別。 | capability 全面書き換え、マルチユーザ、32 procs (必要時のみ)、X11/Wayland。 |
 
 - **P8.0 (端末能力)**: コンソールに VT100/ANSI の最小部分集合 (CUP/ED/EL/SGR 反転/DECTCEM/CR、分割シーケンス対応) と `TIOCGWINSZ` を追加する。全画面アプリ (エディタ、pager) はこの端末能力に依存する。
-- **P8.3 (シェル言語と base image)**: fd を 64、shell のジョブ表を 16 にし、引用・`$NAME`/`${NAME}`/`$?`・`;`/`&&`/`||`・glob・32 行履歴を追加する。FAT の base image は `image/manifest` の class/name/source/順序だけから作り、app を差し替えても kernel のバイトが変わらないことをホストで検査する。シェル変数は子へ export しない (exec に env がない)。
+- **P8.3 (シェル言語と base image)**: fd を 64、shell のジョブ表を 16 にし、引用・`$NAME`/`${NAME}`/`$?`・`;`/`&&`/`||`・glob・32 行履歴を追加する。FAT の base image は `image/manifest` の class/name/source/順序だけから作り、host staging も source 列から導出し、app を差し替えても kernel class の image バイトが変わらないことをホストで検査する。シェル変数は子へ export しない (exec に env がない)。
 - P8 の 5 日 dogfood が失敗したら P10 に進まない。エディタ/pager/shell の摩擦を直す。
 - P9/P14 の `fsck: no structural` は serial ではなく、QEMU 終了後にホストで `fsck.fat -n` を実行するホスト検査である。クラッシュ後は対象ファイルが旧版か新版のどちらかで、cross-link/lost chain/directory corruption がないことを要求する。通常使用 (クラッシュなし) は完全 clean を要求する。ゲストに fsck コマンドは要求しない。
 - P11 の GUI は 1024×768 を既定とする。1280×800 は fb 4 MiB の別枠を許容し、frames は同じ予算に収める。
