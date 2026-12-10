@@ -1,0 +1,72 @@
+//! `mv <src> <dst>`: move a file or directory tree. The copy happens before
+//! the source is removed, so a copy failure leaves the source in place; a
+//! failure while removing after a successful copy leaves both (or a partial
+//! source). Across mounts this is copy + unlink. An existing directory `dst`
+//! receives the result under `src`'s basename. Success prints
+//! `mv: copy+unlink ok`.
+
+#![no_std]
+#![no_main]
+
+use core::ffi::c_char;
+use ulib::filetree::{copy_file, copy_tree, remove_tree};
+use ulib::path::Path;
+use ulib::{arg, exit, puts, report, stat, unlink, Stat, KIND_DIR};
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
+#[unsafe(no_mangle)]
+pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
+    if argc != 3 {
+        puts("usage: mv <src> <dst>\n");
+        exit(2);
+    }
+    let src = unsafe { arg(argv, 1) };
+    let dst = unsafe { arg(argv, 2) };
+    let (Some(sp), Some(mut dp)) = (Path::from_cstr(src), Path::from_cstr(dst)) else {
+        report("mv", src, "cannot open");
+        exit(1);
+    };
+    let mut st = Stat { size: 0, kind: 0 };
+    if stat(sp.as_cstr(), &mut st) < 0 {
+        report("mv", src, "not found");
+        exit(1);
+    }
+    let src_is_dir = st.kind == KIND_DIR as u64;
+    if sp.as_bytes() == b"/" {
+        report("mv", src, "refusing to move the root");
+        exit(1);
+    }
+    if stat(dp.as_cstr(), &mut st) >= 0 && st.kind == KIND_DIR as u64 {
+        let Some(target) = dp.join(sp.basename()) else {
+            report("mv", dst, "cannot open");
+            exit(1);
+        };
+        dp = target;
+    }
+    if sp.same(&dp) {
+        puts("mv: copy+unlink ok\n");
+        exit(0);
+    }
+    if src_is_dir && sp.is_ancestor_of(&dp) {
+        report("mv", src, "cannot move into itself");
+        exit(1);
+    }
+    if src_is_dir {
+        if !copy_tree(&sp, &dp, 0, "mv") {
+            exit(1);
+        }
+        if !remove_tree(&sp, 0, "mv") {
+            exit(1);
+        }
+    } else {
+        if !copy_file(&sp, &dp, "mv") {
+            exit(1);
+        }
+        if unlink(sp.as_cstr()) < 0 {
+            report("mv", src, "cannot remove");
+            exit(1);
+        }
+    }
+    puts("mv: copy+unlink ok\n");
+    exit(0)
+}

@@ -135,6 +135,10 @@ name = "sort"
 path = "src/bin/sort.rs"
 
 [[bin]]
+name = "mv"
+path = "src/bin/mv.rs"
+
+[[bin]]
 name = "wrnc"
 path = "src/bin/wrnc.rs"
 
