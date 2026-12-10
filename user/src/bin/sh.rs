@@ -36,7 +36,9 @@
 //! outside quotes backslash escapes the next byte. `NAME=value` assigns a
 //! shell-only variable (variables are not exported; `exec` has no env block),
 //! undefined variables are empty, and an empty command/redirection target is
-//! an error. Unquoted `*`/`?` expand in every path component with the same
+//! an error. An assignment-only line preserves `$?`; overlong unbraced names
+//! and empty/invalid `${...}` names are errors. A 16-item list ending in `;`
+//! or `&` is accepted without a phantom trailing item. Unquoted `*`/`?` expand in every path component with the same
 //! mount-aware case rule as the VFS (FAT ASCII case-insensitive; `/tmp`,
 //! `/proc`, `/dev` exact); quoted pattern characters are literal. A 32-line
 //! history ring records executed non-empty lines (a line consisting solely of
@@ -231,6 +233,15 @@ fn var_value(name: &[u8], out: &mut [u8; VAR_VALUE_MAX]) -> usize {
         i += 1;
     }
     0
+}
+
+fn valid_var_name(name: &[u8]) -> bool {
+    if name.is_empty() || !(name[0].is_ascii_alphabetic() || name[0] == b'_') {
+        return false;
+    }
+    name[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
 fn set_var(name: &[u8], value: &[u8]) -> bool {
@@ -595,6 +606,7 @@ fn split_list(line: &[u8], out: &mut [ListItem; MAX_LIST]) -> Result<usize, &'st
                     next: Sep::End,
                 };
                 n += 1;
+                start = j;
                 break;
             }
             // `&` cannot be followed by another list operator.
@@ -624,6 +636,7 @@ fn split_list(line: &[u8], out: &mut [ListItem; MAX_LIST]) -> Result<usize, &'st
                     next: Sep::End,
                 };
                 n += 1;
+                start = j;
                 break;
             }
             out[n] = ListItem {
@@ -1195,6 +1208,9 @@ fn expand_dollar(
         if j == cmd.len() {
             return Err("syntax error\n");
         }
+        if !valid_var_name(&name[..nlen]) {
+            return Err("bad variable name\n");
+        }
         j += 1;
     } else {
         if j >= cmd.len() || !(cmd[j].is_ascii_alphabetic() || cmd[j] == b'_') {
@@ -1209,6 +1225,12 @@ fn expand_dollar(
             name[nlen] = cmd[j];
             nlen += 1;
             j += 1;
+        }
+        if nlen == VAR_NAME_MAX
+            && j < cmd.len()
+            && (cmd[j].is_ascii_alphanumeric() || cmd[j] == b'_')
+        {
+            return Err("variable name too long\n");
         }
     }
     *started = true;
@@ -2333,7 +2355,7 @@ fn run_command(raw: &[u8], background: bool) -> u64 {
         return 0;
     }
     match apply_assignments(&tok_buf, &mut starts, &mut ends, &mut ntok) {
-        Some(true) => return 0,
+        Some(true) => return status(),
         Some(false) => {}
         None => {
             puts("sh: cannot assign variable\n");
