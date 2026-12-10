@@ -1,0 +1,2 @@
+# basalt /CONFIG.TXT: one NAME=value per line; blank and # lines ignored.
+CONFIG=ok

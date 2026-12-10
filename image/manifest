@@ -10,6 +10,8 @@ kernel    EFI/BOOT/BOOTX64.EFI         build/esp/EFI/BOOT/BOOTX64.EFI
 kernel    kernel.elf                   build/esp/kernel.elf
 data      demo.txt                     scripts/demo.txt
 data      long-file-name.txt           scripts/demo.txt
+data      CONFIG.TXT                    scripts/config.txt
+data      HOSTIN.TXT                    scripts/hostin.txt
 data      TESTS/CORE.SH                scripts/t/core.sh
 data      TESTS/EXT.SH                 scripts/t/ext.sh
 data      TESTS/KILL.SH                scripts/t/kill.sh

@@ -275,6 +275,46 @@ fn set_var(name: &[u8], value: &[u8]) -> bool {
     true
 }
 
+/// Read the fixed root `CONFIG.TXT` at startup. The minimal format is one
+/// `NAME=value` per line; blank lines and lines starting with `#` are ignored,
+/// values are taken literally (no quotes/expansion), and invalid/oversized
+/// lines or a missing file are silently ignored. Variables are shell-only.
+fn load_config() {
+    let fd = open_cstr(c"/CONFIG.TXT", O_RDONLY);
+    if fd < 0 {
+        return;
+    }
+    let fd = fd as u64;
+    let mut buf = [0u8; 1024];
+    let mut len = 0usize;
+    while len < buf.len() {
+        let n = read(fd, &mut buf[len..]);
+        if n <= 0 {
+            break;
+        }
+        len += n as usize;
+    }
+    let _ = close(fd);
+    let mut start = 0usize;
+    while start < len {
+        let end = buf[start..len]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| start + i)
+            .unwrap_or(len);
+        let mut line = &buf[start..end];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        if !line.is_empty() && line[0] != b'#' {
+            if let Some((name, value)) = assignment_parts(line) {
+                let _ = set_var(name, value);
+            }
+        }
+        start = end + 1;
+    }
+}
+
 /// A valid `NAME=value` token: the name is an ASCII identifier and the first
 /// `=` follows it. The value may be empty. This is used both for assignment
 /// detection and to suppress glob expansion on the right-hand side.
@@ -2423,6 +2463,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             eof: false,
         }
     });
+    load_config();
     if script.is_none() {
         puts("sh: type 'help' for commands, 'exit' for the kernel shell\n");
     }

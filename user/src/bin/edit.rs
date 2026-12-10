@@ -7,9 +7,11 @@
 //! The editor puts the console tty in raw mode itself, draws with the P8.0
 //! VT subset (`ESC[2J`, CUP, EL, SGR reverse, DECTCEM), and restores the
 //! original `Termios` for every path after raw mode starts. Files are limited
-//! to 64 KiB and lines to 1024 bytes; saves are in place
-//! (`O_WRONLY|O_CREAT|O_TRUNC`), not atomic temp+rename (that is P9). A
-//! non-empty buffer is written with a final newline.
+//! to 64 KiB and lines to 1024 bytes; saves write `SAVE.TMP` in the same
+//! directory, close it, `sync`, then rename it over the target (P9). A crash
+//! before the rename leaves the old file; after it leaves the new file. A
+//! non-empty buffer is written with a final newline, and a failed save removes
+//! the temp and keeps the buffer.
 //!
 //! Lines: the empty buffer has one line; otherwise the line count is the
 //! number of newlines plus one if the buffer does not end in a newline. A
@@ -26,9 +28,9 @@ use core::ffi::{c_char, CStr};
 
 use ulib::alloc::vec::Vec;
 use ulib::{
-    arg, close, exit, open_cstr, puts, read, report, stat, tcgets, tcsets, tiocgwinsz, write_all,
-    Line, Stat, Termios, ECHO, ECHOE, ICANON, ISIG, KIND_DIR, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
-    STDIN_FILENO, VMIN, VTIME,
+    arg, close, exit, open_cstr, puts, read, rename, report, stat, sync, tcgets, tcsets,
+    tiocgwinsz, unlink, write_all, Line, Stat, Termios, ECHO, ECHOE, ICANON, ISIG, KIND_DIR,
+    O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, RENAME_REPLACE, STDIN_FILENO, VMIN, VTIME,
 };
 
 /// Largest file the editor accepts, and the capacity reserved for it.
@@ -306,8 +308,32 @@ impl Editor {
         self.want_col = 0;
     }
 
+    /// The 8.3-safe temp name beside the target. It is always `SAVE.TMP` (or
+    /// `SAVE2.TMP` when the target itself uses that name), never an LFN.
+    fn temp_path<'a>(&self, buf: &'a mut [u8; 256]) -> Option<&'a CStr> {
+        let path = &self.path[..self.path_len];
+        let slash = path.iter().rposition(|&b| b == b'/');
+        let dir_len = slash.map(|i| i + 1).unwrap_or(0);
+        let base = &path[dir_len..];
+        let name: &[u8] = if base.eq_ignore_ascii_case(b"SAVE.TMP") {
+            b"SAVE2.TMP"
+        } else {
+            b"SAVE.TMP"
+        };
+        let len = dir_len + name.len();
+        if len >= buf.len() {
+            return None;
+        }
+        buf[..dir_len].copy_from_slice(&path[..dir_len]);
+        buf[dir_len..len].copy_from_slice(name);
+        buf[len] = 0;
+        CStr::from_bytes_with_nul(&buf[..=len]).ok()
+    }
+
     fn save(&self) -> Result<usize, ()> {
-        let fd = open_cstr(self.cpath(), O_WRONLY | O_CREAT | O_TRUNC);
+        let mut tmpbuf = [0u8; 256];
+        let tmp = self.temp_path(&mut tmpbuf).ok_or(())?;
+        let fd = open_cstr(tmp, O_WRONLY | O_CREAT | O_TRUNC);
         if fd < 0 {
             return Err(());
         }
@@ -318,11 +344,19 @@ impl Editor {
         let needs_newline = !self.buf.is_empty() && !self.buf.ends_with(b"\n");
         let ok = write_all(fd, &self.buf) && (!needs_newline || write_all(fd, b"\n"));
         let closed = close(fd) == 0;
-        if ok && closed {
-            Ok(self.buf.len() + usize::from(needs_newline))
-        } else {
-            Err(())
+        if !ok || !closed || sync() != 0 {
+            let _ = unlink(tmp);
+            return Err(());
         }
+        // The temp is complete and durable; the old target still exists.
+        let mut st = Stat { size: 0, kind: 0 };
+        let replace = stat(self.cpath(), &mut st) == 0;
+        let flags = if replace { RENAME_REPLACE } else { 0 };
+        if rename(tmp, self.cpath(), flags) != 0 {
+            let _ = unlink(tmp);
+            return Err(());
+        }
+        Ok(self.buf.len() + usize::from(needs_newline))
     }
 
     fn announce_saved(&self, n: usize) {
@@ -709,6 +743,7 @@ impl Editor {
                     self.msg.extend_from_slice(b"saved ");
                     push_num(&mut self.msg, n);
                     self.announce_saved(n);
+                    puts("save: old-or-new\n");
                     // The marker is printed at the cursor (often the bottom
                     // row) and can scroll the screen. Repaint every row and
                     // the status/command lines in place; do not clear.
@@ -725,6 +760,7 @@ impl Editor {
             b"wq" => match self.save() {
                 Ok(n) => {
                     self.dirty = false;
+                    puts("save: old-or-new\n");
                     Some(Outcome::SavedQuit(n))
                 }
                 Err(()) => {
