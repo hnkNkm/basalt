@@ -1,5 +1,7 @@
 # Repository Guidelines
 
+Read docs/design.md first: it is the normative north star; AGENTS.md describes the current implementation and invariants.
+
 ## Project Overview
 
 A hobby x86_64 OS written from scratch in Rust (git repo name `basalt`): UEFI boot loader, freestanding higher-half kernel, ring-3 demo programs, and a CUI shell on the GOP framebuffer. Built and tested on Apple Silicon macOS and x86_64 Linux with Nix + QEMU (TCG); CI runs on Ubuntu x86_64.
