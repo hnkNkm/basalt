@@ -23,10 +23,12 @@ mod frames;
 mod gdt;
 mod heap;
 mod idt;
+mod input;
 mod ioapic;
 mod irq;
 mod keyboard;
 mod memfuncs;
+mod mouse;
 mod net;
 mod paging;
 mod pci;
@@ -84,6 +86,7 @@ fn kernel_main(bi: &BootInfo) -> ! {
     cpu::init(); // SMEP/SMAP/UMIP before any user process exists
 
     irq::init(bi); // PIC remap + PIT, sti, then LAPIC timer + IOAPIC (PIC/PIT fallback)
+    mouse::init();
 
     print!(
         "[os] kernel 0.1.0 up ({}x{} fb, rsdp {:#x}, {} KiB frame map)\n",

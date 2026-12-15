@@ -80,3 +80,5 @@ app       WINSZ.ELF                    build/esp/winsz.elf
 app       EDIT.ELF                     build/esp/edit.elf
 app       PAGER.ELF                    build/esp/pager.elf
 data      BIG.BIN                      build/esp/big.bin
+app       FBTEST.ELF                   build/esp/fbtest.elf
+app       INPUTTEST.ELF                build/esp/inputtest.elf

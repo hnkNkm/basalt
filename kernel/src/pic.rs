@@ -31,7 +31,7 @@ pub fn init() {
     io_wait();
     // Unmask 0 (timer), 1 (keyboard), 2 (cascade), 4 (COM1 RX).
     MASTER_DATA.outb(!0b0001_0111);
-    SLAVE_DATA.outb(0xff);
+    SLAVE_DATA.outb(!0b0001_0000); // IRQ12 = mouse
 }
 
 /// Mask every line of both PICs.

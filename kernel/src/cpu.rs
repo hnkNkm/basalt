@@ -14,6 +14,30 @@
 
 use core::arch::asm;
 use core::arch::x86_64::__cpuid_count;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+static SMAP_ON: AtomicBool = AtomicBool::new(false);
+
+/// Run `f` with ring-0 access to USER pages allowed when SMAP is enabled
+/// (the framebuffer console shares its USER leaf with user processes).
+/// `stac`/`clac` are #UD without SMAP, so they run only after `init` saw the
+/// feature. The IDT stub clears AC on entry and `iretq` restores it, so an
+/// interrupt nested inside `f` cannot carry AC into kernel code.
+pub fn with_user_access<R>(f: impl FnOnce() -> R) -> R {
+    if !SMAP_ON.load(Ordering::Relaxed) {
+        return f();
+    }
+    // SAFETY: SMAP is supported and enabled in CR4.
+    unsafe {
+        asm!("stac", options(nomem, nostack));
+    }
+    let result = f();
+    // SAFETY: same scope; STAC above set AC.
+    unsafe {
+        asm!("clac", options(nomem, nostack));
+    }
+    result
+}
 
 const CR4_UMIP: u64 = 1 << 11;
 const CR4_SMEP: u64 = 1 << 20;
@@ -52,14 +76,15 @@ pub fn init() {
     }
     if want != 0 {
         // SAFETY: only bits whose CPUID feature flag is set are turned on,
-        // so the write cannot fault; the kernel never touches user memory
-        // directly, so SMAP/SMEP change no existing kernel behaviour.
+        // so the write cannot fault; the framebuffer console explicitly
+        // brackets its access with `with_user_access`.
         unsafe {
             let cr4: u64;
             asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
             asm!("mov cr4, {}", in(reg) cr4 | want, options(nostack, preserves_flags));
         }
     }
+    SMAP_ON.store(smap, Ordering::Relaxed);
 
     let onoff = |b: bool| if b { "on" } else { "off" };
     crate::print!(

@@ -51,7 +51,7 @@ pub fn init(bi: &BootInfo) {
         vt: Parser::new(),
         screen: Screen::new(cols as u16, rows as u16),
     };
-    c.clear_pixels();
+    crate::cpu::with_user_access(|| c.clear_pixels());
     *CONSOLE.lock() = Some(c);
 }
 
@@ -229,11 +229,15 @@ impl Console {
     }
 
     pub fn write_str(&mut self, s: &str) {
-        for b in s.bytes() {
-            if let Some(action) = self.vt.feed(b) {
-                self.apply(action);
+        // The framebuffer is a USER leaf shared with user processes; SMAP
+        // requires AC while the kernel's console draws into it.
+        crate::cpu::with_user_access(|| {
+            for b in s.bytes() {
+                if let Some(action) = self.vt.feed(b) {
+                    self.apply(action);
+                }
             }
-        }
+        });
     }
 }
 
@@ -258,8 +262,10 @@ pub fn try_write_str(s: &str) {
 pub fn clear() {
     let mut guard = CONSOLE.lock();
     if let Some(c) = guard.as_mut() {
-        c.clear_pixels();
-        c.screen.home();
-        c.draw_cursor();
+        crate::cpu::with_user_access(|| {
+            c.clear_pixels();
+            c.screen.home();
+            c.draw_cursor();
+        });
     }
 }

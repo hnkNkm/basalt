@@ -474,6 +474,24 @@ run_interactive() {
     wait_prompt $((before + 1)) "$1"
 }
 
+# run_inputtest: run inputtest.elf in the kernel shell after injecting a
+# 20/10 PS/2 relative move and left-button press through QEMU's monitor. The
+# event ring keeps events that arrive before the process starts, so no
+# timing sleep is needed; the program polls non-blocking until it has them.
+run_inputtest() {
+    before=$(prompt_count)
+    wait_before=$(log_count '^input: wait$')
+    ok_before=$(log_count '^input: ok$')
+    printf 'mouse_move 20 10\n' >&3
+    printf 'mouse_button 1\n' >&3
+    send_keys "run inputtest.elf"
+    wait_log_count '^input: wait$' $((wait_before + 1)) "inputtest to block for a second event" "$PROMPT_TIMEOUT" || return 1
+    printf 'mouse_move 7 4\n' >&3
+    wait_log_count '^input: ok$' $((ok_before + 1)) "inputtest to pass" "$PROMPT_TIMEOUT" || return 1
+    wait_prompt $((before + 1)) "run inputtest.elf" || return 1
+    printf 'mouse_button 0\n' >&3
+}
+
 # --- User-space shell (sh.elf) helpers -------------------------------------
 # Inside sh the kernel's `^> ` prompt is gone; sh prints `$ ` instead. Every
 # prompt line starts with `$ ` (the typed command follows on the same line),
@@ -1345,6 +1363,8 @@ drive_shard() {
         run_cmd "run jobt.elf" "$SPIN_TIMEOUT" || return 1
         run_cmd "run ttyt.elf" "$SPIN_TIMEOUT" || return 1
         run_cmd "run winsz.elf" || return 1
+        run_cmd "run fbtest.elf" || return 1
+        run_inputtest || return 1
         run_cmd "run selfstop.elf" "$SPIN_TIMEOUT" || return 1
     fi
 
@@ -1422,6 +1442,14 @@ drive_shard() {
 
     # FAT fd table: open/read/lseek/close plus the error paths.
     run_cmd "run fdtest.elf" || return 1
+    run_cmd "meminfo" || return 1
+
+    # Framebuffer info + USER mapping write (ELF warmed up above).
+    run_cmd "run fbtest.elf" || return 1
+    run_cmd "meminfo" || return 1
+
+    # Input event ring + PS/2 mouse injection (ELF warmed up above).
+    run_inputtest || return 1
     run_cmd "meminfo" || return 1
 
     # Round-robin scheduler: two ring-3 processes run until both exit. The
@@ -1747,6 +1775,14 @@ check_common() {
         echo "test: FAIL - boot log lacks the COM1 receive route ('[os] serial: rx irq4 -> vector 36')"
         status=1
     fi
+    if ! grep -Eq '^\[os\] ioapic: irq12 -> gsi [0-9]+ \(pin [0-9]+ of ioapic id [0-9]+\) vector 44, fixed, physical dest [0-9]+$' "$LOG"; then
+        echo "test: FAIL - boot log lacks the IOAPIC PS/2 mouse route (irq12 -> vector 44)"
+        status=1
+    fi
+    if ! grep -q '^\[os\] input: ps/2 mouse irq12$' "$LOG"; then
+        echo "test: FAIL - boot log lacks '[os] input: ps/2 mouse irq12'"
+        status=1
+    fi
     if ! grep -q '^\[os\] irq: apic mode, pic masked' "$LOG" || grep -q 'pic/pit fallback' "$LOG"; then
         echo "test: FAIL - the kernel did not switch to the APIC interrupt path (or fell back to the PIC/PIT)"
         status=1
@@ -1923,6 +1959,31 @@ fi
 
 if grep -q "winsz: FAIL" "$LOG"; then
     echo "test: FAIL - winsz reported a failing check"
+    status=1
+fi
+
+# fbtest: SYS_FB_INFO reports the real GOP mode (the same 1280x800 console as
+# winsz) and ring 3 can write through the USER framebuffer mapping.
+if ! awk '/^> run fbtest\.elf$/{cmd=NR; loaded=0; size=0} /^run: loaded .fbtest\.elf./{if (cmd) loaded=NR} /^fb: 1280x800$/{if (loaded && NR > loaded) size=NR} /^fb: map ok$/{if (size && NR > size) okn++} END{exit okn>=2?0:1}' "$LOG"; then
+    echo "test: FAIL - fbtest.elf did not report 1280x800 and 'fb: map ok' twice in order"
+    status=1
+fi
+
+if grep -q '^fb: FAIL' "$LOG"; then
+    echo "test: FAIL - fbtest reported a failing check"
+    status=1
+fi
+
+# inputtest: the QEMU monitor injects a 20/10 mouse move and left button;
+# IRQ12 must decode them (AUX bit, y-down convention) into SYS_INPUT events.
+# The second phase blocks in SYS_INPUT (flags 0) until another move arrives.
+if ! awk '/^> run inputtest\.elf$/{cmd=NR; loaded=0; st=0} /^run: loaded .inputtest\.elf./{if (cmd) loaded=NR} /^input: mouse 20 10 1$/{if (loaded && NR > loaded) st=1} /^input: wait$/{if (st==1) st=2} /^input: blocking 7 4$/{if (st==2) st=3} /^input: ok$/{if (st==3) {okn++; st=0}} END{exit okn>=2?0:1}' "$LOG"; then
+    echo "test: FAIL - inputtest.elf did not report mouse -> wait -> blocking 7 4 -> ok twice in order"
+    status=1
+fi
+
+if grep -q '^input: FAIL' "$LOG"; then
+    echo "test: FAIL - inputtest reported a failing check"
     status=1
 fi
 

@@ -154,6 +154,9 @@ pub enum Wait {
     /// `recvfrom` on a socket with nothing queued; woken (by `wake_udp`) when
     /// a datagram is delivered to socket `n`. The syscall is re-executed.
     Udp(u64),
+    /// `input` with no queued event; woken by any keyboard/mouse event. The
+    /// syscall is re-executed.
+    Input,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -382,6 +385,12 @@ struct Sched {
     /// Framebuffer location (boot constant, set once by `init`).
     fb_addr: u64,
     fb_size: u64,
+    fb_stride: u64,
+    fb_width: u32,
+    fb_height: u32,
+    fb_rshift: u32,
+    fb_gshift: u32,
+    fb_bshift: u32,
     /// Pids loaded by the current `run` batch (0 = unused entry) and their
     /// exit status, recorded by `terminate_current`. `run` reports from here
     /// because a batch process's slot may already be reaped and reused.
@@ -409,6 +418,12 @@ static SCHED: SchedCell = SchedCell(UnsafeCell::new(Sched {
     next_pid: 1,
     fb_addr: 0,
     fb_size: 0,
+    fb_stride: 0,
+    fb_width: 0,
+    fb_height: 0,
+    fb_rshift: 0,
+    fb_gshift: 0,
+    fb_bshift: 0,
     batch_pid: [0; MAX_PROCS],
     batch_code: [0; MAX_PROCS],
     tty: crate::tty::Tty::new(),
@@ -521,6 +536,23 @@ pub fn df_stack_range() -> (u64, u64) {
     (DF_STACK_TOP - DF_STACK_PAGES * 0x1000, DF_STACK_TOP)
 }
 
+/// Copy the boot framebuffer description. The mapping is installed for every
+/// user address space by `build_user_as` (USER read/write, PCD, DEV_NOFREE).
+pub fn fb_info() -> common::FbInfo {
+    let s = sched();
+    common::FbInfo {
+        addr: s.fb_addr,
+        size: s.fb_size,
+        stride_px: s.fb_stride,
+        width: s.fb_width,
+        height: s.fb_height,
+        rshift: s.fb_rshift,
+        gshift: s.fb_gshift,
+        bshift: s.fb_bshift,
+        bpp: 32,
+    }
+}
+
 /// Virtual range that can hold a user stack (demand-grown pages inside it are
 /// not necessarily present; readers must use `copy_from_user`).
 pub fn user_stack_range() -> (u64, u64) {
@@ -534,6 +566,12 @@ pub fn init(bi: &BootInfo) {
     let s = sched();
     s.fb_addr = bi.fb_addr;
     s.fb_size = bi.fb_size;
+    s.fb_stride = bi.fb_stride_px;
+    s.fb_width = bi.fb_width as u32;
+    s.fb_height = bi.fb_height as u32;
+    s.fb_rshift = bi.fb_rshift;
+    s.fb_gshift = bi.fb_gshift;
+    s.fb_bshift = bi.fb_bshift;
     s.current = NO_CURRENT;
 
     for i in 0..DF_STACK_PAGES {
@@ -2307,15 +2345,16 @@ unsafe fn build_user_as(
         }
     }
 
-    // Framebuffer 1:1, cache-disabled, NX: print! needs it while user tables
-    // are active. Not USER-accessible: only the kernel handler writes it.
+    // Framebuffer 1:1, cache-disabled, USER read/write, NX. The same leaf is
+    // used by print! while user tables are active and by fbtest/compositors;
+    // DEV_NOFREE keeps `destroy` from returning device memory to the allocator.
     if fb_addr != 0 && fb_size != 0 {
         let Some(fb_end) = fb_addr.checked_add(fb_size) else {
             return Err("framebuffer address overflow");
         };
         let mut page = fb_addr & !0x1f_ffff;
         while page < fb_end {
-            map_user_2m(pml4, page, page, PRESENT | WRITABLE | PCD | NX)?;
+            map_user_2m(pml4, page, page, PRESENT | WRITABLE | USER | PCD | NX)?;
             page += 0x20_0000;
         }
     }
@@ -3600,6 +3639,20 @@ pub fn wake_pipe(id: u64, writers: bool) {
     };
     for p in s.slots.iter_mut() {
         if p.state == State::Blocked(target) {
+            p.state = State::Runnable;
+        }
+    }
+}
+
+/// An input event was queued: make every blocked `SYS_INPUT` caller Runnable.
+/// Called from IRQ1/IRQ12 with the BKL held; it only flips `State`.
+pub fn wake_input() {
+    let s = sched();
+    if !s.batch_active {
+        return;
+    }
+    for p in s.slots.iter_mut() {
+        if p.state == State::Blocked(Wait::Input) {
             p.state = State::Runnable;
         }
     }

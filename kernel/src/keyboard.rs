@@ -185,6 +185,7 @@ pub fn on_irq() {
                 // Other Ctrl+letter combinations are dropped.
                 if !(ctrl && c.is_ascii_alphabetic()) {
                     RING.push(c);
+                    crate::input::key(c as u32);
                 }
             }
         }

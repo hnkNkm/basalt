@@ -20,13 +20,14 @@ use common::{
     DirEnt, SockAddr, Stat, Termios, Winsize, CWD_MAX, F_GETFD, F_SETFD, KIND_DIR, KIND_FILE,
     MSG_DONTWAIT, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, RENAME_REPLACE,
     SIGFRAME_STATUS, SOCK_DGRAM, SPAWN_PGID_NEW_FG, STDIN_FILENO, SYS_BIND, SYS_BRK, SYS_CHDIR,
-    SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD,
-    SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_IOCTL, SYS_KILL, SYS_LSEEK, SYS_MKDIR,
-    SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM, SYS_RENAME,
-    SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME, SYS_SIGACTION, SYS_SIGPROCMASK,
-    SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_SYNC, SYS_TCGETPGRP,
-    SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE, SYS_YIELD, TCGETS,
-    TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, UDP_MAX_PAYLOAD,
+    SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FB_INFO, SYS_FCNTL, SYS_FORK, SYS_GETCPU,
+    SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_INPUT, SYS_IOCTL, SYS_KILL,
+    SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ,
+    SYS_RECVFROM, SYS_RENAME, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME,
+    SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT,
+    SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
+    SYS_YIELD, TCGETS, TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP,
+    UDP_MAX_PAYLOAD,
 };
 use kcore::path::{self, Cwd};
 
@@ -166,6 +167,15 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         }
         SYS_UPTIME => regs.rax = crate::timer::ticks() * 1000 / crate::timer::HZ,
         SYS_TIME => regs.rax = crate::rtc::unix_time(),
+        SYS_FB_INFO => regs.rax = sys_fb_info(regs.rdi),
+        SYS_INPUT => match sys_input(regs.rdi, regs.rsi, regs.rdx) {
+            SysIo::Done(v) => regs.rax = v,
+            SysIo::Restart => {}
+            SysIo::Block(_) => {
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Block(Wait::Input);
+            }
+        },
         SYS_SETPGID => {
             regs.rax = if process::setpgid(regs.rdi, regs.rsi) {
                 0
@@ -712,6 +722,47 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysIo {
     SysIo::Done(done)
 }
 
+/// `input(out, max_events, flags)`: copy queued `InputEvent` records. Flags 0
+/// blocks while empty; `INPUT_NONBLOCK` returns 0. The caller restarts with
+/// `Wait::Input` after an event arrives.
+fn sys_input(ptr: u64, cap: u64, flags: u64) -> SysIo {
+    if flags & !common::INPUT_NONBLOCK != 0 {
+        return SysIo::Done(SYSCALL_ERR);
+    }
+    let cap = core::cmp::min(cap, 64) as usize;
+    if cap == 0 {
+        return SysIo::Done(0);
+    }
+    let bytes = cap * core::mem::size_of::<common::InputEvent>();
+    if process::validate_user_range(ptr, bytes as u64, true).is_err() {
+        return SysIo::Done(SYSCALL_ERR);
+    }
+    let mut events = [common::InputEvent {
+        kind: 0,
+        code: 0,
+        value: 0,
+        aux: 0,
+    }; 64];
+    let n = crate::input::read(&mut events[..cap]);
+    if n > 0 {
+        let raw = unsafe {
+            core::slice::from_raw_parts(
+                events.as_ptr() as *const u8,
+                n * core::mem::size_of::<common::InputEvent>(),
+            )
+        };
+        if process::copy_to_user(ptr, raw).is_err() {
+            return SysIo::Done(SYSCALL_ERR);
+        }
+        return SysIo::Done(n as u64);
+    }
+    if flags & common::INPUT_NONBLOCK != 0 {
+        SysIo::Done(0)
+    } else {
+        SysIo::Block(Wait::Input)
+    }
+}
+
 /// `read(fd, buf, len)`: descriptor 0 returns a line (or a full buffer) once
 /// one is queued; with no complete line it blocks and consumes nothing. FAT
 /// descriptors return file bytes and 0 at EOF. A pipe returns what is queued,
@@ -1078,6 +1129,23 @@ fn sys_getdents(fd: u64, ptr: u64, len: u64) -> u64 {
     match file.getdents(max, |bytes| process::copy_to_user(ptr, bytes).is_ok()) {
         Ok(n) => (n * ENT) as u64,
         Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `fb_info(out)`: copy the framebuffer description (48 bytes). The mapper is
+/// installed at process construction; this call never allocates a frame.
+fn sys_fb_info(ptr: u64) -> u64 {
+    let info = process::fb_info();
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            &info as *const _ as *const u8,
+            core::mem::size_of_val(&info),
+        )
+    };
+    if process::copy_to_user(ptr, bytes).is_err() {
+        SYSCALL_ERR
+    } else {
+        0
     }
 }
 

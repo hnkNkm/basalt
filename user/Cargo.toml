@@ -209,3 +209,11 @@ path = "src/bin/edit.rs"
 [[bin]]
 name = "pager"
 path = "src/bin/pager.rs"
+
+[[bin]]
+name = "fbtest"
+path = "src/bin/fbtest.rs"
+
+[[bin]]
+name = "inputtest"
+path = "src/bin/inputtest.rs"

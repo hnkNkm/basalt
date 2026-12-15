@@ -329,6 +329,7 @@ fn is_pure(vector: u32) -> bool {
         || vector == crate::irq::VEC_TIMER
         || vector == crate::irq::VEC_KEYBOARD
         || vector == crate::irq::VEC_SERIAL
+        || vector == crate::irq::VEC_MOUSE
         || vector == crate::irq::VEC_RESCHED)
 }
 
@@ -462,6 +463,12 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
                 crate::irq::SERIAL_COUNT.fetch_add(1, Ordering::Relaxed);
                 crate::serial::on_irq();
                 crate::process::wake_stdin();
+                crate::irq::eoi(vector);
+                crate::process::on_resched(frame)
+            }
+            crate::irq::VEC_MOUSE => {
+                crate::irq::MOUSE_COUNT.fetch_add(1, Ordering::Relaxed);
+                crate::mouse::on_irq();
                 crate::irq::eoi(vector);
                 crate::process::on_resched(frame)
             }

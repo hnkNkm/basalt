@@ -19,6 +19,8 @@ pub const VEC_TIMER: u32 = 32;
 pub const VEC_KEYBOARD: u32 = 33;
 /// COM1 receive interrupt (PIC IRQ4 in the fallback, I/O APIC route otherwise).
 pub const VEC_SERIAL: u32 = 36;
+/// PS/2 mouse interrupt (PIC IRQ12 in the fallback, I/O APIC route otherwise).
+pub const VEC_MOUSE: u32 = 44;
 /// Reserved for the AHCI MSI (APIC mode only; the dispatch arm EOIs the LAPIC).
 pub const VEC_AHCI: u32 = 0x40;
 /// Watchdog tick used only while an AHCI command is awaited (see `ahci.rs`):
@@ -42,6 +44,7 @@ static APIC_MODE: AtomicBool = AtomicBool::new(false);
 /// IRQ context, read from the shell.
 pub static TIMER_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static KEYBOARD_COUNT: AtomicU64 = AtomicU64::new(0);
+pub static MOUSE_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static SERIAL_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static AHCI_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static SPURIOUS_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -121,9 +124,10 @@ fn switch_to_apic(bi: &BootInfo) -> Result<(), &'static str> {
         let chips = crate::ioapic::init(&madt)?;
         let route = chips.route_isa(&madt, 1, VEC_KEYBOARD, crate::apic::id())?;
         let serial = chips.route_isa(&madt, 4, VEC_SERIAL, crate::apic::id())?;
-        Ok::<_, &'static str>((per_tick, chips, route, serial))
+        let mouse = chips.route_isa(&madt, 12, VEC_MOUSE, crate::apic::id())?;
+        Ok::<_, &'static str>((per_tick, chips, route, serial, mouse))
     })();
-    let (per_tick, chips, route, serial) = match prepared {
+    let (per_tick, chips, route, serial, mouse) = match prepared {
         Ok(p) => p,
         Err(e) => {
             crate::apic::disable();
@@ -138,6 +142,7 @@ fn switch_to_apic(bi: &BootInfo) -> Result<(), &'static str> {
     crate::apic::start_timer(per_tick);
     chips.unmask(&route);
     chips.unmask(&serial);
+    chips.unmask(&mouse);
     crate::pic::mask_all();
     // A scancode already latched in the 8042 holds its output line high, so
     // the IOAPIC would never see the edge of the next key: empty it. A byte
@@ -174,6 +179,14 @@ fn switch_to_apic(bi: &BootInfo) -> Result<(), &'static str> {
         if serial.active_low { "active low" } else { "active high" }
     );
     crate::print!("[os] serial: rx irq4 -> vector {}\n", serial.vector);
+    crate::print!(
+        "[os] ioapic: irq12 -> gsi {} (pin {} of ioapic id {}) vector {}, fixed, physical dest {}\n",
+        mouse.gsi,
+        mouse.pin,
+        mouse.ioapic_id,
+        mouse.vector,
+        crate::apic::id()
+    );
     unsafe {
         asm!("sti", options(nomem, nostack, preserves_flags));
     }

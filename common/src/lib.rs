@@ -804,3 +804,90 @@ pub struct MemEntry {
     /// Number of 4 KiB pages.
     pub pages: u64,
 }
+
+/// `fb_info(out)`: copy the actual framebuffer description. The framebuffer
+/// is already mapped read-write at `addr` in every user address space with a
+/// no-free software bit (P10); this syscall only reports the mapping.
+pub const SYS_FB_INFO: u64 = 50;
+/// `input(out, max_events)` returns queued input events (0 when empty and
+/// non-blocking, blocks by default). Each event is 16 bytes.
+pub const SYS_INPUT: u64 = 51;
+/// `wait_any(entries, count, timeout_ms)`: wait for one of `count` objects
+/// (child/pipe/socket/input) or the timeout. Returns the ready index, -2 on
+/// timeout, -1 on error.
+pub const SYS_WAIT_ANY: u64 = 52;
+/// `shm_open(name, size, flags)`: create (flag) or open a named shared-memory
+/// object and return its id.
+pub const SYS_SHM_OPEN: u64 = 53;
+/// `shm_map(id, hint)`: map the object read-write in the mmap window and
+/// return the user address (detach with `munmap`).
+pub const SYS_SHM_MAP: u64 = 54;
+/// `shm_close(id)`: drop the caller's object-table reference; mapped pages
+/// stay valid until unmapped/destroyed.
+pub const SYS_SHM_CLOSE: u64 = 55;
+/// `pty_open(out)`: allocate one master/slave pair and store the two fds in
+/// `out[0]`/`out[1]`. P10 ships one pair; the slave has its own cooked tty
+/// state (no second console).
+pub const SYS_PTY_OPEN: u64 = 56;
+
+/// `SOCK_STREAM`: reserved but not implemented (no TCP in P10).
+pub const SOCK_STREAM: u64 = 1;
+/// `input` event kind: key.
+pub const INPUT_KEY: u32 = 1;
+/// `input` event kind: mouse.
+pub const INPUT_MOUSE: u32 = 2;
+/// Mouse move event code; `value`/`aux` are dx/dy.
+pub const INPUT_MOUSE_MOVE: u32 = 1;
+/// Mouse button event code; `value` is the button mask.
+pub const INPUT_MOUSE_BUTTON: u32 = 2;
+/// `input` flag: return 0 instead of blocking when empty.
+pub const INPUT_NONBLOCK: u64 = 1;
+/// `shm_open` flag: create the object.
+pub const SHM_CREATE: u64 = 1;
+/// `wait_any` object kinds.
+pub const WAIT_ANY_CHILD: u64 = 1;
+pub const WAIT_ANY_PIPE: u64 = 2;
+pub const WAIT_ANY_SOCKET: u64 = 3;
+pub const WAIT_ANY_INPUT: u64 = 4;
+/// `wait_any` return: timeout.
+pub const WAIT_ANY_TIMEOUT: i64 = -2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FbInfo {
+    pub addr: u64,
+    pub size: u64,
+    pub stride_px: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rshift: u32,
+    pub gshift: u32,
+    pub bshift: u32,
+    pub bpp: u32,
+}
+const _: () = assert!(core::mem::size_of::<FbInfo>() == 48);
+const _: () = assert!(core::mem::align_of::<FbInfo>() == 8);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InputEvent {
+    /// `INPUT_KEY` or `INPUT_MOUSE`.
+    pub kind: u32,
+    /// Key scancode/char code, or the mouse event code.
+    pub code: u32,
+    /// Key value (1 = press, 0 = release) or mouse dx/button mask.
+    pub value: i32,
+    /// Mouse dy, positive down (0 for key events).
+    pub aux: i32,
+}
+const _: () = assert!(core::mem::size_of::<InputEvent>() == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WaitSpec {
+    /// One of `WAIT_ANY_*`.
+    pub kind: u64,
+    /// Child pid (0 = any), fd, or 0 for input.
+    pub id: u64,
+}
+const _: () = assert!(core::mem::size_of::<WaitSpec>() == 16);
