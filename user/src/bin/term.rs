@@ -1,7 +1,15 @@
 //! P11 terminal emulator: runs `sh.elf` on a pty slave, renders its output
-//! into a 640x400 32-bpp shm surface (8x8 font, 80x49 cell grid below the
+//! into a 640x400 32-bpp shm surface (8x16 cells, 80x24 grid below the
 //! 8-pixel focus bar), and forwards keyboard bytes from the compositor's
 //! control pipe to the pty master.
+//!
+//! Cells are 8x16 pixels: narrow ASCII uses the embedded `JF16` 8x16 glyphs,
+//! kana/fullwidth/JIS level-1 kanji use 16x16 glyphs across two cells (the
+//! trailing cell holds the sentinel `0xFFFF`), reverse-video cursor drawing
+//! inverts the cell. UTF-8 sequences may be split across pty reads; malformed
+//! bytes render as U+FFFD (box outline for missing glyphs, two columns for
+//! wide codepoints). The VT subset is CR/LF/BS/TAB, CUP, ED2/ED0/ED1,
+//! EL0/EL1/EL2, DECTCEM and SGR ignored.
 //!
 //! A tiny helper child (`fork`) blocks reading the control pipe (fd 0) and
 //! writes keys to the pty master; this process blocks reading pty output and
@@ -17,20 +25,56 @@
 
 use core::ffi::c_char;
 use core::ptr::write_volatile;
-use font8x8::unicode::UnicodeFonts;
-use font8x8::BASIC_FONTS;
 use ulib::gui;
 use ulib::{
-    arg, close, dup, dup2, exit, fork, kill, pty_open, read, setsid, shm_map, shm_open, spawn,
-    tiocsctty, wait, write_all, FbInfo, Line, SIGKILL,
+    arg, char_width, close, dup, dup2, exit, fork, jfont_narrow, jfont_wide, kill, pty_open, read,
+    setsid, shm_map, shm_open, spawn, tiocsctty, utf8_decode, wait, write_all, FbInfo, Line,
+    SIGKILL, UTF8_REPLACEMENT,
 };
 
 const CELLS: usize = (gui::COLS as usize) * (gui::ROWS as usize);
-const CELL_PX: u32 = 8;
+const CELL_W: u32 = 8;
+const CELL_H: u32 = 16;
+/// Cell sentinel marking the trailing half of a 16x16 wide glyph. Never a
+/// stored codepoint (U+FFFF is remapped to U+FFFD).
+const TRAIL: u16 = 0xFFFF;
+
+/// Embedded `JF16` font asset (ASCII 8x16 + wide 16x16 kana/fullwidth/JIS
+/// level-1 kanji). Included only in this binary (not ulib) so other user
+/// programs do not carry the font.
+const JFONT: &[u8] = include_bytes!("../../../assets/jfont.bin");
 
 fn fail(code: u64, n: u64) -> ! {
     Line::new().str("term: FAIL ").num(n).str("\n").flush();
     exit(code)
+}
+
+fn to_cell(cp: u32) -> u16 {
+    if cp == TRAIL as u32 || cp > 0xFFFE {
+        UTF8_REPLACEMENT as u16
+    } else {
+        cp as u16
+    }
+}
+
+fn fallback_narrow_row(gy: u32) -> u8 {
+    if gy == 2 || gy == 13 {
+        0x7E
+    } else if (3..=12).contains(&gy) {
+        0x42
+    } else {
+        0
+    }
+}
+
+fn fallback_wide_row(gy: u32) -> u16 {
+    if gy == 2 || gy == 13 {
+        0x3FFC
+    } else if (3..=12).contains(&gy) {
+        0x2004
+    } else {
+        0
+    }
 }
 
 struct Term {
@@ -39,7 +83,7 @@ struct Term {
     ctl: *mut u8,
     bg: u32,
     fg: u32,
-    cells: [u8; CELLS],
+    cells: [u16; CELLS],
     cx: u32,
     cy: u32,
     cursor_visible: bool,
@@ -50,6 +94,10 @@ struct Term {
     nparams: usize,
     cur_param: u32,
     has_param: bool,
+    // Persistent UTF-8 accumulation across reads.
+    utf8: [u8; 4],
+    utf8_len: u8,
+    utf8_need: u8,
     // Dirty pixel rectangle.
     dirty: bool,
     dx0: u32,
@@ -72,7 +120,7 @@ impl Term {
             ctl,
             bg: gui::rgb(fb, gui::COL_BG.0, gui::COL_BG.1, gui::COL_BG.2),
             fg: gui::rgb(fb, gui::COL_FG.0, gui::COL_FG.1, gui::COL_FG.2),
-            cells: [b' '; CELLS],
+            cells: [b' ' as u16; CELLS],
             cx: 0,
             cy: 0,
             cursor_visible: true,
@@ -82,6 +130,9 @@ impl Term {
             nparams: 0,
             cur_param: 0,
             has_param: false,
+            utf8: [0; 4],
+            utf8_len: 0,
+            utf8_need: 0,
             dirty: false,
             dx0: 0,
             dy0: 0,
@@ -122,7 +173,7 @@ impl Term {
 
     fn mark_cell(&mut self, cx: u32, cy: u32) {
         if cx < gui::COLS && cy < gui::ROWS {
-            self.mark_rect(cx * CELL_PX, gui::HEADER_H + cy * CELL_PX, CELL_PX, CELL_PX);
+            self.mark_rect(cx * CELL_W, gui::HEADER_H + cy * CELL_H, CELL_W, CELL_H);
         }
     }
 
@@ -157,28 +208,117 @@ impl Term {
         self.mark_rect(0, 0, gui::SURF_W, gui::SURF_H);
     }
 
-    fn render_cell(&mut self, cx: u32, cy: u32) {
-        if cx >= gui::COLS || cy >= gui::ROWS {
-            return;
-        }
-        let ch = self.cells[(cy * gui::COLS + cx) as usize];
+    fn cell_colors(&self, cx: u32, cy: u32) -> (u32, u32) {
         let inverse = self.cursor_visible && cx == self.cx && cy == self.cy;
-        let (fg, bg) = if inverse {
+        if inverse {
             (self.bg, self.fg)
         } else {
             (self.fg, self.bg)
-        };
-        let glyph: [u8; 8] = BASIC_FONTS.get(ch as char).unwrap_or([0; 8]);
-        let bx = cx * CELL_PX;
-        let by = gui::HEADER_H + cy * CELL_PX;
-        for gy in 0..8u32 {
-            let bits = glyph[gy as usize];
+        }
+    }
+
+    fn draw_narrow_cell(&mut self, cx: u32, cy: u32, cp: u32) {
+        let (fg, bg) = self.cell_colors(cx, cy);
+        let glyph = jfont_narrow(JFONT, cp);
+        let bx = cx * CELL_W;
+        let by = gui::HEADER_H + cy * CELL_H;
+        for gy in 0..16u32 {
+            let bits = match glyph {
+                Some(g) => g[gy as usize],
+                None => fallback_narrow_row(gy),
+            };
             for gx in 0..8u32 {
-                let color = if bits & (1 << gx) != 0 { fg } else { bg };
+                let color = if bits & (0x80u8 >> gx) != 0 { fg } else { bg };
                 self.put_px(bx + gx, by + gy, color);
             }
         }
         self.mark_cell(cx, cy);
+    }
+
+    /// Draw a wide 16x16 glyph whose lead cell is `cx`: the left half uses
+    /// `cx`'s colors (cursor inverse), the right half uses `cx+1`'s.
+    fn draw_wide_cell(&mut self, cx: u32, cy: u32, cp: u32) {
+        let (fg_l, bg_l) = self.cell_colors(cx, cy);
+        let (fg_r, bg_r) = self.cell_colors(cx + 1, cy);
+        let glyph = jfont_wide(JFONT, cp);
+        let bx = cx * CELL_W;
+        let by = gui::HEADER_H + cy * CELL_H;
+        for gy in 0..16u32 {
+            let bits = match glyph {
+                Some(g) => {
+                    let r = gy as usize * 2;
+                    u16::from_le_bytes([g[r], g[r + 1]])
+                }
+                None => fallback_wide_row(gy),
+            };
+            for gx in 0..16u32 {
+                let (fg, bg) = if gx < 8 { (fg_l, bg_l) } else { (fg_r, bg_r) };
+                let color = if bits & (0x8000u16 >> gx) != 0 {
+                    fg
+                } else {
+                    bg
+                };
+                self.put_px(bx + gx, by + gy, color);
+            }
+        }
+        self.mark_cell(cx, cy);
+        self.mark_cell(cx + 1, cy);
+    }
+
+    /// Draw the right half of the wide glyph whose lead cell is `cx - 1`.
+    fn draw_wide_right_half(&mut self, cx: u32, cy: u32, cp: u32) {
+        let (fg, bg) = self.cell_colors(cx, cy);
+        let glyph = jfont_wide(JFONT, cp);
+        let bx = (cx - 1) * CELL_W;
+        let by = gui::HEADER_H + cy * CELL_H;
+        for gy in 0..16u32 {
+            let bits = match glyph {
+                Some(g) => {
+                    let r = gy as usize * 2;
+                    u16::from_le_bytes([g[r], g[r + 1]])
+                }
+                None => fallback_wide_row(gy),
+            };
+            for gx in 8..16u32 {
+                let color = if bits & (0x8000u16 >> gx) != 0 {
+                    fg
+                } else {
+                    bg
+                };
+                self.put_px(bx + gx, by + gy, color);
+            }
+        }
+        self.mark_cell(cx, cy);
+    }
+
+    fn render_cell(&mut self, cx: u32, cy: u32) {
+        if cx >= gui::COLS || cy >= gui::ROWS {
+            return;
+        }
+        let idx = (cy * gui::COLS + cx) as usize;
+        let cell = self.cells[idx];
+        if cell == TRAIL {
+            if cx > 0 {
+                let lead = self.cells[idx - 1] as u32;
+                self.draw_wide_right_half(cx, cy, lead);
+            } else {
+                let by = gui::HEADER_H + cy * CELL_H;
+                self.fill_rect(0, by, CELL_W, CELL_H, self.bg);
+                self.mark_cell(cx, cy);
+            }
+            return;
+        }
+        let cp = cell as u32;
+        let cw = char_width(cp);
+        if cw >= 2 && cx + 1 < gui::COLS && self.cells[idx + 1] == TRAIL {
+            self.draw_wide_cell(cx, cy, cp);
+        } else if cw >= 2 {
+            // An orphan wide lead at the right edge: draw a narrow box so no
+            // pixels spill outside the surface.
+            self.draw_narrow_cell(cx, cy, UTF8_REPLACEMENT);
+        } else {
+            self.draw_narrow_cell(cx, cy, cp);
+        }
     }
 
     fn render_all(&mut self) {
@@ -216,9 +356,9 @@ impl Term {
         }
         let last = (rows - 1) * cols;
         for c in &mut self.cells[last..last + cols] {
-            *c = b' ';
+            *c = b' ' as u16;
         }
-        self.fill_rect(0, gui::HEADER_H, gui::SURF_W, gui::ROWS * CELL_PX, self.bg);
+        self.fill_rect(0, gui::HEADER_H, gui::SURF_W, gui::ROWS * CELL_H, self.bg);
         self.render_all();
     }
 
@@ -232,13 +372,55 @@ impl Term {
         }
     }
 
-    fn put_char(&mut self, b: u8) {
-        let x = self.cx;
+    /// Blank cells around `[x, x+w)` that belonged to a wide glyph partly
+    /// outside the new span, so no half glyph remains.
+    fn clear_wide_overlap(&mut self, x: u32, y: u32, w: u32) {
+        let cols = gui::COLS;
+        let row = (y * cols) as usize;
+        let idx = row + x as usize;
+        if x > 0 && self.cells[idx] == TRAIL {
+            let prev = idx - 1;
+            self.cells[prev] = b' ' as u16;
+            self.render_cell(x - 1, y);
+        }
+        let last = x + w - 1;
+        let last_idx = row + last as usize;
+        if last + 1 < cols
+            && self.cells[last_idx] != TRAIL
+            && char_width(self.cells[last_idx] as u32) >= 2
+            && self.cells[last_idx + 1] == TRAIL
+        {
+            self.cells[last_idx + 1] = b' ' as u16;
+            self.render_cell(last + 1, y);
+        }
+    }
+
+    fn put_char(&mut self, cp: u32) {
+        let cw = char_width(cp);
+        if cw == 0 {
+            return;
+        }
+        let cell = to_cell(cp);
+        let w: u32 = if cw >= 2 && gui::COLS >= 2 { 2 } else { 1 };
+        let mut cx = self.cx;
+        let cy = self.cy;
+        if w == 2 && cx + 2 > gui::COLS {
+            // Wide scalar does not fit in the last column: wrap first.
+            self.move_to(0, cy);
+            self.line_feed();
+            cx = self.cx;
+        }
         let y = self.cy;
-        self.cells[(y * gui::COLS + x) as usize] = b;
-        self.render_cell(x, y);
-        if x + 1 < gui::COLS {
-            self.move_to(x + 1, y);
+        self.clear_wide_overlap(cx, y, w);
+        let idx = (y * gui::COLS + cx) as usize;
+        self.cells[idx] = cell;
+        if w == 2 {
+            self.cells[idx + 1] = TRAIL;
+        }
+        self.render_cell(cx, y);
+        let nx = cx + w;
+        if nx < gui::COLS {
+            self.move_to(nx, y);
         } else {
             self.move_to(0, y);
             self.line_feed();
@@ -246,12 +428,35 @@ impl Term {
     }
 
     fn clear_all(&mut self) {
-        self.cells.fill(b' ');
+        self.cells.fill(b' ' as u16);
         self.fill_rect(0, 0, gui::SURF_W, gui::SURF_H, self.bg);
         self.cx = 0;
         self.cy = 0;
         self.mark_rect(0, 0, gui::SURF_W, gui::SURF_H);
         self.render_cell(0, 0);
+    }
+
+    fn clear_row_cells(&mut self, y: u32, start: u32, end: u32) {
+        let cols = gui::COLS;
+        let mut start = start.min(cols);
+        let mut end = end.min(cols);
+        let row = (y * cols) as usize;
+        if start < cols && start > 0 && self.cells[row + start as usize] == TRAIL {
+            start -= 1;
+        }
+        if end < cols && self.cells[row + end as usize] == TRAIL {
+            end += 1;
+        }
+        let mut x = start;
+        while x < end {
+            self.cells[row + x as usize] = b' ' as u16;
+            x += 1;
+        }
+        let mut x = start;
+        while x < end {
+            self.render_cell(x, y);
+            x += 1;
+        }
     }
 
     fn clear_line(&mut self, mode: u32) {
@@ -261,12 +466,7 @@ impl Term {
             2 => (0, gui::COLS),
             _ => return,
         };
-        let mut x = start;
-        while x < end && x < gui::COLS {
-            self.cells[(self.cy * gui::COLS + x) as usize] = b' ';
-            self.render_cell(x, self.cy);
-            x += 1;
-        }
+        self.clear_row_cells(self.cy, start, end);
     }
 
     fn clear_display(&mut self, mode: u32) {
@@ -276,14 +476,14 @@ impl Term {
                 self.clear_line(0);
                 let mut y = self.cy + 1;
                 while y < gui::ROWS {
-                    let mut x = 0;
-                    while x < gui::COLS {
-                        self.cells[(y * gui::COLS + x) as usize] = b' ';
-                        x += 1;
+                    let row = (y * gui::COLS) as usize;
+                    let last = row + gui::COLS as usize;
+                    for c in &mut self.cells[row..last] {
+                        *c = b' ' as u16;
                     }
-                    let y0 = gui::HEADER_H + y * CELL_PX;
-                    self.fill_rect(0, y0, gui::SURF_W, CELL_PX, self.bg);
-                    self.mark_rect(0, y0, gui::SURF_W, CELL_PX);
+                    let y0 = gui::HEADER_H + y * CELL_H;
+                    self.fill_rect(0, y0, gui::SURF_W, CELL_H, self.bg);
+                    self.mark_rect(0, y0, gui::SURF_W, CELL_H);
                     y += 1;
                 }
                 self.render_cell(self.cx, self.cy);
@@ -291,23 +491,17 @@ impl Term {
             1 => {
                 let mut y = 0;
                 while y < self.cy {
-                    let mut x = 0;
-                    while x < gui::COLS {
-                        self.cells[(y * gui::COLS + x) as usize] = b' ';
-                        x += 1;
+                    let row = (y * gui::COLS) as usize;
+                    let last = row + gui::COLS as usize;
+                    for c in &mut self.cells[row..last] {
+                        *c = b' ' as u16;
                     }
-                    let y0 = gui::HEADER_H + y * CELL_PX;
-                    self.fill_rect(0, y0, gui::SURF_W, CELL_PX, self.bg);
-                    self.mark_rect(0, y0, gui::SURF_W, CELL_PX);
+                    let y0 = gui::HEADER_H + y * CELL_H;
+                    self.fill_rect(0, y0, gui::SURF_W, CELL_H, self.bg);
+                    self.mark_rect(0, y0, gui::SURF_W, CELL_H);
                     y += 1;
                 }
-                let (start, end) = (0u32, (self.cx + 1).min(gui::COLS));
-                let mut x = start;
-                while x < end {
-                    self.cells[(self.cy * gui::COLS + x) as usize] = b' ';
-                    self.render_cell(x, self.cy);
-                    x += 1;
-                }
+                self.clear_line(1);
             }
             _ => {}
         }
@@ -333,33 +527,79 @@ impl Term {
         }
     }
 
+    fn print_scalar(&mut self, cp: u32) {
+        if (0x80..=0x9F).contains(&cp) {
+            return;
+        }
+        self.put_char(cp);
+    }
+
+    fn ground_byte(&mut self, b: u8) {
+        if self.utf8_len > 0 {
+            if b & 0xC0 == 0x80 {
+                self.utf8[self.utf8_len as usize] = b;
+                self.utf8_len += 1;
+                if self.utf8_len == self.utf8_need {
+                    let len = self.utf8_len as usize;
+                    let decoded = utf8_decode(&self.utf8[..len]);
+                    self.utf8_len = 0;
+                    self.utf8_need = 0;
+                    match decoded {
+                        Some((cp, _)) => self.print_scalar(cp),
+                        None => self.print_scalar(UTF8_REPLACEMENT),
+                    }
+                }
+                return;
+            }
+            self.utf8_len = 0;
+            self.utf8_need = 0;
+            self.print_scalar(UTF8_REPLACEMENT);
+            // Fall through and process this byte as fresh ground input.
+        }
+        match b {
+            0x1b => {
+                self.pstate = 1;
+            }
+            b'\r' => {
+                let y = self.cy;
+                self.move_to(0, y);
+            }
+            b'\n' => self.line_feed(),
+            0x08 => {
+                if self.cx > 0 {
+                    let (x, y) = (self.cx - 1, self.cy);
+                    self.move_to(x, y);
+                }
+            }
+            b'\t' => {
+                let mut n = 8 - (self.cx % 8);
+                while n > 0 {
+                    self.put_char(b' ' as u32);
+                    n -= 1;
+                }
+            }
+            0x20..=0x7e => self.put_char(b as u32),
+            b if b >= 0x80 => {
+                let need = match b {
+                    0xC2..=0xDF => 2u8,
+                    0xE0..=0xEF => 3,
+                    0xF0..=0xF4 => 4,
+                    _ => {
+                        self.print_scalar(UTF8_REPLACEMENT);
+                        return;
+                    }
+                };
+                self.utf8[0] = b;
+                self.utf8_len = 1;
+                self.utf8_need = need;
+            }
+            _ => {}
+        }
+    }
+
     fn feed_byte(&mut self, b: u8) {
         match self.pstate {
-            0 => match b {
-                0x1b => {
-                    self.pstate = 1;
-                }
-                b'\r' => {
-                    let y = self.cy;
-                    self.move_to(0, y);
-                }
-                b'\n' => self.line_feed(),
-                0x08 => {
-                    if self.cx > 0 {
-                        let (x, y) = (self.cx - 1, self.cy);
-                        self.move_to(x, y);
-                    }
-                }
-                b'\t' => {
-                    let mut n = 8 - (self.cx % 8);
-                    while n > 0 {
-                        self.put_char(b' ');
-                        n -= 1;
-                    }
-                }
-                0x20..=0x7e => self.put_char(b),
-                _ => {}
-            },
+            0 => self.ground_byte(b),
             1 => match b {
                 b'[' => {
                     self.pstate = 2;
@@ -438,7 +678,7 @@ impl Term {
                 let _ = write_all(1, &self.mirror[..n]);
                 self.mlen = 0;
             }
-        } else if b == b'\t' || (0x20..=0x7e).contains(&b) {
+        } else if b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80 {
             self.push_mirror(b);
         }
     }

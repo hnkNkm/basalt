@@ -353,10 +353,12 @@ pub const SYS_SETSID: u64 = 44;
 /// `getsid(pid)`: the session id of `pid` (0 = the caller), live or Zombie;
 /// -1 for an unknown/free pid.
 pub const SYS_GETSID: u64 = 45;
-/// `ioctl(fd, request, arg)`: console tty attributes, foreground group and
-/// text size. Only a readable console handle (fd 0 with the console stdin
-/// object, or a readable `/dev/tty`) is accepted for the termios and winsize
-/// requests. `arg` is a user
+/// `ioctl(fd, request, arg)`: console tty attributes, foreground group,
+/// text size and the global PS/2 kana-mode flag. Only a readable console
+/// handle (fd 0 with the console stdin object, or a readable `/dev/tty`) or
+/// a readable pty slave is accepted for the termios and winsize requests;
+/// `TIOCGKANA`/`TIOCSKANA` accept the same handles and control the single
+/// keyboard IME. `arg` is a user
 /// pointer except where the request says otherwise; a bad fd, request or
 /// pointer is -1. `TIOCSPGRP` can restart (SIGTTOU), exactly like
 /// `SYS_TCSETPGRP`.
@@ -570,7 +572,7 @@ const _: () = assert!(core::mem::size_of::<Stat>() == 16);
 pub const TCGETS: u64 = 0x5401;
 pub const TCSETS: u64 = 0x5402;
 /// Read the console text size into one [`Winsize`]. The framebuffer console
-/// reports its 8x8 cell counts (`1280x800` -> 160x100); `xpixel`/`ypixel`
+/// reports its 8x16 cell counts (`1280x800` -> 160x50); `xpixel`/`ypixel`
 /// are 0 because only the text grid is part of this console's contract.
 pub const TIOCGWINSZ: u64 = 0x5413;
 pub const TIOCGPGRP: u64 = 0x540f;
@@ -579,6 +581,15 @@ pub const TIOCSPGRP: u64 = 0x5410;
 pub const TIOCSCTTY: u64 = 0x540e;
 /// Detach the caller's controlling terminal.
 pub const TIOCNOTTY: u64 = 0x5422;
+/// Read the global PS/2 keyboard kana-mode flag into one `u64` through the
+/// user pointer `arg` (`0` off, `1` on). Accepted on the console tty input
+/// handle and on a pty slave; it controls the single system-wide keyboard IME.
+pub const TIOCGKANA: u64 = 0x5423;
+/// Set the global PS/2 keyboard kana-mode flag from one `u64` through the
+/// user pointer `arg` (`0` off, `1` on; anything else is -1). Accepted on the
+/// same handles as [`TIOCGKANA`]; turning the mode off clears any pending
+/// romaji prefix.
+pub const TIOCSKANA: u64 = 0x5424;
 
 /// `Termios.lflag` bits implemented by P7. Every other lflag bit is rejected
 /// by `TCSETS` (as are every iflag/oflag/cflag bit: those fields must be 0).
@@ -661,8 +672,9 @@ impl Default for Termios {
 }
 
 /// Console text size copied by [`TIOCGWINSZ`]: 8 bytes, `repr(C)`, align 2,
-/// no padding. `rows`/`cols` are the 8x8 character-cell counts; `xpixel`/
-/// `ypixel` are 0 (this console exposes no pixel geometry).
+/// no padding. `rows`/`cols` are the 8x16 character-cell counts (`1280x800`
+/// -> `160x50` for the framebuffer console; a pty defaults to `80x24`);
+/// `xpixel`/`ypixel` are 0 (this console exposes no pixel geometry).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Winsize {
@@ -674,6 +686,650 @@ pub struct Winsize {
 
 const _: () = assert!(core::mem::size_of::<Winsize>() == 8);
 const _: () = assert!(core::mem::align_of::<Winsize>() == 2);
+
+/// Unicode replacement character used for malformed UTF-8 input/output.
+pub const UTF8_REPLACEMENT: u32 = 0xFFFD;
+
+/// Decode one UTF-8 scalar value from the start of `bytes`.
+///
+/// Strict: returns `None` for an empty slice, a truncated sequence, an
+/// invalid continuation byte, an overlong form, a UTF-16 surrogate
+/// (`U+D800..=U+DFFF`) or a value above `U+10FFFF`. Otherwise returns the
+/// scalar and the number of bytes consumed (1..=4).
+pub const fn utf8_decode(bytes: &[u8]) -> Option<(u32, usize)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let b0 = bytes[0];
+    if b0 < 0x80 {
+        return Some((b0 as u32, 1));
+    }
+    let (need, min, init): (usize, u32, u32) = if b0 >= 0xC2 && b0 <= 0xDF {
+        (2, 0x80, (b0 & 0x1F) as u32)
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+        (3, 0x800, (b0 & 0x0F) as u32)
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+        (4, 0x10000, (b0 & 0x07) as u32)
+    } else {
+        return None;
+    };
+    if bytes.len() < need {
+        return None;
+    }
+    let mut cp = init;
+    let mut i = 1;
+    while i < need {
+        let b = bytes[i];
+        if b & 0xC0 != 0x80 {
+            return None;
+        }
+        cp = (cp << 6) | (b & 0x3F) as u32;
+        i += 1;
+    }
+    if cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        return None;
+    }
+    Some((cp, need))
+}
+
+/// Encode the scalar `cp` as UTF-8 into `out`, returning the byte count
+/// (1..=4). Invalid scalars (above `U+10FFFF` or surrogates) return 0 and
+/// leave `out` untouched.
+pub const fn utf8_encode(cp: u32, out: &mut [u8; 4]) -> usize {
+    if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        return 0;
+    }
+    if cp < 0x80 {
+        out[0] = cp as u8;
+        1
+    } else if cp < 0x800 {
+        out[0] = 0xC0 | (cp >> 6) as u8;
+        out[1] = 0x80 | (cp & 0x3F) as u8;
+        2
+    } else if cp < 0x10000 {
+        out[0] = 0xE0 | (cp >> 12) as u8;
+        out[1] = 0x80 | ((cp >> 6) & 0x3F) as u8;
+        out[2] = 0x80 | (cp & 0x3F) as u8;
+        3
+    } else {
+        out[0] = 0xF0 | (cp >> 18) as u8;
+        out[1] = 0x80 | ((cp >> 12) & 0x3F) as u8;
+        out[2] = 0x80 | ((cp >> 6) & 0x3F) as u8;
+        out[3] = 0x80 | (cp & 0x3F) as u8;
+        4
+    }
+}
+
+/// Terminal column width of a Unicode scalar: 0 for C0/C1 controls, DEL and
+/// the zero-width/combining ranges; 2 for East Asian Wide/Fullwidth (Hangul
+/// Jamo, CJK radicals/kana/ideographs, fullwidth forms); 1 otherwise
+/// (printable ASCII and unknown high codepoints).
+pub const fn char_width(cp: u32) -> u8 {
+    if cp < 0x20 || (cp >= 0x7F && cp <= 0x9F) {
+        return 0;
+    }
+    // Combining marks and zero-width formatting characters (minimal set:
+    // they are consumed without advancing the cursor; no glyph composing).
+    if (cp >= 0x0300 && cp <= 0x036F)
+        || (cp >= 0x200B && cp <= 0x200F)
+        || (cp >= 0x202A && cp <= 0x202E)
+        || (cp >= 0x2060 && cp <= 0x206F)
+        || (cp >= 0x1DC0 && cp <= 0x1DFF)
+        || (cp >= 0x20D0 && cp <= 0x20FF)
+        || (cp >= 0xFE00 && cp <= 0xFE0F)
+        || (cp >= 0xFE20 && cp <= 0xFE2F)
+        || cp == 0xFEFF
+        || (cp >= 0xE0100 && cp <= 0xE01EF)
+    {
+        return 0;
+    }
+    if (cp >= 0x1100 && cp <= 0x115F)
+        || (cp >= 0x2E80 && cp <= 0x303E)
+        || (cp >= 0x3040 && cp <= 0x30FF)
+        || (cp >= 0x31F0 && cp <= 0x31FF)
+        || (cp >= 0x3400 && cp <= 0x4DBF)
+        || (cp >= 0x4E00 && cp <= 0x9FFF)
+        || (cp >= 0xF900 && cp <= 0xFAFF)
+        || (cp >= 0xFF01 && cp <= 0xFF60)
+        || (cp >= 0xFFE0 && cp <= 0xFFE6)
+    {
+        return 2;
+    }
+    1
+}
+
+/// Byte length of the display unit at the start of `bytes`: a valid UTF-8
+/// scalar, or (for malformed data) one invalid lead byte plus any following
+/// continuation bytes (at most 4 total), or one run of stray continuation
+/// bytes. Empty input has length 0; non-empty input always advances.
+pub fn utf8_unit_len(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let b = bytes[0];
+    if b < 0x80 {
+        return 1;
+    }
+    if let Some((_, n)) = utf8_decode(bytes) {
+        return n;
+    }
+    let mut n = 1usize;
+    if b >= 0xC0 {
+        while n < 4 && n < bytes.len() && (bytes[n] & 0xC0) == 0x80 {
+            n += 1;
+        }
+    } else {
+        while n < bytes.len() && (bytes[n] & 0xC0) == 0x80 {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Visual columns of one UTF-8 display unit: TAB=4; printable ASCII and
+/// unknown width-1 scalars=1; wide=2; combining/zero-width=0; controls
+/// (C0/C1/DEL) and malformed units=1 because viewers render them as `?`.
+pub fn display_unit_width(bytes: &[u8]) -> usize {
+    if bytes.len() == 1 {
+        if bytes[0] == b'\t' {
+            return 4;
+        }
+        if bytes[0] < 0x80 {
+            return 1;
+        }
+    }
+    match utf8_decode(bytes) {
+        Some((cp, n)) if n == bytes.len() => {
+            if cp < 0x20 || (0x7F..=0x9F).contains(&cp) {
+                1
+            } else {
+                char_width(cp) as usize
+            }
+        }
+        _ => 1,
+    }
+}
+
+/// Visual columns of one line (no newline expected), using display units:
+/// TAB is 4 columns; printable ASCII and unknown width-1 scalars are 1; East
+/// Asian wide is 2; combining/zero-width is 0; control characters (C0/C1/DEL)
+/// and malformed byte units are 1 column because viewers render them as `?`.
+pub fn text_width(bytes: &[u8]) -> usize {
+    let mut i = 0usize;
+    let mut width = 0usize;
+    while i < bytes.len() {
+        let n = utf8_unit_len(&bytes[i..]);
+        if n == 0 {
+            break;
+        }
+        width += display_unit_width(&bytes[i..i + n]);
+        i += n;
+    }
+    width
+}
+
+/// Length to keep after trimming an incomplete UTF-8 scalar at the end of a
+/// buffer (for a truncated read). Returns `bytes.len()` when the tail is
+/// complete or not a valid partial lead+continuation prefix.
+pub fn utf8_trim_incomplete_len(bytes: &[u8]) -> usize {
+    let n = bytes.len();
+    let mut back = 1usize;
+    while back <= 3 && back <= n {
+        let lead = bytes[n - back];
+        let need = match lead {
+            0xC2..=0xDF => 2usize,
+            0xE0..=0xEF => 3usize,
+            0xF0..=0xF4 => 4usize,
+            _ => {
+                back += 1;
+                continue;
+            }
+        };
+        if back < need && bytes[n - back + 1..].iter().all(|&b| (b & 0xC0) == 0x80) {
+            return n - back;
+        }
+        back += 1;
+    }
+    n
+}
+
+/// One byte of streaming UTF-8 input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Utf8Feed {
+    /// A leading/continuation sequence is incomplete and retained.
+    Pending,
+    /// A complete scalar: canonical bytes, byte length, codepoint.
+    Scalar([u8; 4], u8, u32),
+    /// Malformed input. `retry` means the byte just fed interrupted an
+    /// incomplete sequence and must be fed again after resetting.
+    Invalid { retry: bool },
+}
+
+/// Small streaming UTF-8 decoder that retains a partial scalar across calls.
+/// Callers handle ASCII bytes themselves; bytes >= 0x80 go through [`feed`].
+#[derive(Clone, Copy)]
+pub struct Utf8Accumulator {
+    buf: [u8; 4],
+    len: u8,
+    need: u8,
+}
+
+impl Default for Utf8Accumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Utf8Accumulator {
+    pub const fn new() -> Self {
+        Utf8Accumulator {
+            buf: [0; 4],
+            len: 0,
+            need: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.len = 0;
+        self.need = 0;
+    }
+
+    pub fn pending(&self) -> bool {
+        self.len > 0
+    }
+
+    pub fn feed(&mut self, b: u8) -> Utf8Feed {
+        if self.len > 0 {
+            if (b & 0xC0) == 0x80 {
+                self.buf[self.len as usize] = b;
+                self.len += 1;
+                if self.len == self.need {
+                    let len = self.len as usize;
+                    let decoded = utf8_decode(&self.buf[..len]);
+                    let bytes = self.buf;
+                    self.len = 0;
+                    self.need = 0;
+                    return match decoded {
+                        Some((cp, n)) if n == len => Utf8Feed::Scalar(bytes, len as u8, cp),
+                        _ => Utf8Feed::Invalid { retry: false },
+                    };
+                }
+                return Utf8Feed::Pending;
+            }
+            self.len = 0;
+            self.need = 0;
+            return Utf8Feed::Invalid { retry: true };
+        }
+        if b < 0x80 {
+            return Utf8Feed::Invalid { retry: false };
+        }
+        let need = match b {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return Utf8Feed::Invalid { retry: false },
+        };
+        self.buf[0] = b;
+        self.len = 1;
+        self.need = need;
+        Utf8Feed::Pending
+    }
+}
+
+fn u16_le(data: &[u8], off: usize) -> Option<u16> {
+    let b = data.get(off..off + 2)?;
+    Some(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn u32_le(data: &[u8], off: usize) -> Option<u32> {
+    let b = data.get(off..off + 4)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Look up an ASCII glyph in the `JF16` font asset: `Some` is the 16-byte
+/// 8x16 row-major bitmap (bit 7 = leftmost pixel) for `U+0020..=U+007E`.
+/// Returns `None` for other codepoints or a malformed header.
+pub fn jfont_narrow(data: &[u8], cp: u32) -> Option<&[u8; 16]> {
+    if !(0x20..=0x7E).contains(&cp) || data.get(0..4)? != &b"JF16"[..] {
+        return None;
+    }
+    let off = 32usize.checked_add((cp - 0x20) as usize * 16)?;
+    data.get(off..off + 16)?.try_into().ok()
+}
+
+/// Look up a wide glyph in the `JF16` font asset: `Some` is the 32-byte
+/// 16x16 bitmap (16 little-endian u16 rows, bit 15 = leftmost pixel).
+/// The wide index is binary-searched; malformed headers/offsets yield `None`.
+pub fn jfont_wide(data: &[u8], cp: u32) -> Option<&[u8; 32]> {
+    if cp > 0xFFFF
+        || data.get(0..4)? != &b"JF16"[..]
+        || u16_le(data, 4)? != 1
+        || u16_le(data, 6)? != 95
+    {
+        return None;
+    }
+    let wide_count = u32_le(data, 8)? as usize;
+    let index_off = u32_le(data, 12)? as usize;
+    let glyph_off = u32_le(data, 16)? as usize;
+    let cp16 = cp as u16;
+    let mut lo = 0usize;
+    let mut hi = wide_count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let ent = index_off.checked_add(mid.checked_mul(4)?)?;
+        let ent_cp = u16_le(data, ent)?;
+        if ent_cp == cp16 {
+            let glyph_index = u16_le(data, ent + 2)? as usize;
+            let off = glyph_off.checked_add(glyph_index.checked_mul(32)?)?;
+            return data.get(off..off + 32)?.try_into().ok();
+        }
+        if ent_cp < cp16 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+/// JDIC dictionary limits from the asset contract.
+pub const JDICT_MAX_READING: usize = 48;
+pub const JDICT_MAX_CANDIDATES: usize = 16;
+pub const JDICT_MAX_CANDIDATE_LEN: usize = 120;
+pub const JDICT_MAX_SUFFIX_CHARS: usize = 8;
+pub const JDICT_MAX_SUFFIX_BYTES: usize = 24;
+
+/// One validated dictionary index entry (borrowed from the asset).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JdictEntry<'a> {
+    pub reading: &'a [u8],
+    pub data_off: usize,
+    pub cand_count: usize,
+}
+
+fn jdict_header(data: &[u8]) -> Option<(usize, usize)> {
+    if data.len() < 16 || &data[..4] != b"JDIC" {
+        return None;
+    }
+    if u16_le(data, 4)? != 1 || u16_le(data, 6)? != 0 {
+        return None;
+    }
+    let count = u32_le(data, 8)? as usize;
+    let index_off = u32_le(data, 12)? as usize;
+    if index_off < 16 {
+        return None;
+    }
+    let table_end = index_off.checked_add(count.checked_mul(12)?)?;
+    if table_end > data.len() {
+        return None;
+    }
+    Some((count, index_off))
+}
+
+/// Return the validated index entry at `index` (strict bounds checks).
+pub fn jdict_entry(data: &[u8], index: usize) -> Option<JdictEntry<'_>> {
+    let (count, index_off) = jdict_header(data)?;
+    if index >= count {
+        return None;
+    }
+    let off = index_off.checked_add(index.checked_mul(12)?)?;
+    let reading_off = u32_le(data, off)? as usize;
+    let data_off = u32_le(data, off + 4)? as usize;
+    let reading_len = u16_le(data, off + 8)? as usize;
+    let cand_count = u16_le(data, off + 10)? as usize;
+    if reading_len == 0 || reading_len > JDICT_MAX_READING {
+        return None;
+    }
+    if cand_count == 0 || cand_count > JDICT_MAX_CANDIDATES || data_off > data.len() {
+        return None;
+    }
+    let reading_end = reading_off.checked_add(reading_len)?;
+    let reading = data.get(reading_off..reading_end)?;
+    Some(JdictEntry {
+        reading,
+        data_off,
+        cand_count,
+    })
+}
+
+/// Strictly binary-search the sorted index for an exact reading.
+pub fn jdict_lookup<'a>(data: &'a [u8], reading: &[u8]) -> Option<JdictEntry<'a>> {
+    if reading.is_empty() || reading.len() > JDICT_MAX_READING {
+        return None;
+    }
+    let (count, _) = jdict_header(data)?;
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let e = jdict_entry(data, mid)?;
+        match e.reading.cmp(reading) {
+            core::cmp::Ordering::Equal => return Some(e),
+            core::cmp::Ordering::Less => lo = mid + 1,
+            core::cmp::Ordering::Greater => hi = mid,
+        }
+    }
+    None
+}
+
+/// Borrow candidate `index` (0-based) from an entry's candidate block. Each
+/// candidate is a 1-byte length (1..=120) followed by that many UTF-8 bytes.
+pub fn jdict_candidate<'a>(
+    data: &'a [u8],
+    entry: JdictEntry<'a>,
+    index: usize,
+) -> Option<&'a [u8]> {
+    if index >= entry.cand_count {
+        return None;
+    }
+    let mut off = entry.data_off;
+    let mut k = 0usize;
+    while k <= index {
+        let len = *data.get(off)? as usize;
+        if len == 0 || len > JDICT_MAX_CANDIDATE_LEN {
+            return None;
+        }
+        let start = off.checked_add(1)?;
+        let end = start.checked_add(len)?;
+        let slice = data.get(start..end)?;
+        if k == index {
+            return Some(slice);
+        }
+        off = end;
+        k += 1;
+    }
+    None
+}
+
+fn jdict_is_hiragana(cp: u32) -> bool {
+    (0x3040..=0x309F).contains(&cp) || cp == 0x30FC
+}
+
+/// Structural validation used by host tests: header, strictly ascending
+/// readings (all hiragana/ー), and fully bounded candidate blocks. Not called
+/// in the kernel hot path; malformed lookups simply return `None`.
+pub fn jdict_validate(data: &[u8]) -> bool {
+    let Some((count, _)) = jdict_header(data) else {
+        return false;
+    };
+    let mut prev: Option<&[u8]> = None;
+    let mut i = 0usize;
+    while i < count {
+        let Some(e) = jdict_entry(data, i) else {
+            return false;
+        };
+        if let Some(p) = prev {
+            if p >= e.reading {
+                return false;
+            }
+        }
+        prev = Some(e.reading);
+        let mut r = e.reading;
+        while !r.is_empty() {
+            let Some((cp, n)) = utf8_decode(r) else {
+                return false;
+            };
+            if !jdict_is_hiragana(cp) {
+                return false;
+            }
+            r = &r[n..];
+        }
+        let mut off = e.data_off;
+        let mut c = 0usize;
+        while c < e.cand_count {
+            let Some(&len_b) = data.get(off) else {
+                return false;
+            };
+            let len = len_b as usize;
+            if len == 0 || len > JDICT_MAX_CANDIDATE_LEN {
+                return false;
+            }
+            let Some(start) = off.checked_add(1) else {
+                return false;
+            };
+            let Some(end) = start.checked_add(len) else {
+                return false;
+            };
+            let Some(cand) = data.get(start..end) else {
+                return false;
+            };
+            if core::str::from_utf8(cand).is_err() {
+                return false;
+            }
+            off = end;
+            c += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Start of the valid UTF-8 scalar immediately before `pos` in `bytes`.
+fn prev_utf8_scalar_start(bytes: &[u8], pos: usize) -> Option<usize> {
+    if pos == 0 || pos > bytes.len() {
+        return None;
+    }
+    let mut s = pos - 1;
+    let mut steps = 0;
+    while s > 0 && (bytes[s] & 0xC0) == 0x80 && steps < 3 {
+        s -= 1;
+        steps += 1;
+    }
+    let unit = &bytes[s..pos];
+    let (_, n) = utf8_decode(unit)?;
+    if n == unit.len() {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+/// Find the longest dictionary match ending at `cursor` in `text`. Only the
+/// trailing hiragana/ー run is considered, bounded to 8 scalars / 24 bytes;
+/// if the exact run is absent, progressively shorter suffixes are tried
+/// (leftmost dropped first). Returns `(start_byte, entry)`.
+pub fn jdict_find_suffix<'a>(
+    data: &'a [u8],
+    text: &[u8],
+    cursor: usize,
+) -> Option<(usize, JdictEntry<'a>)> {
+    if cursor == 0 || cursor > text.len() {
+        return None;
+    }
+    let mut starts = [0usize; JDICT_MAX_SUFFIX_CHARS];
+    let mut count = 0usize;
+    let mut p = cursor;
+    while count < JDICT_MAX_SUFFIX_CHARS {
+        let Some(prev) = prev_utf8_scalar_start(text, p) else {
+            break;
+        };
+        if cursor - prev > JDICT_MAX_SUFFIX_BYTES {
+            break;
+        }
+        let unit = &text[prev..p];
+        let Some((cp, n)) = utf8_decode(unit) else {
+            break;
+        };
+        if n != unit.len() || !jdict_is_hiragana(cp) {
+            break;
+        }
+        starts[count] = prev;
+        count += 1;
+        p = prev;
+    }
+    if count == 0 {
+        return None;
+    }
+    let mut idx = count;
+    while idx > 0 {
+        idx -= 1;
+        let start = starts[idx];
+        if let Some(e) = jdict_lookup(data, &text[start..cursor]) {
+            return Some((start, e));
+        }
+    }
+    None
+}
+
+/// Find the longest dictionary match within the trailing hiragana/ー run
+/// ending at `cursor` (bounded to 8 scalars / 24 bytes). The whole run is
+/// tried first; ties in length prefer the earliest start. This handles both
+/// prefix leftovers (`きょうは` -> `きょう` + `は`) and suffix leftovers
+/// (`あにほんご` -> `あ` + `にほんご`). Returns `(start, end, entry)`.
+pub fn jdict_find_match<'a>(
+    data: &'a [u8],
+    text: &[u8],
+    cursor: usize,
+) -> Option<(usize, usize, JdictEntry<'a>)> {
+    if cursor == 0 || cursor > text.len() {
+        return None;
+    }
+    let mut rev_starts = [0usize; JDICT_MAX_SUFFIX_CHARS];
+    let mut count = 0usize;
+    let mut p = cursor;
+    while count < JDICT_MAX_SUFFIX_CHARS {
+        let Some(prev) = prev_utf8_scalar_start(text, p) else {
+            break;
+        };
+        if cursor - prev > JDICT_MAX_SUFFIX_BYTES {
+            break;
+        }
+        let unit = &text[prev..p];
+        let Some((cp, n)) = utf8_decode(unit) else {
+            break;
+        };
+        if n != unit.len() || !jdict_is_hiragana(cp) {
+            break;
+        }
+        rev_starts[count] = prev;
+        count += 1;
+        p = prev;
+    }
+    if count == 0 {
+        return None;
+    }
+    let mut bounds = [0usize; JDICT_MAX_SUFFIX_CHARS + 1];
+    let mut i = 0usize;
+    while i < count {
+        bounds[i] = rev_starts[count - 1 - i];
+        i += 1;
+    }
+    bounds[count] = cursor;
+    let mut len = count;
+    while len >= 1 {
+        let mut start_idx = 0usize;
+        while start_idx + len <= count {
+            let start = bounds[start_idx];
+            let end = bounds[start_idx + len];
+            if let Some(entry) = jdict_lookup(data, &text[start..end]) {
+                return Some((start, end, entry));
+            }
+            start_idx += 1;
+        }
+        len -= 1;
+    }
+    None
+}
 
 /// Days since 1970-01-01 of the proleptic Gregorian date `y-m-d` (`m` 1..=12,
 /// `d` 1..=31). Howard Hinnant's `days_from_civil`; shared by the kernel

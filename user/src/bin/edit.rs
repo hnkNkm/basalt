@@ -4,10 +4,21 @@
 //! `yy` (yank current line), `dd` (yank + delete current line), `p` (paste
 //! the yanked line after the current line), `u` (one-level undo), `n`
 //! (repeat the last search), and `/pattern` (search forward from the cursor
-//! for a plain, case-sensitive ASCII substring; Enter runs it, Esc/Ctrl-C
-//! cancels, backspace edits, up to 63 chars). A failed search shows
-//! `not found` on the message line.
-//! Insert mode: printable ASCII, Enter, Backspace (0x08/0x7f) and Esc.
+//! for a plain, case-sensitive UTF-8 byte substring; Enter runs it,
+//! Esc/Ctrl-C cancels, backspace deletes one scalar, up to 63 bytes). A
+//! failed search shows `not found` on the message line.
+//! Insert mode: printable ASCII, UTF-8 scalars (accumulated across bytes;
+//! invalid bytes become U+FFFD; C1 controls are ignored), Enter, Backspace
+//! (0x08/0x7f; deletes one full scalar/tail) and Esc. With kana mode on
+//! (`TIOCGKANA` on fd 0), Tab converts the longest JDIC dictionary reading in
+//! the trailing hiragana/ー run before the cursor (bounded to 8 scalars / 24
+//! bytes); Tab cycles candidates, Enter commits and stays in Insert mode
+//! without inserting a newline, Backspace cancels and restores the reading,
+//! Esc commits then exits Insert, and any other input commits first and then
+//! processes normally. Kana off or no match inserts a literal tab. The 48 KiB
+//! JDIC asset is embedded only in this binary; conversion state is fixed
+//! offsets/arrays and adds no heap allocation (line/64 KiB limits still
+//! apply).
 //! Command mode: `:w`, `:q`, `:wq`, `:q!`, and `:N` (go to 1-based line N,
 //! clamped to 1..line count; `:0` also goes to line 1).
 //!
@@ -24,7 +35,16 @@
 //! and deletes it. Paste refuses a result over 64 KiB (or a yanked line over
 //! 1024 bytes, which cannot occur because edits enforce the line limit).
 //! No arrow-key parsing (the console emits no decoded arrows and ESC is the
-//! mode key); search is ASCII substring only, no regex or backward search.
+//! mode key); search is a plain byte substring over UTF-8 text (matches start
+//! on scalar boundaries), no regex or backward search.
+//!
+//! All movement, insertion, delete, backspace, search and display use UTF-8
+//! scalar units (valid scalars or malformed byte units) and visual columns
+//! (`char_width`: wide=2, combining/zero-width=0, TAB=4, controls/invalid
+//! render as `?` width 1). A wide glyph that does not fit in the last visible
+//! column is omitted (never split; EL clears the rest of the row). Horizontal
+//! scroll is in visual columns. The 64 KiB buffer and 1024-byte line limit
+//! remain byte limits.
 //!
 //! The editor puts the console tty in raw mode itself, draws with the P8.0
 //! VT subset (`ESC[2J`, CUP, EL, SGR reverse, DECTCEM), and restores the
@@ -40,9 +60,10 @@
 //! number of newlines plus one if the buffer does not end in a newline. A
 //! trailing newline terminates the last line and does not add an empty line.
 //!
-//! Rendering keeps a page x cols shadow of the visible text rows and rewrites
-//! only rows that changed. After the first clear, a keystroke that only moves
-//! the cursor emits just CUP + DECTCEM show.
+//! Rendering keeps one shadow byte string per visible text row (the exact
+//! rendered UTF-8 row, trailing spaces trimmed) and rewrites only rows that
+//! changed. After the first clear, a keystroke that only moves the cursor
+//! emits just CUP + DECTCEM show.
 
 #![no_std]
 #![no_main]
@@ -51,9 +72,12 @@ use core::ffi::{c_char, CStr};
 
 use ulib::alloc::vec::Vec;
 use ulib::{
-    arg, close, exit, open_cstr, puts, read, rename, report, sleep_ms, stat, sync, tcgets, tcsets,
-    tiocgwinsz, unlink, write_all, Line, Stat, Termios, ECHO, ECHOE, ICANON, ISIG, KIND_DIR,
-    O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, RENAME_REPLACE, STDIN_FILENO, VMIN, VTIME,
+    arg, close, display_unit_width, exit, jdict_candidate, jdict_find_match, jdict_lookup,
+    open_cstr, puts, read, rename, render_text_line, report, sleep_ms, stat, sync, tcgets, tcsets,
+    text_width, tiocgkana, tiocgwinsz, unlink, utf8_unit_len, write_all, Line, Stat, Termios,
+    Utf8Accumulator, Utf8Feed, ECHO, ECHOE, ICANON, ISIG, JDICT_MAX_CANDIDATES, JDICT_MAX_READING,
+    JDICT_MAX_SUFFIX_BYTES, KIND_DIR, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, RENAME_REPLACE,
+    STDIN_FILENO, VMIN, VTIME,
 };
 
 /// Largest file the editor accepts, and the capacity reserved for it.
@@ -63,6 +87,122 @@ const MAX_LINE: usize = 1024;
 /// `winsize` fallback when the console cannot report a size.
 const DEFAULT_COLS: usize = 80;
 const DEFAULT_ROWS: usize = 24;
+/// JDIC v1 dictionary for Insert-mode kana conversion (only this binary).
+const EDIT_JDICT: &[u8] = include_bytes!("../../../assets/jdict.bin");
+/// U+FFFD replacement bytes for malformed input.
+const FFFD_BYTES: [u8; 3] = [0xEF, 0xBF, 0xBD];
+
+fn is_continuation(b: u8) -> bool {
+    (b & 0xC0) == 0x80
+}
+
+/// Start of the last UTF-8 unit before `pos` within `floor..pos`.
+fn prev_unit_start(buf: &[u8], pos: usize, floor: usize) -> usize {
+    if pos <= floor || floor >= buf.len() {
+        return floor;
+    }
+    let pos = pos.min(buf.len());
+    let p = pos - 1;
+    if !is_continuation(buf[p]) {
+        return p.max(floor);
+    }
+    let mut s = p;
+    while s > floor && is_continuation(buf[s - 1]) {
+        s -= 1;
+    }
+    if s > floor {
+        let lead = s - 1;
+        if buf[lead] >= 0xC0 && utf8_unit_len(&buf[lead..pos]) == pos - lead {
+            return lead;
+        }
+    }
+    // Fallback scan for stray continuation runs / malformed groups.
+    let mut i = floor;
+    let mut last = floor;
+    while i < pos {
+        let n = utf8_unit_len(&buf[i..pos]);
+        if n == 0 {
+            break;
+        }
+        if i + n > pos {
+            return last;
+        }
+        last = i;
+        i += n;
+        if i == pos {
+            return last;
+        }
+    }
+    last
+}
+
+/// Start of the next UTF-8 unit at or after `pos`, clamped to `end`.
+fn next_unit_start(buf: &[u8], pos: usize, end: usize) -> usize {
+    if pos >= end {
+        return end;
+    }
+    let n = utf8_unit_len(&buf[pos..end]);
+    if n == 0 {
+        pos + 1
+    } else {
+        (pos + n).min(end)
+    }
+}
+
+/// The unit start containing `pos` (or the previous unit start at/after end)
+/// within a line.
+fn unit_start_at_or_before(buf: &[u8], start: usize, end: usize, pos: usize) -> usize {
+    if end <= start || pos <= start {
+        return start;
+    }
+    if pos >= end {
+        return prev_unit_start(buf, end, start);
+    }
+    let mut i = start;
+    while i < end {
+        let n = utf8_unit_len(&buf[i..end]);
+        if i == pos {
+            return i;
+        }
+        if n == 0 || i + n > pos {
+            return i;
+        }
+        i += n;
+    }
+    prev_unit_start(buf, end, start)
+}
+
+#[derive(Clone, Copy)]
+struct EditConversion {
+    active: bool,
+    start: usize,
+    orig_len: u8,
+    orig: [u8; JDICT_MAX_READING],
+    tail_len: u8,
+    tail: [u8; JDICT_MAX_SUFFIX_BYTES],
+    cand_index: u8,
+    cand_count: u8,
+}
+
+impl EditConversion {
+    const fn new() -> Self {
+        EditConversion {
+            active: false,
+            start: 0,
+            orig_len: 0,
+            orig: [0; JDICT_MAX_READING],
+            tail_len: 0,
+            tail: [0; JDICT_MAX_SUFFIX_BYTES],
+            cand_index: 0,
+            cand_count: 0,
+        }
+    }
+}
+
+fn kana_mode_on() -> bool {
+    let mut v = 0u64;
+    tiocgkana(STDIN_FILENO, &mut v) == 0 && v == 1
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -114,9 +254,9 @@ struct Editor {
     /// Single-line yank buffer, reused.
     yank: Vec<u8>,
     yank_valid: bool,
-    /// Last rendered text rows, page x cols, space-filled.
-    shadow: Vec<u8>,
-    /// Scratch row expansion, cols bytes.
+    /// Last rendered text rows (trimmed UTF-8 bytes), compared per row.
+    shadow: Vec<Vec<u8>>,
+    /// Scratch row expansion (rendered UTF-8 bytes, reused).
     rowbuf: Vec<u8>,
     /// Visible row starts, reused across renders (capacity page).
     starts: Vec<usize>,
@@ -126,6 +266,10 @@ struct Editor {
     /// Current/last command/message-line text.
     cmd_buf: Vec<u8>,
     cmd_shadow: Vec<u8>,
+    /// Streaming input decoder for Insert/Search UTF-8 bytes.
+    raw_utf8: Utf8Accumulator,
+    /// Active Insert-mode kana conversion state (fixed size, no heap).
+    conv: EditConversion,
     needs_clear: bool,
     /// Set after `:w` writes its marker (which can scroll the screen): force
     /// every text/status/command row to be rewritten in place, no ESC[2J.
@@ -307,10 +451,13 @@ impl Editor {
         let cols = cols.max(1);
         let rows = rows.max(3);
         let page = rows - 2;
-        let mut shadow = Vec::new();
-        shadow.resize(page * cols, b' ');
-        let mut rowbuf = Vec::new();
-        rowbuf.resize(cols, b' ');
+        let mut shadow: Vec<Vec<u8>> = Vec::with_capacity(page);
+        let mut si = 0;
+        while si < page {
+            shadow.push(Vec::new());
+            si += 1;
+        }
+        let rowbuf = Vec::with_capacity(cols.saturating_mul(4).saturating_add(4));
         let starts = Vec::with_capacity(page);
         Editor {
             buf,
@@ -344,6 +491,8 @@ impl Editor {
             status_shadow: Vec::new(),
             cmd_buf: Vec::new(),
             cmd_shadow: Vec::new(),
+            raw_utf8: Utf8Accumulator::new(),
+            conv: EditConversion::new(),
             needs_clear: true,
             repaint: false,
         }
@@ -411,7 +560,7 @@ impl Editor {
         let start = self.line_start(self.pos);
         let end = self.line_end(start);
         if end > start {
-            self.pos = self.pos.min(end - 1).max(start);
+            self.pos = unit_start_at_or_before(&self.buf, start, end, self.pos);
         } else {
             self.pos = start;
         }
@@ -421,34 +570,47 @@ impl Editor {
         let start = self.line_start(pos);
         let end = self.line_end(start).min(pos);
         let mut col = 0;
-        for &b in &self.buf[start..end] {
-            col += if b == b'\t' { 4 } else { 1 };
+        let mut i = start;
+        while i < end {
+            let n = utf8_unit_len(&self.buf[i..end]);
+            if n == 0 {
+                break;
+            }
+            let upto = (i + n).min(end);
+            col += display_unit_width(&self.buf[i..upto]);
+            i = upto;
         }
         col
     }
 
-    /// Map a display column on the line starting at `start` to a byte offset.
-    /// A column inside a tab maps to the tab; a past-the-end column maps to
-    /// the last byte (or the start of an empty line).
+    /// Map a visual column on the line starting at `start` to a unit start.
+    /// A column inside a tab/wide unit maps to that unit's start; a
+    /// past-the-end column maps to the last unit (or an empty line start).
     fn pos_for_display_col(&self, start: usize, want: usize) -> usize {
         let end = self.line_end(start);
         if end == start {
             return start;
         }
-        let mut col = 0;
+        let mut col = 0usize;
         let mut i = start;
+        let mut last = start;
         while i < end {
-            let w = if self.buf[i] == b'\t' { 4 } else { 1 };
+            let n = utf8_unit_len(&self.buf[i..end]);
+            if n == 0 {
+                break;
+            }
+            let w = display_unit_width(&self.buf[i..i + n]);
             if want < col + w {
                 return i;
             }
+            last = i;
             col += w;
-            i += 1;
+            i += n;
             if col == want && i < end {
                 return i;
             }
         }
-        end - 1
+        last
     }
 
     fn move_vertical(&mut self, down: bool) {
@@ -470,13 +632,24 @@ impl Editor {
     }
 
     fn insert_byte(&mut self, b: u8) {
-        let start = self.line_start(self.pos);
-        let end = self.line_end(start);
-        if end - start >= MAX_LINE || self.buf.len() >= MAX_BUF {
+        self.insert_bytes(&[b]);
+    }
+
+    fn insert_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
             return;
         }
-        self.buf.insert(self.pos, b);
-        self.pos += 1;
+        let start = self.line_start(self.pos);
+        let end = self.line_end(start);
+        if end - start + bytes.len() > MAX_LINE || self.buf.len() + bytes.len() > MAX_BUF {
+            return;
+        }
+        let mut i = 0usize;
+        while i < bytes.len() {
+            self.buf.insert(self.pos, bytes[i]);
+            self.pos += 1;
+            i += 1;
+        }
         self.dirty = true;
         self.want_col = self.display_col(self.pos);
     }
@@ -486,19 +659,16 @@ impl Editor {
         if self.pos >= end {
             return;
         }
-        self.buf.remove(self.pos);
-        let start = self.line_start(self.pos);
-        let end = self.line_end(start);
-        if end > start {
-            self.pos = self.pos.min(end - 1).max(start);
-        } else {
-            self.pos = start;
-        }
+        let n = utf8_unit_len(&self.buf[self.pos..end]).max(1);
+        let n = n.min(end - self.pos);
+        let _ = self.buf.drain(self.pos..self.pos + n);
+        self.clamp_normal();
         self.dirty = true;
         self.want_col = self.display_col(self.pos);
     }
 
     fn open_below(&mut self) {
+        self.raw_utf8.reset();
         let end = self.line_end(self.pos);
         if self.buf.len() >= MAX_BUF {
             return;
@@ -535,6 +705,8 @@ impl Editor {
             self.show_error("nothing to undo");
             return;
         }
+        self.conv.active = false;
+        self.raw_utf8.reset();
         self.buf.clear();
         self.buf.extend_from_slice(&self.undo_buf);
         self.pos = self.undo_pos.min(self.buf.len());
@@ -623,23 +795,34 @@ impl Editor {
         self.msg.clear();
     }
 
+    fn find_from(&self, pat: &[u8], start: usize) -> Option<usize> {
+        if pat.is_empty() || start >= self.buf.len() {
+            return None;
+        }
+        let n = pat.len();
+        let mut i = start;
+        while i + n <= self.buf.len() {
+            if !is_continuation(self.buf[i]) && self.buf[i..i + n] == *pat {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
     fn search(&mut self, pattern: &[u8], from: usize) {
         if pattern.is_empty() {
             return;
         }
-        let n = pattern.len().min(self.last_search.len());
+        let mut n = pattern.len().min(self.last_search.len());
+        // Never truncate the stored pattern inside a UTF-8 scalar.
+        while n > 0 && n < pattern.len() && is_continuation(pattern[n]) {
+            n -= 1;
+        }
         self.last_search[..n].copy_from_slice(&pattern[..n]);
         self.last_len = n;
         let start = from.min(self.buf.len());
-        let mut found: Option<usize> = None;
-        let mut i = start;
-        while i + n <= self.buf.len() {
-            if self.buf[i..i + n] == self.last_search[..n] {
-                found = Some(i);
-                break;
-            }
-            i += 1;
-        }
+        let found = self.find_from(&self.last_search[..n], start);
         match found {
             Some(p) => {
                 self.pos = p;
@@ -656,17 +839,11 @@ impl Editor {
         }
         let pat = self.last_search;
         let n = self.last_len;
-        let start = (self.pos + 1).min(self.buf.len());
-        let mut found: Option<usize> = None;
-        let mut i = start;
-        while i + n <= self.buf.len() {
-            if self.buf[i..i + n] == pat[..n] {
-                found = Some(i);
-                break;
-            }
-            i += 1;
+        let mut start = (self.pos + 1).min(self.buf.len());
+        while start < self.buf.len() && is_continuation(self.buf[start]) {
+            start += 1;
         }
-        match found {
+        match self.find_from(&pat[..n], start) {
             Some(p) => {
                 self.pos = p;
                 self.want_col = self.display_col(self.pos);
@@ -791,41 +968,20 @@ impl Editor {
         }
     }
 
-    /// Expand one line into `rowbuf` (cols bytes, space-padded, tabs to 4).
+    /// Expand one line into `rowbuf` as valid UTF-8 for the visible columns.
     fn expand_row(&mut self, start: usize) {
-        self.rowbuf.fill(b' ');
         if start >= self.buf.len() {
+            self.rowbuf.clear();
             return;
         }
         let end = self.line_end(start);
-        let left = self.left;
-        let cols = self.cols;
-        let mut col = 0usize;
-        let mut out = 0usize;
-        for &b in &self.buf[start..end] {
-            if b == b'\t' {
-                for _ in 0..4 {
-                    if col >= left && out < cols {
-                        self.rowbuf[out] = b' ';
-                        out += 1;
-                    }
-                    col += 1;
-                }
-            } else {
-                if col >= left && out < cols {
-                    self.rowbuf[out] = if b.is_ascii_graphic() || b == b' ' {
-                        b
-                    } else {
-                        b'?'
-                    };
-                    out += 1;
-                }
-                col += 1;
-            }
-            if out >= cols {
-                break;
-            }
-        }
+        let start = start.min(end);
+        render_text_line(
+            &self.buf[start..end],
+            self.left,
+            self.cols,
+            &mut self.rowbuf,
+        );
     }
 
     fn build_status(&mut self, row: usize, lines: usize, bytes: usize) {
@@ -837,8 +993,21 @@ impl Editor {
         };
         self.status_buf.clear();
         let max_path = self.cols.saturating_sub(32);
-        let n = self.path_len.min(max_path);
-        self.status_buf.extend_from_slice(&self.path[..n]);
+        let mut pi = 0usize;
+        let mut used = 0usize;
+        while pi < self.path_len {
+            let n = utf8_unit_len(&self.path[pi..self.path_len]);
+            if n == 0 {
+                break;
+            }
+            let w = display_unit_width(&self.path[pi..pi + n]);
+            if used + w > max_path {
+                break;
+            }
+            self.status_buf.extend_from_slice(&self.path[pi..pi + n]);
+            used += w;
+            pi += n;
+        }
         self.status_buf.push(b' ');
         push_num(&mut self.status_buf, row);
         self.status_buf.push(b'/');
@@ -876,17 +1045,32 @@ impl Editor {
             self.top = row + 1 - page;
         }
         let dcol = self.display_col(self.pos);
+        let cursor_w = {
+            let start = self.line_start(self.pos);
+            let end = self.line_end(start);
+            if self.pos < end {
+                let n = utf8_unit_len(&self.buf[self.pos..end]);
+                display_unit_width(&self.buf[self.pos..self.pos + n])
+            } else {
+                0
+            }
+        };
+        let need_cols = cursor_w.max(1);
         if dcol < self.left {
             self.left = dcol;
         }
-        if dcol >= self.left + self.cols {
-            self.left = dcol + 1 - self.cols;
+        if dcol + need_cols > self.left + self.cols {
+            self.left = dcol + need_cols - self.cols;
         }
 
         if self.needs_clear {
             let mut out = Line::new();
             out.str("\x1b[?25l\x1b[2J").flush();
-            self.shadow.fill(b' ');
+            let mut si = 0;
+            while si < self.shadow.len() {
+                self.shadow[si].clear();
+                si += 1;
+            }
             self.status_shadow.clear();
             self.cmd_shadow.clear();
             self.needs_clear = false;
@@ -897,10 +1081,9 @@ impl Editor {
             // Copy the start before the mutable borrow of expand_row.
             match self.starts.get(i).copied() {
                 Some(start) => self.expand_row(start),
-                None => self.rowbuf.fill(b' '),
+                None => self.rowbuf.clear(),
             }
-            let off = i * self.cols;
-            if !self.repaint && self.rowbuf[..] == self.shadow[off..off + self.cols] {
+            if !self.repaint && self.shadow[i].as_slice() == self.rowbuf.as_slice() {
                 continue;
             }
             let mut n = self.rowbuf.len();
@@ -914,7 +1097,8 @@ impl Editor {
                 .bytes(&self.rowbuf[..n])
                 .str("\x1b[K")
                 .flush();
-            self.shadow[off..off + self.cols].copy_from_slice(&self.rowbuf);
+            self.shadow[i].clear();
+            self.shadow[i].extend_from_slice(&self.rowbuf[..n]);
         }
         self.repaint = false;
 
@@ -947,7 +1131,7 @@ impl Editor {
         let (crow, ccol) = if self.mode == Mode::Command {
             (self.rows, (2 + self.cmd.len()).min(self.cols))
         } else if self.mode == Mode::Search {
-            (self.rows, (1 + self.cmd.len()).min(self.cols))
+            (self.rows, (1 + text_width(&self.cmd)).min(self.cols))
         } else {
             (1 + row - self.top, 1 + dcol - self.left)
         };
@@ -1001,14 +1185,16 @@ impl Editor {
             b'h' => {
                 let start = self.line_start(self.pos);
                 if self.pos > start {
-                    self.pos -= 1;
+                    self.pos = prev_unit_start(&self.buf, self.pos, start);
                 }
                 self.want_col = self.display_col(self.pos);
             }
             b'l' => {
-                let end = self.line_end(self.line_start(self.pos));
-                if self.pos + 1 < end {
-                    self.pos += 1;
+                let start = self.line_start(self.pos);
+                let end = self.line_end(start);
+                let next = next_unit_start(&self.buf, self.pos, end);
+                if next < end {
+                    self.pos = next;
                 }
                 self.want_col = self.display_col(self.pos);
             }
@@ -1021,7 +1207,11 @@ impl Editor {
             b'$' => {
                 let start = self.line_start(self.pos);
                 let end = self.line_end(start);
-                self.pos = if end > start { end - 1 } else { start };
+                self.pos = if end > start {
+                    prev_unit_start(&self.buf, end, start)
+                } else {
+                    start
+                };
                 self.want_col = self.display_col(self.pos);
             }
             b'g' => self.pending_g = true,
@@ -1035,15 +1225,18 @@ impl Editor {
             }
             b'i' => {
                 self.snapshot();
+                self.raw_utf8.reset();
                 self.mode = Mode::Insert;
                 self.want_col = self.display_col(self.pos);
             }
             b'a' => {
                 self.snapshot();
-                let end = self.line_end(self.line_start(self.pos));
+                let start = self.line_start(self.pos);
+                let end = self.line_end(start);
                 if self.pos < end {
-                    self.pos += 1;
+                    self.pos = next_unit_start(&self.buf, self.pos, end);
                 }
+                self.raw_utf8.reset();
                 self.mode = Mode::Insert;
                 self.want_col = self.display_col(self.pos);
             }
@@ -1054,6 +1247,7 @@ impl Editor {
             b'O' => {
                 if self.buf.len() < MAX_BUF {
                     self.snapshot();
+                    self.raw_utf8.reset();
                     let start = self.line_start(self.pos);
                     self.buf.insert(start, b'\n');
                     self.pos = start;
@@ -1069,11 +1263,13 @@ impl Editor {
             b'u' => self.undo(),
             b'n' => self.repeat_search(),
             b'/' => {
+                self.raw_utf8.reset();
                 self.mode = Mode::Search;
                 self.cmd.clear();
                 self.msg.clear();
             }
             b':' => {
+                self.raw_utf8.reset();
                 self.mode = Mode::Command;
                 self.cmd.clear();
                 self.msg.clear();
@@ -1083,15 +1279,206 @@ impl Editor {
         None
     }
 
+    fn conv_fits(&self, start: usize, old_seg_len: usize, new_seg_len: usize) -> bool {
+        let line_start = self.line_start(start);
+        let line_end = self.line_end(line_start);
+        let line_len = line_end.saturating_sub(line_start);
+        line_len.saturating_sub(old_seg_len) + new_seg_len <= MAX_LINE
+            && self.buf.len().saturating_sub(old_seg_len) + new_seg_len <= MAX_BUF
+    }
+
+    fn replace_segment(&mut self, start: usize, end: usize, cand: &[u8], tail: &[u8]) {
+        let _ = self.buf.drain(start..end);
+        let mut i = 0usize;
+        let mut k = 0usize;
+        while k < cand.len() {
+            self.buf.insert(start + i, cand[k]);
+            i += 1;
+            k += 1;
+        }
+        k = 0;
+        while k < tail.len() {
+            self.buf.insert(start + i, tail[k]);
+            i += 1;
+            k += 1;
+        }
+    }
+
+    fn edit_convert(&mut self) -> bool {
+        let cursor = self.pos;
+        if cursor == 0 {
+            return false;
+        }
+        let Some((start, end, entry)) = jdict_find_match(EDIT_JDICT, &self.buf[..cursor], cursor)
+        else {
+            return false;
+        };
+        let Some(cand) = jdict_candidate(EDIT_JDICT, entry, 0) else {
+            return false;
+        };
+        let orig_len = end - start;
+        let tail_len = cursor - end;
+        if orig_len == 0
+            || orig_len > JDICT_MAX_READING
+            || tail_len > JDICT_MAX_SUFFIX_BYTES
+            || entry.cand_count == 0
+            || entry.cand_count > JDICT_MAX_CANDIDATES
+        {
+            return false;
+        }
+        let old_seg_len = cursor - start;
+        let new_seg_len = cand.len() + tail_len;
+        if !self.conv_fits(start, old_seg_len, new_seg_len) {
+            return false;
+        }
+        let mut orig = [0u8; JDICT_MAX_READING];
+        orig[..orig_len].copy_from_slice(&self.buf[start..end]);
+        let mut tail = [0u8; JDICT_MAX_SUFFIX_BYTES];
+        tail[..tail_len].copy_from_slice(&self.buf[end..cursor]);
+        self.replace_segment(start, cursor, cand, &tail[..tail_len]);
+        self.pos = start + new_seg_len;
+        self.conv = EditConversion {
+            active: true,
+            start,
+            orig_len: orig_len as u8,
+            orig,
+            tail_len: tail_len as u8,
+            tail,
+            cand_index: 0,
+            cand_count: entry.cand_count as u8,
+        };
+        self.dirty = true;
+        self.want_col = self.display_col(self.pos);
+        self.raw_utf8.reset();
+        true
+    }
+
+    fn edit_cycle(&mut self) {
+        if !self.conv.active {
+            return;
+        }
+        let start = self.conv.start;
+        let orig_len = self.conv.orig_len as usize;
+        let tail_len = self.conv.tail_len as usize;
+        let idx = self.conv.cand_index as usize;
+        let mut orig = [0u8; JDICT_MAX_READING];
+        orig[..orig_len].copy_from_slice(&self.conv.orig[..orig_len]);
+        let mut tail = [0u8; JDICT_MAX_SUFFIX_BYTES];
+        tail[..tail_len].copy_from_slice(&self.conv.tail[..tail_len]);
+        let Some(entry) = jdict_lookup(EDIT_JDICT, &orig[..orig_len]) else {
+            self.conv.active = false;
+            return;
+        };
+        let count = entry.cand_count;
+        if count == 0 {
+            self.conv.active = false;
+            return;
+        }
+        self.conv.cand_count = count as u8;
+        let old_seg_len = self.pos.saturating_sub(start);
+        let mut step = 1usize;
+        while step <= count {
+            let next = (idx + step) % count;
+            if let Some(cand) = jdict_candidate(EDIT_JDICT, entry, next) {
+                let new_seg_len = cand.len() + tail_len;
+                if self.conv_fits(start, old_seg_len, new_seg_len) {
+                    self.replace_segment(start, self.pos, cand, &tail[..tail_len]);
+                    self.pos = start + new_seg_len;
+                    self.conv.cand_index = next as u8;
+                    self.dirty = true;
+                    self.want_col = self.display_col(self.pos);
+                    self.raw_utf8.reset();
+                    return;
+                }
+            }
+            step += 1;
+        }
+    }
+
+    fn edit_cancel(&mut self) {
+        if !self.conv.active {
+            return;
+        }
+        let start = self.conv.start;
+        let orig_len = self.conv.orig_len as usize;
+        let tail_len = self.conv.tail_len as usize;
+        let mut orig = [0u8; JDICT_MAX_READING];
+        orig[..orig_len].copy_from_slice(&self.conv.orig[..orig_len]);
+        let mut tail = [0u8; JDICT_MAX_SUFFIX_BYTES];
+        tail[..tail_len].copy_from_slice(&self.conv.tail[..tail_len]);
+        self.replace_segment(start, self.pos, &orig[..orig_len], &tail[..tail_len]);
+        self.pos = start + orig_len + tail_len;
+        self.conv.active = false;
+        self.dirty = true;
+        self.want_col = self.display_col(self.pos);
+        self.raw_utf8.reset();
+    }
+
+    fn insert_utf8(&mut self, key: u8) {
+        loop {
+            match self.raw_utf8.feed(key) {
+                Utf8Feed::Pending => return,
+                Utf8Feed::Scalar(bytes, len, cp) => {
+                    if !(0x80..=0x9F).contains(&cp) {
+                        self.insert_bytes(&bytes[..len as usize]);
+                    }
+                    return;
+                }
+                Utf8Feed::Invalid { retry } => {
+                    self.insert_bytes(&FFFD_BYTES);
+                    if !retry {
+                        return;
+                    }
+                    // Reprocess the interrupting byte as a fresh lead/error.
+                }
+            }
+        }
+    }
+
     fn insert_key(&mut self, key: u8) -> Option<Outcome> {
         self.msg.clear();
+        if self.conv.active {
+            match key {
+                b'\t' => {
+                    if kana_mode_on() {
+                        self.edit_cycle();
+                        return None;
+                    }
+                    // Kana off: commit and let Tab insert normally below.
+                    self.conv.active = false;
+                }
+                b'\r' | b'\n' => {
+                    // Commit the candidate; stay in Insert mode, no newline.
+                    self.conv.active = false;
+                    return None;
+                }
+                0x7f | 0x08 => {
+                    self.edit_cancel();
+                    return None;
+                }
+                0x1b => {
+                    // Esc commits the candidate, then exits Insert mode below.
+                    self.conv.active = false;
+                }
+                _ => {
+                    // Any other input commits and is processed normally.
+                    self.conv.active = false;
+                }
+            }
+        }
+        if key < 0x80 && self.raw_utf8.pending() {
+            self.raw_utf8.reset();
+            self.insert_bytes(&FFFD_BYTES);
+        }
         match key {
             0x1b => {
+                self.raw_utf8.reset();
                 self.mode = Mode::Normal;
                 self.clamp_normal();
                 self.want_col = self.display_col(self.pos);
             }
             b'\r' | b'\n' => {
+                self.raw_utf8.reset();
                 if self.buf.len() >= MAX_BUF {
                     return None;
                 }
@@ -1115,6 +1502,7 @@ impl Editor {
                 self.want_col = 0;
             }
             0x7f | 0x08 => {
+                self.raw_utf8.reset();
                 if self.pos == 0 {
                     return None;
                 }
@@ -1127,14 +1515,27 @@ impl Editor {
                         // no longer accept inserts.
                         return None;
                     }
+                    self.buf.remove(self.pos - 1);
+                    self.pos -= 1;
+                } else {
+                    let floor = self.line_start(self.pos);
+                    let prev = prev_unit_start(&self.buf, self.pos, floor);
+                    if prev < self.pos {
+                        let _ = self.buf.drain(prev..self.pos);
+                        self.pos = prev;
+                    }
                 }
-                self.buf.remove(self.pos - 1);
-                self.pos -= 1;
                 self.dirty = true;
                 self.want_col = self.display_col(self.pos);
             }
-            b'\t' => self.insert_byte(b'\t'),
+            b'\t' => {
+                if kana_mode_on() && self.edit_convert() {
+                    return None;
+                }
+                self.insert_byte(b'\t');
+            }
             b if (0x20..=0x7e).contains(&b) => self.insert_byte(b),
+            b if b >= 0x80 => self.insert_utf8(b),
             _ => {}
         }
         None
@@ -1164,26 +1565,63 @@ impl Editor {
         None
     }
 
+    fn search_append(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() && self.cmd.len() + bytes.len() <= 63 {
+            self.cmd.extend_from_slice(bytes);
+        }
+    }
+
+    fn search_utf8(&mut self, key: u8) {
+        loop {
+            match self.raw_utf8.feed(key) {
+                Utf8Feed::Pending => return,
+                Utf8Feed::Scalar(bytes, len, cp) => {
+                    if !(0x80..=0x9F).contains(&cp) {
+                        self.search_append(&bytes[..len as usize]);
+                    }
+                    return;
+                }
+                Utf8Feed::Invalid { retry } => {
+                    self.search_append(&FFFD_BYTES);
+                    if !retry {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     fn search_key(&mut self, key: u8) -> Option<Outcome> {
+        if key < 0x80 && self.raw_utf8.pending() {
+            self.raw_utf8.reset();
+            self.search_append(&FFFD_BYTES);
+        }
         match key {
             0x1b => {
+                self.raw_utf8.reset();
                 self.mode = Mode::Normal;
                 self.cmd.clear();
             }
             b'\r' | b'\n' => {
+                self.raw_utf8.reset();
                 let cmd = core::mem::take(&mut self.cmd);
                 self.mode = Mode::Normal;
                 let from = self.pos.min(self.buf.len());
                 self.search(&cmd, from);
             }
             0x7f | 0x08 => {
-                if self.cmd.pop().is_none() {
+                self.raw_utf8.reset();
+                if self.cmd.is_empty() {
                     self.mode = Mode::Normal;
+                } else {
+                    let prev = prev_unit_start(&self.cmd, self.cmd.len(), 0);
+                    self.cmd.truncate(prev);
                 }
             }
             b if (0x20..=0x7e).contains(&b) && self.cmd.len() < 63 => {
                 self.cmd.push(b);
             }
+            b if b >= 0x80 => self.search_utf8(b),
             _ => {}
         }
         None

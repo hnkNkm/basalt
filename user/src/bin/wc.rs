@@ -1,6 +1,8 @@
-//! `wc [file...]`: count lines (newlines), words (runs of non-whitespace) and
-//! bytes of stdin, or of each file, and print them as `L W B` (`L W B name`
-//! per file, plus a `total` line for several files). A missing file prints
+//! `wc [file...]`: count lines (newlines), words (runs of bytes separated by
+//! ASCII whitespace: space or 0x09..=0x0D) and bytes of stdin, or of each
+//! file, and print them as `L W B` (`L W B name` per file, plus a `total` line
+//! for several files). UTF-8 text is counted as bytes, so each Japanese word
+//! is one word; there is no `-m` codepoint-count option. A missing file prints
 //! `wc: <f>: not found` and the exit status is 1.
 
 #![no_std]

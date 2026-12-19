@@ -4,9 +4,10 @@
 //! Paths default to `.` when none are given. Each path is printed (prefixed
 //! by the argument as given, e.g. `./a`, `/tmp/a`), then its children in
 //! filesystem order (no sorting). `-name PATTERN` keeps only entries whose
-//! basename matches PATTERN, where `*` matches any run of bytes and `?`
-//! matches one byte (no character classes, no path separators; the pattern is
-//! matched against the basename only). Directories are descended without
+//! basename matches PATTERN, where `*` matches any run of UTF-8 units and `?`
+//! matches one UTF-8 scalar / malformed unit (no character classes, no path
+//! separators; the pattern is matched against the basename only). Directories
+//! are descended without
 //! holding their fd across recursion (each directory is snapshotted into a
 //! small `Vec<DirEnt>` first); nesting is capped at depth 8 below each root
 //! (`find: <path>: too deep`). Filesystem errors print `find: <path>:
@@ -21,8 +22,8 @@ use core::ffi::{c_char, CStr};
 use ulib::alloc::vec::Vec;
 use ulib::path::{Path, SYSCALL_PATH_MAX};
 use ulib::{
-    arg, close, exit, getdents, open_cstr, stat, write_all, DirEnt, Stat, KIND_DIR, O_RDONLY,
-    STDERR_FILENO, STDOUT_FILENO,
+    arg, close, exit, getdents, open_cstr, stat, utf8_unit_len, write_all, DirEnt, Stat, KIND_DIR,
+    O_RDONLY, STDERR_FILENO, STDOUT_FILENO,
 };
 
 const MAX_DEPTH: usize = 8;
@@ -41,7 +42,10 @@ fn glob_match(pat: &[u8], name: &[u8]) -> bool {
     let mut star: Option<usize> = None;
     let mut mark = 0usize;
     while n < name.len() {
-        if p < pat.len() && (pat[p] == b'?' || pat[p] == name[n]) {
+        if p < pat.len() && pat[p] == b'?' {
+            p += 1;
+            n += utf8_unit_len(&name[n..]);
+        } else if p < pat.len() && pat[p] == name[n] {
             p += 1;
             n += 1;
         } else if p < pat.len() && pat[p] == b'*' {
@@ -50,7 +54,10 @@ fn glob_match(pat: &[u8], name: &[u8]) -> bool {
             mark = n;
         } else if let Some(sp) = star {
             p = sp + 1;
-            mark += 1;
+            if mark >= name.len() {
+                return false;
+            }
+            mark += utf8_unit_len(&name[mark..]);
             n = mark;
         } else {
             return false;

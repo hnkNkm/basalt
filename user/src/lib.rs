@@ -22,27 +22,31 @@ pub extern crate alloc;
 use core::arch::asm;
 
 pub use common::{
-    civil_from_days, civil_from_epoch, days_from_civil, epoch_from_civil, wifcontinued, wifstopped,
-    wstopsig, DirEnt, FbInfo, InputEvent, SigFrame, SockAddr, Stat, Termios, WaitSpec, Winsize,
-    CONT_TAG, CWD_MAX, ECHO, ECHOE, FD_CLOEXEC, F_GETFD, F_SETFD, ICANON, INPUT_KEY, INPUT_MOUSE,
-    INPUT_MOUSE_BUTTON, INPUT_MOUSE_MOVE, INPUT_NONBLOCK, ISIG, KIND_DIR, KIND_FILE, MAX_WAIT_ANY,
-    MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, MSG_DONTWAIT, NSIG, O_APPEND, O_CLOEXEC, O_CREAT,
-    O_RDONLY, O_TRUNC, O_WRONLY, PROT_EXEC, PROT_READ, PROT_WRITE, RENAME_REPLACE, SEEK_CUR,
-    SEEK_END, SEEK_SET, SHM_CREATE, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT,
-    SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_BLOCK, SIG_DFL, SIG_HUP,
-    SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SOCK_DGRAM, SOCK_STREAM, SPAWN_PGID_INHERIT, SPAWN_PGID_NEW,
-    SPAWN_PGID_NEW_FG, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, STOP_TAG, SYS_ACCEPT, SYS_BIND,
-    SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FB_INFO,
-    SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID,
-    SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT,
-    SYS_MUNMAP, SYS_NET_CONFIG, SYS_OPEN, SYS_PING, SYS_PIPE, SYS_POWEROFF, SYS_PTY_OPEN, SYS_READ,
+    char_width, civil_from_days, civil_from_epoch, days_from_civil, display_unit_width,
+    epoch_from_civil, jdict_candidate, jdict_entry, jdict_find_match, jdict_find_suffix,
+    jdict_lookup, jdict_validate, jfont_narrow, jfont_wide, text_width, utf8_decode, utf8_encode,
+    utf8_trim_incomplete_len, utf8_unit_len, wifcontinued, wifstopped, wstopsig, DirEnt, FbInfo,
+    InputEvent, JdictEntry, SigFrame, SockAddr, Stat, Termios, Utf8Accumulator, Utf8Feed, WaitSpec,
+    Winsize, CONT_TAG, CWD_MAX, ECHO, ECHOE, FD_CLOEXEC, F_GETFD, F_SETFD, ICANON, INPUT_KEY,
+    INPUT_MOUSE, INPUT_MOUSE_BUTTON, INPUT_MOUSE_MOVE, INPUT_NONBLOCK, ISIG, JDICT_MAX_CANDIDATES,
+    JDICT_MAX_READING, JDICT_MAX_SUFFIX_BYTES, KIND_DIR, KIND_FILE, MAX_WAIT_ANY, MMAP_BASE,
+    MMAP_END, MMAP_MAX_BYTES, MSG_DONTWAIT, NSIG, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC,
+    O_WRONLY, PROT_EXEC, PROT_READ, PROT_WRITE, RENAME_REPLACE, SEEK_CUR, SEEK_END, SEEK_SET,
+    SHM_CREATE, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGSTOP,
+    SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_BLOCK, SIG_DFL, SIG_HUP, SIG_IGN, SIG_SETMASK,
+    SIG_UNBLOCK, SOCK_DGRAM, SOCK_STREAM, SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG,
+    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, STOP_TAG, SYS_ACCEPT, SYS_BIND, SYS_BRK, SYS_CHDIR,
+    SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FB_INFO, SYS_FCNTL,
+    SYS_FORK, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_INPUT,
+    SYS_IOCTL, SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP,
+    SYS_NET_CONFIG, SYS_OPEN, SYS_PING, SYS_PIPE, SYS_POWEROFF, SYS_PTY_OPEN, SYS_READ,
     SYS_RECVFROM, SYS_RENAME, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME,
     SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN, SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN,
     SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME,
     SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS, TCSETS,
-    TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, UDP_MAX_PAYLOAD, VEOF, VERASE, VKILL,
-    VMIN, VTIME, WAIT_ANY_CHILD, WAIT_ANY_INPUT, WAIT_ANY_PIPE, WAIT_ANY_SOCKET, WAIT_ANY_TIMEOUT,
-    WCONTINUED, WNOHANG, WUNTRACED,
+    TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSKANA, TIOCSPGRP, UDP_MAX_PAYLOAD,
+    UTF8_REPLACEMENT, VEOF, VERASE, VKILL, VMIN, VTIME, WAIT_ANY_CHILD, WAIT_ANY_INPUT,
+    WAIT_ANY_PIPE, WAIT_ANY_SOCKET, WAIT_ANY_TIMEOUT, WCONTINUED, WNOHANG, WUNTRACED,
 };
 
 use core::ffi::{c_char, CStr};
@@ -399,6 +403,17 @@ pub fn tiocgpgrp(fd: u64, out: &mut u64) -> i64 {
 /// for a background caller that does not ignore/block it, like `tcsetpgrp`.
 pub fn tiocspgrp(fd: u64, pgid: u64) -> i64 {
     ioctl(fd, TIOCSPGRP, &pgid as *const u64 as u64)
+}
+
+/// `TIOCGKANA`: read the global PS/2 kana-mode flag (0 off, 1 on), 0 or -1.
+pub fn tiocgkana(fd: u64, out: &mut u64) -> i64 {
+    ioctl(fd, TIOCGKANA, out as *mut u64 as u64)
+}
+
+/// `TIOCSKANA`: set the global PS/2 kana-mode flag (0 off, 1 on), 0 or -1.
+pub fn tiocskana(fd: u64, on: bool) -> i64 {
+    let v: u64 = if on { 1 } else { 0 };
+    ioctl(fd, TIOCSKANA, &v as *const u64 as u64)
 }
 
 /// `TIOCSCTTY`: attach the caller's session to the console (session leader,
@@ -924,6 +939,87 @@ impl Line {
             self.len as i64
         } else {
             -1
+        }
+    }
+}
+
+/// Render one text line (without its newline) into `out` as valid UTF-8 for
+/// the visual column window `[left, left + cols)`: tabs become spaces,
+/// zero-width scalars are skipped, control/malformed units render as `?`, and
+/// a wide glyph that cannot fit in the last visible column is omitted (never
+/// split). `out` is cleared first; trailing spaces are not trimmed here.
+pub fn render_text_line(line: &[u8], left: usize, cols: usize, out: &mut alloc::vec::Vec<u8>) {
+    out.clear();
+    let mut col = 0usize;
+    let mut out_col = 0usize;
+    let mut i = 0usize;
+    while i < line.len() {
+        let n = utf8_unit_len(&line[i..]);
+        if n == 0 {
+            break;
+        }
+        let unit = &line[i..i + n];
+        if unit.len() == 1 && unit[0] == b'\t' {
+            let vis_start = col.max(left);
+            let vis_end = (col + 4).min(left + cols);
+            if vis_start < vis_end {
+                let target = vis_start - left;
+                while out_col < target {
+                    out.push(b' ');
+                    out_col += 1;
+                }
+                let count = vis_end - vis_start;
+                let mut k = 0;
+                while k < count && out_col < cols {
+                    out.push(b' ');
+                    out_col += 1;
+                    k += 1;
+                }
+            }
+            col += 4;
+            i += n;
+            if col >= left + cols {
+                break;
+            }
+            continue;
+        }
+        let w = display_unit_width(unit);
+        if w == 0 {
+            i += n;
+            continue;
+        }
+        if col + w <= left {
+            col += w;
+            i += n;
+            continue;
+        }
+        if col >= left + cols {
+            break;
+        }
+        if col < left {
+            col += w;
+            i += n;
+            continue;
+        }
+        let target = col - left;
+        if target + w > cols {
+            break;
+        }
+        while out_col < target {
+            out.push(b' ');
+            out_col += 1;
+        }
+        match utf8_decode(unit) {
+            Some((cp, m)) if m == unit.len() && !(cp < 0x20 || (0x7F..=0x9F).contains(&cp)) => {
+                out.extend_from_slice(unit);
+            }
+            _ => out.push(b'?'),
+        }
+        out_col += w;
+        col += w;
+        i += n;
+        if out_col >= cols {
+            break;
         }
     }
 }

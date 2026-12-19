@@ -17,14 +17,24 @@
 //! last search from the next line after the current top, `q`/Ctrl-C/Esc
 //! quit. A failed search shows ` not found` appended to the status line.
 //! Search input is not echoed while typed and the tty stays in raw mode.
-//! No arrows, no regex, no backward search.
+//! No arrows, no regex, no backward search. The pager has no kana/kanji IME
+//! conversion: search text is raw UTF-8 byte input (invalid sequences become
+//! U+FFFD); reading and search are read-only.
 //!
-//! Tabs are four spaces, non-printables display as `.`, a trailing newline
-//! adds no phantom line and an empty file is one line.
+//! Lines are rendered as valid UTF-8 in visual columns: tabs are four spaces,
+//! wide glyphs occupy two columns, zero-width scalars are skipped, and
+//! controls/malformed bytes display as `?`. A wide glyph that does not fit in
+//! the last visible column is omitted (EL clears the tail); horizontal scroll
+//! (`h`/`l`) moves in visual columns. When the 128 KiB buffer cap cuts a valid
+//! UTF-8 scalar, the incomplete trailing bytes are trimmed so the shown buffer
+//! ends on a scalar boundary; the truncation marker reports the trimmed shown
+//! count over the true total size. A trailing newline adds no phantom line and
+//! an empty file is one line.
 //!
 //! The tty is put in raw mode by the pager and restored on every exit after
 //! raw. The first render emits one `ESC[2J`; later renders repaint every text
-//! row with CUP+EL (no heap allocation per key; search buffers are fixed).
+//! row with CUP+EL (no heap allocation per key; search buffers are fixed and
+//! UTF-8 decoding is streaming).
 //! The status line is reverse video on the bottom row and shows
 //! `<file> <line>/<lines>` (stdin mode shows `-`) plus ` truncated` when the
 //! buffer was capped. `pager: ready`/`truncated` are serial markers;
@@ -37,8 +47,10 @@ use core::ffi::{c_char, CStr};
 
 use ulib::alloc::vec::Vec;
 use ulib::{
-    arg, close, exit, open_cstr, puts, read, report, stat, tcgets, tcsets, tiocgwinsz, Line, Stat,
-    Termios, ECHO, ECHOE, ICANON, ISIG, KIND_DIR, O_RDONLY, STDIN_FILENO, VMIN, VTIME,
+    arg, close, display_unit_width, exit, open_cstr, puts, read, render_text_line, report, stat,
+    tcgets, tcsets, text_width, tiocgwinsz, utf8_trim_incomplete_len, utf8_unit_len, Line, Stat,
+    Termios, Utf8Accumulator, Utf8Feed, ECHO, ECHOE, ICANON, ISIG, KIND_DIR, O_RDONLY,
+    STDIN_FILENO, VMIN, VTIME,
 };
 
 /// Largest file buffer. Larger files are shown truncated.
@@ -93,9 +105,8 @@ impl Pager {
         let cols = cols.max(1);
         let rows = rows.max(2);
         let text_rows = rows - 1;
-        let mut rowbuf = Vec::new();
-        rowbuf.resize(cols, b' ');
-        let status = Vec::with_capacity(cols + 64);
+        let rowbuf = Vec::with_capacity(cols.saturating_mul(4).saturating_add(4));
+        let status = Vec::with_capacity(cols.saturating_mul(4).saturating_add(64));
         Pager {
             lines: line_count(&buf),
             max_width: max_display_width(&buf),
@@ -172,46 +183,38 @@ impl Pager {
     }
 
     fn expand_row(&mut self, start: usize) {
-        self.rowbuf.fill(b' ');
         if start >= self.buf.len() {
+            self.rowbuf.clear();
             return;
         }
         let end = self.line_end(start);
-        let left = self.left;
-        let cols = self.cols;
-        let mut col = 0usize;
-        let mut out = 0usize;
-        for &b in &self.buf[start..end] {
-            if b == b'\t' {
-                for _ in 0..4 {
-                    if col >= left && out < cols {
-                        self.rowbuf[out] = b' ';
-                        out += 1;
-                    }
-                    col += 1;
-                }
-            } else {
-                if col >= left && out < cols {
-                    self.rowbuf[out] = if b.is_ascii_graphic() || b == b' ' {
-                        b
-                    } else {
-                        b'.'
-                    };
-                    out += 1;
-                }
-                col += 1;
-            }
-            if out >= cols {
-                break;
-            }
-        }
+        let start = start.min(end);
+        render_text_line(
+            &self.buf[start..end],
+            self.left,
+            self.cols,
+            &mut self.rowbuf,
+        );
     }
 
     fn build_status(&mut self) {
         self.status.clear();
         let max_path = self.cols.saturating_sub(32);
-        let n = self.path_len.min(max_path);
-        self.status.extend_from_slice(&self.path[..n]);
+        let mut pi = 0usize;
+        let mut used = 0usize;
+        while pi < self.path_len {
+            let n = utf8_unit_len(&self.path[pi..self.path_len]);
+            if n == 0 {
+                break;
+            }
+            let w = display_unit_width(&self.path[pi..pi + n]);
+            if used + w > max_path {
+                break;
+            }
+            self.status.extend_from_slice(&self.path[pi..pi + n]);
+            used += w;
+            pi += n;
+        }
         self.status.push(b' ');
         push_num(&mut self.status, self.top + 1);
         self.status.push(b'/');
@@ -239,7 +242,7 @@ impl Pager {
             if pat.len() <= line.len() {
                 let mut i = 0usize;
                 while i + pat.len() <= line.len() {
-                    if &line[i..i + pat.len()] == pat {
+                    if !is_continuation(line[i]) && &line[i..i + pat.len()] == pat {
                         self.top = row;
                         return true;
                     }
@@ -265,7 +268,7 @@ impl Pager {
         for i in 0..self.text_rows {
             match self.starts.get(i).copied() {
                 Some(start) => self.expand_row(start),
-                None => self.rowbuf.fill(b' '),
+                None => self.rowbuf.clear(),
             }
             let mut n = self.rowbuf.len();
             while n > 0 && self.rowbuf[n - 1] == b' ' {
@@ -298,21 +301,61 @@ impl Pager {
             b'/' => {
                 let mut pat = [0u8; 128];
                 let mut plen = 0usize;
+                let mut acc = Utf8Accumulator::new();
                 loop {
                     let Some(c) = read_key(self.tty) else {
                         return false;
                     };
                     if c == b'\r' || c == b'\n' {
+                        acc.reset();
                         break;
                     }
                     if c == 0x1b || c == 0x03 {
                         return false;
                     }
                     if c == 0x7f || c == 0x08 {
-                        plen = plen.saturating_sub(1);
-                    } else if (0x20..=0x7e).contains(&c) && plen < pat.len() {
-                        pat[plen] = c;
-                        plen += 1;
+                        if acc.pending() {
+                            acc.reset();
+                        } else if plen > 0 {
+                            plen = prev_scalar_start(&pat[..plen]);
+                        }
+                        continue;
+                    }
+                    if c < 0x80 {
+                        if acc.pending() {
+                            acc.reset();
+                            if plen + 3 <= pat.len() {
+                                pat[plen..plen + 3].copy_from_slice(&FFFD_BYTES);
+                                plen += 3;
+                            }
+                        }
+                        if (0x20..=0x7e).contains(&c) && plen < pat.len() {
+                            pat[plen] = c;
+                            plen += 1;
+                        }
+                        continue;
+                    }
+                    loop {
+                        match acc.feed(c) {
+                            Utf8Feed::Pending => break,
+                            Utf8Feed::Scalar(bytes, len, cp) => {
+                                let n = len as usize;
+                                if !(0x80..=0x9F).contains(&cp) && plen + n <= pat.len() {
+                                    pat[plen..plen + n].copy_from_slice(&bytes[..n]);
+                                    plen += n;
+                                }
+                                break;
+                            }
+                            Utf8Feed::Invalid { retry } => {
+                                if plen + 3 <= pat.len() {
+                                    pat[plen..plen + 3].copy_from_slice(&FFFD_BYTES);
+                                    plen += 3;
+                                }
+                                if !retry {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 if plen > 0 {
@@ -367,6 +410,25 @@ impl Pager {
     }
 }
 
+/// U+FFFD replacement bytes for malformed search input.
+const FFFD_BYTES: [u8; 3] = [0xEF, 0xBF, 0xBD];
+
+fn is_continuation(b: u8) -> bool {
+    (b & 0xC0) == 0x80
+}
+
+/// Start of the last scalar/unit in valid UTF-8 search bytes.
+fn prev_scalar_start(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut p = bytes.len() - 1;
+    while p > 0 && is_continuation(bytes[p]) {
+        p -= 1;
+    }
+    p
+}
+
 fn line_count(buf: &[u8]) -> usize {
     if buf.is_empty() {
         return 1;
@@ -381,16 +443,10 @@ fn line_count(buf: &[u8]) -> usize {
 
 fn max_display_width(buf: &[u8]) -> usize {
     let mut max = 0usize;
-    let mut cur = 0usize;
-    for &b in buf {
-        if b == b'\n' {
-            max = max.max(cur);
-            cur = 0;
-        } else {
-            cur += if b == b'\t' { 4 } else { 1 };
-        }
+    for line in buf.split(|&b| b == b'\n') {
+        max = max.max(text_width(line));
     }
-    max.max(cur)
+    max
 }
 
 fn push_num(out: &mut Vec<u8>, mut v: usize) {
@@ -435,6 +491,10 @@ fn load_file(path: &CStr, size: u64) -> Result<(Vec<u8>, bool), ()> {
         buf.extend_from_slice(&chunk[..n as usize]);
     }
     let _ = close(fd);
+    if capped && buf.len() == MAX_BUF {
+        let keep = utf8_trim_incomplete_len(&buf);
+        buf.truncate(keep);
+    }
     Ok((buf, capped))
 }
 
@@ -488,6 +548,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             }
         }
         truncated = size > MAX_BUF as u64;
+        if truncated && buf.len() == MAX_BUF {
+            let keep = utf8_trim_incomplete_len(&buf);
+            buf.truncate(keep);
+        }
     } else {
         if path.to_bytes().len() > 255 {
             report("pager", path, "cannot open");

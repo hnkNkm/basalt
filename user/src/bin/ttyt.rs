@@ -467,15 +467,19 @@ fn hup() -> ! {
             if sigaction(SIG_HUP, on_hup) != 0 {
                 exit(5)
             }
-            if write(sw, &[1]) != 1 {
-                exit(10)
-            }
-            close(sw);
+            // Write the pid BEFORE signalling the child that the handler is
+            // installed: the child exits (and hangs up the session) only
+            // after this sync byte, so the parent's read(pr) must see the
+            // pid even if SIGHUP is delivered immediately to this handler.
             let pid = getpid() as u64;
             if write(pw, &pid.to_le_bytes()) != 8 {
                 exit(6)
             }
             close(pw);
+            if write(sw, &[1]) != 1 {
+                exit(10)
+            }
+            close(sw);
             let mut b = [0u8; 1];
             let _ = read(0, &mut b);
             exit(7)

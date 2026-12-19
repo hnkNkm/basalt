@@ -12,7 +12,6 @@ path = "src/lib.rs"
 
 [dependencies]
 common = { path = "../common" }
-font8x8 = { version = "0.3.1", default-features = false, features = ["unicode"] }
 
 [[bin]]
 name = "hello"

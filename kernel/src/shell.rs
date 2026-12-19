@@ -4,6 +4,7 @@ use crate::irq::hlt;
 use crate::keyboard;
 use crate::print;
 use alloc::string::String;
+use common::utf8_decode;
 
 const VERSION: &str = "os 0.1.0 (x86_64, hobby kernel)";
 
@@ -200,21 +201,72 @@ fn hex_preview(first: &[u8], total: u64) {
     print!("\n");
 }
 
-/// Text: printable ASCII plus newline, carriage return and tab.
+/// True when the trailing bytes are a valid but incomplete UTF-8 sequence
+/// (a lead byte with fewer continuation bytes than it needs).
+fn incomplete_utf8(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let need = match bytes[0] {
+        0xC2..=0xDF => 2usize,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return false,
+    };
+    if bytes.len() >= need {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] & 0xC0 != 0x80 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Text: printable ASCII plus newline, carriage return and tab, and valid
+/// UTF-8 multibyte scalars (a final incomplete scalar is tolerated; the
+/// streaming printer carries it into the next chunk).
 fn is_text(chunk: &[u8]) -> bool {
-    chunk
-        .iter()
-        .all(|&b| b == b'\n' || b == b'\r' || b == b'\t' || (0x20..0x7f).contains(&b))
+    let mut i = 0;
+    while i < chunk.len() {
+        let b = chunk[i];
+        if b < 0x80 {
+            if !(b == b'\n' || b == b'\r' || b == b'\t' || (0x20..0x7f).contains(&b)) {
+                return false;
+            }
+            i += 1;
+        } else {
+            match utf8_decode(&chunk[i..]) {
+                Some((cp, n)) => {
+                    if (0x80..=0x9F).contains(&cp) {
+                        return false;
+                    }
+                    i += n;
+                }
+                None if incomplete_utf8(&chunk[i..]) => return true,
+                None => return false,
+            }
+        }
+    }
+    true
 }
 
 /// `cat` without a whole-file buffer: the file is read in 4 KiB chunks. The
 /// first chunk decides text or binary (a binary file prints only the hex
-/// preview of its first bytes and its true size); later non-text bytes of a
-/// text-looking file are printed as `?`.
+/// preview of its first bytes and its true size); UTF-8 text is passed
+/// through byte-exactly (a scalar split across chunk boundaries is carried
+/// over), while later malformed/control bytes of a text-looking file are
+/// printed as `?`.
 fn cat_stream(file: &mut crate::vfs::VfsFile) {
     let total = file.size();
     let mut buf = [0u8; 4096];
     let mut off = 0u64;
+    let mut first = true;
+    let mut carry = [0u8; 4];
+    let mut carry_len = 0usize;
     loop {
         let n = match file.read_at(off, &mut buf) {
             Ok(n) => n,
@@ -224,21 +276,67 @@ fn cat_stream(file: &mut crate::vfs::VfsFile) {
             }
         };
         if n == 0 {
-            return;
+            break;
         }
-        if off == 0 && !is_text(&buf[..n]) {
-            hex_preview(&buf[..n], total);
-            return;
-        }
-        for b in buf[..n].iter_mut() {
-            if !(*b == b'\n' || *b == b'\r' || *b == b'\t' || (0x20..0x7f).contains(&*b)) {
-                *b = b'?';
+        if first {
+            first = false;
+            if !is_text(&buf[..n]) {
+                hex_preview(&buf[..n], total);
+                return;
             }
         }
-        // Every byte is ASCII now, so this is always Ok.
-        if let Ok(s) = core::str::from_utf8(&buf[..n]) {
-            print!("{}", s);
+        let mut work = [0u8; 4096 + 4];
+        work[..carry_len].copy_from_slice(&carry[..carry_len]);
+        work[carry_len..carry_len + n].copy_from_slice(&buf[..n]);
+        let total_len = carry_len + n;
+        carry_len = 0;
+        let mut out = [0u8; 4096 + 4];
+        let mut out_len = 0usize;
+        let mut i = 0usize;
+        while i < total_len {
+            let b = work[i];
+            if b < 0x80 {
+                let ok = b == b'\n' || b == b'\r' || b == b'\t' || (0x20..0x7f).contains(&b);
+                out[out_len] = if ok { b } else { b'?' };
+                out_len += 1;
+                i += 1;
+            } else {
+                match utf8_decode(&work[i..total_len]) {
+                    Some((cp, len)) => {
+                        if (0x80..=0x9F).contains(&cp) {
+                            for _ in 0..len {
+                                out[out_len] = b'?';
+                                out_len += 1;
+                            }
+                        } else {
+                            out[out_len..out_len + len].copy_from_slice(&work[i..i + len]);
+                            out_len += len;
+                        }
+                        i += len;
+                    }
+                    None => {
+                        let rem = &work[i..total_len];
+                        if incomplete_utf8(rem) {
+                            carry_len = rem.len();
+                            carry[..carry_len].copy_from_slice(rem);
+                            break;
+                        }
+                        out[out_len] = b'?';
+                        out_len += 1;
+                        i += 1;
+                    }
+                }
+            }
+        }
+        if out_len > 0 {
+            if let Ok(s) = core::str::from_utf8(&out[..out_len]) {
+                print!("{}", s);
+            }
         }
         off += n as u64;
+    }
+    while carry_len > 0 {
+        print!("?");
+        carry_len -= 1;
     }
 }

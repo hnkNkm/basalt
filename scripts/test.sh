@@ -555,6 +555,11 @@ send_esc() {
     printf 'sendkey esc\n' >&3
     sleep "$KEY_DELAY"
 }
+# send_ctrl_space: PS/2 Ctrl+Space (global kana/IME toggle; emits no input).
+send_ctrl_space() {
+    printf 'sendkey ctrl-spc\n' >&3
+    sleep "$KEY_DELAY"
+}
 
 # Type a command over COM1, then press Enter (part of the line).
 send_keys() {
@@ -659,6 +664,44 @@ run_gui_session() {
     printf 'sendkey ret\n' >&3
     sleep "$KEY_DELAY"
     wait_log_count '^hello from user mode$' $((gui_hello_before + 1)) "GUI $gui_label hello output" "$PROMPT_TIMEOUT" || return 1
+    # Japanese UTF-8 output through the pty: `cat jp.txt` renders in the
+    # surface and is mirrored line-by-line to serial; term stays responsive
+    # for the term2 click/exit below.
+    gui_jp1_before=$(log_count '^日本語テスト$')
+    gui_jp2_before=$(log_count '^こんにちは$')
+    send_text "cat jp.txt"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    wait_log_count '^日本語テスト$' $((gui_jp1_before + 1)) "GUI $gui_label Japanese line 1" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^こんにちは$' $((gui_jp2_before + 1)) "GUI $gui_label Japanese line 2" "$PROMPT_TIMEOUT" || return 1
+    # GUI kana input through the global PS/2 IME: a script turns kana mode
+    # on, runs ttyt canon on the pty slave, and turns it off again. The IME
+    # emits UTF-8 bytes as INPUT_KEY events, compositor forwards them to the
+    # focused pty, and term mirrors the resulting line.
+    gui_kana_ready_before=$(log_count '^ttyt: canon ready$')
+    gui_kana_line_before=$(log_count '^ttyt: canon line にほんご$')
+    gui_kana_jp_before=$(log_count '^ttyt: canon line 日本語$')
+    gui_kana_off_before=$(log_count '^kana: off$')
+    gui_kana_done_before=$(log_count '^sh: script tests/kanagui\.sh done$')
+    send_text "sh tests/kanagui.sh"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    wait_log_count '^ttyt: canon ready$' $((gui_kana_ready_before + 1)) "GUI $gui_label kana ready 1" "$PROMPT_TIMEOUT" || return 1
+    send_text "nihongo"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    wait_log_count '^ttyt: canon line にほんご$' $((gui_kana_line_before + 1)) "GUI $gui_label kana line" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^ttyt: canon ready$' $((gui_kana_ready_before + 2)) "GUI $gui_label kana ready 2" "$PROMPT_TIMEOUT" || return 1
+    send_text "nihongo"
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    wait_log_count '^ttyt: canon line 日本語$' $((gui_kana_jp_before + 1)) "GUI $gui_label kana converted line" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^kana: off$' $((gui_kana_off_before + 1)) "GUI $gui_label kana off" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^sh: script tests/kanagui\.sh done$' $((gui_kana_done_before + 1)) "GUI $gui_label kana script done" "$PROMPT_TIMEOUT" || return 1
     # Click term2: the compositor cursor starts at (0, 0); six small PS/2
     # relative moves reach (720, 96), inside the term2 tile (640..1279).
     gui_moves=0
@@ -808,6 +851,113 @@ sh_edit_finish() {
     wait_sh_prompt $((SH_EDIT_PROMPT + 1)) "edit quit ($1)" "${2:-$PROMPT_TIMEOUT}" || return 1
 }
 
+# sh_edit_japanese: UTF-8 editing on a /tmp copy of jp.txt (warm-up and
+# measured). Exercises Japanese search, h/l across wide scalars, x and
+# Backspace deleting whole scalars, Enter split, UTF-8 insertion, save
+# through TMP/rename and a byte-exact cmp against an expected copy.
+sh_edit_japanese() {
+    sh_cmd "cp jp.txt /tmp/jpe.txt" || return 1
+    row1=$(printf '\033[1;1H日本語テスト')
+    row1_before=$(log_occ "$row1")
+    saved_before=$(log_count '^edit: saved 42$')
+    sh_edit /tmp/jpe.txt || return 1
+    wait_log_occ "$row1" $((row1_before + 1)) "edit initial Japanese row" "$PROMPT_TIMEOUT" || return 1
+    search_before=$(log_occ '/tmp/jpe.txt 2/2 35B normal')
+    type_serial "/こんにちは"
+    wait_log_occ '/tmp/jpe.txt 2/2 35B normal' $((search_before + 1)) "edit Japanese search -> line 2" "$PROMPT_TIMEOUT" || return 1
+    line1_before=$(log_occ '/tmp/jpe.txt 1/2 35B normal')
+    type_serial ":1"
+    wait_log_occ '/tmp/jpe.txt 1/2 35B normal' $((line1_before + 1)) "edit :1 back to line 1" "$PROMPT_TIMEOUT" || return 1
+    type_serial "llhlx"
+    printf 'i' >&4
+    printf '\343\201\202\343\201\204\343\201\206\010\n\343\201\210\033' >&4
+    send_keys ":wq"
+    wait_log_count '^edit: saved 42$' $((saved_before + 1)) "edit Japanese save marker" "$PROMPT_TIMEOUT" || return 1
+    sh_edit_finish "/tmp/jpe.txt save" || return 1
+    sh_cmd "cat /tmp/jpe.txt" || return 1
+    sh_cmd "echo 日本あい > /tmp/jpe.exp" || return 1
+    sh_cmd "echo えテスト >> /tmp/jpe.exp" || return 1
+    sh_cmd "echo こんにちは >> /tmp/jpe.exp" || return 1
+    cmp_fail_before=$(log_count '^sh: cmp: exited with status')
+    sh_cmd "cmp /tmp/jpe.txt /tmp/jpe.exp" || return 1
+    if [ "$(log_count '^sh: cmp: exited with status')" -ne "$cmp_fail_before" ]; then
+        return 1
+    fi
+    sh_cmd "rm /tmp/jpe.txt" || return 1
+    sh_cmd "rm /tmp/jpe.exp" || return 1
+}
+
+# sh_edit_kanji: raw-mode editor IME on a new /tmp file (warm-up+measured).
+# kana on -> nihongo Tab converts to 日本語; Enter commits without newline;
+# space is literal; kanji Tab cycles to 感じ; kanji Tab + Backspace cancels
+# back to かんじ; :wq saves exact bytes (cmp). Then kana off -> Tab inserts a
+# literal tab (cmp against base64 "CQo=").
+sh_edit_kanji() {
+    sh_cmd "kana on" || return 1
+    row1=$(printf '\033[1;1H日本語')
+    row1_before=$(log_occ "$row1")
+    saved_before=$(log_count '^edit: saved 27$')
+    sh_edit /tmp/ime.txt || return 1
+    printf 'i' >&4
+    send_text "nihongo"
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    wait_log_occ "$row1" $((row1_before + 1)) "edit kana conversion row" "$PROMPT_TIMEOUT" || return 1
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey spc\n' >&3
+    sleep "$KEY_DELAY"
+    send_text "kanji"
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey spc\n' >&3
+    sleep "$KEY_DELAY"
+    send_text "kanji"
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey backspace\n' >&3
+    sleep "$KEY_DELAY"
+    send_esc
+    send_keys ":wq"
+    wait_log_count '^edit: saved 27$' $((saved_before + 1)) "edit kanji save marker" "$PROMPT_TIMEOUT" || return 1
+    sh_edit_finish "/tmp/ime.txt save" || return 1
+    sh_cmd "kana off" || return 1
+    sh_cmd "cat /tmp/ime.txt" || return 1
+    sh_cmd "echo '日本語 感じ かんじ' > /tmp/ime.exp" || return 1
+    cmp_fail_before=$(log_count '^sh: cmp: exited with status')
+    sh_cmd "cmp /tmp/ime.txt /tmp/ime.exp" || return 1
+    if [ "$(log_count '^sh: cmp: exited with status')" -ne "$cmp_fail_before" ]; then
+        return 1
+    fi
+    sh_cmd "rm /tmp/ime.txt" || return 1
+    sh_cmd "rm /tmp/ime.exp" || return 1
+
+    # kana off: Tab remains a literal tab (no conversion).
+    saved_tab_before=$(log_count '^edit: saved 2$')
+    sh_edit /tmp/tab.txt || return 1
+    printf 'i' >&4
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    send_esc
+    send_keys ":wq"
+    wait_log_count '^edit: saved 2$' $((saved_tab_before + 1)) "edit tab save marker" "$PROMPT_TIMEOUT" || return 1
+    sh_edit_finish "/tmp/tab.txt save" || return 1
+    sh_cmd "echo CQo= > /tmp/tab.b64" || return 1
+    sh_cmd "base64 -d /tmp/tab.b64 > /tmp/tab.exp" || return 1
+    cmp_fail_before=$(log_count '^sh: cmp: exited with status')
+    sh_cmd "cmp /tmp/tab.txt /tmp/tab.exp" || return 1
+    if [ "$(log_count '^sh: cmp: exited with status')" -ne "$cmp_fail_before" ]; then
+        return 1
+    fi
+    sh_cmd "rm /tmp/tab.txt" || return 1
+    sh_cmd "rm /tmp/tab.b64" || return 1
+    sh_cmd "rm /tmp/tab.exp" || return 1
+}
+
 # sh_pager FILE: run `pager FILE`, wait for the ready marker. The caller sends
 # keys with send_text (PS/2) and then calls sh_pager_finish.
 SH_PAGER_PROMPT=0
@@ -824,6 +974,67 @@ sh_pager() {
 sh_pager_finish() {
     wait_log_count '^pager: ok$' $((SH_PAGER_OK + 1)) "pager to finish ($1)" "${2:-$PROMPT_TIMEOUT}" || return 1
     wait_sh_prompt $((SH_PAGER_PROMPT + 1)) "pager quit ($1)" "${2:-$PROMPT_TIMEOUT}" || return 1
+}
+
+# sh_pager_jp: pager jp.txt renders both Japanese lines and quits cleanly.
+sh_pager_jp() {
+    row1=$(printf '\033[1;1H日本語テスト\033[K')
+    row2=$(printf '\033[2;1Hこんにちは\033[K')
+    b1=$(log_occ "$row1")
+    b2=$(log_occ "$row2")
+    sh_pager jp.txt || return 1
+    wait_log_occ "$row1" $((b1 + 1)) "pager jp.txt row1" "$PROMPT_TIMEOUT" || return 1
+    wait_log_occ "$row2" $((b2 + 1)) "pager jp.txt row2" "$PROMPT_TIMEOUT" || return 1
+    printf 'q' >&4
+    sh_pager_finish "jp.txt" || return 1
+}
+
+# sh_pager_jp_lines: pager jplines.txt (60 lines, first line 200 visual
+# columns) checks UTF-8 rendering, visual-column horizontal scroll (wide
+# glyph clipped/skipped cleanly at both edges), Japanese search + n + not
+# found + G status movement. Run in warm-up + measured.
+sh_pager_jp_lines() {
+    row_orig=$(printf '\033[1;1Hあいうえお')
+    row_scroll=$(printf '\033[1;1H いうえお')
+    b_orig=$(log_occ "$row_orig")
+    b_scroll=$(log_occ "$row_scroll")
+    b_status=$(log_occ 'jplines.txt 1/60')
+    sh_pager jplines.txt || return 1
+    wait_log_occ 'jplines.txt 1/60' $((b_status + 1)) "pager jplines initial status" "$PROMPT_TIMEOUT" || return 1
+    wait_log_occ "$row_orig" $((b_orig + 1)) "pager jplines initial row" "$PROMPT_TIMEOUT" || return 1
+    printf 'l' >&4
+    wait_log_occ "$row_scroll" $((b_scroll + 1)) "pager jplines scroll right" "$PROMPT_TIMEOUT" || return 1
+    printf 'h' >&4
+    wait_log_occ "$row_orig" $((b_orig + 2)) "pager jplines scroll back left" "$PROMPT_TIMEOUT" || return 1
+    b2=$(log_occ 'jplines.txt 2/60')
+    type_serial "/こんにちは"
+    wait_log_occ 'jplines.txt 2/60' $((b2 + 1)) "pager jplines Japanese search -> 2/60" "$PROMPT_TIMEOUT" || return 1
+    b4=$(log_occ 'jplines.txt 4/60')
+    printf 'n' >&4
+    wait_log_occ 'jplines.txt 4/60' $((b4 + 1)) "pager jplines n -> 4/60" "$PROMPT_TIMEOUT" || return 1
+    bn=$(log_occ 'jplines.txt 4/60 not found')
+    printf 'n' >&4
+    wait_log_occ 'jplines.txt 4/60 not found' $((bn + 1)) "pager jplines failed n" "$PROMPT_TIMEOUT" || return 1
+    bg=$(log_occ 'jplines.txt 12/60')
+    printf 'G' >&4
+    wait_log_occ 'jplines.txt 12/60' $((bg + 1)) "pager jplines G -> 12/60" "$PROMPT_TIMEOUT" || return 1
+    printf 'q' >&4
+    sh_pager_finish "jplines.txt" || return 1
+}
+
+# sh_pager_jp_stdin: stdin mode with Japanese content (`pager - < jp.txt`).
+sh_pager_jp_stdin() {
+    row1=$(printf '\033[1;1H日本語テスト\033[K')
+    row2=$(printf '\033[2;1Hこんにちは\033[K')
+    b1=$(log_occ "$row1")
+    b2=$(log_occ "$row2")
+    bst=$(log_occ '- 1/2')
+    sh_pager "- < jp.txt" || return 1
+    wait_log_occ '- 1/2' $((bst + 1)) "pager stdin jp status" "$PROMPT_TIMEOUT" || return 1
+    wait_log_occ "$row1" $((b1 + 1)) "pager stdin jp row1" "$PROMPT_TIMEOUT" || return 1
+    wait_log_occ "$row2" $((b2 + 1)) "pager stdin jp row2" "$PROMPT_TIMEOUT" || return 1
+    printf 'q' >&4
+    sh_pager_finish "stdin jp.txt" || return 1
 }
 
 # wait_prompt_after_last_done LABEL [TIMEOUT]: the script child prints a `$ `
@@ -934,6 +1145,21 @@ sh_tty_canon() {
     wait_sh_prompt $((before + 1)) "ttyt canon" || return 1
 }
 
+# sh_tty_canon_utf8: canonical UTF-8 erase through the serial path: type
+# `a` + あ + 漢, Backspace (wide: deletes 漢 and echoes the 4-byte clean
+# sequence), then `b` + Enter. The kernel must return `aあb` and echo the
+# erased line without half-glyph residue.
+sh_tty_canon_utf8() {
+    before=$(sh_prompt_count)
+    ready_before=$(log_count '^ttyt: canon ready$')
+    ok_before=$(log_count '^ttyt: canon ok$')
+    send_keys "ttyt canon"
+    wait_log_count '^ttyt: canon ready$' $((ready_before + 1)) "ttyt canon (utf8) ready" "$PROMPT_TIMEOUT" || return 1
+    printf 'a\343\201\202\346\274\242\010b\n' >&4
+    wait_log_count '^ttyt: canon ok$' $((ok_before + 1)) "ttyt canon (utf8) finish" "$PROMPT_TIMEOUT" || return 1
+    wait_sh_prompt $((before + 1)) "ttyt canon (utf8)" || return 1
+}
+
 # sh_tty_raw: raw mode receives `z`, `<`, ESC and serial Ctrl-C as data (the
 # last two are not signals); ECHO=1 makes the fd layer echo them. The program
 # prints each byte and `ttyt: raw ok`, then sh prompts again.
@@ -989,6 +1215,243 @@ sh_tty_rawbytes() {
     wait_log_count '^ttyt: rawbytes wxyz$' $((bytes_before + 1)) "ttyt rawbytes to read four bytes" "$PROMPT_TIMEOUT" || return 1
     wait_log_count '^ttyt: rawbytes ok$' $((ok_before + 1)) "ttyt rawbytes to finish" "$PROMPT_TIMEOUT" || return 1
     wait_sh_prompt $((before + 1)) "ttyt rawbytes" || return 1
+}
+
+# sh_tty_canon_start / sh_tty_canon_finish: start `ttyt canon` (a canonical
+# line reader with ECHO on) and wait for its ready marker, then wait for its
+# ok marker and the next sh prompt after the caller feeds a line.
+sh_tty_canon_start() {
+    CANON_BEFORE=$(sh_prompt_count)
+    CANON_OK_BEFORE=$(log_count '^ttyt: canon ok$')
+    ready_before=$(log_count '^ttyt: canon ready$')
+    send_keys "ttyt canon"
+    wait_log_count '^ttyt: canon ready$' $((ready_before + 1)) "ttyt canon ready" "$PROMPT_TIMEOUT" || return 1
+}
+sh_tty_canon_finish() {
+    wait_log_count '^ttyt: canon ok$' $((CANON_OK_BEFORE + 1)) "ttyt canon ok ($1)" "$PROMPT_TIMEOUT" || return 1
+    wait_sh_prompt $((CANON_BEFORE + 1)) "ttyt canon ($1)" || return 1
+}
+
+# sh_japanese_session: deterministic UTF-8 display/input and kana IME
+# coverage. Serial UTF-8 echo/cat/redirection (a /tmp file created and
+# removed), the `kana` builtin (status/on/off/usage/pipeline/non-tty), PS/2
+# romaji->hiragana lines (combinations, っ, ん, ー, wide Backspace, pending
+# prefix Backspace, standalone n + Enter), and ASCII typing after kana off.
+# The PS/2 lines are read by `ttyt canon` so ECHO is on and both the echoed
+# bytes and the returned line are deterministic serial-log markers. Run in
+# both the warm-up and measured sh sessions so ELF/tmpfs/heap state is warm;
+# every temporary file is removed.
+sh_japanese_session() {
+    sh_cmd "kana" || return 1
+    sh_cmd "kana bogus" || return 1
+    sh_cmd "kana | cat" || return 1
+    sh_cmd "echo 日本語テスト" || return 1
+    sh_cmd "echo こんにちは" || return 1
+    sh_cmd "cat jp.txt" || return 1
+    sh_cmd "ls jp.txt" || return 1
+    sh_cmd "echo こんにちは > /tmp/jp2.txt" || return 1
+    sh_cmd "cat /tmp/jp2.txt" || return 1
+    sh_cmd "rm /tmp/jp2.txt" || return 1
+    sh_cmd "wr /tmp/knotty.sh kana" || return 1
+    # Child script transcript lines start with `$ ` too, so wait for its
+    # markers and the parent prompt explicitly instead of prompt counting.
+    ntty_before=$(log_count '^sh: kana: not a tty$')
+    done_before=$(log_count '^sh: script /tmp/knotty\.sh done$')
+    send_keys "sh /tmp/knotty.sh < demo.txt"
+    wait_log_count '^sh: kana: not a tty$' $((ntty_before + 1)) "kana non-tty error" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^sh: script /tmp/knotty\.sh done$' $((done_before + 1)) "knotty script done" "$PROMPT_TIMEOUT" || return 1
+    wait_prompt_after_last_done "knotty.sh" "$PROMPT_TIMEOUT" || return 1
+    sh_cmd "rm /tmp/knotty.sh" || return 1
+    # Kana IME on: compose PS/2 romaji lines (each read by ttyt canon).
+    sh_cmd "kana on" || return 1
+    sh_tty_canon_start || return 1
+    send_text "nihongo kanji gakkou shain nn ko-hi"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "kana romaji line" || return 1
+    # かんじ + Backspace deletes じ (wide) + き -> かんき.
+    sh_tty_canon_start || return 1
+    send_text "kanji"
+    printf 'sendkey backspace\n' >&3
+    sleep "$KEY_DELAY"
+    send_text "ki"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "kana wide-erase line" || return 1
+    # Pending prefix Backspace cancels `k` (no 0x08), then `a` -> あ.
+    sh_tty_canon_start || return 1
+    send_text "k"
+    printf 'sendkey backspace\n' >&3
+    sleep "$KEY_DELAY"
+    send_text "a"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "kana pending-erase line" || return 1
+    # Standalone n at end of line commits ん on Enter.
+    sh_tty_canon_start || return 1
+    send_text "hon"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "kana standalone n line" || return 1
+    # Tab kanji conversion in canonical mode (all read by ttyt canon).
+    # nihongo + Tab -> 日本語; Enter commits (no submit); x + Enter submits 日本語x.
+    sh_tty_canon_start || return 1
+    send_text "nihongo"
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    send_text "x"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "kana convert commit" || return 1
+    # かんじ Tab Tab -> 感じ (cycle); commit + submit.
+    sh_tty_canon_start || return 1
+    send_text "kanji"
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "kana convert cycle" || return 1
+    # かんじ Tab (漢字) Backspace cancels back to かんじ; Enter submits.
+    sh_tty_canon_start || return 1
+    send_text "kanji"
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey backspace\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "kana convert backspace cancel" || return 1
+    # かんじ Tab (漢字) Esc cancels back to かんじ; Enter submits.
+    sh_tty_canon_start || return 1
+    send_text "kanji"
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    send_esc
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "kana convert esc cancel" || return 1
+    # Longest match with leftover kana: あにほんご -> あ日本語;
+    # きょうは -> 今日は.
+    sh_tty_canon_start || return 1
+    send_text "anihongo"
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "kana convert suffix leftover" || return 1
+    sh_tty_canon_start || return 1
+    send_text "kyouha"
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "kana convert prefix leftover" || return 1
+    # Literal space commits the active candidate and stays a space; two
+    # words: 漢字 日本語.
+    sh_tty_canon_start || return 1
+    send_text "kanji"
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey spc\n' >&3
+    sleep "$KEY_DELAY"
+    send_text "nihongo"
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "kana convert literal space" || return 1
+    # Actual shell execution after commit + second Enter: echo nihongo Tab.
+    before=$(sh_prompt_count)
+    kanji_out_before=$(log_count '^日本語$')
+    printf 'echo ' >&4
+    send_text "nihongo"
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    wait_sh_prompt $((before + 1)) "kana converted echo" || return 1
+    wait_log_count '^日本語$' $((kanji_out_before + 1)) "kana converted echo output" "$PROMPT_TIMEOUT" || return 1
+    sh_cmd "kana off" || return 1
+    sh_cmd "kana" || return 1
+    sh_cmd "echo ascii-after-kana-off" || return 1
+    # Japanese shell vars/loops, UTF-8 filenames on tmpfs + FAT root, and
+    # text-tool smoke (cleans up all temporary files/directories).
+    sh_script tests/jptools.sh || return 1
+
+    # PS/2 Ctrl+Space toggles the global kana mode silently (no byte/event).
+    # Mode is off here. Partial serial line + toggle-on + rest of line: output
+    # is exactly `a b` (no stray space/char), and the mode is now on.
+    before=$(sh_prompt_count)
+    printf 'echo a' >&4
+    send_ctrl_space
+    printf ' b\n' >&4
+    wait_sh_prompt $((before + 1)) "Ctrl+Space partial line" || return 1
+    # Serial queries bypass the IME: occurrence 1 is on, 2..5 are off.
+    sh_cmd "kana status" || return 1
+
+    # Toggle off at the prompt, then verify PS/2 ascii stays ASCII (ttyt
+    # canon) and serial status reports off.
+    send_ctrl_space
+    sh_tty_canon_start || return 1
+    send_text "abc"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "ctrl-space kana off ascii" || return 1
+    sh_cmd "kana status" || return 1
+
+    # Actual IME through Ctrl+Space: ttyt canon starts with kana off, then
+    # Ctrl+Space enables it; nihongo Enter -> にほんご.
+    sh_tty_canon_start || return 1
+    send_ctrl_space
+    send_text "nihongo"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "ctrl-space kana on" || return 1
+    send_ctrl_space
+    sh_cmd "kana status" || return 1
+
+    # Ctrl+Space + Tab conversion: nihongo Tab Enter Enter -> 日本語.
+    sh_tty_canon_start || return 1
+    send_ctrl_space
+    send_text "nihongo"
+    printf 'sendkey tab\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "ctrl-space tab convert" || return 1
+    send_ctrl_space
+    sh_cmd "kana status" || return 1
+
+    # Toggle clears a pending romaji prefix: k (pending), Ctrl+Space off, a
+    # (ASCII), Ctrl+Space on, a (must be あ, not か from a stale k) -> aあ.
+    sh_tty_canon_start || return 1
+    send_ctrl_space
+    send_text "k"
+    send_ctrl_space
+    send_text "a"
+    send_ctrl_space
+    send_text "a"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "ctrl-space clears pending" || return 1
+    send_ctrl_space
+    sh_cmd "kana status" || return 1
 }
 
 # sh_exit: type `exit` (status 0), wait for the kernel prompt.
@@ -1102,6 +1565,9 @@ sh_edit_warmup() {
     send_keys ":wq"
     sh_edit_finish "EDITW.TXT" || return 1
     sh_cmd "rm EDITW.TXT" || return 1
+    # UTF-8 editing coverage (warm-up): same session as measured.
+    sh_edit_japanese || return 1
+    sh_edit_kanji || return 1
 }
 
 # sh_edit_session: the measured full-screen editor session on FAT files.
@@ -1183,6 +1649,10 @@ sh_edit_session() {
     sh_edit_finish "/tmp/edb.txt save" || return 1
     sh_cmd "cat /tmp/edb.txt" || return 1
     sh_cmd "rm /tmp/edb.txt" || return 1
+
+    # Japanese UTF-8 editing on a /tmp copy (measured).
+    sh_edit_japanese || return 1
+    sh_edit_kanji || return 1
 }
 
 # sh_hello_cursor: a plain child (`hello`) must make the shell's restore_tty
@@ -1208,6 +1678,10 @@ sh_pager_warmup() {
     sh_pager big.bin || return 1
     send_text "q"
     sh_pager_finish "big.bin warmup" || return 1
+    # Japanese UTF-8 rendering/search/horizontal-scroll/stdin (warm-up).
+    sh_pager_jp || return 1
+    sh_pager_jp_lines || return 1
+    sh_pager_jp_stdin || return 1
 }
 
 # sh_pager_session: the measured pager runs plus the missing-file/directory
@@ -1217,20 +1691,20 @@ sh_pager_session() {
     send_text "fbjkgq"
     sh_pager_finish "demo.txt" || return 1
 
-    # The 3 MiB file has 513 lines; page/line moves change the status text.
+    # The 3 MiB file has 513 lines; page/line moves change the status text (49 text rows).
     # Rendering has no newline per key, so count literal occurrences rather
     # than log lines. The warm-up's initial 1/513 is the baseline.
     base1=$(log_occ 'big.bin 1/513')
     sh_pager big.bin || return 1
     wait_log_occ 'big.bin 1/513' $((base1 + 1)) "big.bin initial status" "$PROMPT_TIMEOUT" || return 1
     send_text "f"
-    wait_log_occ 'big.bin 100/513' 1 "big.bin f -> 100/513" "$PROMPT_TIMEOUT" || return 1
+    wait_log_occ 'big.bin 50/513' 1 "big.bin f -> 50/513" "$PROMPT_TIMEOUT" || return 1
     send_text " "
-    wait_log_occ 'big.bin 199/513' 1 "big.bin space -> 199/513" "$PROMPT_TIMEOUT" || return 1
+    wait_log_occ 'big.bin 99/513' 1 "big.bin space -> 99/513" "$PROMPT_TIMEOUT" || return 1
     send_text "b"
-    wait_log_occ 'big.bin 100/513' 2 "big.bin b -> 100/513 (second)" "$PROMPT_TIMEOUT" || return 1
+    wait_log_occ 'big.bin 50/513' 2 "big.bin b -> 50/513 (second)" "$PROMPT_TIMEOUT" || return 1
     send_text "G"
-    wait_log_occ 'big.bin 415/513' 1 "big.bin G -> 415/513" "$PROMPT_TIMEOUT" || return 1
+    wait_log_occ 'big.bin 465/513' 1 "big.bin G -> 465/513" "$PROMPT_TIMEOUT" || return 1
     send_text "g"
     wait_log_occ 'big.bin 1/513' $((base1 + 2)) "big.bin g -> 1/513 (second)" "$PROMPT_TIMEOUT" || return 1
     send_text "q"
@@ -1267,6 +1741,11 @@ sh_pager_session() {
     sh_pager "- < big.bin" || return 1
     send_text "q"
     sh_pager_finish "stdin big.bin" || return 1
+
+    # Japanese UTF-8 rendering/search/horizontal-scroll/stdin (measured).
+    sh_pager_jp || return 1
+    sh_pager_jp_lines || return 1
+    sh_pager_jp_stdin || return 1
 
     sh_cmd "pager nosuch" || return 1
     sh_cmd "pager efi" || return 1
@@ -1814,6 +2293,7 @@ drive_shard() {
     run_cmd "uptime" || return 1
     run_cmd "ls" || return 1
     run_cmd "cat demo.txt" || return 1
+    run_cmd "cat jp.txt" || return 1
     run_cmd "date" || return 1
 
     # Built-ins and negative paths.
@@ -1934,11 +2414,13 @@ drive_shard() {
                 sh_cmd "winsz" || return 1
                 sh_tty_termios wx y || return 1
                 sh_tty_canon wx y || return 1
+                sh_tty_canon_utf8 || return 1
                 sh_tty_raw || return 1
                 sh_cmd "ttyt rawtime" || return 1
                 sh_tty_rawbytes || return 1
                 sh_tty_ctty || return 1
                 sh_tty_hup || return 1
+                sh_japanese_session || return 1
                 sh_stdin_script_check || return 1
                 sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
                 ;;
@@ -2114,11 +2596,13 @@ drive_shard() {
         sh_ps2_echo_session || return 1
         sh_tty_termios ab c || return 1
         sh_tty_canon ab c || return 1
+        sh_tty_canon_utf8 || return 1
         sh_tty_raw || return 1
         sh_cmd "ttyt rawtime" || return 1
         sh_tty_rawbytes || return 1
         sh_tty_ctty || return 1
         sh_tty_hup || return 1
+        sh_japanese_session || return 1
         sh_sig_session || return 1
         sh_jobs_session || return 1
         sh_jobctl_session || return 1
@@ -2486,6 +2970,10 @@ if ! grep -q "hello from the ESP" "$LOG"; then
     echo "test: FAIL - cat demo.txt output missing from $LOG"
     status=1
 fi
+if ! awk '/^> cat jp\.txt$/{st=1; next} st==1 && /^日本語テスト$/{st=2; next} st==2 && /^こんにちは$/{st=3; next} st==3 && /^> /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - kernel shell 'cat jp.txt' did not print the UTF-8 lines in order"
+    status=1
+fi
 
 if ! grep -Eq "^date: 20" "$LOG"; then
     echo "test: FAIL - no 'date: 20xx-...' line in $LOG"
@@ -2598,10 +3086,10 @@ if ! awk '/^> run fdtest\.elf$/{cmd=NR; loaded=0; runs++} /^run: loaded .fdtest\
     status=1
 fi
 
-# winsz: TIOCGWINSZ reports the 160x100 cell grid, then the VT subset draws a
+# winsz: TIOCGWINSZ reports the 160x50 cell grid, then the VT subset draws a
 # box (its escape bytes stay in the serial log) and prints the ready line.
-if ! awk '/^> run winsz\.elf$/{cmd=NR; loaded=0; size=0; ok=0} /^run: loaded .winsz\.elf./{if (cmd) loaded=NR} /^winsz: 160x100$/{if (loaded && NR > loaded) size=NR} /^winsz: vt ok$/{if (size && NR > size) ok=NR} /^> /{if (ok && NR > ok) done=1} END{exit done?0:1}' "$LOG"; then
-    echo "test: FAIL - winsz.elf did not report 160x100, draw its box and print 'winsz: vt ok' in order"
+if ! awk '/^> run winsz\.elf$/{cmd=NR; loaded=0; size=0; ok=0} /^run: loaded .winsz\.elf./{if (cmd) loaded=NR} /^winsz: 160x50$/{if (loaded && NR > loaded) size=NR} /^winsz: vt ok$/{if (size && NR > size) ok=NR} /^> /{if (ok && NR > ok) done=1} END{exit done?0:1}' "$LOG"; then
+    echo "test: FAIL - winsz.elf did not report 160x50, draw its box and print 'winsz: vt ok' in order"
     status=1
 fi
 
@@ -2898,6 +3386,125 @@ if grep -q "yield: FAIL" "$LOG"; then
     status=1
 fi
 
+# --- Japanese UTF-8 display/input and kana IME (warm-up + measured sh) ---
+sh_expect 1 "kana" '^kana: off$'
+sh_expect 3 "kana" '^kana: off$'
+sh_expect 1 "kana bogus" '^sh: kana: usage: kana'
+sh_expect 1 "kana | cat" '^sh: kana: builtin cannot be used in a pipeline$'
+sh_expect 1 "echo 日本語テスト" '^日本語テスト$'
+sh_expect 1 "echo こんにちは" '^こんにちは$'
+sh_expect 1 "cat jp.txt" '^日本語テスト$' '^こんにちは$'
+sh_expect 1 "ls jp.txt" '^JP\.TXT +35$'
+sh_expect 1 "cat /tmp/jp2.txt" '^こんにちは$'
+sh_expect 1 "sh /tmp/knotty.sh < demo.txt" '^\$ kana$' '^sh: kana: not a tty$' '^sh: script /tmp/knotty\.sh done$'
+sh_expect 1 "kana on" '^kana: on$'
+sh_expect 1 "kana off" '^kana: off$'
+sh_expect 1 "echo ascii-after-kana-off" '^ascii-after-kana-off$'
+
+# Shell vars/loops, UTF-8 filenames (tmpfs + FAT LFN), and text tools from
+# tests/jptools.sh (warm-up + measured; the script cleans everything up).
+sh_expect 1 'echo "var $x"' '^var 日本語$'
+sh_expect 1 "mkdir /tmp/日本語"
+sh_expect 1 "ls /tmp/日本語" '^あ\.txt +16$' '^ファイル\.txt +19$'
+sh_expect 1 "cat /tmp/日本語/ファイル.txt" '^日本語テスト$'
+sh_expect 1 "cp /tmp/日本語/あ.txt /tmp/日本語/コピー.txt"
+sh_expect 1 "mv /tmp/日本語/コピー.txt /tmp/日本語/移動.txt" '^mv: copy.unlink ok$'
+sh_expect 1 "cat /tmp/日本語/移動.txt" '^こんにちは$'
+sh_expect 1 "grep こんにちは /tmp/日本語/あ.txt" '^こんにちは$'
+sh_expect 1 "head -n 1 /tmp/日本語/ファイル.txt" '^日本語テスト$'
+sh_expect 1 "tail -n 1 /tmp/日本語/あ.txt" '^こんにちは$'
+sh_expect 1 "sort jp.txt" '^こんにちは$' '^日本語テスト$'
+sh_expect 1 "uniq jp.txt" '^日本語テスト$' '^こんにちは$'
+sh_expect 1 "wc /tmp/日本語/あ.txt" '^1 1 16 /tmp/日本語/あ\.txt$'
+sh_expect 1 "find /tmp/日本語 -name '?.txt'" '^/tmp/日本語/あ\.txt$'
+sh_expect 1 'ls /tmp/日本語/?.txt' '^あ\.txt +16$'
+sh_expect 1 "mkdir 日本語"
+sh_expect 1 "ls 日本語" '^ファイル\.txt +16$'
+sh_expect 1 "cat 日本語/ファイル.txt" '^こんにちは$'
+sh_expect 1 "mv 日本語/コピー.txt 日本語/移動.txt" '^mv: copy.unlink ok$'
+sh_expect 1 "cat 日本語/移動.txt" '^こんにちは$'
+if ! awk "$SHS"' ins && /^for あ$/{a=1} ins && /^for い$/{i=1} ins && /^for う$/{u=1} END{exit (a&&i&&u)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: Japanese for-loop outputs were missing from the measured session"
+    status=1
+fi
+if [ "$(grep -c '^jptools: done$' "$LOG")" -ne 2 ]; then
+    echo "test: FAIL - sh: jptools script did not run to completion in warm-up and measured sessions"
+    status=1
+fi
+
+# Kana-composed PS/2 lines (measured session): ttyt canon echoes the typed
+# UTF-8 line and prints the returned bytes.
+if ! awk "$SHS"' ins && /^にほんご かんじ がっこう しゃいん ん こーひ$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: PS/2 kana IME did not echo 'にほんご かんじ がっこう しゃいん ん こーひ'"
+    status=1
+fi
+if ! awk "$SHS"' ins && /^ttyt: canon line にほんご かんじ がっこう しゃいん ん こーひ$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: PS/2 kana IME did not return the composed UTF-8 line"
+    status=1
+fi
+# Wide-char Backspace: かんじ + BS (wide erase echo) + き -> かんき.
+kana_erase_echo=$(printf 'かんじ\b\b \bき')
+if [ "$(grep -F -c -- "$kana_erase_echo" "$LOG" 2>/dev/null || true)" -lt 2 ]; then
+    echo "test: FAIL - sh: PS/2 kana wide Backspace did not echo the 2-column erase sequence"
+    status=1
+fi
+if ! awk "$SHS"' ins && /^ttyt: canon line かんき$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: PS/2 kana wide Backspace did not remove the whole じ scalar"
+    status=1
+fi
+# Pending prefix Backspace (k + BS cancels pending; a -> あ).
+if ! awk "$SHS"' ins && /^ttyt: canon line あ$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: PS/2 kana pending-prefix Backspace did not cancel 'k' (expected line 'あ')"
+    status=1
+fi
+# Standalone n at end of line commits ん on Enter.
+if ! awk "$SHS"' ins && /^ttyt: canon line ほん$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: PS/2 kana standalone n + Enter did not return 'ほん'"
+    status=1
+fi
+# PS/2 Ctrl+Space toggle (warm-up + measured sh). `kana status` is queried
+# over serial (serial bypasses the IME); occurrence 1 is on, 2..5 are off.
+sh_expect 1 "kana status" '^kana: on$'
+sh_expect 2 "kana status" '^kana: off$'
+sh_expect 3 "kana status" '^kana: off$'
+sh_expect 4 "kana status" '^kana: off$'
+sh_expect 5 "kana status" '^kana: off$'
+sh_expect 1 "echo a b" '^a b$'
+for ctrl_line in 'にほんご' 'abc' '日本語' 'aあ'; do
+    if ! awk -v line="$ctrl_line" "$SHS"' ins && $0 == "ttyt: canon line " line {ok=1} END{exit ok?0:1}' "$LOG"; then
+        echo "test: FAIL - sh: Ctrl+Space IME test did not return 'ttyt: canon line $ctrl_line'"
+        status=1
+    fi
+done
+
+# commit on Enter (line continues with x), candidate cycling, Backspace/Esc
+# cancel restore, longest-match leftovers, literal space, shell execution.
+for utf8_line in '日本語x' '感じ' 'あ日本語' '今日は' '漢字 日本語'; do
+    if ! awk -v line="$utf8_line" "$SHS"' ins && $0 == "ttyt: canon line " line {ok=1} END{exit ok?0:1}' "$LOG"; then
+        echo "test: FAIL - sh: canonical kana conversion did not return 'ttyt: canon line $utf8_line'"
+        status=1
+    fi
+done
+if [ "$(grep -c '^ttyt: canon line かんじ$' "$LOG")" -ne 4 ]; then
+    echo "test: FAIL - sh: Backspace/ESC conversion cancel did not return 'かんじ' in both warm-up and measured sessions"
+    status=1
+fi
+if [ "$(grep -c '^日本語$' "$LOG")" -lt 2 ]; then
+    echo "test: FAIL - sh: converted 'echo 日本語' output was missing from warm-up/measured sessions"
+    status=1
+fi
+# Canonical UTF-8 erase via serial (warm-up + measured): echo contains the
+# clean wide erase bytes and ttyt returns aあb.
+utf8_erase_echo=$(printf 'aあ漢\b\b \bb')
+if [ "$(grep -F -c -- "$utf8_erase_echo" "$LOG" 2>/dev/null || true)" -lt 2 ]; then
+    echo "test: FAIL - sh: canonical UTF-8 erase did not echo the 2-column erase sequence"
+    status=1
+fi
+if ! awk "$SHS"' ins && /^ttyt: canon line aあb$/{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: canonical UTF-8 erase did not return the expected line 'aあb'"
+    status=1
+fi
+
 fi
 # Interrupt controllers: ACPI MADT -> local APIC timer (calibrated) + IOAPIC
 # keyboard route, PIC masked; never the PIC/PIT fallback under QEMU q35.
@@ -3116,8 +3723,8 @@ if ! awk '/^> run proct\.elf$/{runs++; if (runs==2) before=last} /^frames:/{matc
     echo "test: FAIL - proct.elf did not print 'procs: 16' on both runs or leaked frames around the measured run"
     status=1
 fi
-if ! awk '/^> run comp\.elf$/{runs++; in_comp=1; if (runs==2) before=last; next} /^> /{in_comp=0} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^gfx: up$/{gfx++} /^fb: 1280x800 4096000 bytes$/{fb++} /^surface 640x400 ×2$/{surf++} /^term: ready$/{ready++} /^focus term1$/{f1++} /^focus term2$/{f2++} /^hello from user mode$/ && in_comp {hello++} /^term2-ok$/{t2++} /^damage [0-9]+$/{dmg++; if (runs==2) done=1} END{exit (done && gfx==2 && fb==2 && surf==2 && ready==4 && f1==2 && f2==2 && hello==2 && t2==2 && dmg==2 && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
-    echo "test: FAIL - comp.elf GUI markers/counts did not match on both runs or leaked frames around the measured run"
+if ! awk '/^> run comp\.elf$/{runs++; in_comp=1; if (runs==2) before=last; next} /^> /{in_comp=0} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^gfx: up$/{gfx++} /^fb: 1280x800 4096000 bytes$/{fb++} /^surface 640x400 ×2$/{surf++} /^term: ready$/{ready++} /^focus term1$/{f1++} /^focus term2$/{f2++} /^hello from user mode$/ && in_comp {hello++} /^日本語テスト$/ && in_comp {jp1++} /^こんにちは$/ && in_comp {jp2++} /^ttyt: canon line にほんご$/ && in_comp {jk++} /^ttyt: canon line 日本語$/ && in_comp {jk2++} /^term2-ok$/{t2++} /^damage [0-9]+$/{dmg++; if (runs==2) done=1} END{exit (done && gfx==2 && fb==2 && surf==2 && ready==4 && f1==2 && f2==2 && hello==2 && jp1==2 && jp2==2 && jk==2 && jk2==2 && t2==2 && dmg==2 && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - comp.elf GUI markers/counts (including Japanese mirror/kana input) did not match on both runs or leaked frames around the measured run"
     status=1
 fi
 
@@ -3224,9 +3831,9 @@ if grep -q "ttyt: session FAIL" "$LOG"; then
     status=1
 fi
 
-# winsz through the user shell: 160x100, the VT demo, then the next prompt.
-if ! awk "$SHS"' ins && /^\$ winsz$/{st=1; next} ins && st==1 && /^winsz: 160x100$/{st=2; next} ins && st==2 && /^winsz: vt ok$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
-    echo "test: FAIL - sh: 'winsz' did not report 160x100, print 'winsz: vt ok' and return to the prompt"
+# winsz through the user shell: 160x50, the VT demo, then the next prompt.
+if ! awk "$SHS"' ins && /^\$ winsz$/{st=1; next} ins && st==1 && /^winsz: 160x50$/{st=2; next} ins && st==2 && /^winsz: vt ok$/{st=3; next} ins && st==3 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: 'winsz' did not report 160x50, print 'winsz: vt ok' and return to the prompt"
     status=1
 fi
 
@@ -3262,7 +3869,7 @@ if [ "$canon_echoes" -ne 1 ]; then
     status=1
 fi
 
-if ! awk "$SHS"' ins && /^\$ ttyt canon$/{st=1; next} ins && st==1 && /^ttyt: canon ready$/{st=2; next} ins && st==2 && /^ttyt: canon line ac$/{st=3; next} ins && st==3 && /^ttyt: canon ok$/{st=4; next} ins && st==4 && /^\$ /{ok=1} END{exit ok?0:1}' "$LOG"; then
+if ! awk "$SHS"' ins && !ok && st==4 && /^\$ /{ok=1; next} ins && !ok && st==0 && /^\$ ttyt canon$/{st=1; next} ins && !ok && st==1 && /^ttyt: canon ready$/{st=2; next} ins && !ok && st==2 && /^ttyt: canon line ac$/{st=3; next} ins && !ok && st==3 && /^ttyt: canon ok$/{st=4; next} END{exit ok?0:1}' "$LOG"; then
     echo "test: FAIL - sh: 'ttyt canon' did not report line ac and ok in order"
     status=1
 fi
@@ -3507,8 +4114,8 @@ if ! awk "$SHS"' ins && /^\$ cat new\.txt$/{st=1; next} ins && st==1 && /^abc$/{
     echo "test: FAIL - sh: 'cat new.txt' did not show 'abc' after the editor created it"
     status=1
 fi
-if ! grep -q '^edit: ready 160x100$' "$LOG"; then
-    echo "test: FAIL - the editor did not print 'edit: ready 160x100'"
+if ! grep -q '^edit: ready 160x50$' "$LOG"; then
+    echo "test: FAIL - the editor did not print 'edit: ready 160x50'"
     status=1
 fi
 if [ "$(grep -c '^edit: saved 11$' "$LOG")" -ne 1 ]; then
@@ -3553,6 +4160,23 @@ if ! grep -Fq ';1Hsaved 10' "$LOG"; then
     echo "test: FAIL - ':w' did not show 'saved 10' on the message line"
     status=1
 fi
+if [ "$(grep -c '^edit: saved 42$' "$LOG")" -ne 2 ]; then
+    echo "test: FAIL - the Japanese editor session did not report 'edit: saved 42' in warm-up and measured"
+    status=1
+fi
+sh_expect 1 "cat /tmp/jpe.txt" '^日本あい$' '^えテスト$' '^こんにちは$'
+sh_expect 1 "cmp /tmp/jpe.txt /tmp/jpe.exp"
+if [ "$(grep -c '^edit: saved 27$' "$LOG")" -ne 2 ]; then
+    echo "test: FAIL - the kanji editor session did not report 'edit: saved 27' in warm-up and measured"
+    status=1
+fi
+if [ "$(grep -c '^edit: saved 2$' "$LOG")" -ne 2 ]; then
+    echo "test: FAIL - the kana-off Tab editor session did not report 'edit: saved 2' in warm-up and measured"
+    status=1
+fi
+sh_expect 1 "cat /tmp/ime.txt" '^日本語 感じ かんじ$'
+sh_expect 1 "cmp /tmp/ime.txt /tmp/ime.exp"
+sh_expect 1 "cmp /tmp/tab.txt /tmp/tab.exp"
 if ! grep -q 'edit: unsaved changes' "$LOG"; then
     echo "test: FAIL - ':q' with unsaved changes did not report 'edit: unsaved changes'"
     status=1
@@ -3606,9 +4230,9 @@ if ! ESC_2J="$esc_2j" ESC_HIDE="$esc_hide" awk '
         ins = 0
         next
     }
-    END { if (ins || sessions != 9) bad = 1; exit bad ? 1 : 0 }
+    END { if (ins || sessions != 15) bad = 1; exit bad ? 1 : 0 }
 ' "$LOG"; then
-    echo "test: FAIL - editor sessions are not exactly 9 ready/quit windows with one ESC[2J and one DECTCEM hide each"
+    echo "test: FAIL - editor sessions are not exactly 15 ready/quit windows with one ESC[2J and one DECTCEM hide each"
     status=1
 fi
 
@@ -3617,27 +4241,27 @@ fi
 # the next quit. Require row 1, row 2, status (99) and command (100) CUPs.
 esc_r1=$(printf '\033[1;1H')
 esc_r2=$(printf '\033[2;1H')
-esc_r99=$(printf '\033[99;1H')
-esc_r100=$(printf '\033[100;1H')
-if ! ESC_R1="$esc_r1" ESC_R2="$esc_r2" ESC_R99="$esc_r99" ESC_R100="$esc_r100" awk '
+esc_r49=$(printf '\033[49;1H')
+esc_r50=$(printf '\033[50;1H')
+if ! ESC_R1="$esc_r1" ESC_R2="$esc_r2" ESC_R49="$esc_r49" ESC_R50="$esc_r50" awk '
     /^edit: saved 10$/ {
-        if (!saved) { saved = 1; r1 = 0; r2 = 0; r99 = 0; r100 = 0 }
+        if (!saved) { saved = 1; r1 = 0; r2 = 0; r49 = 0; r50 = 0 }
         next
     }
     saved {
         if (index($0, ENVIRON["ESC_R1"])) r1 = 1
         if (index($0, ENVIRON["ESC_R2"])) r2 = 1
-        if (index($0, ENVIRON["ESC_R99"])) r99 = 1
-        if (index($0, ENVIRON["ESC_R100"])) r100 = 1
+        if (index($0, ENVIRON["ESC_R49"])) r49 = 1
+        if (index($0, ENVIRON["ESC_R50"])) r50 = 1
     }
     saved && /^edit: quit$/ {
-        if (r1 && r2 && r99 && r100) ok = 1
+        if (r1 && r2 && r49 && r50) ok = 1
         saved = 0
         next
     }
     END { exit ok ? 0 : 1 }
 ' "$LOG"; then
-    echo "test: FAIL - ':w' did not repaint rows 1/2 plus status/command (ESC[1/2/99/100;1H) before quit"
+    echo "test: FAIL - ':w' did not repaint rows 1/2 plus status/command (ESC[1/2/49/50;1H) before quit"
     status=1
 fi
 
@@ -3646,12 +4270,12 @@ fi
 sh_expect 1 "pager nosuch" '^pager: nosuch: not found$' '^sh: pager: exited with status 1$'
 sh_expect 1 "pager efi" '^pager: efi: is a directory$' '^sh: pager: exited with status 1$'
 sh_expect 1 "pager demo.txt < demo.txt" '^pager: demo\.txt: not a tty$' '^sh: pager: exited with status 1$'
-if [ "$(grep -c '^pager: ready 160x100$' "$LOG")" -ne 7 ]; then
-    echo "test: FAIL - pager did not print one ready marker for each of the 7 sessions"
+if [ "$(grep -c '^pager: ready 160x50$' "$LOG")" -ne 13 ]; then
+    echo "test: FAIL - pager did not print one ready marker for each of the 13 sessions"
     status=1
 fi
-if [ "$(grep -c '^pager: ok$' "$LOG")" -ne 7 ]; then
-    echo "test: FAIL - pager did not finish cleanly in all 7 sessions"
+if [ "$(grep -c '^pager: ok$' "$LOG")" -ne 13 ]; then
+    echo "test: FAIL - pager did not finish cleanly in all 13 sessions"
     status=1
 fi
 if [ "$(grep -c '^pager: truncated 131072/3145728$' "$LOG")" -ne 3 ]; then
@@ -3666,11 +4290,29 @@ if ! grep -q -- '- 1/513 truncated' "$LOG"; then
     echo "test: FAIL - the pager stdin status line did not show '- 1/513 truncated' for big.bin"
     status=1
 fi
+# Japanese pager coverage (warm-up + measured): rendered UTF-8 rows, visual
+# horizontal scroll with wide glyphs clipped cleanly, Japanese search/n/status
+# sequence, stdin Japanese rows.
+jp_scroll_lit=$(printf '\033[1;1H いうえお')
+if [ "$(log_occ "$jp_scroll_lit")" -ne 2 ]; then
+    echo "test: FAIL - pager horizontal scroll did not produce the expected clean UTF-8 row in both runs"
+    status=1
+fi
+for p in 'jplines.txt 2/60' 'jplines.txt 4/60 not found' 'jplines.txt 12/60' '- 1/2'; do
+    if [ "$(log_occ "$p")" -lt 2 ]; then
+        echo "test: FAIL - pager Japanese status '$p' did not appear in warm-up and measured runs"
+        status=1
+    fi
+done
+if ! grep -Fq '日本語テスト' "$LOG" || ! grep -Fq 'こんにちは' "$LOG"; then
+    echo "test: FAIL - pager did not render Japanese fixture lines"
+    status=1
+fi
 if grep -q 'pager: FAIL' "$LOG"; then
     echo "test: FAIL - pager reported a failing check"
     status=1
 fi
-# Exactly 4 ready->ok pager windows, each with one ESC[2J and one DECTCEM
+# Exactly 13 ready->ok pager windows, each with one ESC[2J and one DECTCEM
 # hide; no unclosed window and no ok without a ready.
 if ! ESC_2J="$esc_2j" ESC_HIDE="$esc_hide" awk '
     function count_lit(s, lit,   n, i) {
@@ -3697,9 +4339,9 @@ if ! ESC_2J="$esc_2j" ESC_HIDE="$esc_hide" awk '
         ins = 0
         next
     }
-    END { if (ins || sessions != 7) bad = 1; exit bad ? 1 : 0 }
+    END { if (ins || sessions != 13) bad = 1; exit bad ? 1 : 0 }
 ' "$LOG"; then
-    echo "test: FAIL - pager sessions are not exactly 7 ready/ok windows with one ESC[2J and one DECTCEM hide each"
+    echo "test: FAIL - pager sessions are not exactly 13 ready/ok windows with one ESC[2J and one DECTCEM hide each"
     status=1
 fi
 

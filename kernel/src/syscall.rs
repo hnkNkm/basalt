@@ -29,8 +29,8 @@ use common::{
     SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN,
     SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT,
     SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT,
-    SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY,
-    TIOCSCTTY, TIOCSPGRP, UDP_MAX_PAYLOAD, WAIT_ANY_TIMEOUT,
+    SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ,
+    TIOCNOTTY, TIOCSCTTY, TIOCSKANA, TIOCSPGRP, UDP_MAX_PAYLOAD, WAIT_ANY_TIMEOUT,
 };
 use kcore::path::{self, Cwd};
 
@@ -525,7 +525,9 @@ fn u64_to_user(ptr: u64, v: u64) -> bool {
 /// `ioctl(fd, request, arg)`: console tty or pty slave (`tty_handle`).
 /// `TCGETS`/`TCSETS` copy one `Termios`; `TIOCGWINSZ` copies one `Winsize`;
 /// `TIOCGPGRP`/`TIOCSPGRP` copy one `u64` pgrp; `TIOCSCTTY`/`TIOCNOTTY`
-/// attach/detach the controlling terminal of that tty kind. TCSETS validates
+/// attach/detach the controlling terminal of that tty kind;
+/// `TIOCGKANA`/`TIOCSKANA` copy one `u64` (0/1) for the global PS/2 kana IME.
+/// TCSETS validates
 /// the WHOLE block before committing anything. TIOCSPGRP follows `tcsetpgrp`
 /// exactly: pgrp 0 and a group with no alive member are -1, and a caller
 /// outside the foreground group gets SIGTTOU and restarts unless it
@@ -576,6 +578,24 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> IoctlResult {
                 SYSCALL_ERR
             };
             IoctlResult::Done(v)
+        }
+        TIOCGKANA => {
+            let v = if u64_to_user(arg, crate::keyboard::kana_mode() as u64) {
+                0
+            } else {
+                SYSCALL_ERR
+            };
+            IoctlResult::Done(v)
+        }
+        TIOCSKANA => {
+            let Some(v) = u64_from_user(arg) else {
+                return IoctlResult::Done(SYSCALL_ERR);
+            };
+            if v > 1 {
+                return IoctlResult::Done(SYSCALL_ERR);
+            }
+            crate::keyboard::set_kana_mode(v == 1);
+            IoctlResult::Done(0)
         }
         TIOCGPGRP => {
             let pgid = process::tty_getpgrp_for(kind);

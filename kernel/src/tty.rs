@@ -177,6 +177,7 @@ impl Tty {
     /// Feed one input byte through the canonical/raw line editor and return
     /// the echo/event for the caller to route to its own output sink.
     pub fn feed(&mut self, b: u8) -> kcore::tty::Feed {
+        self.editor.set_kana(crate::keyboard::kana_mode());
         self.editor.feed(&self.termios, b)
     }
 
@@ -193,7 +194,7 @@ impl Tty {
         }
         loop {
             let b = crate::keyboard::pop()?;
-            let f = self.editor.feed(&self.termios, b);
+            let f = self.feed(b);
             if f.echo_len > 0 {
                 crate::fd::print_bytes(&f.echo[..f.echo_len]);
             }

@@ -4,7 +4,8 @@
 //! Two 640x400 32-bpp shm surfaces are tiled side by side on the 1280x800
 //! framebuffer: term1 at `(0, 0)`, term2 at `(640, 0)`. Each surface has an
 //! 8-pixel focus bar at the top (drawn by the compositor on the framebuffer)
-//! and a 80x49 text grid below it at 8x8 pixels per cell.
+//! and a 80x24 text grid below it at 8x16 pixels per cell (the bottom 8
+//! pixels of the surface stay background).
 //!
 //! Damage is reported through one small `ctl` shm object: per-terminal block
 //! of 64 bytes holding a sequence counter followed by a pixel rectangle
@@ -23,7 +24,7 @@ pub const SURF_BYTES: usize = SURF_PIXELS * 4;
 /// Top focus-bar height on the framebuffer (the terminal leaves it blank).
 pub const HEADER_H: u32 = 8;
 pub const COLS: u32 = 80;
-pub const ROWS: u32 = 49;
+pub const ROWS: u32 = 24;
 
 pub const TILE_X: [u32; 2] = [0, 640];
 pub const TILE_Y: [u32; 2] = [0, 0];

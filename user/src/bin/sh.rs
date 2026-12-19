@@ -157,10 +157,11 @@ use ulib::path::Path;
 use ulib::{
     arg, chdir, close, dup, dup2, exec, exit, getcwd, getdents, getpid, kill_group, open_cstr,
     pipe_flags, puts, read, set_cloexec, setpgid, sig_default, sig_ignore, spawn_flags, stat,
-    tcgetpgrp, tcsetpgrp, tcsets, wait_flags, wifcontinued, wifstopped, write, write_all, DirEnt,
-    Line, Stat, Termios, CWD_MAX, KIND_DIR, KIND_FILE, MAX_ARGC, O_APPEND, O_CLOEXEC, O_CREAT,
-    O_RDONLY, O_TRUNC, O_WRONLY, SIGCONT, SIGINT, SIGKILL, SIGTSTP, SIGTTIN, SIGTTOU,
-    SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDIN_FILENO, STDOUT_FILENO, WCONTINUED, WNOHANG, WUNTRACED,
+    tcgetpgrp, tcsetpgrp, tcsets, tiocgkana, tiocskana, utf8_unit_len, wait_flags, wifcontinued,
+    wifstopped, write, write_all, DirEnt, Line, Stat, Termios, CWD_MAX, KIND_DIR, KIND_FILE,
+    MAX_ARGC, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGCONT, SIGINT, SIGKILL,
+    SIGTSTP, SIGTTIN, SIGTTOU, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDIN_FILENO, STDOUT_FILENO,
+    WCONTINUED, WNOHANG, WUNTRACED,
 };
 
 /// Longest input line. The kernel editor accepts 1024 bytes; sh keeps its own
@@ -212,16 +213,17 @@ const PATH_BUF: usize = MAX_LINE + 16;
 /// Directories searched for a command word without `/`, in order.
 const SEARCH_DIRS: [&[u8]; 2] = [b"/", b"/bin/"];
 
-const HELP: &str = "builtins: exit [code], echo <args...>, clear, help, pid, cd [dir], pwd, exec <cmd> [args...], jobs, fg [N], bg [N], history, true, false, break [N], continue [N], return [N], test EXPR, [ EXPR ]\n\
+const HELP: &str = "builtins: exit [code], echo <args...>, clear, help, pid, cd [dir], pwd, exec <cmd> [args...], jobs, fg [N], bg [N], history, kana [on|off|status], true, false, break [N], continue [N], return [N], test EXPR, [ EXPR ]\n\
 quotes: '...' literal, \"...\" with $NAME/${NAME}/$?/$0..$9/$#, \\ escapes the next byte (inside double quotes for $, \" and \\)\n\
 vars: NAME=value (shell-only, not exported); $NAME/${NAME}/$?/$0..$9/$#; undefined is empty\n\
 arith: $((expr)) i64 wrapping + - * / % << >> < <= > >= == != & ^ | && || !; variables decimal, unset 0\n\
 lists: cmd1; cmd2, cmd1 && cmd2, cmd1 || cmd2; a trailing & backgrounds the preceding pipeline; $? is the last status\n\
-pipeline/redir: cmd1 | cmd2, <, >, >>; builtins/functions cannot be pipeline stages; glob * and ? use the mount-aware case rule\n\
+pipeline/redir: cmd1 | cmd2, <, >, >>; builtins/functions cannot be pipeline stages; glob * and ? (one UTF-8 unit) use the mount-aware case rule\n\
 control: if ... then ... [elif ... then ...] [else ...] fi; for NAME in ...; do ... done; while/until ...; do ... done; break [N]; continue [N]; return [N]\n\
 test: -z -n = != -eq -ne -lt -le -gt -ge -e -f -d -s ! -a -o ( ) (precedence ! > -a > -o)\n\
 functions: name() { cmds; } (up to 8 functions, 512 B body, recursion 8, $0..$9/$#); functions override regular builtins/external, not special builtins\n\
 comments: # starts a comment at the start of an unquoted word; multi-line blocks use >> continuation in interactive mode\n\
+kana: kana on makes PS/2 romaji hiragana; Ctrl+Space toggles kana; Tab converts/cycles trailing kana, Enter confirms, BS/Esc cancels\n\
 history: 32 executed lines (not history itself); history prints numbers; !! repeats the last, !N runs line N (not in quotes)\n";
 
 /// Result of `read_line`.
@@ -258,7 +260,9 @@ fn read_line(buf: &mut [u8; LINE_BUF]) -> Input {
             0x08 | 0x7f => {
                 len = len.saturating_sub(1);
             }
-            0x20..=0x7e if len < MAX_LINE => {
+            // Printable ASCII and UTF-8 bytes (the kernel editor delivers
+            // complete lines; multibyte scalars pass through as raw bytes).
+            b if ((0x20..=0x7e).contains(&b) || b >= 0x80) && len < MAX_LINE => {
                 buf[len] = b;
                 len += 1;
             }
@@ -994,13 +998,18 @@ fn glob_match(pat: &[u8], pmask: &[bool], name: &[u8], fold: bool) -> bool {
         if glob_match(&pat[1..], &pmask[1..], name, fold) {
             return true;
         }
-        return !name.is_empty() && glob_match(pat, pmask, &name[1..], fold);
+        if name.is_empty() {
+            return false;
+        }
+        let step = utf8_unit_len(name);
+        return glob_match(pat, pmask, &name[step..], fold);
     }
     if name.is_empty() {
         return false;
     }
     if c == b'?' && !pmask[0] {
-        return glob_match(&pat[1..], &pmask[1..], &name[1..], fold);
+        let step = utf8_unit_len(name);
+        return glob_match(&pat[1..], &pmask[1..], &name[step..], fold);
     }
     let eq = if fold {
         c.eq_ignore_ascii_case(&name[0])
@@ -2573,6 +2582,51 @@ fn run_builtin(argv: &[&CStr]) -> u64 {
                 n += 1;
             }
         }
+    } else if cmd == b"kana" {
+        // Global PS/2 kana IME toggle: `kana [on|off|status]`. Uses fd 0's
+        // tty (console or pty slave) for the TIOCG/TIOCSKANA ioctl.
+        let mut valid = true;
+        let set: Option<bool> = if argc == 1 {
+            None
+        } else if argc == 2 {
+            match argv[1].to_bytes() {
+                b"on" => Some(true),
+                b"off" => Some(false),
+                b"status" => None,
+                _ => {
+                    report(b"kana", "usage: kana [on|off|status]\n");
+                    ret = 1;
+                    valid = false;
+                    None
+                }
+            }
+        } else {
+            report(b"kana", "usage: kana [on|off|status]\n");
+            ret = 1;
+            valid = false;
+            None
+        };
+        if valid {
+            let mut cur = 0u64;
+            let ok = match set {
+                Some(on) => {
+                    let r = tiocskana(STDIN_FILENO, on);
+                    cur = on as u64;
+                    r == 0
+                }
+                None => tiocgkana(STDIN_FILENO, &mut cur) == 0,
+            };
+            if ok {
+                puts(if cur == 0 {
+                    "kana: off\n"
+                } else {
+                    "kana: on\n"
+                });
+            } else {
+                report(b"kana", "not a tty\n");
+                ret = 1;
+            }
+        }
     } else if cmd == b"test" || cmd == b"[" {
         ret = run_test(argv, cmd == b"[");
     } else if cmd == b"return" {
@@ -2663,6 +2717,7 @@ fn is_builtin(cmd: &[u8]) -> bool {
         || cmd == b"fg"
         || cmd == b"bg"
         || cmd == b"history"
+        || cmd == b"kana"
         || cmd == b"true"
         || cmd == b"false"
         || cmd == b"break"

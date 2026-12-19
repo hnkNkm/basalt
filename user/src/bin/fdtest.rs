@@ -20,8 +20,10 @@
 //! session visible to the parent while the child is a Zombie, and a session
 //! leader that cannot `setpgid` itself or be moved back to the parent's
 //! group), the console winsize (333-335: `TIOCGWINSZ` on fd 0 reports
-//! 160x100, a non-console/invalid fd and kernel/unmapped pointers are -1),
-//! and the 64-slot fd table (336-338: fill 0..63, the next open/dup fails,
+//! 160x50, a non-console/invalid fd and kernel/unmapped pointers are -1),
+//! the global kana-mode ioctl (341-343: default off, on/off round trip,
+//! non-tty fd, bad value and hostile pointers rejected), and the 64-slot fd
+//! table (336-338: fill 0..63, the next open/dup fails,
 //! closing one slot frees it again; fd 99 stays invalid from 306).
 //! Leaves no file behind.
 //! Prints `fdtest: ok`, or `fdtest: FAIL <n>` naming the first failed check,
@@ -33,15 +35,15 @@ use core::arch::asm;
 use ulib::{
     chdir, close, dup, dup2, exit, fcntl_getfd, fcntl_setfd, fork, getdents, getpgid, getpid,
     getsid, kill, lseek, mkdir, mmap, munmap, open_cstr, pipe, pipe_flags, raw_syscall, read,
-    rmdir, setpgid, setsid, sig_ignore, sigaction_raw, stat, tcgetpgrp, tcgets, tcsets, tiocgpgrp,
-    tiocgwinsz, tiocspgrp, unlink, wait, wait_nohang, write, yield_now, DirEnt, Stat, Termios,
-    Winsize, ECHO, ECHOE, FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, O_APPEND,
-    O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END,
-    SEEK_SET, SIGKILL, SIGTTOU, SIGUSR1, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR,
-    SYS_EXEC, SYS_FCNTL, SYS_GETCWD, SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN, SYS_PIPE,
-    SYS_READ, SYS_RENAME, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_SYNC, SYS_UNLINK,
-    SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCSPGRP, VEOF, VERASE, VKILL,
-    VMIN, VTIME,
+    rmdir, setpgid, setsid, sig_ignore, sigaction_raw, stat, tcgetpgrp, tcgets, tcsets, tiocgkana,
+    tiocgpgrp, tiocgwinsz, tiocskana, tiocspgrp, unlink, wait, wait_nohang, write, yield_now,
+    DirEnt, Stat, Termios, Winsize, ECHO, ECHOE, FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR,
+    KIND_FILE, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE,
+    SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGTTOU, SIGUSR1, SOCK_DGRAM, STDIN_FILENO,
+    STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_FCNTL, SYS_GETCWD, SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR,
+    SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RENAME, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT,
+    SYS_SYNC, SYS_UNLINK, SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ,
+    TIOCSKANA, TIOCSPGRP, VEOF, VERASE, VKILL, VMIN, VTIME,
 };
 
 /// A kernel-text pointer and an address no user mapping covers.
@@ -1199,12 +1201,12 @@ pub extern "C" fn _start() -> ! {
     let mut empty = [0u8; 0];
     check(read(0, &mut empty) == 0, 332);
 
-    // Console text size: the 1280x800 framebuffer is 160x100 8x8 cells.
+    // Console text size: the 1280x800 framebuffer is 160x50 8x16 cells.
     let mut ws = Winsize::default();
     check(
         tiocgwinsz(0, &mut ws) == 0
             && ws.cols == 160
-            && ws.rows == 100
+            && ws.rows == 50
             && ws.xpixel == 0
             && ws.ypixel == 0,
         333,
@@ -1217,6 +1219,33 @@ pub extern "C" fn _start() -> ! {
         unsafe { raw_syscall(SYS_IOCTL, 0, TIOCGWINSZ, KERNEL_PTR) } == ERR
             && unsafe { raw_syscall(SYS_IOCTL, 0, TIOCGWINSZ, UNMAPPED_PTR) } == ERR,
         335,
+    );
+
+    // Global PS/2 kana-mode ioctl: default off, on/off round trip, bad value,
+    // non-tty handles and hostile pointers.
+    let mut kana = 1u64;
+    check(tiocgkana(0, &mut kana) == 0 && kana == 0, 341);
+    check(
+        tiocskana(0, true) == 0 && tiocgkana(0, &mut kana) == 0 && kana == 1,
+        341,
+    );
+    check(
+        tiocskana(0, false) == 0 && tiocgkana(0, &mut kana) == 0 && kana == 0,
+        341,
+    );
+    check(
+        tiocgkana(1, &mut kana) == -1 && tiocskana(1, true) == -1 && tiocgkana(99, &mut kana) == -1,
+        342,
+    );
+    let bad_kana = 2u64;
+    check(
+        unsafe { raw_syscall(SYS_IOCTL, 0, TIOCGKANA, KERNEL_PTR) } == ERR
+            && unsafe { raw_syscall(SYS_IOCTL, 0, TIOCGKANA, UNMAPPED_PTR) } == ERR
+            && unsafe { raw_syscall(SYS_IOCTL, 0, TIOCSKANA, KERNEL_PTR) } == ERR
+            && unsafe { raw_syscall(SYS_IOCTL, 0, TIOCSKANA, UNMAPPED_PTR) } == ERR
+            && unsafe { raw_syscall(SYS_IOCTL, 0, TIOCSKANA, &bad_kana as *const u64 as u64) }
+                == ERR,
+        343,
     );
 
     // The table has 64 slots (0..63). Fill every one: 0/1/2 are open, the

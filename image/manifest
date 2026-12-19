@@ -12,6 +12,8 @@ data      demo.txt                     scripts/demo.txt
 data      long-file-name.txt           scripts/demo.txt
 data      CONFIG.TXT                    scripts/config.txt
 data      HOSTIN.TXT                    scripts/hostin.txt
+data      jp.txt                        scripts/t/jp.txt
+data      jplines.txt                   scripts/t/jplines.txt
 data      TESTS/CORE.SH                scripts/t/core.sh
 data      TESTS/EXT.SH                 scripts/t/ext.sh
 data      TESTS/KILL.SH                scripts/t/kill.sh
@@ -31,6 +33,8 @@ data      TESTS/LANG.SH                scripts/t/lang.sh
 data      TESTS/BADIF.SH               scripts/t/badif.sh
 data      TESTS/BADDONE.SH             scripts/t/baddone.sh
 data      TESTS/BADFUNC.SH             scripts/t/badfunc.sh
+data      TESTS/JPTOOLS.SH             scripts/t/jptools.sh
+data      TESTS/KANAGUI.SH             scripts/t/kanagui.sh
 app       CRASH.ELF                    build/esp/crash.elf
 app       HELLO.ELF                    build/esp/hello.elf
 app       PROBE.ELF                    build/esp/probe.elf
