@@ -142,3 +142,153 @@ rm src/a
 rmdir src
 cd /tmp
 rm -r aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+cd /
+touch /tmp/mtouch
+ls /tmp/mtouch
+wr /tmp/mkeep abc
+touch /tmp/mkeep
+cat /tmp/mkeep
+ls /tmp/mkeep
+mkdir /tmp/mdir
+touch /tmp/mdir
+touch
+rm /tmp/mtouch
+rm /tmp/mkeep
+rmdir /tmp/mdir
+wr /tmp/mteesrc hello tee
+cat /tmp/mteesrc | tee /tmp/mtee1
+cat /tmp/mtee1
+cat /tmp/mteesrc | tee -a /tmp/mtee1
+cat /tmp/mtee1
+cat /tmp/mteesrc | tee efi
+rm /tmp/mteesrc
+rm /tmp/mtee1
+wr /tmp/mc1 abc
+wr /tmp/mc2 abx
+wr /tmp/mc3 abc
+wr -a /tmp/mc3 d
+cmp /tmp/mc1 /tmp/mc1
+cmp /tmp/mc1 /tmp/mc2
+cmp -s /tmp/mc1 /tmp/mc2
+cmp -l /tmp/mc1 /tmp/mc2
+cmp /tmp/mc1 /tmp/mc3
+cmp /tmp/mc1 /tmp/mnosuch
+cmp /tmp/mc1
+rm /tmp/mc1 /tmp/mc2 /tmp/mc3
+wr /tmp/md1 alpha
+wr -a /tmp/md1 beta
+wr /tmp/md2 alpha
+wr -a /tmp/md2 gamma
+cp /tmp/md1 /tmp/md3
+diff /tmp/md1 /tmp/md3
+echo 2c2 > /tmp/mdexp
+echo '< beta' >> /tmp/mdexp
+echo '> gamma' >> /tmp/mdexp
+diff /tmp/md1 /tmp/md2 > /tmp/mdout
+cmp /tmp/mdout /tmp/mdexp
+diff /tmp/mnosuch /tmp/md1
+diff efi /tmp/md1
+diff /tmp/md1
+tail -n 240 tests/lines.txt > /tmp/m512
+tail -n 240 tests/lines.txt >> /tmp/m512
+head -n 32 tests/lines.txt >> /tmp/m512
+diff /tmp/m512 /tmp/m512
+head -n 511 /tmp/m512 > /tmp/m512b
+echo changed >> /tmp/m512b
+echo 512c512 > /tmp/mdexp512
+echo '< line 32' >> /tmp/mdexp512
+echo '> changed' >> /tmp/mdexp512
+diff /tmp/m512 /tmp/m512b > /tmp/mdout512
+cmp /tmp/mdout512 /tmp/mdexp512
+tail -n 240 tests/lines.txt > /tmp/m513
+tail -n 240 tests/lines.txt >> /tmp/m513
+head -n 33 tests/lines.txt >> /tmp/m513
+diff /tmp/m513 /tmp/m513
+rm /tmp/md1 /tmp/md2 /tmp/md3 /tmp/mdexp /tmp/mdout
+rm /tmp/m512 /tmp/m512b /tmp/m513 /tmp/mdexp512 /tmp/mdout512
+wr /tmp/mhx ABC
+hexdump /tmp/mhx
+hexdump -C /tmp/mhx
+cat /tmp/mhx | hexdump
+hexdump /tmp/mnosuch
+hexdump efi
+hexdump -C /tmp/mhx extra
+rm /tmp/mhx
+mkdir /tmp/mft
+mkdir /tmp/mft/sub
+wr /tmp/mft/a.txt a
+wr /tmp/mft/b.txt b
+wr /tmp/mft/sub/c.txt c
+find /tmp/mft | sort
+find /tmp/mft -name '*.txt' | sort
+find /tmp/mft -name 'b.txt'
+find /tmp/mft/a.txt
+find /tmp/mnosuch
+find -name
+rm -r /tmp/mft
+ps
+wr /tmp/mb64 hi
+base64 /tmp/mb64
+cat /tmp/mb64 | base64
+base64 -w 0 /tmp/mb64 | wc
+base64 /tmp/mb64 > /tmp/mb64e
+base64 -d /tmp/mb64e > /tmp/mb64d
+cmp /tmp/mb64 /tmp/mb64d
+cat /tmp/mb64e | base64 -d
+wr /tmp/mbad invalid
+base64 -d /tmp/mbad
+base64 /tmp/mnosuch
+base64 efi
+base64 -w
+rm /tmp/mb64 /tmp/mb64e /tmp/mb64d /tmp/mbad
+cd /tmp
+mkdir mtsrc
+wr mtsrc/a.txt alpha
+mkdir mtsrc/sub
+wr mtsrc/sub/b.txt beta
+tar -cf mt.tar mtsrc
+tar -tf mt.tar
+mkdir mtx
+cd mtx
+tar -xf ../mt.tar
+cat mtsrc/a.txt
+cat mtsrc/sub/b.txt
+cmp ../mtsrc/a.txt mtsrc/a.txt
+cmp ../mtsrc/sub/b.txt mtsrc/sub/b.txt
+cd /tmp
+rm -r mtx
+wr mnot.tar hello
+tar -tf mnot.tar
+tar -tf mtnosuch
+tar -cf mbad.tar mtnosuch
+tar -cf mroot.tar /
+wr /tmp/mabs.b64 L2V2aWwudHh0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAwMDA2NDQAMDAwMDAwMAAwMDAwMDAwADAwMD
+wr -a /tmp/mabs.b64 AwMDAwMDAwADAwMDAwMDAwMDAwADAwNzUxMgAgMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+wr -a /tmp/mabs.b64 AAB1c3RhcgAwMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+wr -a /tmp/mabs.b64 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+wr -a /tmp/mabs.b64 AAA=
+base64 -d /tmp/mabs.b64 > /tmp/mabs.tar
+tar -xf /tmp/mabs.tar
+wr /tmp/mevil.b64 Li4vZXZpbC50eHQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAwMDA2NDQAMDAwMDAwMAAwMDAwMDAwADAwMD
+wr -a /tmp/mevil.b64 AwMDAwMDAwADAwMDAwMDAwMDAwADAwNzY0NgAgMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+wr -a /tmp/mevil.b64 AAB1c3RhcgAwMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+wr -a /tmp/mevil.b64 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+wr -a /tmp/mevil.b64 AAA=
+base64 -d /tmp/mevil.b64 > /tmp/mevil.tar
+tar -xf /tmp/mevil.tar
+cd /tmp
+rm -r mtsrc
+rm mt.tar mnot.tar mbad.tar mroot.tar mabs.b64 mabs.tar mevil.b64 mevil.tar
+cd /
+wr /tmp/mu.txt a
+wr -a /tmp/mu.txt a
+wr -a /tmp/mu.txt b
+wr -a /tmp/mu.txt a
+uniq /tmp/mu.txt
+cat /tmp/mu.txt | uniq
+uniq < /tmp/mu.txt
+uniq /tmp/mnosuch
+uniq efi
+uniq a b
+rm /tmp/mu.txt
+cd /

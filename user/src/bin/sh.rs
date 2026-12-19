@@ -3,7 +3,7 @@
 //! time (echoing it itself, like the kernel shell) and runs it:
 //!
 //! - builtins (`exit`, `echo`, `clear`, `help`, `pid`, `cd`, `pwd`, `exec`, `jobs`, `fg`, `bg`,
-//!   `history`, `true`, `false`), or
+//!   `history`, `true`, `false`, `break`, `continue`), or
 //! - a command: a word without `/` is searched as `<word>.elf` (the word
 //!   itself when it already ends in `.elf`) in `/`, then `/bin`; a word with
 //!   `/` is a path used as given (relative to the current directory), with
@@ -75,9 +75,79 @@
 //! background job started by the script outlives it at EOF, exactly as with an
 //! interactive shell.
 //!
-//! The job table has 16 entries; MAX_PROCS=8 still caps live stages at 7
+//! Control structures: `if cmd; then cmds; [elif cmd; then cmds;]* [else cmds;] fi`,
+//! `for NAME in [WORDS...]; do cmds; done`, `while cmds; do cmds; done`,
+//! `until cmds; do cmds; done`, and the loop builtins `break [N]` /
+//! `continue [N]` (outside a loop they print `sh: break: not in a loop` /
+//! `sh: continue: not in a loop` and return 1). Keywords are recognized only
+//! at command position outside quotes; nested loops are supported and N is
+//! clamped to the current loop depth. Loops/bodies run in the current shell,
+//! so variable assignments and `cd` persist. Newlines and `;` both separate
+//! commands (`then`/`do` may be on the same line after `;` or the next line).
+//! Blocks continue over multiple lines: script mode reads until the block
+//! closes (still echoing each visible line as `$ line`), interactive mode
+//! prompts with `>> ` for continuation lines (distinct from the kernel
+//! shell's `> ` prompt). Unclosed blocks at EOF or
+//! unexpected keywords print `sh: syntax error` (script EOF exits nonzero
+//! after the done marker); a bad input line sets `$?` to 1 and the shell or
+//! script continues with the next input.
+//!
+//! Comments: outside quotes `#` starts a comment to end of line when it is at
+//! the start of a word (start of line, after whitespace, or after an unquoted
+//! operator); `foo#bar`, `'#'` and a backslash-escaped `#` are literal.
+//! Script mode still skips whole comment-only lines without echoing them.
+//!
+//! Wave 5 additions:
+//! - `test EXPR...` / `[ EXPR... ]` builtin. Expressions support the string
+//!   operators `-z`, `-n`, `=`, `!=`, integer operators `-eq`, `-ne`, `-lt`,
+//!   `-le`, `-gt`, `-ge` (signed i64 with optional +/-), file operators `-e`,
+//!   `-f`, `-d`, `-s` (via `stat`), negation `!`, `-a` (AND), `-o` (OR), and
+//!   grouping `(`...`)`. Precedence is `!` > `-a` > `-o`; both sides of
+//!   `-a`/`-o` are evaluated (no short-circuit). A single argument is true
+//!   iff non-empty; zero arguments is false (status 1). Status is 0 true, 1
+//!   false, 2 usage/syntax/invalid number with `sh: test: ...` messages.
+//! - Arithmetic expansion `$(( ... ))` in unquoted and double-quoted text
+//!   (never single quotes). It parses nested parentheses, whitespace, decimal
+//!   literals, shell variable names (unset/empty -> 0; non-decimal -> error),
+//!   unary `+ - !`, binary `* / % + -`, `<< >>`, `< <= > >= == !=`, `& ^ |`,
+//!   and `&& ||` (results 0/1). Precedence is C-like (`||`, `&&`, `|`, `^`,
+//!   `&`, equality, relational, shifts, additive, multiplicative, unary).
+//!   All arithmetic is wrapping 64-bit signed; `/` and `%` by zero are
+//!   errors; literal accumulation and shift counts use wrapping semantics
+//!   (shift counts are masked to 6 bits by Rust's `wrapping_shl`/`shr`).
+//!   Errors print `sh: arithmetic: ...`, set `$?` to 1, and do not run the
+//!   command or assignment. Expansion yields signed decimal text.
+//! - Functions `name() { commands; }` (one or more lines; `name` is
+//!   `[A-Za-z_][A-Za-z0-9_]*`, up to 32 bytes). The table holds 8 functions,
+//!   each body up to 512 bytes (static `.bss`, no heap). Function bodies are
+//!   stored as raw shell text and parsed/executed with the same compound,
+//!   pipeline, redirection, control, `test` and arithmetic syntax; a function
+//!   call runs in the current shell so variables and `cd` persist. Positional
+//!   parameters `$1`..`$9`, `$#` and `$0` (function name inside a function,
+//!   `sh` at top level; braced single-digit/`#` forms also accepted) are
+//!   saved/restored on a bounded stack (8 recursion levels, each argument up
+//!   to 128 bytes; `$#` is the total argument count, extra arguments beyond
+//!   9 are counted but not addressable). `return [N]` returns from the current
+//!   function (default: previous `$?`; outside a function: `sh: return: not in
+//!   a function`, status 1). Function names are valid identifiers; at command
+//!   lookup, control keywords/function definitions are handled first, special
+//!   builtins (`exit`, `exec`, `return`, `break`, `continue`) are never
+//!   overridden, and user-defined functions take precedence over regular
+//!   builtins and external commands. Like builtins, functions cannot be
+//!   pipeline stages and background `&` executes them in the current shell.
+//!   Recursion deeper than 8 prints `sh: too deeply nested` and returns 1.
+//!
+//! Limits (fixed buffers, no allocator): 256 bytes per physical input line
+//! (existing limit), 2048 bytes total for one multi-line compound command,
+//! 512 raw tokens in a compound command, 8 nested control constructs, 64
+//! expanded words per simple command or `for` word list, 4 pipeline stages,
+//! and 16 list items on a single-line simple command. Exceeding a buffer
+//! prints `sh: command too long` / `sh: too many tokens` / `sh: too many
+//! words` and returns 1.
+//!
+//! The job table has 16 entries; MAX_PROCS=16 still caps live stages at 15
 //! beside the shell. No allocator: buffers are fixed arrays on the stack, and
-//! variables/history/jobs live in statics.
+//! variables/history/jobs/functions/positional frames live in statics.
 
 #![no_std]
 #![no_main]
@@ -96,6 +166,15 @@ use ulib::{
 /// Longest input line. The kernel editor accepts 1024 bytes; sh keeps its own
 /// 256-byte command limit and consumes (but does not store) the rest.
 const MAX_LINE: usize = 256;
+/// Maximum total bytes in one multi-line compound command (including the
+/// newlines inserted between physical lines).
+const MAX_CMD: usize = 2048;
+/// Raw token storage size for a compound command.
+const CMD_BUF: usize = MAX_CMD + 1;
+/// Maximum raw tokens (words/operators/keywords) in one compound command.
+const MAX_RTOK: usize = 512;
+/// Maximum nested `if`/`for`/`while`/`until` constructs.
+const MAX_NESTING: u8 = 8;
 /// `MAX_LINE` + NUL for the last word.
 const LINE_BUF: usize = MAX_LINE + 1;
 /// Expanded history line buffer.
@@ -108,8 +187,19 @@ const TOK_BUF: usize = 4096;
 const WORD_BUF: usize = 256;
 /// Most list items (`;`/`&&`/`||`/`&`) on a line.
 const MAX_LIST: usize = 16;
+/// Shell functions and their fixed-size static storage.
+const MAX_FUNCS: usize = 8;
+const FUNC_NAME_MAX: usize = 32;
+const FUNC_BODY_MAX: usize = 512;
+/// Maximum active function recursion depth (also positional-frame depth).
+const MAX_FUNC_DEPTH: u8 = 8;
+/// Positional parameters `$1`..`$9`; longest stored argument value.
+const POS_MAX: usize = 9;
+const POS_ARG_MAX: usize = 128;
+/// Maximum `test` expression nesting (parentheses/negations).
+const MAX_TEST_DEPTH: u8 = 16;
 /// Shell variables (not exported; the kernel has no exec environment).
-const VAR_MAX: usize = 16;
+const VAR_MAX: usize = 32;
 const VAR_NAME_MAX: usize = 32;
 const VAR_VALUE_MAX: usize = 256;
 /// Executed-line history ring and line buffer.
@@ -122,11 +212,16 @@ const PATH_BUF: usize = MAX_LINE + 16;
 /// Directories searched for a command word without `/`, in order.
 const SEARCH_DIRS: [&[u8]; 2] = [b"/", b"/bin/"];
 
-const HELP: &str = "builtins: exit [code], echo <args...>, clear, help, pid, cd [dir], pwd, exec <cmd> [args...], jobs, fg [N], bg [N], history, true, false\n\
-quotes: '...' literal, \"...\" with $NAME/${NAME}/$?, \\ escapes the next byte (inside double quotes for $, \" and \\)\n\
-vars: NAME=value (shell-only, not exported); $NAME/${NAME}/$?; undefined is empty\n\
+const HELP: &str = "builtins: exit [code], echo <args...>, clear, help, pid, cd [dir], pwd, exec <cmd> [args...], jobs, fg [N], bg [N], history, true, false, break [N], continue [N], return [N], test EXPR, [ EXPR ]\n\
+quotes: '...' literal, \"...\" with $NAME/${NAME}/$?/$0..$9/$#, \\ escapes the next byte (inside double quotes for $, \" and \\)\n\
+vars: NAME=value (shell-only, not exported); $NAME/${NAME}/$?/$0..$9/$#; undefined is empty\n\
+arith: $((expr)) i64 wrapping + - * / % << >> < <= > >= == != & ^ | && || !; variables decimal, unset 0\n\
 lists: cmd1; cmd2, cmd1 && cmd2, cmd1 || cmd2; a trailing & backgrounds the preceding pipeline; $? is the last status\n\
-pipeline/redir: cmd1 | cmd2, <, >, >>; builtins cannot be pipeline stages; glob * and ? use the mount-aware case rule\n\
+pipeline/redir: cmd1 | cmd2, <, >, >>; builtins/functions cannot be pipeline stages; glob * and ? use the mount-aware case rule\n\
+control: if ... then ... [elif ... then ...] [else ...] fi; for NAME in ...; do ... done; while/until ...; do ... done; break [N]; continue [N]; return [N]\n\
+test: -z -n = != -eq -ne -lt -le -gt -ge -e -f -d -s ! -a -o ( ) (precedence ! > -a > -o)\n\
+functions: name() { cmds; } (up to 8 functions, 512 B body, recursion 8, $0..$9/$#); functions override regular builtins/external, not special builtins\n\
+comments: # starts a comment at the start of an unquoted word; multi-line blocks use >> continuation in interactive mode\n\
 history: 32 executed lines (not history itself); history prints numbers; !! repeats the last, !N runs line N (not in quotes)\n";
 
 /// Result of `read_line`.
@@ -203,6 +298,66 @@ const NO_VAR: Var = Var {
 
 static mut VARS: [Var; VAR_MAX] = [NO_VAR; VAR_MAX];
 static mut LAST_STATUS: u64 = 0;
+/// Active loop nesting for `break`/`continue` validation.
+static mut LOOP_DEPTH: u64 = 0;
+/// Pending loop control (0 none, 1 break, 2 continue) and remaining levels.
+static mut CONTROL_KIND: u8 = 0;
+static mut CONTROL_LEVELS: u64 = 0;
+const CONTROL_BREAK: u8 = 1;
+const CONTROL_CONTINUE: u8 = 2;
+const CONTROL_RETURN: u8 = 3;
+/// Active function recursion depth and positional-parameter frames.
+static mut FUNC_DEPTH: u8 = 0;
+static mut FUNCS: [Func; MAX_FUNCS] = [NO_FUNC; MAX_FUNCS];
+static mut POS_STACK: [PosFrame; MAX_FUNC_DEPTH as usize] = [NO_POS; MAX_FUNC_DEPTH as usize];
+#[derive(Clone, Copy)]
+struct Func {
+    used: bool,
+    name_len: u8,
+    name: [u8; FUNC_NAME_MAX],
+    body_len: u16,
+    body: [u8; FUNC_BODY_MAX],
+}
+const NO_FUNC: Func = Func {
+    used: false,
+    name_len: 0,
+    name: [0; FUNC_NAME_MAX],
+    body_len: 0,
+    body: [0; FUNC_BODY_MAX],
+};
+#[derive(Clone, Copy)]
+struct PosFrame {
+    argc: u8,
+    n: u8,
+    name_len: u8,
+    name: [u8; FUNC_NAME_MAX],
+    lens: [u16; POS_MAX],
+    vals: [[u8; POS_ARG_MAX]; POS_MAX],
+}
+const NO_POS: PosFrame = PosFrame {
+    argc: 0,
+    n: 0,
+    name_len: 0,
+    name: [0; FUNC_NAME_MAX],
+    lens: [0; POS_MAX],
+    vals: [[0; POS_ARG_MAX]; POS_MAX],
+};
+#[allow(clippy::deref_addrof)]
+fn funcs() -> &'static mut [Func; MAX_FUNCS] {
+    unsafe { &mut *(&raw mut FUNCS) }
+}
+#[allow(clippy::deref_addrof)]
+fn pos_stack() -> &'static mut [PosFrame; MAX_FUNC_DEPTH as usize] {
+    unsafe { &mut *(&raw mut POS_STACK) }
+}
+fn func_depth() -> u8 {
+    unsafe { core::ptr::read(&raw const FUNC_DEPTH) }
+}
+fn set_func_depth(d: u8) {
+    unsafe {
+        core::ptr::write(&raw mut FUNC_DEPTH, d);
+    }
+}
 
 #[allow(clippy::deref_addrof)]
 fn vars() -> &'static mut [Var; VAR_MAX] {
@@ -211,6 +366,41 @@ fn vars() -> &'static mut [Var; VAR_MAX] {
 
 fn status() -> u64 {
     unsafe { core::ptr::read(&raw const LAST_STATUS) }
+}
+
+fn loop_depth() -> u64 {
+    unsafe { core::ptr::read(&raw const LOOP_DEPTH) }
+}
+
+fn set_loop_depth(d: u64) {
+    unsafe {
+        core::ptr::write(&raw mut LOOP_DEPTH, d);
+    }
+}
+
+fn control_kind() -> u8 {
+    unsafe { core::ptr::read(&raw const CONTROL_KIND) }
+}
+
+fn control_levels() -> u64 {
+    unsafe { core::ptr::read(&raw const CONTROL_LEVELS) }
+}
+
+fn set_control(kind: u8, levels: u64) {
+    unsafe {
+        core::ptr::write(&raw mut CONTROL_KIND, kind);
+        core::ptr::write(&raw mut CONTROL_LEVELS, levels);
+    }
+}
+
+fn set_control_levels(levels: u64) {
+    unsafe {
+        core::ptr::write(&raw mut CONTROL_LEVELS, levels);
+    }
+}
+
+fn clear_control() {
+    set_control(0, 0);
 }
 
 fn set_status(s: u64) {
@@ -499,6 +689,19 @@ fn history_expand(input: &[u8], out: &mut [u8; HIST_BUF]) -> Result<usize, &'sta
             }
             continue;
         }
+        // Arithmetic expansion may contain `!`/`!=`/`!!`; copy it verbatim
+        // so history expansion never rewrites part of an arithmetic expression.
+        if b == b'$' && i + 2 < input.len() && input[i + 1] == b'(' && input[i + 2] == b'(' {
+            let end = arith_end(input, i)?;
+            let n = end - i;
+            if o + n > HIST_BUF {
+                return Err("line too long\n");
+            }
+            out[o..o + n].copy_from_slice(&input[i..end]);
+            o += n;
+            i = end;
+            continue;
+        }
         if !double && b == b'!' {
             let mut n = 0u64;
             let mut j = i + 1;
@@ -602,6 +805,10 @@ fn split_list(line: &[u8], out: &mut [ListItem; MAX_LIST]) -> Result<usize, &'st
         }
         if b == b'\\' {
             i += 2;
+            continue;
+        }
+        if b == b'$' && i + 2 < line.len() && line[i + 1] == b'(' && line[i + 2] == b'(' {
+            i = arith_end(line, i)?;
             continue;
         }
         let mut sep_len = 1usize;
@@ -1203,6 +1410,516 @@ fn tokenize(
     Ok(n)
 }
 
+/// Strict signed decimal i64 parser (optional +/-; rejects whitespace, empty,
+/// and out-of-range values).
+fn parse_i64_strict(s: &[u8]) -> Option<i64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut neg = false;
+    if s[0] == b'+' || s[0] == b'-' {
+        neg = s[0] == b'-';
+        i = 1;
+        if i == s.len() {
+            return None;
+        }
+    }
+    let mut mag: u64 = 0;
+    while i < s.len() {
+        let d = s[i].wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        mag = mag.checked_mul(10)?.checked_add(d as u64)?;
+        i += 1;
+    }
+    if neg {
+        if mag == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else if mag <= i64::MAX as u64 {
+            Some(-(mag as i64))
+        } else {
+            None
+        }
+    } else if mag <= i64::MAX as u64 {
+        Some(mag as i64)
+    } else {
+        None
+    }
+}
+
+/// Append the decimal text of `v` to the word (signed; `i64::MIN` handled).
+fn push_i64(
+    word: &mut [u8; WORD_BUF],
+    mask: &mut [bool; WORD_BUF],
+    wlen: &mut usize,
+    v: i64,
+    quoted: bool,
+) -> Result<(), &'static str> {
+    if v < 0 {
+        word_push(word, mask, wlen, b'-', quoted)?;
+    }
+    let mut mag = if v < 0 {
+        v.wrapping_neg() as u64
+    } else {
+        v as u64
+    };
+    if mag == 0 {
+        return word_push(word, mask, wlen, b'0', quoted);
+    }
+    let mut digits = [0u8; 20];
+    let mut k = digits.len();
+    while mag > 0 {
+        k -= 1;
+        digits[k] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+    }
+    while k < digits.len() {
+        word_push(word, mask, wlen, digits[k], quoted)?;
+        k += 1;
+    }
+    Ok(())
+}
+
+fn pos_count() -> usize {
+    let d = func_depth();
+    if d == 0 {
+        0
+    } else {
+        pos_stack()[(d - 1) as usize].argc as usize
+    }
+}
+
+/// Copy `$0`/`$1`..`$9` into `out` for arithmetic numeric conversion.
+fn pos_value_to(idx: usize, out: &mut [u8; POS_ARG_MAX]) -> usize {
+    let d = func_depth();
+    if idx == 0 {
+        if d == 0 {
+            let b = b"sh";
+            out[..b.len()].copy_from_slice(b);
+            return b.len();
+        }
+        let f = &pos_stack()[(d - 1) as usize];
+        let n = f.name_len as usize;
+        out[..n].copy_from_slice(&f.name[..n]);
+        return n;
+    }
+    if d > 0 && idx <= POS_MAX {
+        let f = &pos_stack()[(d - 1) as usize];
+        if idx <= f.n as usize {
+            let len = f.lens[idx - 1] as usize;
+            out[..len].copy_from_slice(&f.vals[idx - 1][..len]);
+            return len;
+        }
+    }
+    0
+}
+
+/// Push `$0` (function name or `sh`), `$#`, or `$1`..`$9` (empty if absent).
+fn push_positional(
+    word: &mut [u8; WORD_BUF],
+    mask: &mut [bool; WORD_BUF],
+    wlen: &mut usize,
+    idx: usize,
+    quoted: bool,
+) -> Result<(), &'static str> {
+    let d = func_depth();
+    if idx == 0 {
+        if d == 0 {
+            for &b in b"sh" {
+                word_push(word, mask, wlen, b, quoted)?;
+            }
+        } else {
+            let f = &pos_stack()[(d - 1) as usize];
+            let n = f.name_len as usize;
+            for k in 0..n {
+                word_push(word, mask, wlen, f.name[k], quoted)?;
+            }
+        }
+        return Ok(());
+    }
+    if d > 0 && idx <= POS_MAX {
+        let f = &pos_stack()[(d - 1) as usize];
+        if idx <= f.n as usize {
+            let len = f.lens[idx - 1] as usize;
+            for k in 0..len {
+                word_push(word, mask, wlen, f.vals[idx - 1][k], quoted)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Find the end of `$((...))` starting at `start` (the `$`); nested parens
+/// inside the expression are counted, and the final two `)` close it.
+fn arith_end(cmd: &[u8], start: usize) -> Result<usize, &'static str> {
+    let mut i = start + 3;
+    let mut depth = 0usize;
+    while i < cmd.len() {
+        match cmd[i] {
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if depth > 0 {
+                    depth -= 1;
+                    i += 1;
+                } else if i + 1 < cmd.len() && cmd[i + 1] == b')' {
+                    return Ok(i + 2);
+                } else {
+                    return Err("arithmetic: missing '))'\n");
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Err("arithmetic: missing '))'\n")
+}
+
+struct Arith<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Arith<'a> {
+    fn ws(&mut self) {
+        while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\r' | b'\n') {
+            self.i += 1;
+        }
+    }
+
+    fn parse(mut self) -> Result<i64, &'static str> {
+        self.ws();
+        if self.i >= self.s.len() {
+            return Err("arithmetic: syntax error\n");
+        }
+        let v = self.parse_or()?;
+        self.ws();
+        if self.i != self.s.len() {
+            return Err("arithmetic: syntax error\n");
+        }
+        Ok(v)
+    }
+
+    fn parse_or(&mut self) -> Result<i64, &'static str> {
+        let mut v = self.parse_and()?;
+        loop {
+            self.ws();
+            if self.i + 1 < self.s.len() && self.s[self.i] == b'|' && self.s[self.i + 1] == b'|' {
+                self.i += 2;
+                let r = self.parse_and()?;
+                v = if v != 0 || r != 0 { 1 } else { 0 };
+            } else {
+                break;
+            }
+        }
+        Ok(v)
+    }
+
+    fn parse_and(&mut self) -> Result<i64, &'static str> {
+        let mut v = self.parse_bit_or()?;
+        loop {
+            self.ws();
+            if self.i + 1 < self.s.len() && self.s[self.i] == b'&' && self.s[self.i + 1] == b'&' {
+                self.i += 2;
+                let r = self.parse_bit_or()?;
+                v = if v != 0 && r != 0 { 1 } else { 0 };
+            } else {
+                break;
+            }
+        }
+        Ok(v)
+    }
+
+    fn parse_bit_or(&mut self) -> Result<i64, &'static str> {
+        let mut v = self.parse_bit_xor()?;
+        loop {
+            self.ws();
+            if self.i < self.s.len()
+                && self.s[self.i] == b'|'
+                && !(self.i + 1 < self.s.len() && self.s[self.i + 1] == b'|')
+            {
+                self.i += 1;
+                let r = self.parse_bit_xor()?;
+                v |= r;
+            } else {
+                break;
+            }
+        }
+        Ok(v)
+    }
+
+    fn parse_bit_xor(&mut self) -> Result<i64, &'static str> {
+        let mut v = self.parse_bit_and()?;
+        loop {
+            self.ws();
+            if self.i < self.s.len() && self.s[self.i] == b'^' {
+                self.i += 1;
+                let r = self.parse_bit_and()?;
+                v ^= r;
+            } else {
+                break;
+            }
+        }
+        Ok(v)
+    }
+
+    fn parse_bit_and(&mut self) -> Result<i64, &'static str> {
+        let mut v = self.parse_equality()?;
+        loop {
+            self.ws();
+            if self.i < self.s.len()
+                && self.s[self.i] == b'&'
+                && !(self.i + 1 < self.s.len() && self.s[self.i + 1] == b'&')
+            {
+                self.i += 1;
+                let r = self.parse_equality()?;
+                v &= r;
+            } else {
+                break;
+            }
+        }
+        Ok(v)
+    }
+
+    fn parse_equality(&mut self) -> Result<i64, &'static str> {
+        let mut v = self.parse_relational()?;
+        loop {
+            self.ws();
+            if self.i + 1 < self.s.len() && self.s[self.i] == b'=' && self.s[self.i + 1] == b'=' {
+                self.i += 2;
+                let r = self.parse_relational()?;
+                v = if v == r { 1 } else { 0 };
+            } else if self.i + 1 < self.s.len()
+                && self.s[self.i] == b'!'
+                && self.s[self.i + 1] == b'='
+            {
+                self.i += 2;
+                let r = self.parse_relational()?;
+                v = if v != r { 1 } else { 0 };
+            } else {
+                break;
+            }
+        }
+        Ok(v)
+    }
+
+    fn parse_relational(&mut self) -> Result<i64, &'static str> {
+        let mut v = self.parse_shift()?;
+        loop {
+            self.ws();
+            let op;
+            if self.i + 1 < self.s.len() && self.s[self.i] == b'<' && self.s[self.i + 1] == b'=' {
+                op = 1;
+                self.i += 2;
+            } else if self.i + 1 < self.s.len()
+                && self.s[self.i] == b'>'
+                && self.s[self.i + 1] == b'='
+            {
+                op = 2;
+                self.i += 2;
+            } else if self.i < self.s.len() && self.s[self.i] == b'<' {
+                op = 3;
+                self.i += 1;
+            } else if self.i < self.s.len() && self.s[self.i] == b'>' {
+                op = 4;
+                self.i += 1;
+            } else {
+                break;
+            }
+            let r = self.parse_shift()?;
+            v = match op {
+                1 => (v <= r) as i64,
+                2 => (v >= r) as i64,
+                3 => (v < r) as i64,
+                _ => (v > r) as i64,
+            };
+        }
+        Ok(v)
+    }
+
+    fn parse_shift(&mut self) -> Result<i64, &'static str> {
+        let mut v = self.parse_additive()?;
+        loop {
+            self.ws();
+            if self.i + 1 < self.s.len() && self.s[self.i] == b'<' && self.s[self.i + 1] == b'<' {
+                self.i += 2;
+                let r = self.parse_additive()?;
+                v = v.wrapping_shl(r as u32);
+            } else if self.i + 1 < self.s.len()
+                && self.s[self.i] == b'>'
+                && self.s[self.i + 1] == b'>'
+            {
+                self.i += 2;
+                let r = self.parse_additive()?;
+                v = v.wrapping_shr(r as u32);
+            } else {
+                break;
+            }
+        }
+        Ok(v)
+    }
+
+    fn parse_additive(&mut self) -> Result<i64, &'static str> {
+        let mut v = self.parse_multiplicative()?;
+        loop {
+            self.ws();
+            if self.i < self.s.len() && self.s[self.i] == b'+' {
+                self.i += 1;
+                let r = self.parse_multiplicative()?;
+                v = v.wrapping_add(r);
+            } else if self.i < self.s.len() && self.s[self.i] == b'-' {
+                self.i += 1;
+                let r = self.parse_multiplicative()?;
+                v = v.wrapping_sub(r);
+            } else {
+                break;
+            }
+        }
+        Ok(v)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<i64, &'static str> {
+        let mut v = self.parse_unary()?;
+        loop {
+            self.ws();
+            if self.i >= self.s.len() {
+                break;
+            }
+            let op = self.s[self.i];
+            if op != b'*' && op != b'/' && op != b'%' {
+                break;
+            }
+            self.i += 1;
+            let r = self.parse_unary()?;
+            if op == b'*' {
+                v = v.wrapping_mul(r);
+            } else if op == b'/' {
+                if r == 0 {
+                    return Err("arithmetic: division by zero\n");
+                }
+                v = v.wrapping_div(r);
+            } else {
+                if r == 0 {
+                    return Err("arithmetic: modulo by zero\n");
+                }
+                v = v.wrapping_rem(r);
+            }
+        }
+        Ok(v)
+    }
+
+    fn parse_unary(&mut self) -> Result<i64, &'static str> {
+        self.ws();
+        if self.i < self.s.len() {
+            match self.s[self.i] {
+                b'+' => {
+                    self.i += 1;
+                    return self.parse_unary();
+                }
+                b'-' => {
+                    self.i += 1;
+                    return Ok(self.parse_unary()?.wrapping_neg());
+                }
+                b'!' => {
+                    self.i += 1;
+                    return Ok(if self.parse_unary()? == 0 { 1 } else { 0 });
+                }
+                _ => {}
+            }
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Result<i64, &'static str> {
+        self.ws();
+        if self.i >= self.s.len() {
+            return Err("arithmetic: syntax error\n");
+        }
+        let b = self.s[self.i];
+        if b == b'(' {
+            self.i += 1;
+            let v = self.parse_or()?;
+            self.ws();
+            if self.i >= self.s.len() || self.s[self.i] != b')' {
+                return Err("arithmetic: syntax error\n");
+            }
+            self.i += 1;
+            return Ok(v);
+        }
+        if b.is_ascii_digit() {
+            let mut v: u64 = 0;
+            while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+                v = v
+                    .wrapping_mul(10)
+                    .wrapping_add((self.s[self.i] - b'0') as u64);
+                self.i += 1;
+            }
+            return Ok(v as i64);
+        }
+        if b == b'$' || b.is_ascii_alphabetic() || b == b'_' {
+            if b == b'$' {
+                self.i += 1;
+                if self.i >= self.s.len() {
+                    return Err("arithmetic: syntax error\n");
+                }
+                if self.s[self.i] == b'?' {
+                    self.i += 1;
+                    return Ok(status() as i64);
+                }
+                if self.s[self.i] == b'#' {
+                    self.i += 1;
+                    return Ok(pos_count() as i64);
+                }
+                if self.s[self.i].is_ascii_digit() {
+                    let idx = (self.s[self.i] - b'0') as usize;
+                    self.i += 1;
+                    let mut out = [0u8; POS_ARG_MAX];
+                    let n = pos_value_to(idx, &mut out);
+                    if n == 0 {
+                        return Ok(0);
+                    }
+                    return match parse_i64_strict(&out[..n]) {
+                        Some(v) => Ok(v),
+                        None => Err("arithmetic: invalid variable value\n"),
+                    };
+                }
+            }
+            if self.i >= self.s.len()
+                || !(self.s[self.i].is_ascii_alphabetic() || self.s[self.i] == b'_')
+            {
+                return Err("arithmetic: syntax error\n");
+            }
+            let start = self.i;
+            while self.i < self.s.len()
+                && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_')
+            {
+                self.i += 1;
+            }
+            let name = &self.s[start..self.i];
+            if name.len() > VAR_NAME_MAX {
+                return Err("arithmetic: variable name too long\n");
+            }
+            let mut val = [0u8; VAR_VALUE_MAX];
+            let n = var_value(name, &mut val);
+            if n == 0 {
+                return Ok(0);
+            }
+            return match parse_i64_strict(&val[..n]) {
+                Some(v) => Ok(v),
+                None => Err("arithmetic: invalid variable value\n"),
+            };
+        }
+        Err("arithmetic: syntax error\n")
+    }
+}
+
+fn eval_arith(expr: &[u8]) -> Result<i64, &'static str> {
+    Arith { s: expr, i: 0 }.parse()
+}
+
 /// Expand `$?`, `$NAME`, `${NAME}` at `cmd[i] == b'$'`; returns the new index.
 fn expand_dollar(
     cmd: &[u8],
@@ -1233,6 +1950,25 @@ fn expand_dollar(
         }
         return Ok(j + 1);
     }
+    if j < cmd.len() && cmd[j] == b'#' {
+        *started = true;
+        let count = pos_count() as i64;
+        push_i64(word, mask, wlen, count, quoted)?;
+        return Ok(j + 1);
+    }
+    if j < cmd.len() && cmd[j].is_ascii_digit() {
+        *started = true;
+        let idx = (cmd[j] - b'0') as usize;
+        push_positional(word, mask, wlen, idx, quoted)?;
+        return Ok(j + 1);
+    }
+    if j + 1 < cmd.len() && cmd[j] == b'(' && cmd[j + 1] == b'(' {
+        *started = true;
+        let end = arith_end(cmd, i)?;
+        let v = eval_arith(&cmd[j + 2..end - 2])?;
+        push_i64(word, mask, wlen, v, quoted)?;
+        return Ok(end);
+    }
     let mut name = [0u8; VAR_NAME_MAX];
     let mut nlen = 0usize;
     if j < cmd.len() && cmd[j] == b'{' {
@@ -1247,6 +1983,17 @@ fn expand_dollar(
         }
         if j == cmd.len() {
             return Err("syntax error\n");
+        }
+        if nlen == 1 && name[0] == b'#' {
+            *started = true;
+            let count = pos_count() as i64;
+            push_i64(word, mask, wlen, count, quoted)?;
+            return Ok(j + 1);
+        }
+        if nlen == 1 && name[0].is_ascii_digit() {
+            *started = true;
+            push_positional(word, mask, wlen, (name[0] - b'0') as usize, quoted)?;
+            return Ok(j + 1);
         }
         if !valid_var_name(&name[..nlen]) {
             return Err("bad variable name\n");
@@ -1514,6 +2261,193 @@ fn open_redirs(
     Some((infd, outfd))
 }
 
+fn test_is_binop(op: &[u8]) -> bool {
+    matches!(
+        op,
+        b"=" | b"!=" | b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge"
+    )
+}
+
+fn test_binop(op: &[u8], l: &[u8], r: &[u8]) -> Result<bool, &'static str> {
+    if op == b"=" {
+        return Ok(l == r);
+    }
+    if op == b"!=" {
+        return Ok(l != r);
+    }
+    let a = parse_i64_strict(l).ok_or("invalid number\n")?;
+    let b = parse_i64_strict(r).ok_or("invalid number\n")?;
+    Ok(match op {
+        b"-eq" => a == b,
+        b"-ne" => a != b,
+        b"-lt" => a < b,
+        b"-le" => a <= b,
+        b"-gt" => a > b,
+        b"-ge" => a >= b,
+        _ => return Err("syntax error\n"),
+    })
+}
+
+struct TestParser<'a> {
+    args: &'a [&'a CStr],
+    pos: usize,
+    depth: u8,
+}
+
+impl<'a> TestParser<'a> {
+    fn peek(&self) -> Option<&'a [u8]> {
+        self.args.get(self.pos).map(|a| a.to_bytes())
+    }
+
+    fn parse_or(&mut self) -> Result<bool, &'static str> {
+        let mut v = self.parse_and()?;
+        loop {
+            if self.peek() != Some(b"-o") {
+                break;
+            }
+            self.pos += 1;
+            let r = self.parse_and()?;
+            v = v || r;
+        }
+        Ok(v)
+    }
+
+    fn parse_and(&mut self) -> Result<bool, &'static str> {
+        let mut v = self.parse_not()?;
+        loop {
+            if self.peek() != Some(b"-a") {
+                break;
+            }
+            self.pos += 1;
+            let r = self.parse_not()?;
+            v = v && r;
+        }
+        Ok(v)
+    }
+
+    fn parse_not(&mut self) -> Result<bool, &'static str> {
+        if self.depth >= MAX_TEST_DEPTH {
+            return Err("too deeply nested\n");
+        }
+        if self.peek() == Some(b"!") {
+            self.pos += 1;
+            if self.pos >= self.args.len() {
+                return Err("missing argument\n");
+            }
+            return Ok(!self.parse_not()?);
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Result<bool, &'static str> {
+        if self.depth >= MAX_TEST_DEPTH {
+            return Err("too deeply nested\n");
+        }
+        let Some(t) = self.peek() else {
+            return Err("missing argument\n");
+        };
+        if t == b"(" {
+            self.pos += 1;
+            let mut sub = TestParser {
+                args: self.args,
+                pos: self.pos,
+                depth: self.depth + 1,
+            };
+            let v = sub.parse_or()?;
+            if sub.peek() != Some(b")") {
+                return Err("missing ')'\n");
+            }
+            self.pos = sub.pos + 1;
+            return Ok(v);
+        }
+        if t == b")" {
+            return Err("unexpected ')'\n");
+        }
+        if matches!(t, b"-z" | b"-n" | b"-e" | b"-f" | b"-d" | b"-s") {
+            let op = t;
+            self.pos += 1;
+            let Some(arg) = self.args.get(self.pos) else {
+                return Err("missing argument\n");
+            };
+            self.pos += 1;
+            let bytes = arg.to_bytes();
+            let v = match op {
+                b"-z" => bytes.is_empty(),
+                b"-n" => !bytes.is_empty(),
+                b"-e" | b"-f" | b"-d" | b"-s" => {
+                    let mut st = Stat { size: 0, kind: 0 };
+                    let ok = stat(arg, &mut st) == 0;
+                    match op {
+                        b"-e" => ok,
+                        b"-f" => ok && st.kind == KIND_FILE as u64,
+                        b"-d" => ok && st.kind == KIND_DIR as u64,
+                        _ => ok && st.size > 0,
+                    }
+                }
+                _ => false,
+            };
+            return Ok(v);
+        }
+        let left = self.args[self.pos];
+        self.pos += 1;
+        let lb = left.to_bytes();
+        if let Some(op) = self.peek() {
+            if test_is_binop(op) {
+                self.pos += 1;
+                let Some(right) = self.args.get(self.pos) else {
+                    return Err("missing argument\n");
+                };
+                self.pos += 1;
+                return test_binop(op, lb, right.to_bytes());
+            }
+        }
+        Ok(!lb.is_empty())
+    }
+}
+
+fn run_test(argv: &[&CStr], bracket: bool) -> u64 {
+    let args: &[&CStr] = if bracket {
+        if argv.len() < 2 || argv[argv.len() - 1].to_bytes() != b"]" {
+            write_all(STDOUT_FILENO, b"sh: test: ");
+            puts("missing ']'\n");
+            return 2;
+        }
+        &argv[1..argv.len() - 1]
+    } else {
+        &argv[1..]
+    };
+    if args.is_empty() {
+        return 1;
+    }
+    if args.len() == 1 {
+        return if !args[0].to_bytes().is_empty() { 0 } else { 1 };
+    }
+    let mut p = TestParser {
+        args,
+        pos: 0,
+        depth: 0,
+    };
+    match p.parse_or() {
+        Ok(v) if p.pos == args.len() => {
+            if v {
+                0
+            } else {
+                1
+            }
+        }
+        Ok(_) => {
+            write_all(STDOUT_FILENO, b"sh: test: ");
+            puts("syntax error\n");
+            2
+        }
+        Err(msg) => {
+            write_all(STDOUT_FILENO, b"sh: test: ");
+            puts(msg);
+            2
+        }
+    }
+}
+
 /// Run builtin `argv` (with stdout possibly redirected by the caller) and
 /// return its status for `$?`.
 fn run_builtin(argv: &[&CStr]) -> u64 {
@@ -1639,6 +2573,76 @@ fn run_builtin(argv: &[&CStr]) -> u64 {
                 n += 1;
             }
         }
+    } else if cmd == b"test" || cmd == b"[" {
+        ret = run_test(argv, cmd == b"[");
+    } else if cmd == b"return" {
+        if func_depth() == 0 {
+            report(b"return", "not in a function\n");
+            ret = 1;
+        } else if argc > 2 {
+            report(b"return", "too many arguments\n");
+            ret = 1;
+        } else {
+            let mut code = status();
+            let mut ok = true;
+            if argc == 2 {
+                match parse_u64(argv[1].to_bytes()) {
+                    Some(v) => code = v,
+                    None => {
+                        report(b"return", "numeric argument required\n");
+                        ret = 1;
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                set_control(CONTROL_RETURN, code);
+                ret = 0;
+            }
+        }
+    } else if cmd == b"break" || cmd == b"continue" {
+        let is_break = cmd == b"break";
+        if argc > 2 {
+            report(cmd, "too many arguments\n");
+            ret = 1;
+        } else {
+            let n = if argc == 1 {
+                Some(1)
+            } else {
+                match parse_u64(argv[1].to_bytes()) {
+                    Some(v) if v > 0 => Some(v),
+                    _ => None,
+                }
+            };
+            match n {
+                None => {
+                    report(cmd, "numeric argument required\n");
+                    ret = 1;
+                }
+                Some(1) if loop_depth() == 0 => {
+                    report(cmd, "not in a loop\n");
+                    ret = 1;
+                }
+                Some(n) => {
+                    let depth = loop_depth();
+                    if depth == 0 {
+                        report(cmd, "not in a loop\n");
+                        ret = 1;
+                    } else {
+                        let levels = if n > depth { depth } else { n };
+                        set_control(
+                            if is_break {
+                                CONTROL_BREAK
+                            } else {
+                                CONTROL_CONTINUE
+                            },
+                            levels,
+                        );
+                        ret = 0;
+                    }
+                }
+            }
+        }
     } else if cmd == b"true" {
     } else {
         ret = 1;
@@ -1661,6 +2665,16 @@ fn is_builtin(cmd: &[u8]) -> bool {
         || cmd == b"history"
         || cmd == b"true"
         || cmd == b"false"
+        || cmd == b"break"
+        || cmd == b"continue"
+        || cmd == b"return"
+        || cmd == b"test"
+        || cmd == b"["
+}
+
+/// Special builtins are never overridden by shell functions.
+fn is_special_builtin(cmd: &[u8]) -> bool {
+    matches!(cmd, b"exit" | b"exec" | b"return" | b"break" | b"continue")
 }
 
 /// Most background jobs.
@@ -2111,27 +3125,37 @@ fn run_line(
         s += 1;
     }
 
-    // Builtins: single stage only, stdout redirection around the call.
+    let first = argv[0][0].to_bytes();
+    let special = is_special_builtin(first);
+    let fidx = if special { None } else { find_func(first) };
+    let builtin = is_builtin(first);
+    let shell_cmd = fidx.is_some() || builtin;
+    // Builtins and functions: single stage only, stdout redirection around
+    // the call. Special builtins are never overridden by functions.
     s = 0;
     while s < p.stages {
-        if is_builtin(argv[s][0].to_bytes()) && p.stages > 1 {
-            report(
-                argv[s][0].to_bytes(),
-                "builtin cannot be used in a pipeline\n",
-            );
-            return 1;
+        let c = argv[s][0].to_bytes();
+        if p.stages > 1 {
+            if !is_special_builtin(c) && find_func(c).is_some() {
+                report(c, "function cannot be used in a pipeline\n");
+                return 1;
+            }
+            if is_builtin(c) {
+                report(c, "builtin cannot be used in a pipeline\n");
+                return 1;
+            }
         }
         s += 1;
     }
     // A background pipeline needs a free job slot before anything starts.
-    if background && !is_builtin(argv[0][0].to_bytes()) && jobs().iter().all(|j| j.used) {
+    if background && !shell_cmd && jobs().iter().all(|j| j.used) {
         puts("sh: too many jobs\n");
         return 1;
     }
     let Some((infd, outfd)) = open_redirs(buf, starts, ends, p) else {
         return 1;
     };
-    if is_builtin(argv[0][0].to_bytes()) {
+    if shell_cmd {
         let mut saved = -1;
         if outfd >= 0 {
             saved = dup(STDOUT_FILENO);
@@ -2142,7 +3166,11 @@ fn run_line(
         }
         close_opt(outfd);
         close_opt(infd);
-        let st = run_builtin(&argv[0][..p.len[0]]);
+        let st = if let Some(fi) = fidx {
+            run_function(fi, &argv[0][..p.len[0]])
+        } else {
+            run_builtin(&argv[0][..p.len[0]])
+        };
         if saved >= 0 {
             dup2(saved as u64, STDOUT_FILENO); // drops the file: flushed here
             close(saved as u64);
@@ -2383,6 +3411,1173 @@ fn script_done(path: &CStr) {
     write_all(STDOUT_FILENO, b" done\n");
 }
 
+/// Effective length of `line` after removing an unquoted `#` comment that
+/// starts a word (start of line, after whitespace, or after an operator).
+fn comment_len(line: &[u8]) -> usize {
+    let mut i = 0usize;
+    let mut single = false;
+    let mut double = false;
+    let mut in_word = false;
+    while i < line.len() {
+        let b = line[i];
+        if single {
+            if b == b'\'' {
+                single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if double {
+            if b == b'\\' && i + 1 < line.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                single = true;
+                in_word = true;
+                i += 1;
+            }
+            b'"' => {
+                double = true;
+                in_word = true;
+                i += 1;
+            }
+            b'\\' => {
+                in_word = true;
+                i += if i + 1 < line.len() { 2 } else { 1 };
+            }
+            b'#' if !in_word => return i,
+            b' ' | b'\t' => {
+                in_word = false;
+                i += 1;
+            }
+            b';' | b'&' | b'|' | b'<' | b'>' => {
+                in_word = false;
+                i += 1;
+            }
+            _ => {
+                in_word = true;
+                i += 1;
+            }
+        }
+    }
+    line.len()
+}
+
+/// Raw token kinds for the compound-command parser.
+const RT_WORD: u8 = 0;
+const RT_SEP: u8 = 1;
+const RT_AND: u8 = 2;
+const RT_OR: u8 = 3;
+const RT_BG: u8 = 4;
+const RT_PIPE: u8 = 5;
+const RT_REDIR: u8 = 6;
+
+#[derive(Clone, Copy)]
+struct RawTok {
+    start: u16,
+    end: u16,
+    kind: u8,
+}
+
+const NO_RTOK: RawTok = RawTok {
+    start: 0,
+    end: 0,
+    kind: RT_WORD,
+};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kw {
+    If,
+    Then,
+    Elif,
+    Else,
+    Fi,
+    For,
+    Do,
+    Done,
+    While,
+    Until,
+}
+
+/// Raw lexer for compound commands. It keeps quote/backslash bytes in the
+/// span (the simple-command tokenizer expands them later) and turns newlines
+/// into separators. Never expands variables or globs.
+fn raw_tokenize(src: &[u8], out: &mut [RawTok; MAX_RTOK]) -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < src.len() {
+        let b = src[i];
+        if b == b' ' || b == b'\t' {
+            i += 1;
+            continue;
+        }
+        let (kind, len) = match b {
+            b'\n' | b';' => (RT_SEP, 1usize),
+            b'&' => {
+                if i + 1 < src.len() && src[i + 1] == b'&' {
+                    (RT_AND, 2)
+                } else {
+                    (RT_BG, 1)
+                }
+            }
+            b'|' => {
+                if i + 1 < src.len() && src[i + 1] == b'|' {
+                    (RT_OR, 2)
+                } else {
+                    (RT_PIPE, 1)
+                }
+            }
+            b'<' => (RT_REDIR, 1),
+            b'>' => {
+                if i + 1 < src.len() && src[i + 1] == b'>' {
+                    (RT_REDIR, 2)
+                } else {
+                    (RT_REDIR, 1)
+                }
+            }
+            _ => {
+                let start = i;
+                let mut single = false;
+                let mut double = false;
+                while i < src.len() {
+                    let c = src[i];
+                    if single {
+                        if c == b'\'' {
+                            single = false;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if double {
+                        if c == b'\\' && i + 1 < src.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if c == b'"' {
+                            double = false;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if c == b'\'' {
+                        single = true;
+                        i += 1;
+                        continue;
+                    }
+                    if c == b'"' {
+                        double = true;
+                        i += 1;
+                        continue;
+                    }
+                    if c == b'\\' && i + 1 < src.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if c == b'$' && i + 2 < src.len() && src[i + 1] == b'(' && src[i + 2] == b'(' {
+                        i = arith_end(src, i)?;
+                        continue;
+                    }
+                    if c == b'{' && i > start && src[i - 1] == b')' {
+                        break;
+                    }
+                    if c == b' '
+                        || c == b'\t'
+                        || c == b'\n'
+                        || c == b';'
+                        || c == b'&'
+                        || c == b'|'
+                        || c == b'<'
+                        || c == b'>'
+                    {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i == start {
+                    i += 1;
+                    (RT_WORD, 1)
+                } else {
+                    (RT_WORD, i - start)
+                }
+            }
+        };
+        if kind == RT_WORD {
+            if n == MAX_RTOK {
+                return Err("too many tokens\n");
+            }
+            out[n] = RawTok {
+                start: i.saturating_sub(len) as u16,
+                end: i as u16,
+                kind,
+            };
+            n += 1;
+        } else {
+            if n == MAX_RTOK {
+                return Err("too many tokens\n");
+            }
+            out[n] = RawTok {
+                start: i as u16,
+                end: (i + len) as u16,
+                kind,
+            };
+            n += 1;
+            i += len;
+        }
+    }
+    Ok(n)
+}
+
+fn kw_at(src: &[u8], tok: RawTok) -> Option<Kw> {
+    if tok.kind != RT_WORD {
+        return None;
+    }
+    let w = &src[tok.start as usize..tok.end as usize];
+    match w {
+        b"if" => Some(Kw::If),
+        b"then" => Some(Kw::Then),
+        b"elif" => Some(Kw::Elif),
+        b"else" => Some(Kw::Else),
+        b"fi" => Some(Kw::Fi),
+        b"for" => Some(Kw::For),
+        b"do" => Some(Kw::Do),
+        b"done" => Some(Kw::Done),
+        b"while" => Some(Kw::While),
+        b"until" => Some(Kw::Until),
+        _ => None,
+    }
+}
+
+fn word_is(src: &[u8], tok: RawTok, want: &[u8]) -> bool {
+    tok.kind == RT_WORD && &src[tok.start as usize..tok.end as usize] == want
+}
+
+fn is_list_op(kind: u8) -> bool {
+    matches!(kind, RT_SEP | RT_AND | RT_OR | RT_BG)
+}
+
+fn func_header_bool(w: &[u8]) -> bool {
+    w.len() >= 2 && &w[w.len() - 2..] == b"()"
+}
+
+fn func_header_name(w: &[u8]) -> Result<Option<&[u8]>, &'static str> {
+    if !func_header_bool(w) {
+        return Ok(None);
+    }
+    let name = &w[..w.len() - 2];
+    if name.is_empty() {
+        return Err("syntax error\n");
+    }
+    if name.len() > FUNC_NAME_MAX {
+        return Err("function name too long\n");
+    }
+    if !valid_var_name(name) {
+        return Err("bad function name\n");
+    }
+    Ok(Some(name))
+}
+
+fn find_func(name: &[u8]) -> Option<usize> {
+    let fs = funcs();
+    let mut i = 0usize;
+    while i < MAX_FUNCS {
+        if fs[i].used && &fs[i].name[..fs[i].name_len as usize] == name {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn set_func(name: &[u8], body: &[u8]) -> Result<(), &'static str> {
+    if body.len() > FUNC_BODY_MAX {
+        return Err("function body too long\n");
+    }
+    let fs = funcs();
+    let mut idx = MAX_FUNCS;
+    let mut i = 0usize;
+    while i < MAX_FUNCS {
+        if fs[i].used && &fs[i].name[..fs[i].name_len as usize] == name {
+            idx = i;
+            break;
+        }
+        if !fs[i].used && idx == MAX_FUNCS {
+            idx = i;
+        }
+        i += 1;
+    }
+    if idx == MAX_FUNCS {
+        return Err("too many functions\n");
+    }
+    let f = &mut fs[idx];
+    *f = NO_FUNC;
+    f.used = true;
+    f.name_len = name.len() as u8;
+    f.name[..name.len()].copy_from_slice(name);
+    f.body_len = body.len() as u16;
+    f.body[..body.len()].copy_from_slice(body);
+    Ok(())
+}
+
+/// Find the matching bare `}` closing a function body opened at `open`.
+fn find_func_close(
+    src: &[u8],
+    toks: &[RawTok],
+    open: usize,
+    end: usize,
+) -> Result<usize, &'static str> {
+    let mut depth = 1usize;
+    let mut cmd_pos = true;
+    let mut expect_brace = false;
+    let mut i = open + 1;
+    while i < end {
+        let tok = toks[i];
+        if expect_brace {
+            if tok.kind == RT_WORD && word_is(src, tok, b"{") {
+                depth += 1;
+                expect_brace = false;
+                cmd_pos = true;
+                i += 1;
+                continue;
+            }
+            return Err("syntax error\n");
+        }
+        match tok.kind {
+            RT_SEP | RT_AND | RT_OR | RT_BG | RT_PIPE => cmd_pos = true,
+            RT_REDIR => {}
+            RT_WORD if cmd_pos => {
+                let w = &src[tok.start as usize..tok.end as usize];
+                if w == b"}" {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(i);
+                    }
+                    cmd_pos = false;
+                } else if w == b"{" {
+                    return Err("syntax error\n");
+                } else if let Some(k) = kw_at(src, tok) {
+                    match k {
+                        Kw::Then | Kw::Elif | Kw::Else | Kw::Do => cmd_pos = true,
+                        _ => cmd_pos = false,
+                    }
+                } else if func_header_bool(w) {
+                    expect_brace = true;
+                    cmd_pos = false;
+                } else {
+                    cmd_pos = false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Err("syntax error\n")
+}
+
+/// Run a stored function in the current shell with a fresh positional frame.
+fn run_function(idx: usize, argv: &[&CStr]) -> u64 {
+    let depth = func_depth();
+    if depth >= MAX_FUNC_DEPTH {
+        puts("sh: too deeply nested\n");
+        return 1;
+    }
+    let (fname, flen, body, blen) = {
+        let fs = funcs();
+        if idx >= MAX_FUNCS || !fs[idx].used {
+            return 1;
+        }
+        let flen = fs[idx].name_len as usize;
+        let mut fname = [0u8; FUNC_NAME_MAX];
+        fname[..flen].copy_from_slice(&fs[idx].name[..flen]);
+        let blen = fs[idx].body_len as usize;
+        let mut body = [0u8; FUNC_BODY_MAX];
+        body[..blen].copy_from_slice(&fs[idx].body[..blen]);
+        (fname, flen, body, blen)
+    };
+    let nargs = argv.len().saturating_sub(1);
+    let mut frame = NO_POS;
+    frame.argc = nargs.min(255) as u8;
+    frame.n = nargs.min(POS_MAX) as u8;
+    frame.name_len = flen as u8;
+    frame.name[..flen].copy_from_slice(&fname[..flen]);
+    let mut k = 0usize;
+    while k < frame.n as usize {
+        let b = argv[k + 1].to_bytes();
+        if b.len() > POS_ARG_MAX {
+            puts("sh: function argument too long\n");
+            return 1;
+        }
+        frame.lens[k] = b.len() as u16;
+        frame.vals[k][..b.len()].copy_from_slice(b);
+        k += 1;
+    }
+    pos_stack()[depth as usize] = frame;
+    set_func_depth(depth + 1);
+    let mut rtoks = [NO_RTOK; MAX_RTOK];
+    let res = match raw_tokenize(&body[..blen], &mut rtoks) {
+        Ok(ntoks) => run_list(&body[..blen], &rtoks[..ntoks], 0, ntoks, &[], 0, true),
+        Err(msg) => Err(msg),
+    };
+    set_func_depth(depth);
+    match res {
+        Err(msg) => {
+            clear_control();
+            puts("sh: ");
+            puts(msg);
+            1
+        }
+        Ok(r) => {
+            if r.stop.is_some() {
+                clear_control();
+                puts("sh: syntax error\n");
+                1
+            } else if r.control {
+                let kind = control_kind();
+                let val = control_levels();
+                if kind == CONTROL_RETURN {
+                    clear_control();
+                    set_status(val);
+                    val
+                } else {
+                    // break/continue propagate to the caller's loop.
+                    set_status(r.st);
+                    r.st
+                }
+            } else {
+                set_status(r.st);
+                r.st
+            }
+        }
+    }
+}
+
+fn run_func_def(
+    src: &[u8],
+    toks: &[RawTok],
+    header_i: usize,
+    end: usize,
+    nest: u8,
+    exec: bool,
+) -> Result<BranchRes, &'static str> {
+    let htok = toks[header_i];
+    let hw = &src[htok.start as usize..htok.end as usize];
+    let Some(name) = func_header_name(hw)? else {
+        return Err("syntax error\n");
+    };
+    if header_i + 1 >= end || !word_is(src, toks[header_i + 1], b"{") {
+        return Err("syntax error\n");
+    }
+    let open = header_i + 1;
+    let close = find_func_close(src, toks, open, end)?;
+    let body_start = open + 1;
+    let _ = run_list(src, toks, body_start, close, &[], nest, false)?;
+    let body: &[u8] = if body_start < close {
+        &src[toks[body_start].start as usize..toks[close - 1].end as usize]
+    } else {
+        &[]
+    };
+    if body.len() > FUNC_BODY_MAX {
+        return Err("function body too long\n");
+    }
+    if exec {
+        set_func(name, body)?;
+    }
+    Ok(BranchRes {
+        next: close + 1,
+        st: 0,
+        control: false,
+    })
+}
+
+/// Scan raw tokens for the compound nesting depth and whether any structural
+/// keyword/function-definition appears at command position. Incomplete blocks
+/// have depth > 0; function-body braces count toward the depth.
+fn scan_depth(src: &[u8], toks: &[RawTok]) -> (i32, bool) {
+    let mut kw_depth = 0i32;
+    let mut brace_depth = 0i32;
+    let mut expect_brace = false;
+    let mut saw = false;
+    let mut cmd_pos = true;
+    for &tok in toks {
+        if expect_brace {
+            if tok.kind == RT_WORD && word_is(src, tok, b"{") {
+                brace_depth += 1;
+                saw = true;
+                expect_brace = false;
+                cmd_pos = true;
+                continue;
+            }
+            expect_brace = false;
+            saw = true;
+            cmd_pos = true;
+        }
+        match tok.kind {
+            RT_SEP | RT_AND | RT_OR | RT_BG | RT_PIPE => cmd_pos = true,
+            RT_REDIR => {}
+            RT_WORD if cmd_pos => match kw_at(src, tok) {
+                Some(Kw::If | Kw::For | Kw::While | Kw::Until) => {
+                    kw_depth += 1;
+                    saw = true;
+                    cmd_pos = true;
+                }
+                Some(Kw::Then | Kw::Elif | Kw::Else | Kw::Do) => {
+                    saw = true;
+                    cmd_pos = true;
+                }
+                Some(Kw::Fi | Kw::Done) => {
+                    saw = true;
+                    kw_depth -= 1;
+                    cmd_pos = false;
+                }
+                None => {
+                    let w = &src[tok.start as usize..tok.end as usize];
+                    if w == b"}" {
+                        saw = true;
+                        if brace_depth > 0 {
+                            brace_depth -= 1;
+                        }
+                        cmd_pos = false;
+                    } else if w == b"{" {
+                        saw = true;
+                        cmd_pos = false;
+                    } else if func_header_bool(w) {
+                        saw = true;
+                        expect_brace = true;
+                        cmd_pos = false;
+                    } else {
+                        cmd_pos = false;
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    (kw_depth + brace_depth, saw)
+}
+
+fn has_tokens(toks: &[RawTok], start: usize, end: usize) -> bool {
+    let mut i = start;
+    while i < end {
+        if toks[i].kind != RT_SEP {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+struct BranchRes {
+    next: usize,
+    st: u64,
+    control: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ListRes {
+    st: u64,
+    next: usize,
+    stop: Option<Kw>,
+    control: bool,
+}
+
+/// Run (or only scan when `exec` is false) a command list over `toks[i..end]`
+/// until one of `stops` appears at command position or the range ends.
+fn run_list(
+    src: &[u8],
+    toks: &[RawTok],
+    mut i: usize,
+    end: usize,
+    stops: &[Kw],
+    nest: u8,
+    exec: bool,
+) -> Result<ListRes, &'static str> {
+    let mut st = if exec { status() } else { 0 };
+    let mut run = true;
+    loop {
+        while i < end && toks[i].kind == RT_SEP {
+            i += 1;
+        }
+        if i >= end {
+            return Ok(ListRes {
+                st,
+                next: i,
+                stop: None,
+                control: false,
+            });
+        }
+        if let Some(k) = kw_at(src, toks[i]) {
+            if stops.contains(&k) {
+                return Ok(ListRes {
+                    st,
+                    next: i,
+                    stop: Some(k),
+                    control: false,
+                });
+            }
+            let r = match k {
+                Kw::If => run_if(src, toks, i, end, nest, exec && run)?,
+                Kw::For => run_for(src, toks, i, end, nest, exec && run)?,
+                Kw::While => run_while(src, toks, i, false, end, nest, exec && run)?,
+                Kw::Until => run_while(src, toks, i, true, end, nest, exec && run)?,
+                _ => return Err("syntax error\n"),
+            };
+            i = r.next;
+            if exec && run {
+                st = r.st;
+                set_status(st);
+                if r.control {
+                    return Ok(ListRes {
+                        st,
+                        next: i,
+                        stop: None,
+                        control: true,
+                    });
+                }
+            }
+            // A compound command must be followed by a separator, a list
+            // operator, or the end of the range.
+            if i >= end {
+                return Ok(ListRes {
+                    st,
+                    next: i,
+                    stop: None,
+                    control: false,
+                });
+            }
+            let kind = toks[i].kind;
+            match kind {
+                RT_SEP => {
+                    i += 1;
+                    run = true;
+                }
+                RT_AND | RT_OR => {
+                    i += 1;
+                    if i >= end
+                        || toks[i].kind == RT_SEP
+                        || matches!(toks[i].kind, RT_AND | RT_OR | RT_BG)
+                    {
+                        return Err("syntax error\n");
+                    }
+                    if let Some(k2) = kw_at(src, toks[i]) {
+                        if !matches!(k2, Kw::If | Kw::For | Kw::While | Kw::Until) {
+                            return Err("syntax error\n");
+                        }
+                    }
+                    run = if kind == RT_AND { st == 0 } else { st != 0 };
+                }
+                _ => return Err("syntax error\n"),
+            }
+            continue;
+        }
+        if toks[i].kind == RT_WORD {
+            let w = &src[toks[i].start as usize..toks[i].end as usize];
+            if func_header_bool(w) {
+                let r = run_func_def(src, toks, i, end, nest, exec && run)?;
+                i = r.next;
+                if exec && run {
+                    st = r.st;
+                    set_status(st);
+                    if r.control {
+                        return Ok(ListRes {
+                            st,
+                            next: i,
+                            stop: None,
+                            control: true,
+                        });
+                    }
+                }
+                if i >= end {
+                    return Ok(ListRes {
+                        st,
+                        next: i,
+                        stop: None,
+                        control: false,
+                    });
+                }
+                let kind = toks[i].kind;
+                match kind {
+                    RT_SEP => {
+                        i += 1;
+                        run = true;
+                    }
+                    RT_AND | RT_OR => {
+                        i += 1;
+                        if i >= end
+                            || toks[i].kind == RT_SEP
+                            || matches!(toks[i].kind, RT_AND | RT_OR | RT_BG)
+                        {
+                            return Err("syntax error\n");
+                        }
+                        if let Some(k2) = kw_at(src, toks[i]) {
+                            if !matches!(k2, Kw::If | Kw::For | Kw::While | Kw::Until) {
+                                return Err("syntax error\n");
+                            }
+                        }
+                        run = if kind == RT_AND { st == 0 } else { st != 0 };
+                    }
+                    _ => return Err("syntax error\n"),
+                }
+                continue;
+            }
+            if w == b"{" || w == b"}" {
+                return Err("syntax error\n");
+            }
+        }
+        // Simple pipeline/command: everything up to the next list operator.
+        if matches!(toks[i].kind, RT_AND | RT_OR | RT_BG) {
+            return Err("syntax error\n");
+        }
+        let start_i = i;
+        while i < end && !is_list_op(toks[i].kind) {
+            i += 1;
+        }
+        if i == start_i {
+            return Err("syntax error\n");
+        }
+        let bg = i < end && toks[i].kind == RT_BG;
+        if exec && run {
+            let bs = toks[start_i].start as usize;
+            let be = toks[i - 1].end as usize;
+            st = run_command(&src[bs..be], bg);
+            set_status(st);
+            if control_kind() != 0 {
+                return Ok(ListRes {
+                    st,
+                    next: i,
+                    stop: None,
+                    control: true,
+                });
+            }
+        }
+        if i >= end {
+            return Ok(ListRes {
+                st,
+                next: i,
+                stop: None,
+                control: false,
+            });
+        }
+        let kind = toks[i].kind;
+        match kind {
+            RT_SEP => {
+                i += 1;
+                run = true;
+            }
+            RT_BG => {
+                i += 1;
+                if i < end && matches!(toks[i].kind, RT_AND | RT_OR | RT_BG) {
+                    return Err("syntax error\n");
+                }
+                run = true;
+            }
+            RT_AND | RT_OR => {
+                i += 1;
+                if i >= end
+                    || toks[i].kind == RT_SEP
+                    || matches!(toks[i].kind, RT_AND | RT_OR | RT_BG)
+                {
+                    return Err("syntax error\n");
+                }
+                if let Some(k2) = kw_at(src, toks[i]) {
+                    if !matches!(k2, Kw::If | Kw::For | Kw::While | Kw::Until) {
+                        return Err("syntax error\n");
+                    }
+                }
+                run = if kind == RT_AND { st == 0 } else { st != 0 };
+            }
+            _ => return Err("syntax error\n"),
+        }
+    }
+}
+
+fn run_if(
+    src: &[u8],
+    toks: &[RawTok],
+    if_i: usize,
+    end: usize,
+    nest: u8,
+    exec: bool,
+) -> Result<BranchRes, &'static str> {
+    if nest >= MAX_NESTING {
+        return Err("too deeply nested\n");
+    }
+    let cond_start = if_i + 1;
+    let sc = run_list(src, toks, cond_start, end, &[Kw::Then], nest + 1, false)?;
+    if sc.stop != Some(Kw::Then) {
+        return Err("syntax error\n");
+    }
+    let then_pos = sc.next;
+    if !has_tokens(toks, cond_start, then_pos) {
+        return Err("syntax error\n");
+    }
+    let mut cond: Option<(usize, usize)> = Some((cond_start, then_pos));
+    let mut body_start = then_pos + 1;
+    let mut matched = false;
+    let mut result_st = 0u64;
+    loop {
+        let sb = run_list(
+            src,
+            toks,
+            body_start,
+            end,
+            &[Kw::Elif, Kw::Else, Kw::Fi],
+            nest + 1,
+            false,
+        )?;
+        let Some(stop_kw) = sb.stop else {
+            return Err("syntax error\n");
+        };
+        let body_end = sb.next;
+        if exec && !matched {
+            match cond {
+                Some((cs, ce)) => {
+                    let r = run_list(src, toks, cs, ce, &[], nest + 1, true)?;
+                    if r.control {
+                        return Ok(BranchRes {
+                            next: body_end,
+                            st: r.st,
+                            control: true,
+                        });
+                    }
+                    result_st = r.st;
+                    set_status(result_st);
+                    if r.st == 0 {
+                        matched = true;
+                        let b = run_list(src, toks, body_start, body_end, &[], nest + 1, true)?;
+                        result_st = b.st;
+                        set_status(result_st);
+                        if b.control {
+                            return Ok(BranchRes {
+                                next: body_end,
+                                st: result_st,
+                                control: true,
+                            });
+                        }
+                    }
+                }
+                None => {
+                    matched = true;
+                    let b = run_list(src, toks, body_start, body_end, &[], nest + 1, true)?;
+                    result_st = b.st;
+                    set_status(result_st);
+                    if b.control {
+                        return Ok(BranchRes {
+                            next: body_end,
+                            st: result_st,
+                            control: true,
+                        });
+                    }
+                }
+            }
+        }
+        match stop_kw {
+            Kw::Elif => {
+                let cs = body_end + 1;
+                let sc2 = run_list(src, toks, cs, end, &[Kw::Then], nest + 1, false)?;
+                if sc2.stop != Some(Kw::Then) {
+                    return Err("syntax error\n");
+                }
+                let tp = sc2.next;
+                if !has_tokens(toks, cs, tp) {
+                    return Err("syntax error\n");
+                }
+                cond = Some((cs, tp));
+                body_start = tp + 1;
+            }
+            Kw::Else => {
+                let bs = body_end + 1;
+                let sc2 = run_list(src, toks, bs, end, &[Kw::Fi], nest + 1, false)?;
+                if sc2.stop != Some(Kw::Fi) {
+                    return Err("syntax error\n");
+                }
+                let else_end = sc2.next;
+                if exec && !matched {
+                    let b = run_list(src, toks, bs, else_end, &[], nest + 1, true)?;
+                    result_st = b.st;
+                    set_status(result_st);
+                    if b.control {
+                        return Ok(BranchRes {
+                            next: else_end + 1,
+                            st: result_st,
+                            control: true,
+                        });
+                    }
+                }
+                return Ok(BranchRes {
+                    next: else_end + 1,
+                    st: if exec { result_st } else { 0 },
+                    control: false,
+                });
+            }
+            Kw::Fi => {
+                if !matched {
+                    result_st = 0;
+                }
+                return Ok(BranchRes {
+                    next: body_end + 1,
+                    st: if exec { result_st } else { 0 },
+                    control: false,
+                });
+            }
+            _ => return Err("syntax error\n"),
+        }
+    }
+}
+
+fn run_for(
+    src: &[u8],
+    toks: &[RawTok],
+    for_i: usize,
+    end: usize,
+    nest: u8,
+    exec: bool,
+) -> Result<BranchRes, &'static str> {
+    if nest >= MAX_NESTING {
+        return Err("too deeply nested\n");
+    }
+    let mut i = for_i + 1;
+    if i >= end || toks[i].kind != RT_WORD {
+        return Err("syntax error\n");
+    }
+    let name_tok = i;
+    i += 1;
+    if i >= end || !word_is(src, toks[i], b"in") {
+        return Err("syntax error\n");
+    }
+    i += 1;
+    let words_start = i;
+    while i < end && toks[i].kind == RT_WORD {
+        i += 1;
+    }
+    let words_end = i;
+    if i >= end || toks[i].kind != RT_SEP {
+        return Err("syntax error\n");
+    }
+    while i < end && toks[i].kind == RT_SEP {
+        i += 1;
+    }
+    if i >= end || !word_is(src, toks[i], b"do") {
+        return Err("syntax error\n");
+    }
+    let do_pos = i;
+    let body_start = do_pos + 1;
+    let sb = run_list(src, toks, body_start, end, &[Kw::Done], nest + 1, false)?;
+    if sb.stop != Some(Kw::Done) {
+        return Err("syntax error\n");
+    }
+    let body_end = sb.next;
+    let after = body_end + 1;
+    if !exec {
+        return Ok(BranchRes {
+            next: after,
+            st: 0,
+            control: false,
+        });
+    }
+    let name = &src[toks[name_tok].start as usize..toks[name_tok].end as usize];
+    if !valid_var_name(name) {
+        return Err("bad variable name\n");
+    }
+    let mut word_buf = [0u8; TOK_BUF];
+    let mut wstarts = [0usize; MAX_TOK];
+    let mut wends = [0usize; MAX_TOK];
+    let nwords = if words_end > words_start {
+        let bs = toks[words_start].start as usize;
+        let be = toks[words_end - 1].end as usize;
+        tokenize(&src[bs..be], &mut word_buf, &mut wstarts, &mut wends)?
+    } else {
+        0
+    };
+    let old_depth = loop_depth();
+    set_loop_depth(old_depth + 1);
+    let mut st = 0u64;
+    let mut ctrl = false;
+    let mut k = 0usize;
+    while k < nwords {
+        let w = &word_buf[wstarts[k]..wends[k]];
+        if !set_var(name, w) {
+            puts("sh: cannot assign variable\n");
+            st = 1;
+            break;
+        }
+        let r = match run_list(src, toks, body_start, body_end, &[], nest + 1, true) {
+            Ok(r) => r,
+            Err(e) => {
+                set_loop_depth(old_depth);
+                return Err(e);
+            }
+        };
+        st = r.st;
+        set_status(st);
+        if r.control {
+            let kind = control_kind();
+            if kind == CONTROL_RETURN {
+                ctrl = true;
+                break;
+            }
+            let levels = control_levels();
+            if levels > 1 {
+                set_control_levels(levels - 1);
+                ctrl = true;
+                break;
+            }
+            clear_control();
+            if kind == CONTROL_BREAK {
+                break;
+            }
+            k += 1;
+            continue;
+        }
+        k += 1;
+    }
+    set_loop_depth(old_depth);
+    set_status(st);
+    Ok(BranchRes {
+        next: after,
+        st,
+        control: ctrl,
+    })
+}
+
+fn run_while(
+    src: &[u8],
+    toks: &[RawTok],
+    kw_i: usize,
+    until: bool,
+    end: usize,
+    nest: u8,
+    exec: bool,
+) -> Result<BranchRes, &'static str> {
+    if nest >= MAX_NESTING {
+        return Err("too deeply nested\n");
+    }
+    let cond_start = kw_i + 1;
+    let sc = run_list(src, toks, cond_start, end, &[Kw::Do], nest + 1, false)?;
+    if sc.stop != Some(Kw::Do) {
+        return Err("syntax error\n");
+    }
+    let do_pos = sc.next;
+    if !has_tokens(toks, cond_start, do_pos) {
+        return Err("syntax error\n");
+    }
+    let body_start = do_pos + 1;
+    let sb = run_list(src, toks, body_start, end, &[Kw::Done], nest + 1, false)?;
+    if sb.stop != Some(Kw::Done) {
+        return Err("syntax error\n");
+    }
+    let body_end = sb.next;
+    let after = body_end + 1;
+    if !exec {
+        return Ok(BranchRes {
+            next: after,
+            st: 0,
+            control: false,
+        });
+    }
+    let old_depth = loop_depth();
+    set_loop_depth(old_depth + 1);
+    let mut result_st = 0u64;
+    let mut ctrl = false;
+    loop {
+        let c = match run_list(src, toks, cond_start, do_pos, &[], nest + 1, true) {
+            Ok(r) => r,
+            Err(e) => {
+                set_loop_depth(old_depth);
+                return Err(e);
+            }
+        };
+        if c.control {
+            let kind = control_kind();
+            if kind == CONTROL_RETURN {
+                ctrl = true;
+                break;
+            }
+            let levels = control_levels();
+            if levels > 1 {
+                set_control_levels(levels - 1);
+                ctrl = true;
+                break;
+            }
+            clear_control();
+            if kind == CONTROL_BREAK {
+                break;
+            }
+            continue;
+        }
+        set_status(c.st);
+        let truth = if until { c.st != 0 } else { c.st == 0 };
+        if !truth {
+            break;
+        }
+        let b = match run_list(src, toks, body_start, body_end, &[], nest + 1, true) {
+            Ok(r) => r,
+            Err(e) => {
+                set_loop_depth(old_depth);
+                return Err(e);
+            }
+        };
+        result_st = b.st;
+        set_status(result_st);
+        if b.control {
+            let kind = control_kind();
+            if kind == CONTROL_RETURN {
+                ctrl = true;
+                break;
+            }
+            let levels = control_levels();
+            if levels > 1 {
+                set_control_levels(levels - 1);
+                ctrl = true;
+                break;
+            }
+            clear_control();
+            if kind == CONTROL_BREAK {
+                break;
+            }
+            continue;
+        }
+    }
+    set_loop_depth(old_depth);
+    set_status(result_st);
+    Ok(BranchRes {
+        next: after,
+        st: result_st,
+        control: ctrl,
+    })
+}
+
+fn run_compound(src: &[u8], toks: &[RawTok]) -> u64 {
+    clear_control();
+    let saved_depth = loop_depth();
+    set_loop_depth(0);
+    let res = run_list(src, toks, 0, toks.len(), &[], 0, true);
+    set_loop_depth(saved_depth);
+    clear_control();
+    match res {
+        Ok(r) => {
+            if r.stop.is_some() {
+                puts("sh: syntax error\n");
+                1
+            } else {
+                r.st
+            }
+        }
+        Err(msg) => {
+            puts("sh: ");
+            puts(msg);
+            1
+        }
+    }
+}
+
 /// Tokenize, expand variables/globs and run one list command.
 fn run_command(raw: &[u8], background: bool) -> u64 {
     let mut tok_buf = [0u8; TOK_BUF];
@@ -2437,6 +4632,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     }
     let mut buf = [0u8; LINE_BUF];
     let mut expanded = [0u8; HIST_BUF];
+    let mut cmd_buf = [0u8; CMD_BUF];
+    let mut rtoks = [NO_RTOK; MAX_RTOK];
     let mut list = [ListItem {
         start: 0,
         end: 0,
@@ -2489,7 +4686,11 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                 }
             }
         };
-        let elen = match history_expand(&buf[..len], &mut expanded) {
+        let clen = comment_len(&buf[..len]);
+        if is_blank(&buf[..clen]) {
+            continue;
+        }
+        let elen = match history_expand(&buf[..clen], &mut expanded) {
             Ok(n) => n,
             Err(msg) => {
                 puts("sh: ");
@@ -2501,7 +4702,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         if !is_blank(&expanded[..elen]) && !history_only(&expanded[..elen]) {
             hist_add(&expanded[..elen]);
         }
-        let nlist = match split_list(&expanded[..elen], &mut list) {
+        let mut ntoks = match raw_tokenize(&expanded[..elen], &mut rtoks) {
             Ok(n) => n,
             Err(msg) => {
                 puts("sh: ");
@@ -2510,25 +4711,124 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                 continue;
             }
         };
-        if nlist == 0 {
+        let (first_depth, saw_keyword) = scan_depth(&expanded[..elen], &rtoks[..ntoks]);
+        if !saw_keyword && first_depth <= 0 {
+            // Existing single-line path (including the MAX_LIST limit and
+            // its exact error messages).
+            let nlist = match split_list(&expanded[..elen], &mut list) {
+                Ok(n) => n,
+                Err(msg) => {
+                    puts("sh: ");
+                    puts(msg);
+                    set_status(1);
+                    continue;
+                }
+            };
+            if nlist == 0 {
+                continue;
+            }
+            let mut st = status();
+            let mut j = 0;
+            while j < nlist {
+                let item = &list[j];
+                let run = j == 0
+                    || match list[j - 1].next {
+                        Sep::Semi => true,
+                        Sep::And => st == 0,
+                        Sep::Or => st != 0,
+                        Sep::End => false,
+                    };
+                if run {
+                    st = run_command(&expanded[item.start..item.end], item.background);
+                    set_status(st);
+                }
+                j += 1;
+            }
             continue;
         }
-        let mut st = status();
-        let mut j = 0;
-        while j < nlist {
-            let item = &list[j];
-            let run = j == 0
-                || match list[j - 1].next {
-                    Sep::Semi => true,
-                    Sep::And => st == 0,
-                    Sep::Or => st != 0,
-                    Sep::End => false,
-                };
-            if run {
-                st = run_command(&expanded[item.start..item.end], item.background);
-                set_status(st);
-            }
-            j += 1;
+        // Compound command (possibly continued over more physical lines).
+        if elen + 1 > MAX_CMD {
+            puts("sh: command too long\n");
+            set_status(1);
+            continue;
         }
+        cmd_buf[..elen].copy_from_slice(&expanded[..elen]);
+        cmd_buf[elen] = b'\n';
+        let mut cmd_len = elen + 1;
+        let mut aborted = false;
+        loop {
+            ntoks = match raw_tokenize(&cmd_buf[..cmd_len], &mut rtoks) {
+                Ok(n) => n,
+                Err(msg) => {
+                    puts("sh: ");
+                    puts(msg);
+                    set_status(1);
+                    aborted = true;
+                    break;
+                }
+            };
+            let (depth, _) = scan_depth(&cmd_buf[..cmd_len], &rtoks[..ntoks]);
+            if depth <= 0 {
+                break;
+            }
+            let cont_len = match script.as_mut() {
+                Some(sc) => match sc.next_visible_line(&mut buf) {
+                    Some(n) => n,
+                    None => {
+                        puts("sh: syntax error\n");
+                        set_status(1);
+                        script_done(sc.path);
+                        sh_quit(1);
+                    }
+                },
+                None => {
+                    puts(">> ");
+                    match read_line(&mut buf) {
+                        Input::Line(n) => n,
+                        Input::Interrupted => {
+                            aborted = true;
+                            break;
+                        }
+                        Input::Eof => {
+                            puts("sh: syntax error\n");
+                            set_status(1);
+                            sh_quit(1);
+                        }
+                    }
+                }
+            };
+            let cclen = comment_len(&buf[..cont_len]);
+            if is_blank(&buf[..cclen]) {
+                continue;
+            }
+            let cel = match history_expand(&buf[..cclen], &mut expanded) {
+                Ok(n) => n,
+                Err(msg) => {
+                    puts("sh: ");
+                    puts(msg);
+                    set_status(1);
+                    aborted = true;
+                    break;
+                }
+            };
+            if !is_blank(&expanded[..cel]) && !history_only(&expanded[..cel]) {
+                hist_add(&expanded[..cel]);
+            }
+            if cmd_len + cel + 1 > MAX_CMD {
+                puts("sh: command too long\n");
+                set_status(1);
+                aborted = true;
+                break;
+            }
+            cmd_buf[cmd_len..cmd_len + cel].copy_from_slice(&expanded[..cel]);
+            cmd_len += cel;
+            cmd_buf[cmd_len] = b'\n';
+            cmd_len += 1;
+        }
+        if aborted {
+            continue;
+        }
+        let st = run_compound(&cmd_buf[..cmd_len], &rtoks[..ntoks]);
+        set_status(st);
     }
 }

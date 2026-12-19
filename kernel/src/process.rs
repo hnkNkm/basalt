@@ -179,6 +179,10 @@ pub enum Wait {
     /// `input` with no queued event; woken by any keyboard/mouse event. The
     /// syscall is re-executed.
     Input,
+    /// `ping`: waiting for an ICMP echo reply or timeout. Woken by
+    /// `wake_ping` when a matching reply arrives and by the timer once
+    /// `until_tick` has passed; the syscall is re-executed.
+    Ping { until_tick: u64 },
     /// `wait_any`: armed entries and deadline live in `Process::wait_any`;
     /// woken when a watched object becomes ready or the deadline expires. The
     /// syscall is re-executed on wake.
@@ -2440,6 +2444,13 @@ pub fn current_pid() -> u64 {
     pcb().pid
 }
 
+/// Whether process `pid` is still alive (not reaped/Dead/Free). Used by the
+/// ping table to reclaim slots left by a killed process.
+pub fn pid_is_alive(pid: u64) -> bool {
+    let s = sched();
+    s.slots.iter().any(|p| p.pid == pid && p.state.is_alive())
+}
+
 /// Map `slot`'s 32 KiB kernel stack into the kernel tables. Frames are
 /// zero-filled so no kernel data leaks between runs. On failure the pages
 /// mapped so far are cleared and freed; intermediate page tables stay.
@@ -4202,6 +4213,21 @@ pub fn wake_udp(sock: usize) {
     }
 }
 
+/// An ICMP echo reply matched a pending ping slot: wake blocked ping waiters
+/// so they re-check their slot and deadlines. Called under the BKL from the
+/// network receive path; it only flips `State`.
+pub fn wake_ping() {
+    let s = sched();
+    if !s.batch_active {
+        return;
+    }
+    for p in s.slots.iter_mut() {
+        if matches!(p.state, State::Blocked(Wait::Ping { .. })) {
+            p.state = State::Runnable;
+        }
+    }
+}
+
 /// TCP state changed (handshake, data, FIN, RST, accept queue or freed
 /// space): wake every TCP-blocked slot and every `wait_any` watching a
 /// socket. Called under the BKL from syscall, close/drop and net-tick context;
@@ -4302,7 +4328,8 @@ pub fn wake_sleepers() {
             State::Blocked(
                 Wait::Sleep { until_tick }
                 | Wait::TtyTimeout { until_tick }
-                | Wait::PtySlaveTimeout { until_tick },
+                | Wait::PtySlaveTimeout { until_tick }
+                | Wait::Ping { until_tick },
             ) if until_tick <= now => {
                 p.state = State::Runnable;
             }

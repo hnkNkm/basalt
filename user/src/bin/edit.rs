@@ -1,8 +1,30 @@
 //! `edit`: a small vi-like full-screen text editor.
 //!
-//! Normal mode: `h/j/k/l`, `0`, `$`, `gg`, `G`, `x`, `i`, `a`, `o`, `O`.
+//! Normal mode: `h/j/k/l`, `0`, `$`, `gg`, `G`, `x`, `i`, `a`, `o`, `O`,
+//! `yy` (yank current line), `dd` (yank + delete current line), `p` (paste
+//! the yanked line after the current line), `u` (one-level undo), `n`
+//! (repeat the last search), and `/pattern` (search forward from the cursor
+//! for a plain, case-sensitive ASCII substring; Enter runs it, Esc/Ctrl-C
+//! cancels, backspace edits, up to 63 chars). A failed search shows
+//! `not found` on the message line.
 //! Insert mode: printable ASCII, Enter, Backspace (0x08/0x7f) and Esc.
-//! Command mode: `:w`, `:q`, `:wq`, `:q!`.
+//! Command mode: `:w`, `:q`, `:wq`, `:q!`, and `:N` (go to 1-based line N,
+//! clamped to 1..line count; `:0` also goes to line 1).
+//!
+//! Undo is one level: a full-buffer snapshot (a second `Vec<u8>` of at most
+//! 64 KiB, allocated on the first modifying command) is taken before `x`,
+//! before entering insert mode (`i`/`a`/`o`/`O`, so one `u` undoes the whole
+//! insert session), before `dd`, and before a successful `p`. `u` restores the
+//! buffer, cursor and dirty flag once and then clears the snapshot (no redo).
+//!
+//! Yank/paste is single-line: `yy` stores the current line's bytes without
+//! its newline; `p` inserts a new line with those bytes after the current
+//! line (creating a newline separator when the current line is the last
+//! unterminated line) and puts the cursor at its start. `dd` yanks the line
+//! and deletes it. Paste refuses a result over 64 KiB (or a yanked line over
+//! 1024 bytes, which cannot occur because edits enforce the line limit).
+//! No arrow-key parsing (the console emits no decoded arrows and ESC is the
+//! mode key); search is ASCII substring only, no regex or backward search.
 //!
 //! The editor puts the console tty in raw mode itself, draws with the P8.0
 //! VT subset (`ESC[2J`, CUP, EL, SGR reverse, DECTCEM), and restores the
@@ -47,6 +69,7 @@ enum Mode {
     Normal,
     Insert,
     Command,
+    Search,
 }
 
 #[derive(Clone, Copy)]
@@ -78,6 +101,19 @@ struct Editor {
     cmd: Vec<u8>,
     msg: Vec<u8>,
     pending_g: bool,
+    pending_y: bool,
+    pending_d: bool,
+    /// One-level undo snapshot (allocated on first modifying command).
+    undo_buf: Vec<u8>,
+    undo_pos: usize,
+    undo_dirty: bool,
+    undo_valid: bool,
+    /// Last search pattern (fixed buffer, no per-key allocation).
+    last_search: [u8; 64],
+    last_len: usize,
+    /// Single-line yank buffer, reused.
+    yank: Vec<u8>,
+    yank_valid: bool,
     /// Last rendered text rows, page x cols, space-filled.
     shadow: Vec<u8>,
     /// Scratch row expansion, cols bytes.
@@ -291,6 +327,16 @@ impl Editor {
             cmd: Vec::new(),
             msg: Vec::new(),
             pending_g: false,
+            pending_y: false,
+            pending_d: false,
+            undo_buf: Vec::new(),
+            undo_pos: 0,
+            undo_dirty: false,
+            undo_valid: false,
+            last_search: [0u8; 64],
+            last_len: 0,
+            yank: Vec::new(),
+            yank_valid: false,
             shadow,
             rowbuf,
             starts,
@@ -475,6 +521,161 @@ impl Editor {
         self.want_col = 0;
     }
 
+    /// Save the full buffer/cursor/dirty state for the one-level undo.
+    fn snapshot(&mut self) {
+        self.undo_buf.clear();
+        self.undo_buf.extend_from_slice(&self.buf);
+        self.undo_pos = self.pos;
+        self.undo_dirty = self.dirty;
+        self.undo_valid = true;
+    }
+
+    fn undo(&mut self) {
+        if !self.undo_valid {
+            self.show_error("nothing to undo");
+            return;
+        }
+        self.buf.clear();
+        self.buf.extend_from_slice(&self.undo_buf);
+        self.pos = self.undo_pos.min(self.buf.len());
+        self.dirty = self.undo_dirty;
+        self.undo_valid = false;
+        self.mode = Mode::Normal;
+        self.clamp_normal();
+        self.want_col = self.display_col(self.pos);
+    }
+
+    fn yank_line(&mut self) {
+        let start = self.line_start(self.pos);
+        let end = self.line_end(start);
+        self.yank.clear();
+        self.yank.extend_from_slice(&self.buf[start..end]);
+        self.yank_valid = true;
+        self.msg.clear();
+    }
+
+    fn delete_current_line(&mut self) {
+        let len = self.buf.len();
+        if len == 0 {
+            return;
+        }
+        let start = self.line_start(self.pos);
+        let end = self.line_end(start);
+        let (rstart, rend) = if end < len {
+            (start, end + 1)
+        } else if start > 0 {
+            (start - 1, end)
+        } else {
+            (0, end)
+        };
+        if rend <= rstart {
+            return;
+        }
+        self.yank.clear();
+        self.yank.extend_from_slice(&self.buf[start..end]);
+        self.yank_valid = true;
+        self.snapshot();
+        let _ = self.buf.drain(rstart..rend);
+        self.pos = rstart.min(self.buf.len());
+        self.clamp_normal();
+        self.dirty = true;
+        self.want_col = self.display_col(self.pos);
+        self.msg.clear();
+    }
+
+    fn paste_after(&mut self) {
+        if !self.yank_valid {
+            return;
+        }
+        let ylen = self.yank.len();
+        if ylen > MAX_LINE {
+            return;
+        }
+        let start = self.line_start(self.pos);
+        let end = self.line_end(start);
+        let len = self.buf.len();
+        if len == 0 && ylen == 0 {
+            return;
+        }
+        if len + ylen + 1 > MAX_BUF {
+            return;
+        }
+        let terminated = end < len;
+        self.snapshot();
+        let at = if terminated {
+            let at0 = end + 1;
+            self.buf.insert(at0, b'\n');
+            at0
+        } else {
+            self.buf.push(b'\n');
+            self.buf.len()
+        };
+        let mut k = 0usize;
+        while k < ylen {
+            let b = self.yank[k];
+            self.buf.insert(at + k, b);
+            k += 1;
+        }
+        self.pos = at.min(self.buf.len());
+        self.clamp_normal();
+        self.dirty = true;
+        self.want_col = self.display_col(self.pos);
+        self.msg.clear();
+    }
+
+    fn search(&mut self, pattern: &[u8], from: usize) {
+        if pattern.is_empty() {
+            return;
+        }
+        let n = pattern.len().min(self.last_search.len());
+        self.last_search[..n].copy_from_slice(&pattern[..n]);
+        self.last_len = n;
+        let start = from.min(self.buf.len());
+        let mut found: Option<usize> = None;
+        let mut i = start;
+        while i + n <= self.buf.len() {
+            if self.buf[i..i + n] == self.last_search[..n] {
+                found = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        match found {
+            Some(p) => {
+                self.pos = p;
+                self.want_col = self.display_col(self.pos);
+                self.msg.clear();
+            }
+            None => self.show_error("not found"),
+        }
+    }
+
+    fn repeat_search(&mut self) {
+        if self.last_len == 0 {
+            return;
+        }
+        let pat = self.last_search;
+        let n = self.last_len;
+        let start = (self.pos + 1).min(self.buf.len());
+        let mut found: Option<usize> = None;
+        let mut i = start;
+        while i + n <= self.buf.len() {
+            if self.buf[i..i + n] == pat[..n] {
+                found = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        match found {
+            Some(p) => {
+                self.pos = p;
+                self.want_col = self.display_col(self.pos);
+                self.msg.clear();
+            }
+            None => self.show_error("not found"),
+        }
+    }
+
     fn temp_path<'a>(&self, buf: &'a mut [u8; 256]) -> Option<&'a CStr> {
         alias_path(&self.path[..self.path_len], b".TMP", buf)
     }
@@ -632,6 +833,7 @@ impl Editor {
             Mode::Normal => "normal",
             Mode::Insert => "insert",
             Mode::Command => "command",
+            Mode::Search => "search",
         };
         self.status_buf.clear();
         let max_path = self.cols.saturating_sub(32);
@@ -651,6 +853,9 @@ impl Editor {
         self.cmd_buf.clear();
         if self.mode == Mode::Command {
             self.cmd_buf.push(b':');
+            self.cmd_buf.extend_from_slice(&self.cmd);
+        } else if self.mode == Mode::Search {
+            self.cmd_buf.push(b'/');
             self.cmd_buf.extend_from_slice(&self.cmd);
         } else {
             self.cmd_buf.extend_from_slice(&self.msg);
@@ -741,6 +946,8 @@ impl Editor {
 
         let (crow, ccol) = if self.mode == Mode::Command {
             (self.rows, (2 + self.cmd.len()).min(self.cols))
+        } else if self.mode == Mode::Search {
+            (self.rows, (1 + self.cmd.len()).min(self.cols))
         } else {
             (1 + row - self.top, 1 + dcol - self.left)
         };
@@ -760,6 +967,7 @@ impl Editor {
             Mode::Normal => self.normal_key(key),
             Mode::Insert => self.insert_key(key),
             Mode::Command => self.command_key(key),
+            Mode::Search => self.search_key(key),
         }
     }
 
@@ -772,6 +980,20 @@ impl Editor {
                 self.top = 0;
                 self.left = 0;
                 self.want_col = 0;
+            }
+            return None;
+        }
+        if self.pending_y {
+            self.pending_y = false;
+            if key == b'y' {
+                self.yank_line();
+            }
+            return None;
+        }
+        if self.pending_d {
+            self.pending_d = false;
+            if key == b'd' {
+                self.delete_current_line();
             }
             return None;
         }
@@ -807,12 +1029,17 @@ impl Editor {
                 self.pos = self.row_start(self.line_count() - 1);
                 self.want_col = self.display_col(self.pos);
             }
-            b'x' => self.delete_char(),
+            b'x' => {
+                self.snapshot();
+                self.delete_char();
+            }
             b'i' => {
+                self.snapshot();
                 self.mode = Mode::Insert;
                 self.want_col = self.display_col(self.pos);
             }
             b'a' => {
+                self.snapshot();
                 let end = self.line_end(self.line_start(self.pos));
                 if self.pos < end {
                     self.pos += 1;
@@ -820,9 +1047,13 @@ impl Editor {
                 self.mode = Mode::Insert;
                 self.want_col = self.display_col(self.pos);
             }
-            b'o' => self.open_below(),
+            b'o' => {
+                self.snapshot();
+                self.open_below();
+            }
             b'O' => {
                 if self.buf.len() < MAX_BUF {
+                    self.snapshot();
                     let start = self.line_start(self.pos);
                     self.buf.insert(start, b'\n');
                     self.pos = start;
@@ -831,6 +1062,16 @@ impl Editor {
                     self.msg.clear();
                     self.want_col = 0;
                 }
+            }
+            b'y' => self.pending_y = true,
+            b'd' => self.pending_d = true,
+            b'p' => self.paste_after(),
+            b'u' => self.undo(),
+            b'n' => self.repeat_search(),
+            b'/' => {
+                self.mode = Mode::Search;
+                self.cmd.clear();
+                self.msg.clear();
             }
             b':' => {
                 self.mode = Mode::Command;
@@ -923,7 +1164,51 @@ impl Editor {
         None
     }
 
+    fn search_key(&mut self, key: u8) -> Option<Outcome> {
+        match key {
+            0x1b => {
+                self.mode = Mode::Normal;
+                self.cmd.clear();
+            }
+            b'\r' | b'\n' => {
+                let cmd = core::mem::take(&mut self.cmd);
+                self.mode = Mode::Normal;
+                let from = self.pos.min(self.buf.len());
+                self.search(&cmd, from);
+            }
+            0x7f | 0x08 => {
+                if self.cmd.pop().is_none() {
+                    self.mode = Mode::Normal;
+                }
+            }
+            b if (0x20..=0x7e).contains(&b) && self.cmd.len() < 63 => {
+                self.cmd.push(b);
+            }
+            _ => {}
+        }
+        None
+    }
+
     fn execute(&mut self, cmd: &[u8]) -> Option<Outcome> {
+        if !cmd.is_empty() && cmd.iter().all(|b| b.is_ascii_digit()) {
+            let mut v = 0usize;
+            for &b in cmd {
+                v = v.saturating_mul(10).saturating_add((b - b'0') as usize);
+            }
+            let lines = self.line_count();
+            let line = if v < 1 {
+                0
+            } else if v > lines {
+                lines - 1
+            } else {
+                v - 1
+            };
+            self.pos = self.row_start(line);
+            self.clamp_normal();
+            self.want_col = self.display_col(self.pos);
+            self.msg.clear();
+            return None;
+        }
         match cmd {
             b"" => None,
             b"w" => match self.save() {

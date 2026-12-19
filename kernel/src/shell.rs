@@ -76,7 +76,7 @@ fn exec(line: &str) {
     let args: alloc::vec::Vec<&str> = parts.collect();
     match cmd {
         "help" => print!(
-            "commands: help, echo <text...>, clear, uptime, date, sleep <ms>, ls [path], cat <file>, run <file> [<file>...], meminfo, irqs, version, reboot\n"
+            "commands: help, echo <text...>, clear, uptime, date, sleep <ms>, ls [path], cat <file>, run <file> [<file>...], meminfo, irqs, version, reboot, poweroff\n"
         ),
         "echo" => {
             for (i, a) in args.iter().enumerate() {
@@ -160,6 +160,10 @@ fn exec(line: &str) {
             );
         }
         "version" => print!("{}\n", VERSION),
+        "poweroff" => match crate::syscall::sync_and_poweroff() {
+            Ok(()) => {}
+            Err(reason) => print!("poweroff: {}\n", reason),
+        },
         "reboot" => {
             print!("rebooting...\n");
             crate::port::Port(0x64).outb(0xfe);

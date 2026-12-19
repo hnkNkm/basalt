@@ -21,6 +21,16 @@
                                       COUNT=0 serves every query until SECS
                                       elapses (ok after at least one answer);
                                       COUNT=N>1 answers N sequential queries.
+  udp_host.py ntp PORT SECS UNIX_SECS [COUNT]
+                                      bind 127.0.0.1:PORT, print
+                                      "host: ntp listening", validate COUNT
+                                      (default 1) 48-byte NTP client requests
+                                      (VN 3/4, mode 3), reply with a 48-byte
+                                      server packet (VN 3, mode 4, stratum 1,
+                                      transmit timestamp = UNIX_SECS +
+                                      2208988800, originate copied), print
+                                      "host: ntp request" per request and
+                                      "host: ntp ok" after COUNT replies.
 
 Exit status 0 on success; a failure prints "host: FAIL ..." and exits 1.
 """
@@ -137,6 +147,40 @@ def dns(port, name, ip, secs, answer_ip=None, count=1):
     print("host: dns ok", flush=True)
 
 
+def ntp(port, secs, unix_secs, count=1):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", port))
+    deadline = time.monotonic() + secs
+    print("host: ntp listening", flush=True)
+    served = 0
+    while served < count:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        s.settimeout(left)
+        try:
+            data, addr = s.recvfrom(4096)
+        except socket.timeout:
+            break
+        if len(data) != 48:
+            fail("NTP request length %d (expected 48)" % len(data))
+        vn = (data[0] >> 3) & 7
+        mode = data[0] & 7
+        if vn not in (3, 4) or mode != 3:
+            fail("bad NTP request (vn %d mode %d)" % (vn, mode))
+        reply = bytearray(48)
+        reply[0] = (0 << 6) | (3 << 3) | 4  # LI=0 VN=3 mode=4
+        reply[1] = 1  # stratum 1
+        reply[24:32] = data[40:48]  # originate = client transmit
+        reply[40:44] = struct.pack("!I", (unix_secs + 2208988800) & 0xFFFFFFFF)
+        s.sendto(bytes(reply), addr)
+        print("host: ntp request", flush=True)
+        served += 1
+    if served < count:
+        fail("got %d of %d NTP requests" % (served, count))
+    print("host: ntp ok", flush=True)
+
+
 def main():
     a = sys.argv[1:]
     if len(a) == 2 and a[0] == "ports":
@@ -149,6 +193,9 @@ def main():
         answer_ip = a[5] if len(a) >= 6 and a[5] != "-" else None
         count = int(a[6]) if len(a) == 7 else 1
         dns(int(a[1]), a[2], a[3], float(a[4]), answer_ip, count)
+    elif 4 <= len(a) <= 5 and a[0] == "ntp":
+        count = int(a[4]) if len(a) == 5 else 1
+        ntp(int(a[1]), float(a[2]), int(a[3]), count)
     else:
         print(__doc__)
         sys.exit(2)

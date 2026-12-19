@@ -2,7 +2,7 @@
 """Host side of the guest HTTP client test (scripts/test.sh).
 
 Usage:
-  http_host.py serve PORT EXPECT SECS [HOST]
+  http_host.py serve PORT EXPECT SECS [HOST [UPLOAD_PATH]]
 
 Bind TCP 127.0.0.1:PORT (SO_REUSEADDR), print "host: http listening", and
 serve EXPECT requests sequentially (one connection at a time, Connection:
@@ -11,7 +11,9 @@ close) until EXPECT requests have been served. SECS bounds the whole run
 "host: http ok" as its last line.
 
 HOST defaults to 10.0.2.2 (the address the guest uses to reach this host) and
-is used only to build the absolute Location for /redir-abs.
+is used only to build the absolute Location for /redir-abs. UPLOAD_PATH
+defaults to build/http_upload.bin and receives the body of each successful
+/upload request.
 
 Endpoints (matched on the path before any '?'; query strings ignored):
   /hello       200 text/plain, X-Test: basalt, Content-Length: 11
@@ -19,12 +21,19 @@ Endpoints (matched on the path before any '?'; query strings ignored):
   /chunked     200 text/plain, Transfer-Encoding: chunked (no Content-Length)
                chunks "chunk-one\\n" (10) + "chunk-two\\n" (10) + 0-chunk
   /big         200, Content-Length: 32768, 512 x 64-byte line
+  /upload      PUT or POST with Content-Length (<= 65536 bytes; a missing
+               Content-Length or Transfer-Encoding: chunked gets 411, a
+               larger body 413, other methods 405, malformed Content-Length
+               400). The exact body is written to UPLOAD_PATH; response is
+               200 text/plain Content-Length: 3 body "ok\\n". Also prints
+               "host: http upload <METHOD> <bytes>".
   /redirect    302 Location: /hello, Content-Length: 0
   /redir-abs   302 Location: http://HOST:PORT/hello, Content-Length: 0
   /redir-loop  302 Location: /redir-loop, Content-Length: 0
   /redir-https 302 Location: https://example.test/hello, Content-Length: 0
   /notfound and any unknown path: 404 text/plain, body "not-found\\n"
-HEAD gets the same status/headers as GET with no body.
+HEAD gets the same status/headers as GET with no body. Content-Length request
+bodies on other endpoints are consumed and ignored.
 
 Each served request prints "host: http <method> <path> <status>" (path as
 requested). A timeout before EXPECT requests or a malformed/empty request
@@ -41,7 +50,9 @@ HELLO_BODY = b"hello-http\n"
 NOTFOUND_BODY = b"not-found\n"
 CHUNK_ONE = b"chunk-one\n"
 CHUNK_TWO = b"chunk-two\n"
+UPLOAD_OK_BODY = b"ok\n"
 MAX_HEADER = 8192
+MAX_UPLOAD = 64 * 1024
 
 
 def fail(msg):
@@ -54,7 +65,7 @@ def reply_headers(status, headers):
     return ("\r\n".join(lines) + "\r\n\r\n").encode()
 
 
-def send_response(conn, method, target, path, host, port, deadline):
+def send_response(conn, method, target, path, host, port, deadline, upload_bytes=None):
     head_only = method == "HEAD"
     conn.settimeout(max(0.001, deadline - time.monotonic()))
     if path == "/hello":
@@ -102,6 +113,19 @@ def send_response(conn, method, target, path, host, port, deadline):
                 if time.monotonic() >= deadline:
                     fail("timeout sending /big body")
                 conn.sendall(BIG_BODY[off : off + 4096])
+    elif path == "/upload":
+        status = 200
+        body = UPLOAD_OK_BODY
+        hdr = reply_headers(
+            "200 OK",
+            [
+                "Content-Type: text/plain",
+                "Content-Length: %d" % len(body),
+            ],
+        )
+        conn.sendall(hdr + body)
+        if upload_bytes is not None:
+            print("host: http upload %s %d" % (method, upload_bytes), flush=True)
     elif path == "/redirect":
         status = 302
         conn.sendall(reply_headers("302 Found", ["Location: /hello", "Content-Length: 0"]))
@@ -178,38 +202,61 @@ def read_request(conn, deadline):
     return method, target, lines[1:], rest
 
 
-def consume_body(conn, rest, headers, deadline):
-    clen = 0
+def body_framing(headers):
+    clen = None
+    chunked = False
     for line in headers:
         if b":" in line:
             k, v = line.split(b":", 1)
-            if k.strip().lower() == b"content-length":
+            key = k.strip().lower()
+            val = v.strip()
+            if key == b"content-length":
                 try:
-                    clen = int(v.strip())
+                    n = int(val)
                 except ValueError:
-                    fail("malformed Content-Length")
+                    return None, False, "bad"
+                if n < 0 or (clen is not None and clen != n):
+                    return None, False, "bad"
+                clen = n
+            elif key == b"transfer-encoding":
+                if b"chunked" in val.lower():
+                    chunked = True
+    return clen, chunked, None
+
+
+def read_body_exact(conn, rest, clen, deadline):
     if clen <= 0:
-        return
-    got = len(rest)
-    if got >= clen:
-        return
-    if clen > 1 << 20:
-        fail("request body too large")
-    while got < clen:
+        return b""
+    got = bytearray(rest[:clen])
+    while len(got) < clen:
         left = deadline - time.monotonic()
         if left <= 0:
             fail("timeout reading request body")
         conn.settimeout(left)
         try:
-            chunk = conn.recv(min(4096, clen - got))
+            chunk = conn.recv(min(4096, clen - len(got)))
         except socket.timeout:
             fail("timeout reading request body")
         if not chunk:
             fail("malformed request: truncated body")
-        got += len(chunk)
+        got.extend(chunk)
+    return bytes(got)
 
 
-def serve(port, expect_requests, secs, host):
+def consume_body(conn, rest, headers, deadline):
+    clen, chunked, bad = body_framing(headers)
+    if bad is not None:
+        fail("malformed Content-Length")
+    if chunked:
+        fail("chunked request body not supported")
+    if clen is None or clen <= 0:
+        return
+    if clen > 1 << 20:
+        fail("request body too large")
+    read_body_exact(conn, rest, clen, deadline)
+
+
+def serve(port, expect_requests, secs, host, upload_path):
     deadline = time.monotonic() + secs
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -230,9 +277,50 @@ def serve(port, expect_requests, secs, host):
             try:
                 conn.settimeout(max(0.001, deadline - time.monotonic()))
                 method, target, headers, rest = read_request(conn, deadline)
-                consume_body(conn, rest, headers, deadline)
                 path = target.split("?", 1)[0]
-                send_response(conn, method, target, path, host, port, deadline)
+                if path == "/upload":
+                    clen, chunked, bad = body_framing(headers)
+                    err = None
+                    if method not in ("PUT", "POST"):
+                        err = (405, "Method Not Allowed")
+                    elif bad is not None:
+                        err = (400, "Bad Request")
+                    elif chunked or clen is None:
+                        err = (411, "Length Required")
+                    elif clen > MAX_UPLOAD:
+                        err = (413, "Payload Too Large")
+                    if err is not None:
+                        status, text = err
+                        body = (text.lower().replace(" ", "-") + "\n").encode()
+                        hdr = reply_headers(
+                            "%d %s" % (status, text),
+                            [
+                                "Content-Type: text/plain",
+                                "Content-Length: %d" % len(body),
+                            ],
+                        )
+                        conn.sendall(hdr + body)
+                        print("host: http %s %s %d" % (method, target, status), flush=True)
+                    else:
+                        data = read_body_exact(conn, rest, clen, deadline)
+                        try:
+                            with open(upload_path, "wb") as f:
+                                f.write(data)
+                        except OSError as e:
+                            fail("cannot write upload file: %s" % (e,))
+                        send_response(
+                            conn,
+                            method,
+                            target,
+                            path,
+                            host,
+                            port,
+                            deadline,
+                            upload_bytes=len(data),
+                        )
+                else:
+                    consume_body(conn, rest, headers, deadline)
+                    send_response(conn, method, target, path, host, port, deadline)
                 served += 1
                 if served < expect_requests and time.monotonic() >= deadline:
                     fail("timeout after %d of %d requests" % (served, expect_requests))
@@ -247,9 +335,10 @@ def serve(port, expect_requests, secs, host):
 
 def main():
     a = sys.argv[1:]
-    if len(a) in (4, 5) and a[0] == "serve":
-        host = a[4] if len(a) == 5 else "10.0.2.2"
-        serve(int(a[1]), int(a[2]), float(a[3]), host)
+    if len(a) in (4, 5, 6) and a[0] == "serve":
+        host = a[4] if len(a) >= 5 else "10.0.2.2"
+        upload_path = a[5] if len(a) == 6 else "build/http_upload.bin"
+        serve(int(a[1]), int(a[2]), float(a[3]), host, upload_path)
     else:
         print(__doc__)
         sys.exit(2)

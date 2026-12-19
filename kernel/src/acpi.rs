@@ -1,14 +1,21 @@
-//! Minimal ACPI table reader: RSDP -> XSDT/RSDT -> MADT.
+//! Minimal ACPI table reader: RSDP -> XSDT/RSDT -> MADT and FADT.
 //!
-//! Only what the interrupt setup needs is parsed: the local APIC base
-//! (type 5 override if present), the I/O APICs (type 1) and the interrupt
-//! source overrides (type 2). Tables are read through the physmap, which only
-//! covers `[0, round_up_2MiB(max_ram))`; a table above that (type 9/10 memory
-//! on other machines) is not mapped, so every access goes through `table()`,
+//! MADT parsing covers the interrupt setup: the local APIC base (type 5
+//! override if present), the I/O APICs (type 1) and the interrupt source
+//! overrides (type 2). The FADT pass finds FACP, reads PM1a_CNT_BLK /
+//! PM1b_CNT_BLK (offsets 64/68) and scans the FADT DSDT for the `_S5_` NameOp
+//! PackageOp (SLP_TYP_A/B) for ACPI S5 poweroff. If the DSDT/`_S5_` cannot be
+//! parsed, SLP_TYP 0 is assumed once PM1a_CNT_BLK is valid (QEMU/OVMF's
+//! value); without a valid PM1a block S5 is reported unavailable.
+//!
+//! Tables are read through the physmap, which only covers
+//! `[0, round_up_2MiB(max_ram))`; a table above that (type 9/10 memory on
+//! other machines) is not mapped, so every access goes through `table()`,
 //! which bounds-checks against the physmap and returns `None` instead of
 //! faulting. Every table that is read has its checksum verified.
 
 use common::{BootInfo, PHYSMAP_BASE};
+use core::cell::UnsafeCell;
 
 pub const MAX_IOAPICS: usize = 4;
 pub const MAX_OVERRIDES: usize = 16;
@@ -100,15 +107,19 @@ fn table(limit: u64, phys: u64) -> Result<&'static [u8], &'static str> {
     Ok(full)
 }
 
-/// Locate and parse the MADT. `Err` carries a short reason for the
-/// `[os] irq: pic/pit fallback (...)` line.
-pub fn parse(bi: &BootInfo) -> Result<Madt, &'static str> {
-    // `bitmap_bytes * 8` frames cover max_ram to within 7 frames; subtracting
-    // them can only shrink the limit, so it never exceeds what the loader
-    // really mapped (round_up_2MiB(max_ram)).
+/// First unmapped physical address of the physmap alias: `bitmap_bytes * 8`
+/// frames cover max_ram to within 7 frames; subtracting them can only shrink
+/// the limit, so it never exceeds what the loader really mapped
+/// (round_up_2MiB(max_ram)).
+fn physmap_limit(bi: &BootInfo) -> u64 {
     let ram = (bi.bitmap_bytes * 8).saturating_sub(7) * common::PAGE_SIZE;
-    let limit = (ram + 0x1f_ffff) & !0x1f_ffff;
+    (ram + 0x1f_ffff) & !0x1f_ffff
+}
 
+/// Locate and checksum-verify the RSDP and its root table (XSDT/RSDT).
+/// Returns `(physmap_limit, root_table, wide)`.
+fn root_table(bi: &BootInfo) -> Result<(u64, &'static [u8], bool), &'static str> {
+    let limit = physmap_limit(bi);
     if bi.rsdp_addr == 0 {
         return Err("no rsdp");
     }
@@ -144,6 +155,13 @@ pub fn parse(bi: &BootInfo) -> Result<Madt, &'static str> {
     if &root[0..4] != if wide { b"XSDT" } else { b"RSDT" } {
         return Err("bad rsdt/xsdt signature");
     }
+    Ok((limit, root, wide))
+}
+
+/// Locate and parse the MADT. `Err` carries a short reason for the
+/// `[os] irq: pic/pit fallback (...)` line.
+pub fn parse(bi: &BootInfo) -> Result<Madt, &'static str> {
+    let (limit, root, wide) = root_table(bi)?;
     let stride = if wide { 8 } else { 4 };
     let mut madt: Option<&'static [u8]> = None;
     let mut off = SDT_HEADER;
@@ -273,6 +291,286 @@ impl Madt {
             .map(|o| (o.gsi, o.flags))
             .unwrap_or((irq as u32, 0))
     }
+}
+
+/// First FADT (FACP) in the root table. Its checksum is verified like every
+/// other table; a corrupt FACP is an error, not silently skipped.
+fn find_fadt(limit: u64, root: &'static [u8], wide: bool) -> Result<&'static [u8], &'static str> {
+    let stride = if wide { 8 } else { 4 };
+    let mut off = SDT_HEADER;
+    while off + stride <= root.len() {
+        let addr = if wide {
+            le64(root, off)
+        } else {
+            le32(root, off) as u64
+        };
+        off += stride;
+        match table(limit, addr) {
+            Ok(t) if &t[0..4] == b"FACP" => return Ok(t),
+            Ok(_) => {}
+            Err("table checksum") => {
+                if let Some(h) = phys_bytes(limit, addr, 4) {
+                    if h == b"FACP" {
+                        return Err("fadt checksum");
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    Err("no fadt")
+}
+
+/// Decoded S5 poweroff information from the FADT and DSDT `_S5_`.
+#[derive(Clone, Copy)]
+struct PowerInfo {
+    pm1a_cnt: u16,
+    pm1b_cnt: u16,
+    slp_typ_a: u8,
+    slp_typ_b: u8,
+    /// The DSDT `_S5_` parse failed and SLP_TYP 0 was assumed.
+    fallback: bool,
+    ok: bool,
+    reason: &'static str,
+}
+
+const POWER_EMPTY: PowerInfo = PowerInfo {
+    pm1a_cnt: 0,
+    pm1b_cnt: 0,
+    slp_typ_a: 0,
+    slp_typ_b: 0,
+    fallback: false,
+    ok: false,
+    reason: "",
+};
+
+/// BKL-protected after boot (written once in `init_power`, read by `poweroff`).
+struct PowerCell(UnsafeCell<PowerInfo>);
+unsafe impl Sync for PowerCell {}
+static POWER: PowerCell = PowerCell(UnsafeCell::new(POWER_EMPTY));
+
+fn power_info() -> *mut PowerInfo {
+    POWER.0.get()
+}
+
+/// Parse FADT/DSDT at boot (silent; failures are reported by `poweroff`).
+pub fn init_power(bi: &BootInfo) {
+    let info = match parse_power(bi) {
+        Ok(info) => info,
+        Err(reason) => PowerInfo {
+            ok: false,
+            reason,
+            ..POWER_EMPTY
+        },
+    };
+    // SAFETY: called once during boot with the BKL held, before any reader.
+    unsafe {
+        *power_info() = info;
+    }
+}
+
+fn parse_power(bi: &BootInfo) -> Result<PowerInfo, &'static str> {
+    let (limit, root, wide) = root_table(bi)?;
+    let fadt = find_fadt(limit, root, wide)?;
+    // PM1a_CNT_BLK (offset 64) and PM1b_CNT_BLK (offset 68) are 4-byte
+    // fields; the fixed FADT ends at offset 72.
+    if fadt.len() < 72 {
+        return Err("short fadt");
+    }
+    let pm1a = le32(fadt, 64);
+    let pm1b = le32(fadt, 68);
+    if pm1a == 0 || pm1a > 0xfffe {
+        return Err("no pm1a cnt block");
+    }
+    if pm1b > 0xfffe {
+        return Err("bad pm1b cnt block");
+    }
+    // X_DSDT (64-bit) at offset 140 supersedes DSDT (offset 40) when the
+    // FADT is long enough to contain it (offset 140 + 8 bytes).
+    let x_dsdt = if fadt.len() >= 148 {
+        le64(fadt, 140)
+    } else {
+        0
+    };
+    let dsdt_phys = if x_dsdt != 0 {
+        x_dsdt
+    } else {
+        le32(fadt, 40) as u64
+    };
+    let mut info = PowerInfo {
+        pm1a_cnt: pm1a as u16,
+        pm1b_cnt: pm1b as u16,
+        slp_typ_a: 0,
+        slp_typ_b: 0,
+        fallback: true,
+        ok: true,
+        reason: "",
+    };
+    if dsdt_phys == 0 {
+        return Ok(info);
+    }
+    if let Ok(dsdt) = table(limit, dsdt_phys) {
+        if &dsdt[0..4] == b"DSDT" {
+            if let Some((a, b)) = scan_s5(dsdt) {
+                if a <= 7 && b <= 7 {
+                    info.slp_typ_a = a;
+                    info.slp_typ_b = b;
+                    info.fallback = false;
+                }
+            }
+        }
+    }
+    Ok(info)
+}
+
+/// Minimal AML scan for `NameOp _S5_ PackageOp`: returns (SLP_TYP_A,
+/// SLP_TYP_B) from the first two integer elements (Zero/One/Byte/Word/DWord).
+/// Root-prefixed (`08 5C _S5_`) names are accepted too.
+fn scan_s5(t: &[u8]) -> Option<(u8, u8)> {
+    let mut i = SDT_HEADER;
+    while i + 4 <= t.len() {
+        if &t[i..i + 4] == b"_S5_" {
+            let named =
+                (i >= 1 && t[i - 1] == 0x08) || (i >= 2 && t[i - 2] == 0x08 && t[i - 1] == 0x5c);
+            let pkg = i + 4;
+            if named && pkg < t.len() && t[pkg] == 0x12 {
+                if let Some(pair) = parse_s5_package(t, pkg) {
+                    return Some(pair);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// AML PkgLength at `at`: returns `(length, encoded_bytes)`. The length
+/// includes the PkgLength bytes themselves.
+fn decode_pkglen(t: &[u8], at: usize) -> Option<(usize, usize)> {
+    let b0 = *t.get(at)?;
+    let extra = (b0 >> 6) as usize;
+    if extra == 0 {
+        return Some(((b0 & 0x3f) as usize, 1));
+    }
+    if at + 1 + extra > t.len() {
+        return None;
+    }
+    let mut val = (b0 & 0x0f) as usize;
+    let mut k = 0;
+    while k < extra {
+        val |= (*t.get(at + 1 + k)? as usize) << (4 + 8 * k);
+        k += 1;
+    }
+    Some((val, 1 + extra))
+}
+
+fn parse_s5_package(t: &[u8], pkg: usize) -> Option<(u8, u8)> {
+    let len_at = pkg + 1;
+    let (pkg_len, len_bytes) = decode_pkglen(t, len_at)?;
+    let end = len_at.checked_add(pkg_len)?;
+    if end > t.len() {
+        return None;
+    }
+    let mut q = len_at + len_bytes;
+    if q >= end {
+        return None;
+    }
+    let count = t[q] as usize;
+    q += 1;
+    if count < 2 {
+        return None;
+    }
+    let mut vals = [0u8; 2];
+    let mut got = 0;
+    while got < 2 {
+        if q >= end {
+            return None;
+        }
+        let op = t[q];
+        q += 1;
+        let v: u32 = match op {
+            0x00 => 0,
+            0x01 => 1,
+            0x0a => {
+                if q >= end {
+                    return None;
+                }
+                let v = t[q] as u32;
+                q += 1;
+                v
+            }
+            0x0b => {
+                if q + 1 >= end {
+                    return None;
+                }
+                let v = le16(t, q) as u32;
+                q += 2;
+                v
+            }
+            0x0c => {
+                if q + 3 >= end {
+                    return None;
+                }
+                let v = le32(t, q);
+                q += 4;
+                v
+            }
+            _ => return None,
+        };
+        // SLP_TYP occupies PM1_CNT bits 12..10 (3 bits); reject larger data.
+        if v > 7 {
+            return None;
+        }
+        vals[got] = v as u8;
+        got += 1;
+    }
+    Some((vals[0], vals[1]))
+}
+
+/// Write ACPI S5 (SLP_TYP << 10 | SLP_EN) to PM1a (and PM1b when present),
+/// then wait a bounded time for firmware to cut power. Never returns on
+/// success; `Err` means S5 is unavailable or the firmware did not power off.
+/// Must be called from syscall/kernel-shell context under the BKL, never IRQ.
+pub fn poweroff() -> Result<(), &'static str> {
+    // SAFETY: `POWER` is written once at boot under the BKL and only read
+    // here in kernel context under the BKL.
+    let info = unsafe { *power_info() };
+    if !info.ok {
+        crate::print!("[os] poweroff: acpi S5 unavailable ({})\n", info.reason);
+        return Err("ACPI poweroff not supported");
+    }
+    if info.pm1b_cnt == 0 {
+        crate::print!(
+            "[os] poweroff: acpi S5 (pm1a {:#x}, slp_typ {})\n",
+            info.pm1a_cnt,
+            info.slp_typ_a
+        );
+    } else {
+        crate::print!(
+            "[os] poweroff: acpi S5 (pm1a {:#x}, slp_typ {}, pm1b {:#x}, slp_typ_b {})\n",
+            info.pm1a_cnt,
+            info.slp_typ_a,
+            info.pm1b_cnt,
+            info.slp_typ_b
+        );
+    }
+    if info.fallback {
+        crate::print!("[os] poweroff: dsdt _S5_ parse failed, using slp_typ 0\n");
+    }
+    crate::irq::disable_interrupts();
+    let pm1a = ((info.slp_typ_a as u16) << 10) | (1 << 13);
+    crate::port::Port(info.pm1a_cnt).outw(pm1a);
+    if info.pm1b_cnt != 0 {
+        let pm1b = ((info.slp_typ_b as u16) << 10) | (1 << 13);
+        crate::port::Port(info.pm1b_cnt).outw(pm1b);
+    }
+    // Bounded delay so a broken/unsupported firmware does not hang forever.
+    for _ in 0..5_000_000u32 {
+        crate::port::io_wait();
+        core::hint::spin_loop();
+    }
+    crate::print!("[os] poweroff: acpi S5 did not cut power\n");
+    Err("ACPI poweroff did not complete")
 }
 
 pub fn log(m: &Madt) {

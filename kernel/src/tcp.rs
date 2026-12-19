@@ -7,7 +7,8 @@
 //! dropped and ACKed with rcv_nxt), stop-and-wait data transmission limited
 //! to min(peer MSS, peer window, 1460) with a 300 ms RTO and exponential
 //! backoff (initial + 3 retransmissions, ~4.5 s bounded), deterministic ISN
-//! counter, TIME_WAIT 750 ms, and no TCP loopback/self-connect.
+//! counter, TIME_WAIT 750 ms, and a small static local loopback queue (4 x
+//! 1480 B) for connections to our own IP or 127.x (works with no NIC).
 
 use crate::fd::Io;
 use crate::net::Net;
@@ -20,6 +21,8 @@ pub const TCP_BUF_CAP: usize = 4096;
 const TCP_RX_CAP: usize = TCP_BUF_CAP;
 const TCP_TX_CAP: usize = TCP_BUF_CAP;
 const TCP_MSS: u16 = 1460;
+const TCP_SEG_MAX: usize = 1480;
+const LB_SLOTS: usize = 4;
 const TCP_DEFAULT_PEER_MSS: u16 = 536;
 const TCP_MAX_BACKLOG: u8 = 8;
 const RTO_TICKS: u64 = 30; // 300 ms at 100 Hz
@@ -154,6 +157,79 @@ fn table() -> &'static mut TcpStateTable {
     unsafe { &mut *(&raw mut TCP) }
 }
 
+struct LbSeg {
+    len: u16,
+    src: u32,
+    dst: u32,
+    data: [u8; TCP_SEG_MAX],
+}
+
+struct LbQueue {
+    head: u8,
+    count: u8,
+    segs: [LbSeg; LB_SLOTS],
+}
+
+// Small all-zero .bss loopback queue (4 * 1480 B + metadata ~= 6 KiB). It
+// decouples send_segment from the TCP input path so a segment generated while
+// a Tcb/TcpStateTable borrow is live is delivered after the borrow ends.
+static mut LOOPBACK: LbQueue = unsafe { core::mem::zeroed() };
+static mut LB_PUMPING: bool = false;
+
+#[allow(clippy::deref_addrof)]
+fn lbq() -> &'static mut LbQueue {
+    crate::bkl::assert_held();
+    // SAFETY: BKL held; short borrow only, no nested table access.
+    unsafe { &mut *(&raw mut LOOPBACK) }
+}
+
+fn enqueue_loopback(src: u32, dst: u32, seg: &[u8]) -> bool {
+    if seg.len() > TCP_SEG_MAX {
+        return false;
+    }
+    let q = lbq();
+    if q.count as usize >= LB_SLOTS {
+        return false;
+    }
+    let tail = (q.head as usize + q.count as usize) % LB_SLOTS;
+    let slot = &mut q.segs[tail];
+    slot.len = seg.len() as u16;
+    slot.src = src;
+    slot.dst = dst;
+    slot.data[..seg.len()].copy_from_slice(seg);
+    q.count += 1;
+    true
+}
+
+fn pop_loopback(out: &mut [u8; TCP_SEG_MAX]) -> Option<(u32, u32, usize)> {
+    let q = lbq();
+    if q.count == 0 {
+        return None;
+    }
+    let slot = &q.segs[q.head as usize];
+    let len = slot.len as usize;
+    out[..len].copy_from_slice(&slot.data[..len]);
+    let r = (slot.src, slot.dst, len);
+    q.head = ((q.head as usize + 1) % LB_SLOTS) as u8;
+    q.count -= 1;
+    Some(r)
+}
+
+/// Drain queued local loopback segments through the normal TCP input path.
+/// Must be called only after any Tcb/TcpStateTable borrow has ended; the
+/// PUMPING guard prevents re-entrant draining.
+pub fn pump_loopback(n: &mut Net) {
+    if unsafe { core::ptr::read(&raw const LB_PUMPING) } {
+        return;
+    }
+    unsafe { core::ptr::write(&raw mut LB_PUMPING, true) };
+    let mut buf = [0u8; TCP_SEG_MAX];
+    while let Some((src, dst, len)) = pop_loopback(&mut buf) {
+        rx_deliver(n, src, dst, &buf[..len]);
+    }
+    unsafe { core::ptr::write(&raw mut LB_PUMPING, false) };
+}
+
 pub enum ConnectOutcome {
     Established,
     Pending,
@@ -248,10 +324,19 @@ fn send_segment(
         seg[20..24].copy_from_slice(&[2, 4, 0x05, 0xb4]);
     }
     seg[hlen..hlen + payload.len()].copy_from_slice(payload);
-    let src_ip = crate::net::ip_config(n).0;
+    let local = crate::net::is_local_ip(n, remote_ip);
+    let src_ip = if local {
+        remote_ip
+    } else {
+        crate::net::ip_config(n).0
+    };
     let c = !tcp_sum(src_ip, remote_ip, &seg[..total]);
     put16(&mut seg, 16, c);
-    crate::net::ip_send(n, remote_ip, 6, &seg[..total])
+    if local {
+        enqueue_loopback(src_ip, remote_ip, &seg[..total])
+    } else {
+        crate::net::ip_send(n, remote_ip, 6, &seg[..total])
+    }
 }
 
 fn send_ack(n: &mut Net, c: &Tcb) -> bool {
@@ -512,6 +597,7 @@ pub fn connect(conn: u8, ip: u32, port: u16) -> ConnectOutcome {
     c.rto_deadline = now + RTO_TICKS;
     c.expire_deadline = 0;
     let seq = isn;
+    let local = crate::net::is_local_ip(n, ip);
     let _ = send_segment(
         n,
         ip,
@@ -524,6 +610,23 @@ pub fn connect(conn: u8, ip: u32, port: u16) -> ConnectOutcome {
         &[],
         true,
     );
+    if local {
+        pump_loopback(n);
+        let t = table();
+        match t.conns[idx].connect_result {
+            CONNECT_OK => {
+                t.conns[idx].connect_result = CONNECT_NONE;
+                return ConnectOutcome::Established;
+            }
+            CONNECT_ERR => {
+                t.conns[idx].connect_result = CONNECT_NONE;
+                return ConnectOutcome::Failed;
+            }
+            _ => {
+                return ConnectOutcome::Pending;
+            }
+        }
+    }
     ConnectOutcome::Pending
 }
 
@@ -627,6 +730,7 @@ pub fn close_conn(conn: u8) {
     } else if start_close {
         try_send(n, t, idx);
     }
+    pump_loopback(n);
     crate::process::wake_tcp();
 }
 
@@ -654,6 +758,7 @@ pub fn close_listener(listener: u8) {
         i += 1;
     }
     t.listeners[li] = EMPTY_LISTENER;
+    pump_loopback(n);
     crate::process::wake_tcp();
 }
 
@@ -899,6 +1004,7 @@ pub fn tick(n: &mut Net, now: u64) {
             retransmit_conn(n, t, i);
         }
     }
+    pump_loopback(n);
 }
 
 fn handle_rst(t: &mut TcpStateTable, idx: usize) {
@@ -1299,10 +1405,17 @@ fn process_conn(
     let _ = (src, sport, dport);
 }
 
-/// IPv4 protocol-6 receive entry (called with `&mut Net` from `net::ip_in`).
+/// IPv4 protocol-6 receive entry (called with `&mut Net` from `net::ip_in`):
+/// deliver one segment, then drain any local loopback segments it generated.
 pub fn rx(n: &mut Net, src: u32, dst: u32, seg: &[u8]) {
+    rx_deliver(n, src, dst, seg);
+    pump_loopback(n);
+}
+
+fn rx_deliver(n: &mut Net, src: u32, dst: u32, seg: &[u8]) {
     let (ip, _, _, _) = crate::net::ip_config(n);
-    if ip == 0 || dst != ip || crate::net::ip_is_broadcast(n, dst) {
+    let local_dst = (ip != 0 && dst == ip) || dst >> 24 == 127;
+    if !local_dst || crate::net::ip_is_broadcast(n, dst) {
         return;
     }
     if seg.len() < 20 {
@@ -1392,6 +1505,7 @@ pub fn read(conn: u8, dst: &mut [u8]) -> Result<Io, &'static str> {
     }
     let c = &t.conns[idx];
     let _ = send_ack(n, c);
+    pump_loopback(n);
     Ok(Io::Done(out))
 }
 
@@ -1435,5 +1549,6 @@ pub fn write(conn: u8, src: &[u8]) -> Result<Io, &'static str> {
     if accepted > 0 {
         try_send(n, t, idx);
     }
+    pump_loopback(n);
     Ok(Io::Done(accepted))
 }

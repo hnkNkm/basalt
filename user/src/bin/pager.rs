@@ -1,20 +1,34 @@
-//! `pager`: read-only full-screen file pager.
+//! `pager [file]`: read-only full-screen pager (file or stdin).
 //!
-//! File only (no stdin or `/dev/tty` input yet). A file is read into one
-//! buffer of at most 128 KiB; a larger file is shown truncated, not rejected.
-//! `stat` distinguishes missing paths and directories before `open`.
+//! Source: `pager <file>` reads a file (missing -> `pager: <path>: not found`,
+//! directory -> `is a directory`; a non-tty stdin prints `not a tty` for the
+//! keys, after the file checks). `pager` with no argument or `pager -` reads
+//! stdin to EOF (piped/redirected input), keeping at most 128 KiB in the
+//! buffer and counting the full length so truncation is still reported
+//! (`pager: truncated <shown>/<total>`); keys then come from `/dev/tty` (the
+//! controlling terminal, put in raw mode and restored on exit). A file is
+//! read into one buffer of at most 128 KiB; a larger file is shown truncated,
+//! not rejected. `stat` distinguishes missing paths and directories first.
 //!
 //! Keys: `f`/space next page, `b` previous, `j`/`k` one line, `g`/`G`
-//! first/last, `h`/`l` horizontal scroll, `q`/Ctrl-C/Esc quit. No arrows.
+//! first/last, `h`/`l` horizontal scroll, `/pattern` search forward from the
+//! current top line (plain case-sensitive substring, read until Enter; Esc or
+//! Ctrl-C cancels, backspace edits, patterns up to 128 bytes), `n` repeat the
+//! last search from the next line after the current top, `q`/Ctrl-C/Esc
+//! quit. A failed search shows ` not found` appended to the status line.
+//! Search input is not echoed while typed and the tty stays in raw mode.
+//! No arrows, no regex, no backward search.
+//!
 //! Tabs are four spaces, non-printables display as `.`, a trailing newline
 //! adds no phantom line and an empty file is one line.
 //!
 //! The tty is put in raw mode by the pager and restored on every exit after
 //! raw. The first render emits one `ESC[2J`; later renders repaint every text
-//! row with CUP+EL (no heap allocation per key). The status line is reverse
-//! video on the bottom row and shows `<file> <line>/<lines>` plus
-//! ` truncated` when the buffer was capped. `pager: ready`/`truncated` are
-//! serial markers; `pager: ok` is printed visibly after the tty is restored.
+//! row with CUP+EL (no heap allocation per key; search buffers are fixed).
+//! The status line is reverse video on the bottom row and shows
+//! `<file> <line>/<lines>` (stdin mode shows `-`) plus ` truncated` when the
+//! buffer was capped. `pager: ready`/`truncated` are serial markers;
+//! `pager: ok` is printed visibly after the tty is restored.
 
 #![no_std]
 #![no_main]
@@ -45,6 +59,14 @@ struct Pager {
     lines: usize,
     truncated: bool,
     size: u64,
+    /// Tty fd for keys/termios (stdin for file mode, /dev/tty for stdin mode).
+    tty: u64,
+    /// One-shot status message (e.g. `not found`), empty normally.
+    msg: [u8; 32],
+    msg_len: usize,
+    /// Last search pattern, reused.
+    last: [u8; 128],
+    last_len: usize,
     /// Scratch row expansion, cols bytes, reused.
     rowbuf: Vec<u8>,
     /// Visible row starts, reused (capacity text_rows).
@@ -62,6 +84,7 @@ impl Pager {
         rows: usize,
         truncated: bool,
         size: u64,
+        tty: u64,
     ) -> Pager {
         let bytes = path.to_bytes();
         let mut p = [0u8; 256];
@@ -86,11 +109,38 @@ impl Pager {
             left: 0,
             truncated,
             size,
+            tty,
+            msg: [0u8; 32],
+            msg_len: 0,
+            last: [0u8; 128],
+            last_len: 0,
             rowbuf,
             starts: Vec::with_capacity(text_rows),
             status,
             first: true,
         }
+    }
+
+    fn set_msg(&mut self, m: &[u8]) {
+        let n = m.len().min(self.msg.len());
+        self.msg[..n].copy_from_slice(&m[..n]);
+        self.msg_len = n;
+    }
+
+    fn row_start(&self, row: usize) -> usize {
+        if row == 0 {
+            return 0;
+        }
+        let mut r = 0usize;
+        for (i, &b) in self.buf.iter().enumerate() {
+            if b == b'\n' {
+                r += 1;
+                if r == row {
+                    return i + 1;
+                }
+            }
+        }
+        self.buf.len()
     }
 
     fn line_end(&self, start: usize) -> usize {
@@ -169,6 +219,36 @@ impl Pager {
         if self.truncated {
             self.status.extend_from_slice(b" truncated");
         }
+        if self.msg_len > 0 {
+            self.status.push(b' ');
+            self.status.extend_from_slice(&self.msg[..self.msg_len]);
+        }
+    }
+
+    /// Search forward from line `start_row` for the last pattern.
+    fn search_from(&mut self, start_row: usize) -> bool {
+        if self.last_len == 0 || start_row >= self.lines {
+            return false;
+        }
+        let mut row = start_row;
+        while row < self.lines {
+            let start = self.row_start(row);
+            let end = self.line_end(start);
+            let line = &self.buf[start..end];
+            let pat = &self.last[..self.last_len];
+            if pat.len() <= line.len() {
+                let mut i = 0usize;
+                while i + pat.len() <= line.len() {
+                    if &line[i..i + pat.len()] == pat {
+                        self.top = row;
+                        return true;
+                    }
+                    i += 1;
+                }
+            }
+            row += 1;
+        }
+        false
     }
 
     fn render(&mut self) {
@@ -211,9 +291,43 @@ impl Pager {
 
     /// Apply one key. Returns true to quit.
     fn key(&mut self, b: u8) -> bool {
+        self.msg_len = 0;
         let max_top = self.lines.saturating_sub(self.text_rows);
         match b {
             b'q' | 0x03 | 0x1b => return true,
+            b'/' => {
+                let mut pat = [0u8; 128];
+                let mut plen = 0usize;
+                loop {
+                    let Some(c) = read_key(self.tty) else {
+                        return false;
+                    };
+                    if c == b'\r' || c == b'\n' {
+                        break;
+                    }
+                    if c == 0x1b || c == 0x03 {
+                        return false;
+                    }
+                    if c == 0x7f || c == 0x08 {
+                        plen = plen.saturating_sub(1);
+                    } else if (0x20..=0x7e).contains(&c) && plen < pat.len() {
+                        pat[plen] = c;
+                        plen += 1;
+                    }
+                }
+                if plen > 0 {
+                    self.last[..plen].copy_from_slice(&pat[..plen]);
+                    self.last_len = plen;
+                    if !self.search_from(self.top) {
+                        self.set_msg(b"not found");
+                    }
+                }
+            }
+            b'n' => {
+                if self.last_len > 0 && !self.search_from(self.top + 1) {
+                    self.set_msg(b"not found");
+                }
+            }
             b'f' | b' ' => self.top = (self.top + self.text_rows).min(max_top),
             b'b' => self.top = self.top.saturating_sub(self.text_rows),
             b'j' => self.top = (self.top + 1).min(max_top),
@@ -324,9 +438,9 @@ fn load_file(path: &CStr, size: u64) -> Result<(Vec<u8>, bool), ()> {
     Ok((buf, capped))
 }
 
-fn read_key() -> Option<u8> {
+fn read_key(fd: u64) -> Option<u8> {
     let mut b = [0u8; 1];
-    if read(STDIN_FILENO, &mut b) == 1 {
+    if read(fd, &mut b) == 1 {
         Some(b[0])
     } else {
         None
@@ -336,37 +450,89 @@ fn read_key() -> Option<u8> {
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
-    if argc < 2 {
-        puts("pager: usage: pager <file>\n");
+    if argc > 2 {
+        puts("pager: usage: pager [file]\n");
         exit(1)
     }
-    let path = unsafe { arg(argv, 1) };
-    if path.to_bytes().len() > 255 {
-        report("pager", path, "cannot open");
-        exit(1)
+    let mut stdin_mode = argc < 2;
+    let mut path: &CStr = c"-";
+    if argc == 2 {
+        let p = unsafe { arg(argv, 1) };
+        if p.to_bytes() == b"-" {
+            stdin_mode = true;
+        } else {
+            path = p;
+        }
     }
 
-    let mut st = Stat { size: 0, kind: 0 };
-    if stat(path, &mut st) != 0 {
-        report("pager", path, "not found");
-        exit(1)
-    }
-    if st.kind == KIND_DIR as u64 {
-        report("pager", path, "is a directory");
-        exit(1)
-    }
-    let (buf, truncated) = match load_file(path, st.size) {
-        Ok(v) => v,
-        Err(()) => {
+    let mut buf: Vec<u8>;
+    let truncated: bool;
+    let mut size: u64;
+    if stdin_mode {
+        buf = Vec::with_capacity(MAX_BUF);
+        let mut chunk = [0u8; 4096];
+        size = 0;
+        loop {
+            let n = read(STDIN_FILENO, &mut chunk);
+            if n < 0 {
+                report("pager", c"-", "read error");
+                exit(1)
+            }
+            if n == 0 {
+                break;
+            }
+            size += n as u64;
+            if buf.len() < MAX_BUF {
+                let take = (MAX_BUF - buf.len()).min(n as usize);
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        truncated = size > MAX_BUF as u64;
+    } else {
+        if path.to_bytes().len() > 255 {
             report("pager", path, "cannot open");
             exit(1)
         }
-    };
+        let mut st = Stat { size: 0, kind: 0 };
+        if stat(path, &mut st) != 0 {
+            report("pager", path, "not found");
+            exit(1)
+        }
+        if st.kind == KIND_DIR as u64 {
+            report("pager", path, "is a directory");
+            exit(1)
+        }
+        match load_file(path, st.size) {
+            Ok((b, t)) => {
+                buf = b;
+                truncated = t;
+                size = st.size;
+            }
+            Err(()) => {
+                report("pager", path, "cannot open");
+                exit(1)
+            }
+        }
+    }
 
-    // File-only for now: no stdin or /dev/tty source. Refuse a non-tty stdin
-    // before any raw-mode change.
+    // File mode keeps the original contract: a non-tty stdin is refused before
+    // any raw-mode change. Stdin mode reads content from fd 0 and keys from
+    // the controlling terminal (/dev/tty), which must be openable.
+    let tty = if stdin_mode {
+        let t = open_cstr(c"/dev/tty", O_RDONLY);
+        if t < 0 {
+            report("pager", path, "not a tty");
+            exit(1)
+        }
+        t as u64
+    } else {
+        STDIN_FILENO
+    };
     let mut orig = Termios::new();
-    if tcgets(STDIN_FILENO, &mut orig) != 0 {
+    if tcgets(tty, &mut orig) != 0 {
+        if stdin_mode {
+            let _ = close(tty);
+        }
         report("pager", path, "not a tty");
         exit(1)
     }
@@ -375,36 +541,40 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     raw.lflag &= !(ICANON | ECHO | ECHOE | ISIG);
     raw.cc[VMIN] = 1;
     raw.cc[VTIME] = 0;
-    if tcsets(STDIN_FILENO, &raw) != 0 {
+    if tcsets(tty, &raw) != 0 {
+        if stdin_mode {
+            let _ = close(tty);
+        }
         report("pager", path, "not a tty");
         exit(1)
     }
 
     let mut ws = ulib::Winsize::default();
-    let (cols, rows) = if tiocgwinsz(STDIN_FILENO, &mut ws) == 0
-        && ws.cols as usize > 0
-        && ws.rows as usize >= 2
-    {
-        (ws.cols as usize, ws.rows as usize)
-    } else {
-        (DEFAULT_COLS, DEFAULT_ROWS)
-    };
+    let (cols, rows) =
+        if tiocgwinsz(tty, &mut ws) == 0 && ws.cols as usize > 0 && ws.rows as usize >= 2 {
+            (ws.cols as usize, ws.rows as usize)
+        } else {
+            (DEFAULT_COLS, DEFAULT_ROWS)
+        };
 
-    let mut pager = Pager::new(buf, path, cols, rows, truncated, st.size);
+    let mut pager = Pager::new(buf, path, cols, rows, truncated, size, tty);
     if truncated {
         pager.truncated_marker();
     }
     pager.ready_marker();
     pager.render();
 
-    while let Some(key) = read_key() {
+    while let Some(key) = read_key(tty) {
         if pager.key(key) {
             break;
         }
         pager.render();
     }
 
-    let _ = tcsets(STDIN_FILENO, &orig);
+    let _ = tcsets(tty, &orig);
+    if stdin_mode {
+        let _ = close(tty);
+    }
     puts("\x1b[?25h\r\npager: ok\n");
     exit(0)
 }

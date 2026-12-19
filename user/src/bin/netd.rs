@@ -5,7 +5,13 @@
 //!   DHCP DISCOVER/OFFER/REQUEST/ACK exchange over UDP broadcast with QEMU
 //!   slirp (10.0.2.2:67), parses the offered address/subnet/router/DNS options,
 //!   configures the kernel via `net_config`, and prints `netd: dhcp <ip>`,
-//!   `netd: dhcp dns <ip>` and `netd: dhcp ok`.
+//!   `netd: dhcp dns <ip>` and `netd: dhcp ok`. It also writes the persistent
+//!   root config `/NET.CFG` and the session config `/tmp/net.cfg` (same
+//!   `ip`/`gw`/`mask`/optional `dns` format); write failures only warn.
+//! - `netd load`: configures the kernel from `/NET.CFG` (fallback
+//!   `/tmp/net.cfg`), printing `netd: load <ip>`, optional `netd: load dns
+//!   <ip>`, and `netd: load ok`. Missing/invalid configs exit 1 without
+//!   changing the current kernel configuration.
 //! - `netd dns <server_ip> <port> <name>`: sends a UDP DNS A query, parses the
 //!   answer and prints `dns: ok <a.b.c.d>`.
 //! - `netd wait_any`: answers one datagram via local loopback after proving
@@ -16,12 +22,18 @@
 #![no_std]
 #![no_main]
 
-use core::ffi::c_char;
+use core::ffi::{c_char, CStr};
 use ulib::{
-    arg, bind, close, exit, ip4, net_config, open_cstr, parse_ip4, parse_num, puts, recvfrom,
-    sendto, socket, wait_any, write_all, Line, SockAddr, WaitSpec, MSG_DONTWAIT, O_CREAT, O_TRUNC,
-    O_WRONLY, WAIT_ANY_SOCKET, WAIT_ANY_TIMEOUT,
+    arg, bind, close, exit, ip4, net_config, open_cstr, parse_ip4, parse_num, puts, read, recvfrom,
+    sendto, socket, wait_any, write_all, Line, SockAddr, WaitSpec, MSG_DONTWAIT, O_CREAT, O_RDONLY,
+    O_TRUNC, O_WRONLY, WAIT_ANY_SOCKET, WAIT_ANY_TIMEOUT,
 };
+
+const HELP: &str = "usage: netd <mode>\n\
+  dhcp                     DHCP configure; write /tmp/net.cfg and /NET.CFG\n\
+  load                     configure from /NET.CFG (fallback /tmp/net.cfg)\n\
+  dns <ip> <port> <name>   UDP DNS A query\n\
+  wait_any                 SYS_WAIT_ANY socket timeout/readiness check\n";
 
 const DHCP_PORT: u16 = 68;
 const DHCP_SERVER_PORT: u16 = 67;
@@ -87,14 +99,16 @@ fn cfg_ip(buf: &mut [u8], len: &mut usize, ip: u32) -> bool {
     true
 }
 
-/// Write `/tmp/net.cfg` (`ip`, `gw`, and `dns` when DHCP supplied one) so
-/// `curl` and other tools can find the configured nameserver. tmpfs is always
-/// mounted; a failure is a warning, not a DHCP failure.
-fn write_net_cfg(ip: u32, gw: u32, dns: u32) -> bool {
-    let mut buf = [0u8; 96];
+/// Write a network config (`ip`, `gw`, `mask`, and `dns` when DHCP supplied
+/// one) to `path` with `O_WRONLY|O_CREAT|O_TRUNC` and close it. `/tmp/net.cfg`
+/// is the volatile session copy and `/NET.CFG` is the persistent FAT root
+/// copy; a failure is a warning, not a DHCP failure.
+fn write_net_cfg(path: &CStr, ip: u32, gw: u32, mask: u32, dns: u32) -> bool {
+    let mut buf = [0u8; 128];
     let mut len = 0usize;
     let mut ok = cfg_append(&mut buf, &mut len, b"ip ") && cfg_ip(&mut buf, &mut len, ip);
     ok = ok && cfg_append(&mut buf, &mut len, b"\ngw ") && cfg_ip(&mut buf, &mut len, gw);
+    ok = ok && cfg_append(&mut buf, &mut len, b"\nmask ") && cfg_ip(&mut buf, &mut len, mask);
     if dns != 0 {
         ok = ok && cfg_append(&mut buf, &mut len, b"\ndns ") && cfg_ip(&mut buf, &mut len, dns);
     }
@@ -102,13 +116,141 @@ fn write_net_cfg(ip: u32, gw: u32, dns: u32) -> bool {
     if !ok {
         return false;
     }
-    let fd = open_cstr(c"/tmp/net.cfg", O_WRONLY | O_CREAT | O_TRUNC);
+    let fd = open_cstr(path, O_WRONLY | O_CREAT | O_TRUNC);
     if fd < 0 {
         return false;
     }
     let wrote = write_all(fd as u64, &buf[..len]);
     let closed = close(fd as u64) == 0;
     wrote && closed
+}
+
+fn skip_ws(s: &[u8], mut i: usize) -> usize {
+    while i < s.len() && (s[i] == b' ' || s[i] == b'\t') {
+        i += 1;
+    }
+    i
+}
+
+fn take_token<'a>(s: &'a [u8], i: &mut usize) -> &'a [u8] {
+    *i = skip_ws(s, *i);
+    let start = *i;
+    while *i < s.len() && s[*i] != b' ' && s[*i] != b'\t' {
+        *i += 1;
+    }
+    &s[start..*i]
+}
+
+fn rest_blank(s: &[u8], i: usize) -> bool {
+    skip_ws(s, i) == s.len()
+}
+
+fn read_cfg_file(path: &CStr, buf: &mut [u8]) -> Option<usize> {
+    let fd = open_cstr(path, O_RDONLY);
+    if fd < 0 {
+        return None;
+    }
+    let mut len = 0usize;
+    loop {
+        if len >= buf.len() {
+            break;
+        }
+        let n = read(fd as u64, &mut buf[len..]);
+        if n <= 0 {
+            break;
+        }
+        len += n as usize;
+    }
+    let _ = close(fd as u64);
+    Some(len)
+}
+
+fn cmd_load() -> ! {
+    let mut buf = [0u8; 512];
+    let len = match read_cfg_file(c"/NET.CFG", &mut buf) {
+        Some(n) => n,
+        None => match read_cfg_file(c"/tmp/net.cfg", &mut buf) {
+            Some(n) => n,
+            None => {
+                puts("netd: load: no config\n");
+                exit(1)
+            }
+        },
+    };
+    let data = &buf[..len];
+    let mut ip: Option<u32> = None;
+    let mut gw: Option<u32> = None;
+    let mut mask: Option<u32> = None;
+    let mut dns: Option<u32> = None;
+    let mut start = 0usize;
+    while start < data.len() {
+        let mut end = start;
+        while end < data.len() && data[end] != b'\n' {
+            end += 1;
+        }
+        let mut line = &data[start..end];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        let mut i = 0usize;
+        let key = take_token(line, &mut i);
+        if !key.is_empty() {
+            let value = take_token(line, &mut i);
+            match key {
+                b"ip" => {
+                    if !rest_blank(line, i) {
+                        fail_msg("load: invalid ip");
+                    }
+                    match parse_ip4(value) {
+                        Some(v) => ip = Some(v),
+                        None => fail_msg("load: invalid ip"),
+                    }
+                }
+                b"gw" => {
+                    if !rest_blank(line, i) {
+                        fail_msg("load: invalid gw");
+                    }
+                    match parse_ip4(value) {
+                        Some(v) => gw = Some(v),
+                        None => fail_msg("load: invalid gw"),
+                    }
+                }
+                b"mask" => {
+                    if !rest_blank(line, i) {
+                        fail_msg("load: invalid mask");
+                    }
+                    match parse_ip4(value) {
+                        Some(v) => mask = Some(v),
+                        None => fail_msg("load: invalid mask"),
+                    }
+                }
+                b"dns" => {
+                    // DNS is user-space policy for curl; optional port ignored.
+                    if let Some(v) = parse_ip4(value) {
+                        dns = Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        start = end + 1;
+    }
+    let Some(ipv) = ip else {
+        fail_msg("load: missing ip");
+    };
+    let Some(gwv) = gw else {
+        fail_msg("load: missing gw");
+    };
+    let maskv = mask.unwrap_or_else(|| ip4(255, 255, 255, 0));
+    if net_config(ipv, maskv, gwv) != 0 {
+        fail_msg("load: invalid config");
+    }
+    Line::new().str("netd: load ").ip(ipv).str("\n").flush();
+    if let Some(d) = dns {
+        Line::new().str("netd: load dns ").ip(d).str("\n").flush();
+    }
+    puts("netd: load ok\n");
+    exit(0)
 }
 
 fn put16(b: &mut [u8], off: usize, v: u16) {
@@ -334,7 +476,8 @@ fn cmd_dhcp() -> ! {
         fail("dhcp", 7);
     }
     let _ = close(fd as u64);
-    let cfg_ok = write_net_cfg(ack.yiaddr, router, dns);
+    let tmp_ok = write_net_cfg(c"/tmp/net.cfg", ack.yiaddr, router, mask, dns);
+    let root_ok = write_net_cfg(c"/NET.CFG", ack.yiaddr, router, mask, dns);
     Line::new()
         .str("netd: dhcp ")
         .ip(ack.yiaddr)
@@ -343,8 +486,11 @@ fn cmd_dhcp() -> ! {
     if dns != 0 {
         Line::new().str("netd: dhcp dns ").ip(dns).str("\n").flush();
     }
-    if !cfg_ok {
+    if !tmp_ok {
         puts("netd: dhcp warn: /tmp/net.cfg\n");
+    }
+    if !root_ok {
+        puts("netd: dhcp warn: /NET.CFG\n");
     }
     puts("netd: dhcp ok\n");
     exit(0)
@@ -541,11 +687,16 @@ fn cmd_wait_any() -> ! {
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if argc < 2 {
-        fail_msg("usage: netd dhcp | netd dns <ip> <port> <name> | netd wait_any");
+        fail_msg("usage: netd dhcp | netd load | netd dns <ip> <port> <name> | netd wait_any");
     }
     let mode = unsafe { arg(argv, 1) }.to_bytes();
-    if mode == b"dhcp" {
+    if mode == b"--help" || mode == b"-h" {
+        let _ = puts(HELP);
+        exit(0);
+    } else if mode == b"dhcp" {
         cmd_dhcp();
+    } else if mode == b"load" {
+        cmd_load();
     } else if mode == b"dns" {
         cmd_dns(argc, argv);
     } else if mode == b"wait_any" {

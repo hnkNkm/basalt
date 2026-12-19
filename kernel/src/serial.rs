@@ -54,15 +54,35 @@ pub fn on_irq() {
     }
 }
 
-pub fn write_byte(b: u8) {
+fn uart_byte(b: u8) {
     let lsr = Port(COM1 + 5);
     while lsr.inb() & 0x20 == 0 {}
     Port(COM1).outb(b);
 }
 
+/// Kernel serial byte: also mirrors into the `/proc/dmesg` ring.
+pub fn write_byte(b: u8) {
+    uart_byte(b);
+    crate::klog::push_byte(b);
+}
+
+/// User console byte: serial only, never recorded in the kernel log ring.
+pub fn write_byte_user(b: u8) {
+    uart_byte(b);
+}
+
+/// Kernel serial string: mirrors into the `/proc/dmesg` ring.
 pub fn write_str(s: &str) {
     for b in s.bytes() {
-        write_byte(b);
+        uart_byte(b);
+    }
+    crate::klog::push_str(s);
+}
+
+/// User console string: serial only, never recorded in the kernel log ring.
+pub fn write_str_user(s: &str) {
+    for b in s.bytes() {
+        uart_byte(b);
     }
 }
 

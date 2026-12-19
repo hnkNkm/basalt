@@ -30,6 +30,124 @@ SHARD_TIMEOUT=${SHARD_TIMEOUT:-240}
 JOBS=${JOBS:-0}
 parent_pids=
 
+# run_poweroff_test: fresh image/VARS copy, boot to the init sh prompt, type
+# `poweroff` (which spawns poweroff.elf -> SYS_POWEROFF 61: sync + ACPI S5),
+# require QEMU to exit on its own within 20 s with status 0, and check the
+# serial log for the kernel's `[os] poweroff:` diagnostic and no crash.
+# Runs in a subshell with its own cleanup trap so FIFOs/QEMU never leak.
+run_poweroff_test() (
+    set -eu
+    D=build/shutdown
+    rm -rf "$D"
+    mkdir -p "$D"
+    cp build/os.img "$D/os.img"
+    cp "$OVMF_VARS" "$D/VARS.fd"
+    chmod u+w "$D/VARS.fd"
+    LOG=$D/serial.log
+    QLOG=$D/qemu.log
+    if [ "$NET" = 1 ]; then
+        PO_NET="-netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-legacy=on"
+    else
+        PO_NET="-nic none"
+    fi
+    rm -f "$D/serial.in" "$D/serial.out" "$LOG" "$QLOG"
+    mkfifo "$D/serial.in" "$D/serial.out"
+    exec 6<>"$D/serial.in"
+    exec 7<>"$D/serial.out"
+    # Close our copies of the FIFO fds in the reader child, otherwise it
+    # keeps the write end open and never sees EOF when QEMU exits.
+    cat "$D/serial.out" > "$LOG" 6>&- 7>&- &
+    po_reader=$!
+    exec 7>&-
+    po_qemu=
+    po_watch=
+    po_cleanup() {
+        trap - EXIT INT TERM
+        [ -n "${po_qemu:-}" ] && kill "$po_qemu" 2>/dev/null || true
+        [ -n "${po_reader:-}" ] && kill "$po_reader" 2>/dev/null || true
+        [ -n "${po_watch:-}" ] && kill "$po_watch" 2>/dev/null || true
+        exec 6>&- 2>/dev/null || true
+        exec 7>&- 2>/dev/null || true
+        rm -f "$D/serial.in" "$D/serial.out"
+    }
+    trap 'po_cleanup; exit 1' INT TERM
+    trap po_cleanup EXIT
+    qemu-system-x86_64 \
+        -machine q35 -cpu max -smp "$SMP" -m 512M $PO_NET $ACCELARGS \
+        -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
+        -drive if=pflash,format=raw,file="$D/VARS.fd" \
+        -drive format=raw,file="$D/os.img" \
+        -display none \
+        -chardev pipe,id=serial0,path="$D/serial" \
+        -serial chardev:serial0 \
+        -monitor none >"$QLOG" 2>&1 &
+    po_qemu=$!
+    po_deadline=$(( $(date +%s) + 60 ))
+    while ! grep -q '^\$ ' "$LOG" 2>/dev/null; do
+        if ! kill -0 "$po_qemu" 2>/dev/null; then
+            echo "test: FAIL - poweroff: QEMU exited before the init sh prompt" >&2
+            cat "$LOG" >&2 || true
+            echo "---- $QLOG ----" >&2
+            cat "$QLOG" >&2 || true
+            exit 1
+        fi
+        if [ "$(date +%s)" -ge "$po_deadline" ]; then
+            echo "test: FAIL - poweroff: timed out waiting for the init sh prompt" >&2
+            cat "$LOG" >&2 || true
+            exit 1
+        fi
+        sleep 0.05
+    done
+    printf 'poweroff\n' >&6
+    rm -f "$D/timedout"
+    ( sleep 20; kill "$po_qemu" 2>/dev/null || true; : > "$D/timedout" ) &
+    po_watch=$!
+    po_status=0
+    if wait "$po_qemu"; then :; else po_status=$?; fi
+    po_qemu=
+    kill "$po_watch" 2>/dev/null || true
+    wait "$po_watch" 2>/dev/null || true
+    po_watch=
+    # QEMU closed serial.out; the reader hits EOF promptly. Bound the wait and
+    # kill it if QEMU never opened the FIFO (failure before/at startup).
+    po_tries=0
+    while [ "$po_tries" -lt 100 ] && kill -0 "$po_reader" 2>/dev/null; do
+        sleep 0.02
+        po_tries=$((po_tries + 1))
+    done
+    kill "$po_reader" 2>/dev/null || true
+    wait "$po_reader" 2>/dev/null || true
+    po_reader=
+    po_fail=0
+    if [ -f "$D/timedout" ]; then
+        echo "test: FAIL - poweroff: QEMU did not exit within 20s of 'poweroff'" >&2
+        po_fail=1
+    elif [ "$po_status" -ne 0 ]; then
+        echo "test: FAIL - poweroff: QEMU exited with status $po_status" >&2
+        po_fail=1
+    fi
+    if ! grep -q '^poweroff: shutting down$' "$LOG"; then
+        echo "test: FAIL - poweroff: serial lacks 'poweroff: shutting down'" >&2
+        po_fail=1
+    fi
+    if ! grep -q '^\[os\] poweroff:' "$LOG"; then
+        echo "test: FAIL - poweroff: serial lacks '[os] poweroff:'" >&2
+        po_fail=1
+    fi
+    if grep -Eq 'EXCEPTION|KERNEL PANIC' "$LOG"; then
+        echo "test: FAIL - poweroff: kernel exception or panic during shutdown" >&2
+        po_fail=1
+    fi
+    if [ "$po_fail" -ne 0 ]; then
+        echo "---- build/shutdown/serial.log ----" >&2
+        cat "$LOG" >&2 || true
+        echo "---- build/shutdown/qemu.log ----" >&2
+        cat "$QLOG" >&2 || true
+        exit 1
+    fi
+    echo "test: poweroff OK"
+)
+
 # ---------------------------------------------------------------------------
 # Shard runner: each shard is this same script in P5_SHARD mode, with its own
 # image copy, VARS, FIFOs, serial log and QEMU. The parent builds once,
@@ -79,7 +197,7 @@ if [ -z "${P5_SHARD:-}" ]; then
     mcopy -o -i build/os.img scripts/t/hostin2.txt ::HOSTIN.TXT
     : > serial.log
     if [ "$NET" = 1 ]; then
-        python3 scripts/udp_host.py ports $((3 * shard_count)) > build/shard-ports.txt
+        python3 scripts/udp_host.py ports $((4 * shard_count)) > build/shard-ports.txt
         python3 scripts/tcp_host.py ports $((5 * shard_count)) > build/shard-tcp-ports.txt
     fi
     i=0
@@ -91,10 +209,11 @@ if [ -z "${P5_SHARD:-}" ]; then
         chmod u+w "$D/VARS.fd"
         i=$((i + 1))
         if [ "$NET" = 1 ]; then
-            p1=$(cut -d' ' -f $((3 * i - 2)) build/shard-ports.txt)
-            p2=$(cut -d' ' -f $((3 * i - 1)) build/shard-ports.txt)
-            p3=$(cut -d' ' -f $((3 * i)) build/shard-ports.txt)
-            printf '%s %s %s\n' "$p1" "$p2" "$p3" > "$D/ports"
+            p1=$(cut -d' ' -f $((4 * i - 3)) build/shard-ports.txt)
+            p2=$(cut -d' ' -f $((4 * i - 2)) build/shard-ports.txt)
+            p3=$(cut -d' ' -f $((4 * i - 1)) build/shard-ports.txt)
+            p4=$(cut -d' ' -f $((4 * i)) build/shard-ports.txt)
+            printf '%s %s %s %s\n' "$p1" "$p2" "$p3" "$p4" > "$D/ports"
             t1=$(cut -d' ' -f $((5 * i - 4)) build/shard-tcp-ports.txt)
             t2=$(cut -d' ' -f $((5 * i - 3)) build/shard-tcp-ports.txt)
             t3=$(cut -d' ' -f $((5 * i - 2)) build/shard-tcp-ports.txt)
@@ -195,8 +314,17 @@ if [ -z "${P5_SHARD:-}" ]; then
         exit 1
     fi
     crash_seconds=$(( $(date +%s) - crash_t0 ))
-    printf 'test: total %ss (crash %ss)\n' "$(( $(date +%s) - run_t0 ))" "$crash_seconds"
-    echo "test: OK (shards: $SHARD_LIST; boot + kernel shell/runs/leaks + user sh core/Ctrl-C/signals/jobs/SMP + FAT write/read/cwd/exec/big files with host-side mtools verification + save crash injection + networking: virtio-net, ARP/IPv4/UDP, sockets, host echo and receive)"
+    # ACPI S5 shutdown on a private image copy, after every shard passed and
+    # after the crash injection (never inside a shard: the boot shard ends in
+    # `crash panic` and a powered-off QEMU cannot report further results).
+    po_t0=$(date +%s)
+    if ! run_poweroff_test; then
+        echo "test: FAIL - ACPI S5 poweroff test failed" >&2
+        exit 1
+    fi
+    po_seconds=$(( $(date +%s) - po_t0 ))
+    printf 'test: total %ss (crash %ss, poweroff %ss)\n' "$(( $(date +%s) - run_t0 ))" "$crash_seconds" "$po_seconds"
+    echo "test: OK (shards: $SHARD_LIST; boot + kernel shell/runs/leaks + user sh core/Ctrl-C/signals/jobs/SMP + FAT write/read/cwd/exec/big files with host-side mtools verification + save crash injection + ACPI S5 poweroff + networking: virtio-net, ARP/IPv4/UDP, sockets, host echo and receive)"
     exit 0
 fi
 
@@ -235,6 +363,7 @@ if [ "$NET" = 1 ]; then
     NET_P1=$1
     NET_P2=$2
     NET_P3=$3
+    NET_P4=$4
     set -- $(cat "$D/tcp-ports")
     NET_TCP_ECHO=$1
     NET_TCP_HTTP=$2
@@ -244,6 +373,7 @@ if [ "$NET" = 1 ]; then
     NETARGS="-netdev user,id=n0,hostfwd=udp:127.0.0.1:$NET_P1-:7,hostfwd=tcp:127.0.0.1:$NET_TCP_FWD-:7 -device virtio-net-pci,netdev=n0,disable-legacy=on"
 else
     NET_P3=
+    NET_P4=
     NET_TCP_ECHO=
     NET_TCP_HTTP=
     NET_TCP_CLOSED=
@@ -1012,6 +1142,47 @@ sh_edit_session() {
     # neither may silently become an empty buffer.
     sh_cmd "edit ed.txt < demo.txt" || return 1
     sh_cmd "edit efi" || return 1
+
+    # New editor features (measured): `/` + `n` search and not-found, one-level
+    # undo of `x`, and `yy`/`p`/`:N`/`dd`. Scratch files live in /tmp and are
+    # removed again, so the FAT image and free frames are unaffected.
+    sh_cmd "wr /tmp/eds.txt one" || return 1
+    sh_cmd "wr -a /tmp/eds.txt two" || return 1
+    sh_cmd "wr -a /tmp/eds.txt three" || return 1
+    sh_cmd "wr -a /tmp/eds.txt four" || return 1
+    sh_edit /tmp/eds.txt || return 1
+    type_serial "/o"
+    type_serial "n"
+    type_serial "n"
+    type_serial "n"
+    send_keys ":q!"
+    sh_edit_finish "/tmp/eds.txt q!" || return 1
+    sh_cmd "cat /tmp/eds.txt" || return 1
+    sh_cmd "rm /tmp/eds.txt" || return 1
+
+    sh_cmd "wr /tmp/edu.txt alpha" || return 1
+    sh_cmd "wr -a /tmp/edu.txt beta" || return 1
+    sh_cmd "wr -a /tmp/edu.txt gamma" || return 1
+    sh_edit /tmp/edu.txt || return 1
+    type_serial "x"
+    type_serial "u"
+    send_keys ":wq"
+    sh_edit_finish "/tmp/edu.txt save" || return 1
+    sh_cmd "cat /tmp/edu.txt" || return 1
+    sh_cmd "rm /tmp/edu.txt" || return 1
+
+    sh_cmd "wr /tmp/edb.txt one" || return 1
+    sh_cmd "wr -a /tmp/edb.txt two" || return 1
+    sh_cmd "wr -a /tmp/edb.txt three" || return 1
+    sh_edit /tmp/edb.txt || return 1
+    type_serial "yy"
+    type_serial "p"
+    type_serial ":3"
+    type_serial "dd"
+    send_keys ":wq"
+    sh_edit_finish "/tmp/edb.txt save" || return 1
+    sh_cmd "cat /tmp/edb.txt" || return 1
+    sh_cmd "rm /tmp/edb.txt" || return 1
 }
 
 # sh_hello_cursor: a plain child (`hello`) must make the shell's restore_tty
@@ -1064,6 +1235,38 @@ sh_pager_session() {
     wait_log_occ 'big.bin 1/513' $((base1 + 2)) "big.bin g -> 1/513 (second)" "$PROMPT_TIMEOUT" || return 1
     send_text "q"
     sh_pager_finish "big.bin" || return 1
+
+    # `/` search and `n` repeat on the 300-line file (scrolling is observable
+    # only when the top line can move; a 3-line page clamps top to 0).
+    base2=$(log_occ 'tests/lines.txt 2/300')
+    base3=$(log_occ 'tests/lines.txt 3/300')
+    sh_pager tests/lines.txt || return 1
+    # Keep all keys on one input path (COM1): mixing serial and PS/2 keys can
+    # reorder bytes inside the pager's search line.
+    type_serial "/line"
+    type_serial "n"
+    wait_log_occ 'tests/lines.txt 2/300' $((base2 + 1)) "pager / + n -> 2/300" "$PROMPT_TIMEOUT" || return 1
+    type_serial "n"
+    wait_log_occ 'tests/lines.txt 3/300' $((base3 + 1)) "pager n -> 3/300" "$PROMPT_TIMEOUT" || return 1
+    type_serial "/zzz"
+    wait_log_occ 'tests/lines.txt 3/300 not found' 1 "pager failed search -> not found" "$PROMPT_TIMEOUT" || return 1
+    printf 'q' >&4
+    sh_pager_finish "lines.txt search" || return 1
+
+    # stdin mode (`-`): content from fd 0, keys from /dev/tty, same search.
+    base_m1=$(log_occ '- 1/300')
+    sh_pager "- < tests/lines.txt" || return 1
+    wait_log_occ '- 1/300' $((base_m1 + 1)) "pager stdin status" "$PROMPT_TIMEOUT" || return 1
+    base_m50=$(log_occ '- 50/300')
+    type_serial "/line 50"
+    wait_log_occ '- 50/300' $((base_m50 + 1)) "pager stdin search -> 50/300" "$PROMPT_TIMEOUT" || return 1
+    printf 'q' >&4
+    sh_pager_finish "stdin lines.txt" || return 1
+
+    # stdin mode truncates a 3 MiB stream at 128 KiB and still counts the size.
+    sh_pager "- < big.bin" || return 1
+    send_text "q"
+    sh_pager_finish "stdin big.bin" || return 1
 
     sh_cmd "pager nosuch" || return 1
     sh_cmd "pager efi" || return 1
@@ -1129,6 +1332,18 @@ wait_host_line() {
     done
 }
 
+# sh_dmesg_session: run dmesg to a tmpfs file (so its boot-log copy is not
+# written to serial.log and counted as duplicate boot/ready/fault lines), then
+# check the file contains the expected kernel/init diagnostics and clean up.
+sh_dmesg_session() {
+    sh_cmd "dmesg > /tmp/dmesg.out" || return 1
+    sh_cmd "grep '[os] kernel' /tmp/dmesg.out > /dev/null" || return 1
+    sh_cmd 'echo dmesg-kernel-$?' || return 1
+    sh_cmd "grep '[os] init: starting sh.elf' /tmp/dmesg.out > /dev/null" || return 1
+    sh_cmd 'echo dmesg-init-$?' || return 1
+    sh_cmd "rm /tmp/dmesg.out" || return 1
+}
+
 # sh_net_session: `nett` (UDP sockets, loopback delivery; needs no NIC) and
 # `netd wait_any` (socket readiness/timeout). With a NIC: `netd dhcp` performs
 # a real DHCP exchange and configures the kernel; a host fake DNS responder
@@ -1138,17 +1353,26 @@ wait_host_line() {
 # `tcpt checks` (stream limit/refused), an outbound host echo/HTTP exchange and
 # a host-to-guest listener echo via QEMU hostfwd to port 7. P13.1 curl then
 # runs against a host fake DNS responder (fake.test -> 10.0.2.2) and
-# scripts/http_host.py (19 requests per session, including redirects, the
-# 32 KiB /big body, chunked, HEAD and 404). Host side is scripts/udp_host.py,
-# scripts/tcp_host.py and scripts/http_host.py.
+# scripts/http_host.py (22 requests per session, including redirects, the
+# 32 KiB /big body, chunked, HEAD, 404, and PUT/POST /upload). It also checks
+# the persistent FAT /NET.CFG, `netd load`, and /NET.CFG DNS fallback. Host
+# side is scripts/udp_host.py, scripts/tcp_host.py and scripts/http_host.py.
 sh_net_session() {
     sh_cmd "nett" "$SPIN_TIMEOUT" || return 1
     sh_cmd "netd wait_any" "$SPIN_TIMEOUT" || return 1
+    # Local loopback works with no NIC (NET=0) and with a NIC: TCP to
+    # 127.0.0.1 and our own IP, plus ICMP echo to both local destinations.
+    sh_cmd "tcpt loopback 7001" "$SPIN_TIMEOUT" || return 1
+    NET_TCP_LOOPBACK_OK=1
+    sh_cmd "ping -c 2 -W 500 127.0.0.1" || return 1
+    sh_cmd "ping -c 2 -W 500 10.0.2.15" || return 1
+    NET_PING_LOOPBACK_OK=1
     if [ "$NET" != 1 ]; then
         return 0
     fi
     sh_cmd "netd dhcp" "$SPIN_TIMEOUT" || return 1
     NET_DHCP_OK=1
+    sh_cmd "ping -c 2 -W 1000 10.0.2.2" "$SPIN_TIMEOUT" || return 1
     rm -f build/dns.out
     python3 scripts/udp_host.py dns "$NET_P3" example.test 10.0.2.99 60 >build/dns.out 2>&1 &
     listener=$!
@@ -1255,16 +1479,18 @@ sh_net_session() {
     sh_cmd "echo tcp-listen-done" || return 1
     wait_log_count '^\[[0-9][0-9]*\] done (status 0)$' $((done_before + 1)) "tcpt listen job done" "$PROMPT_TIMEOUT" || return 1
     # P13.1 curl HTTP/1.1 client: a host fake DNS responder answers fake.test
-    # with 10.0.2.2 (twice: once via -n, once via /tmp/net.cfg) and
-    # http_host.py serves the 19 requests of this session.
+    # with 10.0.2.2 (3 queries: -n, /tmp/net.cfg, then /NET.CFG fallback)
+    # and http_host.py serves the 22 requests of this session.
     rm -f build/http.out build/curl_dns.out
-    python3 scripts/udp_host.py dns "$NET_P3" fake.test 10.0.2.2 60 10.0.2.2 2 >build/curl_dns.out 2>&1 &
+    python3 scripts/udp_host.py dns "$NET_P3" fake.test 10.0.2.2 60 10.0.2.2 3 >build/curl_dns.out 2>&1 &
     host_dns_pid=$!
     wait_host_line build/curl_dns.out '^host: dns listening$' "curl DNS responder" || return 1
-    python3 scripts/http_host.py serve "$NET_HTTP" 19 90 10.0.2.2 >build/http.out 2>&1 &
+    python3 scripts/http_host.py serve "$NET_HTTP" 22 90 10.0.2.2 "$D/http_upload.bin" >build/http.out 2>&1 &
     host_http_pid=$!
     wait_host_line build/http.out '^host: http listening$' "HTTP server" || return 1
     sh_cmd "cat /tmp/net.cfg" || return 1
+    sh_cmd "cat /NET.CFG" || return 1
+    sh_cmd "netd load" || return 1
     sh_cmd "curl http://10.0.2.2:$NET_HTTP/hello" || return 1
     sh_cmd "curl -i http://10.0.2.2:$NET_HTTP/hello" || return 1
     sh_cmd "curl -I http://10.0.2.2:$NET_HTTP/hello" || return 1
@@ -1281,13 +1507,33 @@ sh_net_session() {
     sh_cmd "curl -n 10.0.2.2:$NET_P3 http://fake.test:$NET_HTTP/hello" || return 1
     sh_cmd "wr /tmp/net.cfg dns 10.0.2.2 $NET_P3" || return 1
     sh_cmd "curl http://fake.test:$NET_HTTP/hello" || return 1
+    # Persistent /NET.CFG DNS fallback: write the full config with the host
+    # fake DNS, delete /tmp/net.cfg, and resolve fake.test through /NET.CFG.
+    sh_cmd "wr /NET.CFG ip 10.0.2.15" || return 1
+    sh_cmd "wr -a /NET.CFG gw 10.0.2.2" || return 1
+    sh_cmd "wr -a /NET.CFG mask 255.255.255.0" || return 1
+    sh_cmd "wr -a /NET.CFG dns 10.0.2.2 $NET_P3" || return 1
+    sh_cmd "rm /tmp/net.cfg" || return 1
+    sh_cmd "curl http://fake.test:$NET_HTTP/hello" || return 1
+    # HTTP upload transfer: PUT file (13 bytes) and POST data (10 bytes).
+    sh_cmd "wr /tmp/up.txt hello-upload" || return 1
+    sh_cmd "curl -T /tmp/up.txt http://10.0.2.2:$NET_HTTP/upload" || return 1
+    sh_cmd "curl -d hello-post http://10.0.2.2:$NET_HTTP/upload" || return 1
+    sh_cmd "rm /tmp/up.txt" || return 1
+    # Invalid /NET.CFG must fail without reconfiguring; then restore the
+    # persistent DHCP-equivalent config for the next session.
+    sh_cmd "wr /NET.CFG ip 10.0.2.15 gw 10.0.2.2" || return 1
+    sh_cmd "netd load" || return 1
+    sh_cmd "wr /NET.CFG ip 10.0.2.15" || return 1
+    sh_cmd "wr -a /NET.CFG gw 10.0.2.2" || return 1
+    sh_cmd "wr -a /NET.CFG mask 255.255.255.0" || return 1
+    sh_cmd "wr -a /NET.CFG dns 10.0.2.3" || return 1
     sh_cmd "curl -o /tmp/nf.txt http://10.0.2.2:$NET_HTTP/notfound" || return 1
     sh_cmd "cat /tmp/nf.txt" || return 1
     sh_cmd "rm /tmp/nf.txt" || return 1
     sh_cmd "curl http://10.0.2.2:$NET_TCP_CLOSED/" || return 1
     sh_cmd "curl ftp://example.test/" || return 1
     sh_cmd "curl" || return 1
-    sh_cmd "rm /tmp/net.cfg" || return 1
     if ! wait "$host_dns_pid"; then
         echo "test: FAIL - host curl DNS responder: $(cat build/curl_dns.out 2>/dev/null)" >&2
         return 1
@@ -1307,6 +1553,42 @@ sh_net_session() {
         return 1
     fi
     NET_CURL_OK=1
+    # NTP: literal IPv4 and hostname (DNS via /tmp/net.cfg). The host
+    # responder serves two requests with the fixed epoch 2030-01-01 UTC.
+    rm -f build/ntp.out build/ntp_dns.out
+    python3 scripts/udp_host.py dns "$NET_P3" fake.test 10.0.2.2 60 10.0.2.2 1 >build/ntp_dns.out 2>&1 &
+    host_ntp_dns_pid=$!
+    wait_host_line build/ntp_dns.out '^host: dns listening$' "NTP DNS responder" || return 1
+    python3 scripts/udp_host.py ntp "$NET_P4" 60 1893456000 2 >build/ntp.out 2>&1 &
+    host_ntp_pid=$!
+    wait_host_line build/ntp.out '^host: ntp listening$' "NTP responder" || return 1
+    sh_cmd "ntp 10.0.2.2:$NET_P4" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "date" || return 1
+    sh_cmd "wr /tmp/net.cfg dns 10.0.2.2 $NET_P3" || return 1
+    sh_cmd "ntp fake.test:$NET_P4" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "rm /tmp/net.cfg" || return 1
+    if ! wait "$host_ntp_pid"; then
+        echo "test: FAIL - host NTP responder: $(cat build/ntp.out 2>/dev/null)" >&2
+        return 1
+    fi
+    host_ntp_pid=
+    if ! wait "$host_ntp_dns_pid"; then
+        echo "test: FAIL - host NTP DNS responder: $(cat build/ntp_dns.out 2>/dev/null)" >&2
+        return 1
+    fi
+    host_ntp_dns_pid=
+    if grep -q '^host: FAIL' build/ntp.out build/ntp_dns.out 2>/dev/null; then
+        echo "test: FAIL - host NTP helper reported FAIL" >&2
+        return 1
+    fi
+    if ! grep -q '^host: ntp ok$' build/ntp.out || ! grep -q '^host: dns ok$' build/ntp_dns.out; then
+        echo "test: FAIL - host NTP helper did not print ok" >&2
+        return 1
+    fi
+    NET_NTP_OK=1
+    # Remote timeout path: TEST-NET address via the gateway; bounded by -W.
+    sh_cmd "ping -c 1 -W 200 192.0.2.1" || return 1
+    NET_PING_TIMEOUT_OK=1
 }
 
 # sh_jobslots_session: fill the shell job table as far as MAX_PROCS=16 allows
@@ -1639,6 +1921,10 @@ drive_shard() {
                 sh_cmd_input "echo.elf" "zz" || return 1
                 sh_script tests/ext.sh || return 1
                 sh_script tests/lang.sh || return 1
+                sh_script tests/badif.sh || return 1
+                sh_script tests/baddone.sh || return 1
+                sh_script tests/badfunc.sh || return 1
+                sh_dmesg_session || return 1
                 sh_ctrl_c_session || return 1
                 sh_interrupt "busy | wc" || return 1
                 sh_sig_session || return 1
@@ -1665,6 +1951,7 @@ drive_shard() {
                 sh_interrupt "busy | wc" || return 1
                 sh_cwd_session cleanup || return 1
                 sh_big_warmup || return 1
+                sh_cmd "sync" || return 1
                 ;;
             net)
                 sh_net_session || return 1
@@ -1803,6 +2090,25 @@ drive_shard() {
         sh_cmd_input_ps2 "echo.elf" "zz" || return 1
         sh_script tests/ext.sh || return 1
         sh_script tests/lang.sh || return 1
+        sh_script tests/badif.sh || return 1
+        sh_script tests/baddone.sh || return 1
+        sh_script tests/badfunc.sh || return 1
+        sh_dmesg_session || return 1
+        # Interactive comments and break/continue outside loops.
+        sh_cmd "echo interactive-comment # ignored" || return 1
+        sh_cmd "break" || return 1
+        sh_cmd 'echo interactive-after-break-$?' || return 1
+        sh_cmd "continue" || return 1
+        sh_cmd 'echo interactive-after-continue-$?' || return 1
+        sh_cmd "return" || return 1
+        sh_cmd 'echo interactive-after-return-$?' || return 1
+        # Interactive multi-line compound: continuation prompt `>> ` (not
+        # the kernel shell's `> `, which the log assertions use as a boundary).
+        interactive_before=$(sh_prompt_count)
+        send_keys "if true; then"
+        send_keys "echo interactive-multi"
+        send_keys "fi"
+        wait_sh_prompt $((interactive_before + 1)) "interactive multi-line if" || return 1
         sh_ctrl_c_session || return 1
         sh_interrupt "busy | wc" || return 1
         sh_ps2_echo_session || return 1
@@ -1853,6 +2159,7 @@ drive_shard() {
         sh_cmd "date -s 946684800" || return 1
         sh_cmd "date" || return 1
         sh_big_session || return 1
+        sh_cmd "sync" || return 1
         sh_exec_hello || return 1
         run_cmd "meminfo" || return 1
         # Second `irqs`: AHCI MSI completion count after the FAT-heavy sh
@@ -2136,8 +2443,19 @@ check_common() {
         echo "test: FAIL - free frame count did not return after run/exit (frame leak)"
         status=1
     fi
-    if ! awk '/^frames:.* used [0-9]+/{match($0, /used [0-9]+/); u=substr($0, RSTART+5, RLENGTH-5); if (u > 4096) bad=1; n++} END{exit (n>=3 && !bad)?0:1}' "$LOG"; then
-        echo "test: FAIL - used frames exceeded the 16 MiB CUI/GUI budget (4096 frames, fb excluded)"
+    if ! awk '/^frames:.* used [0-9]+/{match($0, /used [0-9]+/); u=substr($0, RSTART+5, RLENGTH-5); if (u > 2048) bad=1; n++} END{exit (n>=3 && !bad)?0:1}' "$LOG"; then
+        echo "test: FAIL - used frames exceeded the 8 MiB CUI budget (2048 frames, fb excluded; meminfo checkpoints, not peak RSS)"
+        status=1
+    fi
+    # fb gate: the serial `fb: WxH N bytes` line (comp.elf reports the GOP
+    # framebuffer) must exist in the kern shard and never exceed 4 MiB
+    # (4,194,304 bytes, separate from the frames budget).
+    if [ "$SHARD" = kern ] && ! grep -q '^fb: 1280x800 4096000 bytes$' "$LOG"; then
+        echo "test: FAIL - kern shard lacks the 'fb: 1280x800 4096000 bytes' marker"
+        status=1
+    fi
+    if ! awk '/^fb: [0-9]+x[0-9]+ [0-9]+ bytes$/ { match($0, / [0-9]+ bytes$/); v = substr($0, RSTART + 1, RLENGTH - 7) + 0; if (v > 4194304) bad = 1; n++ } END { exit bad ? 1 : 0 }' "$LOG"; then
+        echo "test: FAIL - fb bytes exceeded the 4 MiB budget (4194304 bytes, fb separate)"
         status=1
     fi
     return 0
@@ -3208,6 +3526,29 @@ if [ "$(grep -c '^edit: saved 10$' "$LOG")" -ne 2 ]; then
     echo "test: FAIL - ':w' did not add its own 'edit: saved 10' serial marker"
     status=1
 fi
+if [ "$(grep -c '^edit: saved 17$' "$LOG")" -ne 1 ]; then
+    echo "test: FAIL - the editor did not report exactly one 'edit: saved 17' for undo"
+    status=1
+fi
+if [ "$(grep -c '^edit: saved 14$' "$LOG")" -ne 1 ]; then
+    echo "test: FAIL - the editor did not report exactly one 'edit: saved 14' for yy/p/dd"
+    status=1
+fi
+sh_expect 1 "cat /tmp/eds.txt" '^one$' '^two$' '^three$' '^four$'
+sh_expect 1 "cat /tmp/edu.txt" '^alpha$' '^beta$' '^gamma$'
+sh_expect 1 "cat /tmp/edb.txt" '^one$' '^one$' '^three$'
+if ! grep -q 'eds\.txt 2/4 19B' "$LOG"; then
+    echo "test: FAIL - editor search `/o` + `n` did not move the cursor to line 2 (eds.txt 2/4)"
+    status=1
+fi
+if ! grep -q 'eds\.txt 4/4 19B' "$LOG"; then
+    echo "test: FAIL - editor search repeat `n` did not move the cursor to line 4 (eds.txt 4/4)"
+    status=1
+fi
+if ! grep -Fq ';1Hnot found' "$LOG"; then
+    echo "test: FAIL - editor failed search did not show 'not found' on the command row"
+    status=1
+fi
 if ! grep -Fq ';1Hsaved 10' "$LOG"; then
     echo "test: FAIL - ':w' did not show 'saved 10' on the message line"
     status=1
@@ -3265,9 +3606,9 @@ if ! ESC_2J="$esc_2j" ESC_HIDE="$esc_hide" awk '
         ins = 0
         next
     }
-    END { if (ins || sessions != 6) bad = 1; exit bad ? 1 : 0 }
+    END { if (ins || sessions != 9) bad = 1; exit bad ? 1 : 0 }
 ' "$LOG"; then
-    echo "test: FAIL - editor sessions are not exactly 6 ready/quit windows with one ESC[2J and one DECTCEM hide each"
+    echo "test: FAIL - editor sessions are not exactly 9 ready/quit windows with one ESC[2J and one DECTCEM hide each"
     status=1
 fi
 
@@ -3305,20 +3646,24 @@ fi
 sh_expect 1 "pager nosuch" '^pager: nosuch: not found$' '^sh: pager: exited with status 1$'
 sh_expect 1 "pager efi" '^pager: efi: is a directory$' '^sh: pager: exited with status 1$'
 sh_expect 1 "pager demo.txt < demo.txt" '^pager: demo\.txt: not a tty$' '^sh: pager: exited with status 1$'
-if [ "$(grep -c '^pager: ready 160x100$' "$LOG")" -ne 4 ]; then
-    echo "test: FAIL - pager did not print one ready marker for each of the 4 sessions"
+if [ "$(grep -c '^pager: ready 160x100$' "$LOG")" -ne 7 ]; then
+    echo "test: FAIL - pager did not print one ready marker for each of the 7 sessions"
     status=1
 fi
-if [ "$(grep -c '^pager: ok$' "$LOG")" -ne 4 ]; then
-    echo "test: FAIL - pager did not finish cleanly in all 4 sessions"
+if [ "$(grep -c '^pager: ok$' "$LOG")" -ne 7 ]; then
+    echo "test: FAIL - pager did not finish cleanly in all 7 sessions"
     status=1
 fi
-if [ "$(grep -c '^pager: truncated 131072/3145728$' "$LOG")" -ne 2 ]; then
-    echo "test: FAIL - pager did not report the big.bin truncation exactly twice"
+if [ "$(grep -c '^pager: truncated 131072/3145728$' "$LOG")" -ne 3 ]; then
+    echo "test: FAIL - pager did not report the big.bin truncation exactly three times"
     status=1
 fi
 if ! grep -q 'big\.bin [0-9]*/[0-9]* truncated' "$LOG"; then
     echo "test: FAIL - the pager status line did not say 'truncated' for big.bin"
+    status=1
+fi
+if ! grep -q -- '- 1/513 truncated' "$LOG"; then
+    echo "test: FAIL - the pager stdin status line did not show '- 1/513 truncated' for big.bin"
     status=1
 fi
 if grep -q 'pager: FAIL' "$LOG"; then
@@ -3352,9 +3697,9 @@ if ! ESC_2J="$esc_2j" ESC_HIDE="$esc_hide" awk '
         ins = 0
         next
     }
-    END { if (ins || sessions != 4) bad = 1; exit bad ? 1 : 0 }
+    END { if (ins || sessions != 7) bad = 1; exit bad ? 1 : 0 }
 ' "$LOG"; then
-    echo "test: FAIL - pager sessions are not exactly 4 ready/ok windows with one ESC[2J and one DECTCEM hide each"
+    echo "test: FAIL - pager sessions are not exactly 7 ready/ok windows with one ESC[2J and one DECTCEM hide each"
     status=1
 fi
 
@@ -3542,6 +3887,17 @@ if grep -q "net: FAIL\|tcp: FAIL\|udpecho: .*failed\|udpsend: .*failed\|netd: .*
 fi
 sh_expect 1 "nett" '^net: ok$'
 sh_expect 1 "netd wait_any" '^wait_any: sock timeout$' '^wait_any: sock$'
+sh_expect 1 "tcpt loopback 7001" '^tcp: echo$' '^tcp: eof$' '^tcp: close$' '^tcp: echo$' '^tcp: eof$' '^tcp: close$' '^tcp: refused$' '^tcp: loopback$'
+sh_expect 1 "ping -c 2 -W 500 127.0.0.1" '^ping: 127\.0\.0\.1 rtt 0 ms$' '^ping: 127\.0\.0\.1 rtt 0 ms$' '^ping: sent 2 received 2$'
+sh_expect 1 "ping -c 2 -W 500 10.0.2.15" '^ping: 10\.0\.2\.15 rtt 0 ms$' '^ping: 10\.0\.2\.15 rtt 0 ms$' '^ping: sent 2 received 2$'
+if [ "${NET_TCP_LOOPBACK_OK:-0}" != 1 ] || [ "${NET_PING_LOOPBACK_OK:-0}" != 1 ] \
+    || [ "$(log_count '^tcp: loopback$')" -lt 2 ] \
+    || [ "$(log_count '^ping: 127\.0\.0\.1 rtt 0 ms$')" -lt 4 ] \
+    || [ "$(log_count '^ping: 10\.0\.2\.15 rtt 0 ms$')" -lt 4 ] \
+    || [ "$(log_count '^ping: sent 2 received 2$')" -lt 4 ]; then
+    echo "test: FAIL - loopback TCP/ICMP markers missing from a warm-up or measured net session"
+    status=1
+fi
 if [ "$NET" = 1 ]; then
     sh_expect 1 "netd dhcp" '^netd: dhcp 10\.0\.2\.15$' '^netd: dhcp dns 10\.0\.2\.3$' '^netd: dhcp ok$'
     sh_expect 1 "netd dns 10.0.2.2 $NET_P3 example.test" '^dns: ok 10\.0\.2\.99$'
@@ -3589,9 +3945,13 @@ if [ "$NET" = 1 ]; then
         echo "test: FAIL - P13 TCP markers missing from a warm-up or measured net session"
         status=1
     fi
-    # P13.1 curl: /tmp/net.cfg written by netd dhcp, HTTP requests, errors,
-    # redirects and DNS (-n and the config file path).
-    sh_expect 1 "cat /tmp/net.cfg" '^ip 10\.0\.2\.15$' '^gw 10\.0\.2\.2$' '^dns 10\.0\.2\.3$'
+    # P13.1 curl: netd dhcp writes /tmp/net.cfg and persistent /NET.CFG
+    # (ip/gw/mask/dns); netd load reads /NET.CFG; HTTP/upload and DNS
+    # precedence (-n > /tmp/net.cfg > /NET.CFG > default).
+    sh_expect 1 "cat /tmp/net.cfg" '^ip 10\.0\.2\.15$' '^gw 10\.0\.2\.2$' '^mask 255\.255\.255\.0$' '^dns 10\.0\.2\.3$'
+    sh_expect 1 "cat /NET.CFG" '^ip 10\.0\.2\.15$' '^gw 10\.0\.2\.2$' '^mask 255\.255\.255\.0$' '^dns 10\.0\.2\.3$'
+    sh_expect 1 "netd load" '^netd: load 10\.0\.2\.15$' '^netd: load dns 10\.0\.2\.3$' '^netd: load ok$'
+    sh_expect 2 "netd load" '^netd: load: invalid ip$' '^sh: netd: exited with status 1$'
     sh_expect 1 "curl http://10.0.2.2:$NET_HTTP/hello" '^hello-http$'
     sh_block "curl -i http://10.0.2.2:$NET_HTTP/hello" order '^HTTP/1\.1 200 OK[[:space:]]*$' '^X-Test: basalt[[:space:]]*$' '^hello-http$'
     sh_block "curl -I http://10.0.2.2:$NET_HTTP/hello" each '^HTTP/1\.1 200 OK[[:space:]]*$' '^X-Test: basalt[[:space:]]*$'
@@ -3608,6 +3968,9 @@ if [ "$NET" = 1 ]; then
     sh_block "curl -s https://example.test/" none '^curl:'
     sh_expect 1 "curl -n 10.0.2.2:$NET_P3 http://fake.test:$NET_HTTP/hello" '^hello-http$'
     sh_expect 1 "curl http://fake.test:$NET_HTTP/hello" '^hello-http$'
+    sh_expect 2 "curl http://fake.test:$NET_HTTP/hello" '^hello-http$'
+    sh_expect 1 "curl -T /tmp/up.txt http://10.0.2.2:$NET_HTTP/upload" '^ok$'
+    sh_expect 1 "curl -d hello-post http://10.0.2.2:$NET_HTTP/upload" '^ok$'
     sh_block "curl -o /tmp/nf.txt http://10.0.2.2:$NET_HTTP/notfound" none '^sh: curl:' '^curl:'
     sh_expect 1 "cat /tmp/nf.txt" '^not-found$'
     sh_expect 1 "curl http://10.0.2.2:$NET_TCP_CLOSED/" '^curl: connect failed$' '^sh: curl: exited with status 1$'
@@ -3620,16 +3983,29 @@ if [ "$NET" = 1 ]; then
         echo "test: FAIL - host: curl DNS/HTTP helpers did not complete cleanly"
         status=1
     fi
-    http_reqs=$(grep -c -E '^host: http (GET|HEAD) ' build/http.out 2>/dev/null || true)
-    if [ "$http_reqs" -ne 19 ] \
+    http_reqs=$(grep -c -E '^host: http (GET|HEAD|PUT|POST) ' build/http.out 2>/dev/null || true)
+    if [ "$http_reqs" -ne 22 ] \
         || [ "$(grep -c '^host: http HEAD /hello 200$' build/http.out 2>/dev/null || true)" -ne 1 ] \
-        || [ "$(grep -c '^host: http GET /redir-loop 302$' build/http.out 2>/dev/null || true)" -ne 6 ]; then
-        echo "test: FAIL - host: HTTP server served $http_reqs requests (expected 19; 1 HEAD, 6 redir-loop)"
+        || [ "$(grep -c '^host: http GET /redir-loop 302$' build/http.out 2>/dev/null || true)" -ne 6 ] \
+        || [ "$(grep -c '^host: http PUT /upload 200$' build/http.out 2>/dev/null || true)" -ne 1 ] \
+        || [ "$(grep -c '^host: http POST /upload 200$' build/http.out 2>/dev/null || true)" -ne 1 ] \
+        || [ "$(grep -c '^host: http upload PUT 13$' build/http.out 2>/dev/null || true)" -ne 1 ] \
+        || [ "$(grep -c '^host: http upload POST 10$' build/http.out 2>/dev/null || true)" -ne 1 ]; then
+        echo "test: FAIL - host: HTTP server served $http_reqs requests (expected 22; 1 HEAD, 6 redir-loop, PUT/POST upload)"
         status=1
     fi
-    if [ "$(log_count '^dns 10\.0\.2\.3$')" -lt 2 ] \
-        || [ "$(log_count '^gw 10\.0\.2\.2$')" -lt 2 ] \
-        || [ "$(log_count '^ip 10\.0\.2\.15$')" -lt 2 ] \
+    printf 'hello-post' > "$D/http_upload.exp"
+    if ! cmp -s "$D/http_upload.bin" "$D/http_upload.exp"; then
+        echo "test: FAIL - host: upload file is not 'hello-post'"
+        status=1
+    fi
+    if [ "$(log_count '^dns 10\.0\.2\.3$')" -lt 4 ] \
+        || [ "$(log_count '^gw 10\.0\.2\.2$')" -lt 4 ] \
+        || [ "$(log_count '^mask 255\.255\.255\.0$')" -lt 4 ] \
+        || [ "$(log_count '^ip 10\.0\.2\.15$')" -lt 4 ] \
+        || [ "$(log_count '^ok$')" -lt 4 ] \
+        || [ "$(log_count '^netd: load ok$')" -lt 2 ] \
+        || [ "$(log_count '^netd: load: invalid ip$')" -lt 2 ] \
         || [ "$(log_count '^hello-http$')" -lt 12 ] \
         || [ "$(log_count '^chunk-one$')" -lt 2 ] \
         || [ "$(log_count '^chunk-two$')" -lt 2 ] \
@@ -3647,7 +4023,37 @@ if [ "$NET" = 1 ]; then
         echo "test: FAIL - P13.1 curl markers missing from a warm-up or measured net session"
         status=1
     fi
-    cat build/udp_echo.out build/udp_recv.out build/tcp_echo.out build/tcp_http.out build/tcp_connect.out build/http.out build/curl_dns.out
+    # P13.2 NTP: fixed epoch 1893456000 = 2030-01-01 00:00:00 UTC; literal
+    # IPv4 and hostname (DNS via /tmp/net.cfg) each set the RTC.
+    sh_expect 1 "ntp 10.0.2.2:$NET_P4" '^ntp: 1893456000$'
+    sh_expect 1 "date" '^date: 2030-01-01 00:00:00$'
+    sh_expect 1 "ntp fake.test:$NET_P4" '^ntp: 1893456000$'
+    if [ "${NET_NTP_OK:-0}" != 1 ] \
+        || ! grep -q '^host: ntp ok$' build/ntp.out \
+        || ! grep -q '^host: dns ok$' build/ntp_dns.out \
+        || [ "$(grep -c '^host: ntp request$' build/ntp.out 2>/dev/null || true)" -ne 2 ] \
+        || grep -q '^host: FAIL' build/ntp.out build/ntp_dns.out; then
+        echo "test: FAIL - host: NTP DNS/responder helpers did not complete cleanly"
+        status=1
+    fi
+    if [ "$(log_count '^ntp: 1893456000$')" -lt 4 ] \
+        || [ "$(log_count '^date: 2030-01-01 00:00:00$')" -lt 2 ]; then
+        echo "test: FAIL - NTP output/date markers missing from warm-up or measured net session"
+        status=1
+    fi
+    sh_expect 1 "ping -c 2 -W 1000 10.0.2.2" '^ping: 10\.0\.2\.2 rtt [0-9]+ ms$' '^ping: 10\.0\.2\.2 rtt [0-9]+ ms$' '^ping: sent 2 received 2$'
+    if [ "$(log_count '^ping: 10\.0\.2\.2 rtt [0-9][0-9]* ms$')" -lt 4 ]; then
+        echo "test: FAIL - slirp gateway ping replies missing from warm-up or measured net session"
+        status=1
+    fi
+    sh_expect 1 "ping -c 1 -W 200 192.0.2.1" '^ping: timeout$' '^ping: sent 1 received 0$' '^sh: ping: exited with status 1$'
+    if [ "${NET_PING_TIMEOUT_OK:-0}" != 1 ] \
+        || [ "$(log_count '^ping: sent 1 received 0$')" -lt 2 ] \
+        || [ "$(log_count '^sh: ping: exited with status 1$')" -lt 2 ]; then
+        echo "test: FAIL - ping timeout path markers missing from warm-up or measured net session"
+        status=1
+    fi
+    cat build/udp_echo.out build/udp_recv.out build/tcp_echo.out build/tcp_http.out build/tcp_connect.out build/http.out build/curl_dns.out build/ntp.out build/ntp_dns.out
 fi
 
 fi
@@ -3715,6 +4121,60 @@ if grep -q '^tail-semi;$' "$LOG" || grep -q '^tail-amp &$' "$LOG"; then
 fi
 sh_expect 1 'echo tail-semi;' '^tail-semi$'
 sh_expect 1 'echo shell: glob/quote ok' '^shell: glob/quote ok$'
+sh_expect 1 "echo interactive-comment # ignored" '^interactive-comment$'
+sh_expect 1 "break" '^sh: break: not in a loop$'
+sh_expect 1 'echo interactive-after-break-$?' '^interactive-after-break-1$'
+sh_expect 1 "continue" '^sh: continue: not in a loop$'
+sh_expect 1 'echo interactive-after-continue-$?' '^interactive-after-continue-1$'
+sh_expect 1 "return" '^sh: return: not in a function$'
+sh_expect 1 'echo interactive-after-return-$?' '^interactive-after-return-1$'
+if ! grep -q '^>> echo interactive-multi$' "$LOG" || ! grep -q '^interactive-multi$' "$LOG"; then
+    echo "test: FAIL - sh: interactive multi-line if did not use '>> ' and print interactive-multi"
+    status=1
+fi
+if ! awk '
+    BEGIN {
+        n = split("if-true elif-true if-else nested-if if-and if-or or-list var-inner for-p for-q for-r forvar-r for-empty redir-one while-1 while-2 while-3 while-done-3 until-once until-done nest-1x break2-done cont-1x cont-2x continue2-done after-fi-1 after-done-1 ok comment quote-hash#ok word-hash#ok glob-globdir/NOTE.TXT glob-globdir/MIXED.TXT glob-globdir/A1 test-empty-1 test-bracket-empty-1 test-one-0 test-one-empty-1 test-z-empty-0 test-z-x-1 test-n-x-0 test-n-empty-1 test-eq-0 test-ne-0 test-ieq-0 test-ine-0 test-lt-0 test-le-0 test-gt-0 test-ge-0 test-bracket-true-0 test-e-0 test-d-0 test-f-0 test-s-0 test-f-dir-1 test-e-missing-1 test-s-dir-1 test-not-0 test-and-0 test-or-0 test-prec-0 test-paren-0 test-badnum-2 test-syntax-2 test-missingbr-2 test-if arith-mul-7 arith-paren-9 arith-unary--3 arith-plus-5 arith-var-4-3 arith-div-3-1 arith-cmp-1-1-0-1-1-0 arith-log-0-1-1-0 arith-bit-16-5-2-7-5 arith-quoted-5 arith-single-$((2+3)) arith-unset-7 arith-empty-4 arith-status-1 arith-while-0 arith-while-1 arith-while-2 arith-while-done-3 arith-for-done-6 arith-status1-1 arith-status0-0 arith-divzero-1 arith-x-9 arith-modzero-1 arith-badvar-1 arith-syntax-1 arith-missing-1 func-outer-status-3 func-top-pos-0-sh func-cont-done-0 func-rec-status-1 func-hello-0 func-hello-2 func-test-test--e-2 func-test-status-0 func-baddef-1 outer-before-outer-A-1 inner-inner-x-y-2 inner-redir outer-mid-7-A outer-bad-1-A loopfn-loopfn-break-1 outer-after-outer-A-1-7 loopfn-loopfn-cont-1 func-math-s-6 func-math-w-2 func-math-even func-math-args-3-mathfn", req, " ")
+        nb = split("if-else-bad if-false-bad elif-else-bad if2-bad nested-bad for-empty-bad until-skip-bad nest-break-bad cont-bad outer-break-bad func-cont-bad-1 func-cont-bad-2 func-cont-bad-3 func-math-odd", bad, " ")
+    }
+    /^control: / { c[substr($0, 10)]++ }
+    END {
+        for (i = 1; i <= n; i++) if (c[req[i]] < 2) { print "missing control: " req[i]; fail = 1 }
+        for (i = 1; i <= nb; i++) if (c[bad[i]] > 0) { print "unexpected control: " bad[i]; fail = 1 }
+        exit fail ? 1 : 0
+    }' "$LOG"; then
+    echo "test: FAIL - sh: control-structure/comment markers missing or wrong in warm-up/measured sessions"
+    status=1
+fi
+if [ "$(log_count '^sh: syntax error$')" -lt 14 ] || [ "$(log_count '^sh: sh: exited with status 1$')" -lt 6 ]; then
+    echo "test: FAIL - sh: missing-fi/done and unexpected-keyword syntax errors did not appear in both sessions"
+    status=1
+fi
+if [ "$(log_count '^sh: arithmetic: division by zero$')" -lt 4 ] \
+    || [ "$(log_count '^sh: arithmetic: modulo by zero$')" -lt 2 ] \
+    || [ "$(log_count '^sh: arithmetic: invalid variable value$')" -lt 2 ] \
+    || [ "$(log_count '^sh: arithmetic: syntax error$')" -lt 2 ] \
+    || [ "$(grep -cF "sh: arithmetic: missing '))'" "$LOG" || true)" -lt 2 ] \
+    || [ "$(log_count '^sh: test: invalid number$')" -lt 2 ] \
+    || [ "$(log_count '^sh: test: missing argument$')" -lt 2 ] \
+    || [ "$(grep -cF "sh: test: missing ']'" "$LOG" || true)" -lt 2 ] \
+    || [ "$(log_count '^sh: too deeply nested$')" -lt 2 ] \
+    || [ "$(log_count '^sh: script tests/badfunc.sh done$')" -lt 2 ]; then
+    echo "test: FAIL - sh: Wave 5 arithmetic/test/function error markers missing"
+    status=1
+fi
+# /proc/dmesg + dmesg.elf: both sessions include boot/init diagnostics.
+sh_expect 1 'echo dmesg-kernel-$?' '^dmesg-kernel-0$'
+sh_expect 1 'echo dmesg-init-$?' '^dmesg-init-0$'
+if [ "$(log_count '^dmesg-kernel-0$')" -lt 2 ] \
+    || [ "$(log_count '^dmesg-init-0$')" -lt 2 ]; then
+    echo "test: FAIL - sh: dmesg did not include boot/init diagnostics in both sessions"
+    status=1
+fi
+if grep -q '^dmesg: ' "$LOG"; then
+    echo "test: FAIL - dmesg reported an error"
+    status=1
+fi
 
 fi
 # Signals and background jobs (measured session).
@@ -3758,6 +4218,14 @@ fi
 if [ "$SHARD" = fs ]; then
 if ! grep -q '^rename: not journaled$' "$LOG" || ! grep -q '^sync: ok$' "$LOG"; then
     echo "test: FAIL - vfst did not report rename/sync success"
+    status=1
+fi
+
+# `sync` (SYNC.ELF) in the measured fs session: silent exit 0 followed by the
+# prompt; the host-side fsck below must stay clean.
+sh_expect 1 "sync"
+if grep -q '^sync: failed$' "$LOG" || grep -q '^sh: sync: exited with status' "$LOG"; then
+    echo "test: FAIL - sh: sync failed or exited non-zero"
     status=1
 fi
 
@@ -3921,6 +4389,148 @@ sh_expect 1 "cat dir/abcdefghij" '^x$'
 sh_expect 1 "mv abcdefghij dir" '^mv: copy\+unlink ok$'
 sh_expect 2 "cat dir/abcdefghij" '^x$'
 sh_expect 1 "rm -r src" '^rm: .*: path too long$' '^rm: .*: cannot remove$' '^sh: rm: exited with status 1$'
+
+# --- New standalone tools (measured tools session; all scratch is /tmp and
+# removed by the script so the FAT root stays clean).
+sh_expect 1 "touch /tmp/mtouch"
+sh_expect 1 "ls /tmp/mtouch" '^mtouch +0$'
+sh_expect 1 "wr /tmp/mkeep abc"
+sh_expect 1 "touch /tmp/mkeep"
+sh_expect 1 "cat /tmp/mkeep" '^abc$'
+sh_expect 1 "ls /tmp/mkeep" '^mkeep +4$'
+sh_expect 1 "mkdir /tmp/mdir"
+sh_expect 1 "touch /tmp/mdir" '^touch: /tmp/mdir: cannot create$' '^sh: touch: exited with status 1$'
+sh_expect 1 "touch" '^usage: touch <path>\.\.\.$' '^sh: touch: exited with status 2$'
+sh_expect 1 "rm /tmp/mtouch"
+sh_expect 1 "rm /tmp/mkeep"
+sh_expect 1 "rmdir /tmp/mdir"
+
+sh_expect 1 "wr /tmp/mteesrc hello tee"
+sh_expect 1 "cat /tmp/mteesrc | tee /tmp/mtee1" '^hello tee$'
+sh_expect 1 "cat /tmp/mtee1" '^hello tee$'
+sh_expect 1 "cat /tmp/mteesrc | tee -a /tmp/mtee1" '^hello tee$'
+sh_expect 2 "cat /tmp/mtee1" '^hello tee$' '^hello tee$'
+sh_expect 1 "cat /tmp/mteesrc | tee efi" '^tee: efi: cannot open$' '^hello tee$' '^sh: tee: exited with status 1$'
+sh_expect 1 "rm /tmp/mteesrc"
+sh_expect 1 "rm /tmp/mtee1"
+
+sh_expect 1 "wr /tmp/mc1 abc"
+sh_expect 1 "wr /tmp/mc2 abx"
+sh_expect 1 "wr /tmp/mc3 abc"
+sh_expect 1 "wr -a /tmp/mc3 d"
+sh_expect 1 "cmp /tmp/mc1 /tmp/mc1"
+sh_expect 1 "cmp /tmp/mc1 /tmp/mc2" '^/tmp/mc1 /tmp/mc2 differ: byte 3, line 1$' '^sh: cmp: exited with status 1$'
+sh_expect 1 "cmp -s /tmp/mc1 /tmp/mc2" '^sh: cmp: exited with status 1$'
+sh_expect 1 "cmp -l /tmp/mc1 /tmp/mc2" '^3 143 170$' '^sh: cmp: exited with status 1$'
+sh_expect 1 "cmp /tmp/mc1 /tmp/mc3" '^EOF on /tmp/mc1$' '^sh: cmp: exited with status 1$'
+sh_expect 1 "cmp /tmp/mc1 /tmp/mnosuch" '^cmp: /tmp/mnosuch: cannot open$' '^sh: cmp: exited with status 2$'
+sh_expect 1 "cmp /tmp/mc1" '^usage: cmp \[-s\] \[-l\] file1 file2$' '^sh: cmp: exited with status 2$'
+sh_expect 1 "rm /tmp/mc1 /tmp/mc2 /tmp/mc3"
+
+sh_expect 1 "wr /tmp/md1 alpha"
+sh_expect 1 "wr -a /tmp/md1 beta"
+sh_expect 1 "wr /tmp/md2 alpha"
+sh_expect 1 "wr -a /tmp/md2 gamma"
+sh_expect 1 "cp /tmp/md1 /tmp/md3"
+sh_expect 1 "diff /tmp/md1 /tmp/md3"
+sh_expect 1 "diff /tmp/md1 /tmp/md2 > /tmp/mdout" '^sh: diff: exited with status 1$'
+sh_expect 1 "cmp /tmp/mdout /tmp/mdexp"
+sh_expect 1 "diff /tmp/mnosuch /tmp/md1" '^diff: /tmp/mnosuch: not found$' '^sh: diff: exited with status 2$'
+sh_expect 1 "diff efi /tmp/md1" '^diff: efi: is a directory$' '^sh: diff: exited with status 2$'
+sh_expect 1 "diff /tmp/md1" '^usage: diff file1 file2$' '^sh: diff: exited with status 2$'
+sh_expect 1 "tail -n 240 tests/lines.txt > /tmp/m512"
+sh_expect 1 "tail -n 240 tests/lines.txt >> /tmp/m512"
+sh_expect 1 "head -n 32 tests/lines.txt >> /tmp/m512"
+sh_expect 1 "diff /tmp/m512 /tmp/m512"
+sh_expect 1 "head -n 511 /tmp/m512 > /tmp/m512b"
+sh_expect 1 "echo changed >> /tmp/m512b"
+sh_expect 1 "echo 512c512 > /tmp/mdexp512"
+sh_expect 1 "echo '< line 32' >> /tmp/mdexp512"
+sh_expect 1 "echo '> changed' >> /tmp/mdexp512"
+sh_expect 1 "diff /tmp/m512 /tmp/m512b > /tmp/mdout512" '^sh: diff: exited with status 1$'
+sh_expect 1 "cmp /tmp/mdout512 /tmp/mdexp512"
+sh_expect 1 "tail -n 240 tests/lines.txt > /tmp/m513"
+sh_expect 1 "tail -n 240 tests/lines.txt >> /tmp/m513"
+sh_expect 1 "head -n 33 tests/lines.txt >> /tmp/m513"
+sh_expect 1 "diff /tmp/m513 /tmp/m513" '^diff: /tmp/m513: too many lines$' '^sh: diff: exited with status 2$'
+sh_expect 1 "rm /tmp/md1 /tmp/md2 /tmp/md3 /tmp/mdexp /tmp/mdout"
+sh_expect 1 "rm /tmp/m512 /tmp/m512b /tmp/m513 /tmp/mdexp512 /tmp/mdout512"
+
+sh_expect 1 "wr /tmp/mhx ABC"
+sh_expect 1 "hexdump /tmp/mhx" '^00000000: 41 42 43 0a .*ABC\..*$'
+sh_expect 1 "hexdump -C /tmp/mhx" '^00000000  41 42 43 0a .*ABC\..*$'
+sh_expect 1 "cat /tmp/mhx | hexdump" '^00000000: 41 42 43 0a .*ABC\..*$'
+sh_expect 1 "hexdump /tmp/mnosuch" '^hexdump: /tmp/mnosuch: not found$' '^sh: hexdump: exited with status 1$'
+sh_expect 1 "hexdump efi" '^hexdump: efi: is a directory$' '^sh: hexdump: exited with status 1$'
+sh_expect 1 "hexdump -C /tmp/mhx extra" '^usage: hexdump \[-C\] \[file\]$' '^sh: hexdump: exited with status 2$'
+sh_expect 1 "rm /tmp/mhx"
+
+sh_expect 1 "mkdir /tmp/mft"
+sh_expect 1 "mkdir /tmp/mft/sub"
+sh_expect 1 "wr /tmp/mft/a.txt a"
+sh_expect 1 "wr /tmp/mft/b.txt b"
+sh_expect 1 "wr /tmp/mft/sub/c.txt c"
+sh_expect 1 "find /tmp/mft | sort" '^/tmp/mft$' '^/tmp/mft/a\.txt$' '^/tmp/mft/b\.txt$' '^/tmp/mft/sub$' '^/tmp/mft/sub/c\.txt$'
+sh_expect 1 "find /tmp/mft -name '*.txt' | sort" '^/tmp/mft/a\.txt$' '^/tmp/mft/b\.txt$' '^/tmp/mft/sub/c\.txt$'
+sh_expect 1 "find /tmp/mft -name 'b.txt'" '^/tmp/mft/b\.txt$'
+sh_expect 1 "find /tmp/mft/a.txt" '^/tmp/mft/a\.txt$'
+sh_expect 1 "find /tmp/mnosuch" '^find: /tmp/mnosuch: not found$' '^sh: find: exited with status 1$'
+sh_expect 1 "find -name" '^usage: find \[path\.\.\.\] \[-name PATTERN\]$' '^sh: find: exited with status 2$'
+sh_expect 1 "rm -r /tmp/mft"
+
+sh_block "ps" "each" '^  PID  PPID  PGID STATE CPU NAME$' '^ +[0-9]+ +[0-9]+ +[0-9]+ [RB] +[0-9-]+ +\?$'
+
+sh_expect 1 "wr /tmp/mb64 hi"
+sh_expect 1 "base64 /tmp/mb64" '^aGkK$'
+sh_expect 1 "cat /tmp/mb64 | base64" '^aGkK$'
+sh_expect 1 "base64 -w 0 /tmp/mb64 | wc" '^0 1 4$'
+sh_expect 1 "base64 /tmp/mb64 > /tmp/mb64e"
+sh_expect 1 "base64 -d /tmp/mb64e > /tmp/mb64d"
+sh_expect 1 "cmp /tmp/mb64 /tmp/mb64d"
+sh_expect 1 "cat /tmp/mb64e | base64 -d" '^hi$'
+sh_expect 1 "wr /tmp/mbad invalid"
+sh_expect 1 "base64 -d /tmp/mbad" '^base64: invalid input$' '^sh: base64: exited with status 1$'
+sh_expect 1 "base64 /tmp/mnosuch" '^base64: /tmp/mnosuch: not found$' '^sh: base64: exited with status 1$'
+sh_expect 1 "base64 efi" '^base64: efi: is a directory$' '^sh: base64: exited with status 1$'
+sh_expect 1 "base64 -w" '^usage: base64 \[-d\] \[-w N\] \[file\]$' '^sh: base64: exited with status 2$'
+sh_expect 1 "rm /tmp/mb64 /tmp/mb64e /tmp/mb64d /tmp/mbad"
+
+sh_expect 1 "mkdir mtsrc"
+sh_expect 1 "wr mtsrc/a.txt alpha"
+sh_expect 1 "mkdir mtsrc/sub"
+sh_expect 1 "wr mtsrc/sub/b.txt beta"
+sh_expect 1 "tar -cf mt.tar mtsrc"
+sh_expect 1 "tar -tf mt.tar" '^mtsrc/$' '^mtsrc/a\.txt$' '^mtsrc/sub/$' '^mtsrc/sub/b\.txt$'
+sh_expect 1 "mkdir mtx"
+sh_expect 1 "tar -xf ../mt.tar"
+sh_expect 1 "cat mtsrc/a.txt" '^alpha$'
+sh_expect 1 "cat mtsrc/sub/b.txt" '^beta$'
+sh_expect 1 "cmp ../mtsrc/a.txt mtsrc/a.txt"
+sh_expect 1 "cmp ../mtsrc/sub/b.txt mtsrc/sub/b.txt"
+sh_expect 1 "rm -r mtx"
+sh_expect 1 "wr mnot.tar hello"
+sh_expect 1 "tar -tf mnot.tar" '^tar: mnot\.tar: truncated archive$' '^sh: tar: exited with status 1$'
+sh_expect 1 "tar -tf mtnosuch" '^tar: mtnosuch: cannot open$' '^sh: tar: exited with status 1$'
+sh_expect 1 "tar -cf mbad.tar mtnosuch" '^tar: mtnosuch: not found$' '^sh: tar: exited with status 1$'
+sh_expect 1 "tar -cf mroot.tar /" '^tar: /: cannot archive root$' '^sh: tar: exited with status 1$'
+sh_expect 1 "base64 -d /tmp/mabs.b64 > /tmp/mabs.tar"
+sh_expect 1 "tar -xf /tmp/mabs.tar" '^tar: /tmp/mabs\.tar: absolute path in archive$' '^sh: tar: exited with status 1$'
+sh_expect 1 "base64 -d /tmp/mevil.b64 > /tmp/mevil.tar"
+sh_expect 1 "tar -xf /tmp/mevil.tar" '^tar: /tmp/mevil\.tar: path escapes archive$' '^sh: tar: exited with status 1$'
+sh_expect 1 "rm -r mtsrc"
+sh_expect 1 "rm mt.tar mnot.tar mbad.tar mroot.tar mabs.b64 mabs.tar mevil.b64 mevil.tar"
+
+sh_expect 1 "wr /tmp/mu.txt a"
+sh_expect 1 "wr -a /tmp/mu.txt a"
+sh_expect 1 "wr -a /tmp/mu.txt b"
+sh_expect 1 "wr -a /tmp/mu.txt a"
+sh_expect 1 "uniq /tmp/mu.txt" '^a$' '^b$' '^a$'
+sh_expect 1 "cat /tmp/mu.txt | uniq" '^a$' '^b$' '^a$'
+sh_expect 1 "uniq < /tmp/mu.txt" '^a$' '^b$' '^a$'
+sh_expect 1 "uniq /tmp/mnosuch" '^uniq: /tmp/mnosuch: not found$' '^sh: uniq: exited with status 1$'
+sh_expect 1 "uniq efi" '^uniq: efi: is a directory$' '^sh: uniq: exited with status 1$'
+sh_expect 1 "uniq a b" '^usage: uniq \[file\]$' '^sh: uniq: exited with status 2$'
+sh_expect 1 "rm /tmp/mu.txt"
 
 fi
 if [ "$SHARD" = fs ]; then
@@ -4093,16 +4703,15 @@ fi
 echo "host: NOTE.TXT=$(wc -c < "$HOSTDIR/note.got" | tr -d ' ') bytes, K2.ELF=$(wc -c < "$HOSTDIR/k2.elf" | tr -d ' ') bytes (cmp with kernel.elf ok), $nfats FAT copies x $fsz sectors identical"
 echo "host: BIG2.BIN=$(wc -c < "$HOSTDIR/big2.bin" | tr -d ' ') bytes (cmp with build/esp/big.bin: $(cmp -s "$HOSTDIR/big2.bin" build/esp/big.bin && echo identical || echo DIFFERENT)), BIG.BIN=$(wc -c < "$HOSTDIR/big.got" | tr -d ' ') bytes (cmp with big.bin + tail: $(cmp -s "$HOSTDIR/big.got" "$HOSTDIR/big.exp" && echo identical || echo DIFFERENT)), kernel heap growth during the 3 MiB copy: $((${HEAP_G1:-0} - ${HEAP_G0:-0})) pages"
 
-if command -v fsck.fat > /dev/null 2>&1; then
-    if ! fsck.fat -n "$IMG" > "$HOSTDIR/fsck.out" 2>&1; then
-        echo "test: FAIL - host: fsck.fat -n reports problems:"
-        cat "$HOSTDIR/fsck.out"
-        status=1
-    else
-        echo "host: fsck.fat -n: clean"
-    fi
+if ! command -v fsck.fat > /dev/null 2>&1; then
+    echo "test: FAIL - host fsck.fat not available (dosfstools required)"
+    status=1
+elif ! fsck.fat -n "$IMG" > "$HOSTDIR/fsck.out" 2>&1; then
+    echo "test: FAIL - host: fsck.fat -n reports problems:"
+    cat "$HOSTDIR/fsck.out"
+    status=1
 else
-    echo "host: fsck.fat not available (dosfstools not in this devShell); skipped"
+    echo "host: fsck.fat -n: clean"
 fi
 
 fi

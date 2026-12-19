@@ -618,12 +618,13 @@ fn tmpfs(buf: &mut Buf) {
 }
 
 fn procfs(buf: &mut Buf) {
-    // 26. /proc lists the three fixed names and this pid; sizes are 0.
+    // 26. /proc lists the four fixed names and this pid; sizes are 0.
     let me = getpid() as u64;
     let mut pbuf = [0u8; 96];
     check(dir_has(c"/proc", b"meminfo"), 26);
     check(dir_has(c"/proc", b"uptime"), 26);
     check(dir_has(c"/proc", b"ps"), 26);
+    check(dir_has(c"/proc", b"dmesg"), 26);
     let mut digits = [0u8; 20];
     let mut n = 0;
     let mut v = me;

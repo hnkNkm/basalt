@@ -8,9 +8,13 @@
 //! - `tcpt http <ip> <port>`: small HTTP/1.0 GET against a host responder.
 //! - `tcpt listen <port>`: listen, accept a host connection, echo one line,
 //!   observe EOF, close.
+//! - `tcpt loopback <port>`: no host/NIC needed: listener + client on
+//!   127.0.0.1:<port> and on our own IP 10.0.2.15:<port+1> exchange a line,
+//!   reach EOF on close, and a connect to closed 127.0.0.1:<port+2> is refused.
 //!
 //! Markers: `tcp: limit`, `tcp: refused`, `tcp: connect`, `tcp: listen`,
-//! `tcp: accept`, `tcp: echo`, `tcp: eof`, `tcp: http`, `tcp: close`.
+//! `tcp: accept`, `tcp: echo`, `tcp: eof`, `tcp: http`, `tcp: close`,
+//! `tcp: loopback`.
 //! Failure is `tcp: FAIL <n>` (exit 1).
 
 #![no_std]
@@ -284,6 +288,102 @@ fn mode_listen(port: u16) -> ! {
     exit(0)
 }
 
+fn loopback_pair(lport: u16, dest_ip: u32, expect_peer_ip: u32, base: u32) {
+    let lfd = socket_stream();
+    check(lfd >= 3, base);
+    check(bind(lfd as u64, lport) == 0, base + 1);
+    check(listen(lfd as u64, 1) == 0, base + 2);
+    let cfd = socket_stream();
+    check(cfd >= 3, base + 3);
+    let to = SockAddr {
+        ip: dest_ip,
+        port: lport,
+        flags: 0,
+    };
+    check(connect(cfd as u64, &to) == 0, base + 4);
+    let mut peer = SockAddr {
+        ip: 0,
+        port: 0,
+        flags: 0,
+    };
+    let afd = accept(lfd as u64, Some(&mut peer));
+    check(afd >= 3, base + 5);
+    check(
+        peer.ip == expect_peer_ip && peer.port != 0 && peer.flags == 0,
+        base + 6,
+    );
+    let msg = b"loopback\n";
+    check(write_all(cfd as u64, msg), base + 7);
+    let mut buf = [0u8; 64];
+    let mut n = 0usize;
+    loop {
+        if n == buf.len() {
+            fail(base + 8);
+        }
+        let r = read(afd as u64, &mut buf[n..]);
+        if r <= 0 {
+            fail(base + 8);
+        }
+        n += r as usize;
+        if buf[..n].contains(&b'\n') {
+            break;
+        }
+    }
+    check(&buf[..n] == msg, base + 9);
+    check(write_all(afd as u64, &buf[..n]), base + 10);
+    let mut got = 0usize;
+    while got < n {
+        let r = read(cfd as u64, &mut buf[got..]);
+        if r <= 0 {
+            fail(base + 11);
+        }
+        got += r as usize;
+    }
+    check(&buf[..got] == msg, base + 12);
+    Line::new().str("tcp: echo\n").flush();
+    close_ok(cfd as u64, base + 13);
+    let mut spins = 0u32;
+    let mut eof = false;
+    while spins < 1000 {
+        let r = read(afd as u64, &mut buf[..1]);
+        if r < 0 {
+            fail(base + 14);
+        }
+        if r == 0 {
+            eof = true;
+            break;
+        }
+        spins += 1;
+    }
+    check(eof, base + 15);
+    Line::new().str("tcp: eof\n").flush();
+    close_ok(afd as u64, base + 16);
+    close_ok(lfd as u64, base + 17);
+    Line::new().str("tcp: close\n").flush();
+}
+
+fn mode_loopback(port: u16) -> ! {
+    check(port < 65533, 100);
+    loopback_pair(port, ip4(127, 0, 0, 1), ip4(127, 0, 0, 1), 101);
+    loopback_pair(port + 1, ip4(10, 0, 2, 15), ip4(10, 0, 2, 15), 121);
+    let fd = socket_stream();
+    check(fd >= 3, 141);
+    let to = SockAddr {
+        ip: ip4(127, 0, 0, 1),
+        port: port + 2,
+        flags: 0,
+    };
+    check(connect(fd as u64, &to) == -1, 142);
+    close_ok(fd as u64, 143);
+    Line::new().str("tcp: refused\n").flush();
+    // Let both loopback clients' TIME_WAIT TCBs expire (750 ms) so a later
+    // `tcpt checks` can allocate all 16 stream slots on the same boot.
+    ulib::sleep_ms(900);
+    Line::new().str("tcp: loopback\n").flush();
+    stop_watchdog();
+    exit(0)
+}
+
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
@@ -317,6 +417,9 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     } else if mode == b"listen" {
         let port = parse_port(argc, argv, 2, 3);
         mode_listen(port);
+    } else if mode == b"loopback" {
+        let port = parse_port(argc, argv, 2, 3);
+        mode_loopback(port);
     }
     fail(4)
 }

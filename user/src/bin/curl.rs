@@ -3,17 +3,23 @@
 //! - URLs: `http://host[:port][/path[?query]]` (a bare `host[:port][/path]`
 //!   is treated as `http://`). A `#fragment` is stripped. `https://` (and any
 //!   other scheme) is rejected: there is no TLS.
-//! - Options: `-o FILE`, `-i`, `-I`, `-L`, `-n SERVER`, `-s`, `-h`/`--help`.
+//! - Options: `-o FILE`, `-i`, `-I`, `-L`, `-T FILE`, `-d DATA`, `-n SERVER`,
+//!   `-s`, `-h`/`--help`.
 //! - DNS: an IPv4 literal skips DNS; otherwise a real DNS A query over a UDP
 //!   socket goes to `-n`, else the `dns <ipv4> [port]` line of `/tmp/net.cfg`
-//!   (`netd dhcp` writes it), else QEMU slirp's default resolver
-//!   `10.0.2.3:53`. Up to 3 send attempts with a 1 s `wait_any`
-//!   timeout each. The response skips questions and CNAMEs and returns the
-//!   first A record.
-//! - HTTP: GET/HEAD over a `SOCK_STREAM` TCP socket, `Connection: close`,
-//!   status line + case-insensitive headers (bounded line length/count),
-//!   `Content-Length`, `Transfer-Encoding: chunked` (with trailers), or
-//!   body-until-EOF. Bodies are streamed with a 1 KiB buffer and never
+//!   (session copy), else `/NET.CFG` (persistent FAT copy), else QEMU slirp's
+//!   default resolver `10.0.2.3:53`. Unknown config lines (`ip`/`gw`/`mask`)
+//!   are ignored. Up to 3 send attempts with a 1 s `wait_any` timeout each.
+//!   The response skips questions and CNAMEs and returns the first A record.
+//! - HTTP: GET/HEAD/POST/PUT over a `SOCK_STREAM` TCP socket with
+//!   `Connection: close`, status line + case-insensitive headers (bounded
+//!   line length/count), `Content-Length`, `Transfer-Encoding: chunked`
+//!   (with trailers), or body-until-EOF. `-T FILE` sends a PUT body from a
+//!   file (`Content-Type: application/octet-stream`) and `-d DATA` sends a
+//!   POST body (`Content-Type: application/x-www-form-urlencoded`), both with
+//!   `Content-Length`; `-T` and `-d` are mutually exclusive and cannot be
+//!   combined with `-I` or `-L` (redirects are followed for GET/HEAD only).
+//!   Request/response bodies are streamed with a 1 KiB buffer and never
 //!   loaded whole. `-L` follows 301/302/303/307/308 (max 5), absolute
 //!   `http://` and root-relative `/...` Location only.
 //!
@@ -26,9 +32,9 @@
 
 use core::ffi::{c_char, CStr};
 use ulib::{
-    arg, close, connect, exit, open_cstr, parse_ip4, parse_num, read, recvfrom, sendto, socket,
-    socket_stream, wait_any, write_all, SockAddr, WaitSpec, MSG_DONTWAIT, O_CREAT, O_RDONLY,
-    O_TRUNC, O_WRONLY, WAIT_ANY_SOCKET,
+    arg, close, connect, exit, lseek, open_cstr, parse_ip4, parse_num, read, recvfrom, sendto,
+    socket, socket_stream, wait_any, write_all, SockAddr, WaitSpec, MSG_DONTWAIT, O_CREAT,
+    O_RDONLY, O_TRUNC, O_WRONLY, SEEK_END, SEEK_SET, WAIT_ANY_SOCKET,
 };
 
 const MAX_HOST: usize = 255;
@@ -51,11 +57,14 @@ const USAGE: &str = "usage: curl [options] URL\n\
   -o FILE      write output to FILE\n\
   -i           include response status line and headers\n\
   -I           HEAD request (headers only)\n\
-  -L           follow redirects (max 5)\n\
-  -n SERVER    DNS server ip[:port] (default: /tmp/net.cfg, else 10.0.2.3 (QEMU slirp))\n\
+  -L           follow redirects for GET/HEAD (max 5)\n\
+  -T FILE      PUT FILE as the body (Content-Type: application/octet-stream)\n\
+  -d DATA      POST DATA as the body (Content-Type: application/x-www-form-urlencoded)\n\
+  -n SERVER    DNS server ip[:port] (default: /tmp/net.cfg, /NET.CFG, else 10.0.2.3 (QEMU slirp))\n\
   -s           silent (no error diagnostics)\n\
   -h, --help   show this help\n\
-HTTP/1.1 only; https/TLS is not supported\n";
+HTTP/1.1 only; https/TLS is not supported; -T and -d are mutually exclusive\n\
+and cannot be combined with -I or -L\n";
 
 fn append(buf: &mut [u8], len: &mut usize, s: &[u8]) -> Result<(), &'static str> {
     if *len + s.len() > buf.len() {
@@ -270,12 +279,46 @@ fn apply_redirect(url: &mut Url, location: &[u8]) -> Result<(), &'static str> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RequestBody<'a> {
+    None,
+    Data(&'a [u8]),
+    File(&'a CStr),
+}
+
+enum PreparedBody<'a> {
+    None,
+    Data(&'a [u8]),
+    File { fd: u64, size: u64 },
+}
+
 struct Opts<'a> {
     output: Option<&'a CStr>,
     include: bool,
     head: bool,
     follow: bool,
     nameserver: Option<(u32, u16)>,
+    body: RequestBody<'a>,
+}
+
+fn append_u64(buf: &mut [u8], len: &mut usize, mut v: u64) -> Result<(), &'static str> {
+    let mut digits = [0u8; 20];
+    let mut n = 0usize;
+    loop {
+        digits[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let mut out = [0u8; 20];
+    let mut i = 0usize;
+    while i < n {
+        out[i] = digits[n - 1 - i];
+        i += 1;
+    }
+    append(buf, len, &out[..n])
 }
 
 fn parse_server_arg(s: &[u8]) -> Option<(u32, u16)> {
@@ -337,8 +380,8 @@ fn parse_cfg_line(line: &[u8]) -> Option<(u32, u16)> {
     Some((ip, port))
 }
 
-fn load_dns_config() -> Option<(u32, u16)> {
-    let fd = open_cstr(c"/tmp/net.cfg", O_RDONLY);
+fn load_dns_from(path: &CStr) -> Option<(u32, u16)> {
+    let fd = open_cstr(path, O_RDONLY);
     if fd < 0 {
         return None;
     }
@@ -372,6 +415,10 @@ fn load_dns_config() -> Option<(u32, u16)> {
         start = end + 1;
     }
     None
+}
+
+fn load_dns_config() -> Option<(u32, u16)> {
+    load_dns_from(c"/tmp/net.cfg").or_else(|| load_dns_from(c"/NET.CFG"))
 }
 
 fn build_dns_query(name: &[u8], buf: &mut [u8]) -> Option<usize> {
@@ -666,9 +713,13 @@ fn tcp_connect(ip: u32, port: u16) -> Result<Conn, &'static str> {
     Ok(Conn::new(fd as u64))
 }
 
-fn build_request(url: &Url, head_only: bool, buf: &mut [u8]) -> Result<usize, &'static str> {
+fn build_request(
+    url: &Url,
+    method: &[u8],
+    body: &PreparedBody,
+    buf: &mut [u8],
+) -> Result<usize, &'static str> {
     let mut len = 0usize;
-    let method: &[u8] = if head_only { b"HEAD" } else { b"GET" };
     append(buf, &mut len, method)?;
     append(buf, &mut len, b" ")?;
     append(buf, &mut len, url.path())?;
@@ -698,9 +749,60 @@ fn build_request(url: &Url, head_only: bool, buf: &mut [u8]) -> Result<usize, &'
     append(
         buf,
         &mut len,
-        b"\r\nUser-Agent: basalt-curl/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        b"\r\nUser-Agent: basalt-curl/1.0\r\nAccept: */*\r\nConnection: close\r\n",
     )?;
+    match body {
+        PreparedBody::None => {}
+        PreparedBody::Data(d) => {
+            append(
+                buf,
+                &mut len,
+                b"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ",
+            )?;
+            append_u64(buf, &mut len, d.len() as u64)?;
+            append(buf, &mut len, b"\r\n")?;
+        }
+        PreparedBody::File { size, .. } => {
+            append(
+                buf,
+                &mut len,
+                b"Content-Type: application/octet-stream\r\nContent-Length: ",
+            )?;
+            append_u64(buf, &mut len, *size)?;
+            append(buf, &mut len, b"\r\n")?;
+        }
+    }
+    append(buf, &mut len, b"\r\n")?;
     Ok(len)
+}
+
+fn send_body(conn: &Conn, body: &PreparedBody) -> Result<(), &'static str> {
+    match body {
+        PreparedBody::None => Ok(()),
+        PreparedBody::Data(d) => {
+            if write_all(conn.fd, d) {
+                Ok(())
+            } else {
+                Err("send failed")
+            }
+        }
+        PreparedBody::File { fd, size } => {
+            let mut buf = [0u8; BUF_CAP];
+            let mut remaining = *size;
+            while remaining > 0 {
+                let want = remaining.min(buf.len() as u64) as usize;
+                let n = read(*fd, &mut buf[..want]);
+                if n <= 0 {
+                    return Err("read upload file failed");
+                }
+                if !write_all(conn.fd, &buf[..n as usize]) {
+                    return Err("send failed");
+                }
+                remaining -= n as u64;
+            }
+            Ok(())
+        }
+    }
 }
 
 struct RespHead {
@@ -904,16 +1006,33 @@ fn read_body(conn: &mut Conn, head: &RespHead, out_fd: u64) -> Result<(), &'stat
     }
 }
 
-fn fetch_all(url: &mut Url, opts: &Opts, out_fd: u64) -> Result<(), &'static str> {
+fn fetch_all(
+    url: &mut Url,
+    opts: &Opts,
+    body: &PreparedBody,
+    out_fd: u64,
+) -> Result<(), &'static str> {
     let mut redirects = 0u32;
+    let method: &[u8] = match body {
+        PreparedBody::None => {
+            if opts.head {
+                b"HEAD"
+            } else {
+                b"GET"
+            }
+        }
+        PreparedBody::Data(_) => b"POST",
+        PreparedBody::File { .. } => b"PUT",
+    };
     loop {
         let ip = resolve_host(url, opts)?;
         let mut conn = tcp_connect(ip, url.port)?;
         let mut req = [0u8; REQ_CAP];
-        let req_len = build_request(url, opts.head, &mut req)?;
+        let req_len = build_request(url, method, body, &mut req)?;
         if !write_all(conn.fd, &req[..req_len]) {
             return Err("send failed");
         }
+        send_body(&conn, body)?;
         let mut raw = [0u8; MAX_HEADER_BLOCK];
         let mut raw_len = 0usize;
         let mut head = RespHead::new();
@@ -923,7 +1042,7 @@ fn fetch_all(url: &mut Url, opts: &Opts, out_fd: u64) -> Result<(), &'static str
             return Err("write failed");
         }
         let redirect = matches!(head.status, 301 | 302 | 303 | 307 | 308);
-        if opts.follow && redirect && head.has_location {
+        if opts.follow && redirect && head.has_location && matches!(body, PreparedBody::None) {
             conn.close();
             if redirects >= MAX_REDIRECTS {
                 return Err("too many redirects");
@@ -943,20 +1062,55 @@ fn fetch_all(url: &mut Url, opts: &Opts, out_fd: u64) -> Result<(), &'static str
     }
 }
 
+fn prepare_body<'a>(raw: RequestBody<'a>) -> Result<(PreparedBody<'a>, Option<u64>), &'static str> {
+    match raw {
+        RequestBody::None => Ok((PreparedBody::None, None)),
+        RequestBody::Data(d) => Ok((PreparedBody::Data(d), None)),
+        RequestBody::File(path) => {
+            let fd = open_cstr(path, O_RDONLY);
+            if fd < 0 {
+                return Err("cannot open upload file");
+            }
+            let size = lseek(fd as u64, 0, SEEK_END);
+            if size < 0 || lseek(fd as u64, 0, SEEK_SET) != 0 {
+                let _ = close(fd as u64);
+                return Err("cannot size upload file");
+            }
+            let fd = fd as u64;
+            Ok((
+                PreparedBody::File {
+                    fd,
+                    size: size as u64,
+                },
+                Some(fd),
+            ))
+        }
+    }
+}
+
 fn run(url: &mut Url, opts: &Opts) -> Result<(), &'static str> {
+    let (body, upload_fd) = prepare_body(opts.body)?;
     let out_fd = match opts.output {
         Some(path) => {
             let fd = open_cstr(path, O_WRONLY | O_CREAT | O_TRUNC);
             if fd < 0 {
+                if let Some(upload) = upload_fd {
+                    let _ = close(upload);
+                }
                 return Err("cannot open output file");
             }
             fd as u64
         }
         None => 1,
     };
-    let mut res = fetch_all(url, opts, out_fd);
+    let mut res = fetch_all(url, opts, &body, out_fd);
     if out_fd != 1 && close(out_fd) != 0 && res.is_ok() {
         res = Err("cannot close output file");
+    }
+    if let Some(upload) = upload_fd {
+        if close(upload) != 0 && res.is_ok() {
+            res = Err("cannot close upload file");
+        }
     }
     res
 }
@@ -970,6 +1124,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     let mut follow = false;
     let mut silent = false;
     let mut nameserver = None;
+    let mut body = RequestBody::None;
     let mut url_arg: Option<&CStr> = None;
     let mut allow_opts = true;
     let mut i = 1usize;
@@ -1009,6 +1164,20 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                         None => usage_error(),
                     }
                 }
+                b"-T" => {
+                    i += 1;
+                    if i >= argc || !matches!(body, RequestBody::None) {
+                        usage_error();
+                    }
+                    body = RequestBody::File(unsafe { arg(argv, i) });
+                }
+                b"-d" => {
+                    i += 1;
+                    if i >= argc || !matches!(body, RequestBody::None) {
+                        usage_error();
+                    }
+                    body = RequestBody::Data(unsafe { arg(argv, i) }.to_bytes());
+                }
                 _ => usage_error(),
             }
         } else {
@@ -1022,6 +1191,9 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     let Some(url_c) = url_arg else {
         usage_error();
     };
+    if !matches!(body, RequestBody::None) && (head || follow) {
+        usage_error();
+    }
     let mut url = Url::new();
     if let Err(msg) = parse_url_into(url_c.to_bytes(), &mut url) {
         if !silent {
@@ -1035,6 +1207,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         head,
         follow,
         nameserver,
+        body,
     };
     match run(&mut url, &opts) {
         Ok(()) => exit(0),

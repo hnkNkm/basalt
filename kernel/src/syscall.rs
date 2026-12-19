@@ -24,13 +24,13 @@ use common::{
     STDIN_FILENO, SYS_ACCEPT, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_CONNECT, SYS_DUP,
     SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FB_INFO, SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD,
     SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN,
-    SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG, SYS_OPEN, SYS_PIPE,
-    SYS_PTY_OPEN, SYS_READ, SYS_RECVFROM, SYS_RENAME, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID,
-    SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN, SYS_SIGACTION,
-    SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_SYNC,
-    SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WAIT_ANY,
-    SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP,
-    UDP_MAX_PAYLOAD, WAIT_ANY_TIMEOUT,
+    SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG, SYS_OPEN, SYS_PING,
+    SYS_PIPE, SYS_POWEROFF, SYS_PTY_OPEN, SYS_READ, SYS_RECVFROM, SYS_RENAME, SYS_RMDIR,
+    SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN,
+    SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT,
+    SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT,
+    SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY,
+    TIOCSCTTY, TIOCSPGRP, UDP_MAX_PAYLOAD, WAIT_ANY_TIMEOUT,
 };
 use kcore::path::{self, Cwd};
 
@@ -306,6 +306,18 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         },
         SYS_RENAME => regs.rax = sys_rename(regs.rdi, regs.rsi, regs.rdx),
         SYS_SYNC => regs.rax = sys_sync(),
+        SYS_POWEROFF => regs.rax = sys_poweroff(),
+        SYS_PING => match sys_ping(regs.rdi, regs.rsi, regs.rdx) {
+            SysIo::Done(v) => regs.rax = v,
+            SysIo::Restart => {
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Resume;
+            }
+            SysIo::Block(wait) => {
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Block(wait);
+            }
+        },
         SYS_SETTIME => {
             regs.rax = if crate::rtc::set_unix_time(regs.rdi) {
                 0
@@ -705,6 +717,37 @@ fn sys_getcwd(ptr: u64, len: u64) -> u64 {
     }
 }
 
+/// `ping(ip, timeout_ms, out_rtt_ms)`: validate the output pointer before
+/// sending, then issue one ICMP echo request through the net pending table.
+/// Blocking returns `Wait::Ping` with the stored deadline; the syscall is
+/// re-executed on wake so it can consume the reply/timeout without resending.
+fn sys_ping(ip: u64, timeout_ms: u64, out_ptr: u64) -> SysIo {
+    if ip > u32::MAX as u64 {
+        return SysIo::Done(SYSCALL_ERR);
+    }
+    if out_ptr != 0 && process::validate_user_range(out_ptr, 8, true).is_err() {
+        crate::net::ping_abort(process::current_pid());
+        return SysIo::Done(SYSCALL_ERR);
+    }
+    let ms = if timeout_ms == 0 {
+        1000
+    } else {
+        timeout_ms.min(10_000)
+    };
+    match crate::net::ping(ip as u32, ms, process::current_pid()) {
+        crate::net::PingOutcome::Reply(rtt) => {
+            if out_ptr != 0 && process::copy_to_user(out_ptr, &rtt.to_le_bytes()).is_err() {
+                return SysIo::Done(SYSCALL_ERR);
+            }
+            SysIo::Done(0)
+        }
+        crate::net::PingOutcome::Pending(until_tick) => SysIo::Block(Wait::Ping { until_tick }),
+        crate::net::PingOutcome::Timeout | crate::net::PingOutcome::Failed => {
+            SysIo::Done(SYSCALL_ERR)
+        }
+    }
+}
+
 /// Timer tick at which a `sleep(ms)` ends: the duration rounded up to whole
 /// ticks (so at least one tick for any `ms > 0`), saturating.
 fn sleep_deadline(ms: u64) -> u64 {
@@ -1045,6 +1088,23 @@ fn sys_rename(src: u64, dst: u64, flags: u64) -> u64 {
 /// `sync()`: flush live FAT nodes, the FAT copies and the AHCI write cache.
 fn sys_sync() -> u64 {
     match crate::vfs::sync() {
+        Ok(()) => 0,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// Shared by `SYS_SYNC`-style callers and both poweroff entry points: flush
+/// every filesystem before asking firmware to cut power. Runs in syscall or
+/// kernel-shell context under the BKL; never from an IRQ or a live fd borrow.
+pub fn sync_and_poweroff() -> Result<(), &'static str> {
+    crate::vfs::sync().map_err(|_| "sync failed")?;
+    crate::acpi::poweroff()
+}
+
+/// `poweroff()`: sync all filesystem state, then ACPI S5. -1 on sync failure
+/// (no poweroff attempted) or when ACPI S5 is unavailable/does not cut power.
+fn sys_poweroff() -> u64 {
+    match sync_and_poweroff() {
         Ok(()) => 0,
         Err(_) => SYSCALL_ERR,
     }

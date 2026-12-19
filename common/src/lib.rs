@@ -882,6 +882,20 @@ pub const SYS_LISTEN: u64 = 59;
 /// up, FD_CLOEXEC clear) or -1 (bad fd/pointer, no free fd). Blocks while the
 /// accept queue is empty (restart semantics). Only listening fds are valid.
 pub const SYS_ACCEPT: u64 = 60;
+/// `poweroff()`: sync all filesystem state (the same work as [`SYS_SYNC`]) and
+/// then power off through ACPI S5. Any process may call it (single-user OS;
+/// no permission model). Returns 0 only if the machine somehow stayed on, and
+/// -1 when the sync failed (the machine is not powered off) or ACPI S5 is
+/// unavailable. On success the call never returns.
+pub const SYS_POWEROFF: u64 = 61;
+/// `ping(ip, timeout_ms, out_rtt_ms)`: send one ICMP echo request to `ip`
+/// (host-order IPv4). `rsi` = timeout in ms (0 = default 1000; clamped to
+/// 10000); `rdx` = writable u64 out pointer receiving the RTT in ms (ticks
+/// rounded down to 10 ms; loopback 0) or 0. The out pointer is validated
+/// before anything is sent. Blocks until a matching echo reply arrives or the
+/// timeout expires; returns 0 on reply, -1 on timeout/error (any process;
+/// single-user no permission model).
+pub const SYS_PING: u64 = 62;
 
 /// `SOCK_STREAM`: TCP stream socket type (`SYS_SOCKET`, P13).
 pub const SOCK_STREAM: u64 = 1;

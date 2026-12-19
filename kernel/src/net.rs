@@ -30,7 +30,11 @@
 //!
 //! IPv4: header checksum generated on TX (no options, DF set, TTL 64) and
 //! verified on RX; fragments and bad checksums are dropped and counted. UDP:
-//! checksum generated on TX, verified on RX when nonzero. No ICMP.
+//! checksum generated on TX, verified on RX when nonzero. ICMP: echo requests
+//! (type 8/code 0) for our IP are answered with echo replies (type 0/code 0,
+//! same id/seq/payload, recomputed checksum); echo replies match the pending
+//! `SYS_PING` table (id/seq/ip/payload checked). Own-IP/127.x destinations are
+//! looped back internally without touching the NIC. No ICMP errors/options.
 //!
 //! All state is protected by the BKL.
 
@@ -61,6 +65,44 @@ const ARP_TRIES: u8 = 5;
 /// Ephemeral ports: 49152..=65535 (16384 of them).
 const EPHEMERAL_BASE: u16 = 49152;
 const EPHEMERAL_COUNT: u16 = 16384;
+
+/// Pending ICMP echo requests (one outstanding ping per process).
+pub const PING_SLOTS: usize = 4;
+const PING_PAYLOAD: [u8; 8] = *b"basalt!!";
+
+#[derive(Clone, Copy)]
+struct PingSlot {
+    used: bool,
+    pid: u64,
+    id: u16,
+    seq: u16,
+    ip: u32,
+    sent_tick: u64,
+    deadline: u64,
+    done: bool,
+    rtt_ticks: u64,
+}
+
+const EMPTY_PING: PingSlot = PingSlot {
+    used: false,
+    pid: 0,
+    id: 0,
+    seq: 0,
+    ip: 0,
+    sent_tick: 0,
+    deadline: 0,
+    done: false,
+    rtt_ticks: 0,
+};
+
+/// Result of a `SYS_PING` step. `Pending` carries the fixed deadline tick so
+/// the syscall can block in `Wait::Ping` and re-execute without resending.
+pub enum PingOutcome {
+    Reply(u64),
+    Pending(u64),
+    Timeout,
+    Failed,
+}
 
 pub const fn ip4(a: u8, b: u8, c: u8, d: u8) -> u32 {
     (a as u32) << 24 | (b as u32) << 16 | (c as u32) << 8 | d as u32
@@ -115,6 +157,10 @@ pub struct Stats {
     pub rx_bad_src: u64,
     pub rx_port0: u64,
     pub rx_bad_udp_csum: u64,
+    pub rx_bad_icmp: u64,
+    pub rx_icmp_echo: u64,
+    pub rx_icmp_reply: u64,
+    pub rx_icmp_unmatched: u64,
     pub tx_frames: u64,
     pub tx_dropped: u64,
     pub tx_arp_dropped: u64,
@@ -134,6 +180,8 @@ pub(crate) struct Net {
     /// Next ephemeral port, as an offset into the range.
     eph: u16,
     sockets: [Socket; MAX_SOCKETS],
+    pings: [PingSlot; PING_SLOTS],
+    ping_seq: u16,
     stats: Stats,
 }
 
@@ -175,6 +223,8 @@ static mut NET: Net = Net {
     ip_id: 0,
     eph: 0,
     sockets: [EMPTY_SOCKET; MAX_SOCKETS],
+    pings: [EMPTY_PING; PING_SLOTS],
+    ping_seq: 0,
     stats: Stats {
         rx_frames: 0,
         rx_bad_ip: 0,
@@ -187,6 +237,10 @@ static mut NET: Net = Net {
         rx_bad_src: 0,
         rx_port0: 0,
         rx_bad_udp_csum: 0,
+        rx_bad_icmp: 0,
+        rx_icmp_echo: 0,
+        rx_icmp_reply: 0,
+        rx_icmp_unmatched: 0,
         tx_frames: 0,
         tx_dropped: 0,
         tx_arp_dropped: 0,
@@ -214,6 +268,12 @@ pub(crate) fn ip_config(n: &Net) -> (u32, u32, u32, bool) {
 /// Whether `ip` is the limited or configured-subnet broadcast address.
 pub(crate) fn ip_is_broadcast(n: &Net, ip: u32) -> bool {
     is_broadcast(n, ip)
+}
+
+/// Whether `ip` is one of our local destinations: the configured interface
+/// address or any 127.x.x.x loopback address (non-zero).
+pub(crate) fn is_local_ip(n: &Net, ip: u32) -> bool {
+    ip != 0 && (ip == n.ip || ip >> 24 == 127)
 }
 
 // ---------------------------------------------------------------------------
@@ -399,9 +459,72 @@ fn ip_in(n: &mut Net, f: &[u8]) {
         arp_learn(n, src, mac);
     }
     match ip[9] {
+        1 => icmp_in(n, src, dst, &ip[ihl..total]),
         6 => crate::tcp::rx(n, src, dst, &ip[ihl..total]),
         17 => udp_in(n, src, dst, &ip[ihl..total]),
         _ => {}
+    }
+}
+
+fn icmp_in(n: &mut Net, src: u32, dst: u32, icmp: &[u8]) {
+    if icmp.len() < 8 || csum_fold(csum_add(0, icmp)) != 0xffff {
+        n.stats.rx_bad_icmp += 1;
+        return;
+    }
+    let ty = icmp[0];
+    let code = icmp[1];
+    if ty == 8 && code == 0 {
+        if dst != n.ip && !is_broadcast(n, dst) {
+            n.stats.rx_not_for_us += 1;
+            return;
+        }
+        if icmp.len() > 1480 {
+            n.stats.rx_oversize += 1;
+            return;
+        }
+        let len = icmp.len();
+        let mut rep = [0u8; 1480];
+        rep[..len].copy_from_slice(icmp);
+        rep[0] = 0;
+        rep[1] = 0;
+        put16(&mut rep, 2, 0);
+        let c = !csum_fold(csum_add(0, &rep[..len]));
+        put16(&mut rep, 2, c);
+        let _ = ip_send(n, src, 1, &rep[..len]);
+        n.stats.rx_icmp_echo += 1;
+        return;
+    }
+    if ty == 0 && code == 0 {
+        ping_handle_reply(n, src, icmp, crate::timer::ticks());
+    }
+}
+
+fn ping_handle_reply(n: &mut Net, src: u32, icmp: &[u8], now: u64) {
+    if icmp.len() != 16
+        || icmp[0] != 0
+        || icmp[1] != 0
+        || csum_fold(csum_add(0, icmp)) != 0xffff
+        || icmp[8..] != PING_PAYLOAD[..]
+    {
+        n.stats.rx_bad_icmp += 1;
+        return;
+    }
+    let id = be16(icmp, 4);
+    let seq = be16(icmp, 6);
+    let mut hit = false;
+    for p in n.pings.iter_mut() {
+        if p.used && !p.done && p.ip == src && p.id == id && p.seq == seq {
+            p.done = true;
+            p.rtt_ticks = now.saturating_sub(p.sent_tick);
+            hit = true;
+            break;
+        }
+    }
+    if hit {
+        n.stats.rx_icmp_reply += 1;
+        crate::process::wake_ping();
+    } else {
+        n.stats.rx_icmp_unmatched += 1;
     }
 }
 
@@ -565,15 +688,15 @@ pub fn rx_poll() {
 }
 
 /// Boot-CPU timer hook: receive, then drive the ARP retry timer and the TCP
-/// retransmission/TIME_WAIT timers.
+/// retransmission/TIME_WAIT timers. TCP timers also run with no NIC so
+/// loopback connections progress under NET=0.
 pub fn tick() {
-    if !net().up {
-        return;
+    if net().up {
+        rx_poll();
     }
-    rx_poll();
     let now = crate::timer::ticks();
     let n = net();
-    if n.pending.active && now.wrapping_sub(n.pending.last) >= ARP_RETRY_TICKS {
+    if n.up && n.pending.active && now.wrapping_sub(n.pending.last) >= ARP_RETRY_TICKS {
         if n.pending.tries >= ARP_TRIES {
             n.pending.active = false;
             n.stats.tx_arp_dropped += 1;
@@ -601,6 +724,114 @@ pub fn socket() -> Option<usize> {
     s.head = 0;
     s.count = 0;
     Some(i)
+}
+
+fn bad_ping_destination(n: &Net, ip: u32) -> bool {
+    if ip == 0 || ip >= 0xe000_0000 || is_broadcast(n, ip) {
+        return true;
+    }
+    if n.mask != 0 && on_subnet(n, ip) && ip & !n.mask == 0 {
+        return true;
+    }
+    false
+}
+
+/// Abort any pending ping slot owned by `pid` (used when the syscall restarts
+/// with an invalid output pointer; stale slots are also reclaimed lazily by
+/// `pid_is_alive` in `ping`).
+pub fn ping_abort(pid: u64) {
+    let n = net();
+    for p in n.pings.iter_mut() {
+        if p.used && p.pid == pid {
+            p.used = false;
+        }
+    }
+}
+
+/// One step of `SYS_PING`: on first call allocate a slot and send the
+/// request (or synthesize a loopback reply); on restart after wake consume a
+/// reply/timeout or block again without resending. `timeout_ms` is already
+/// defaulted/clamped by the syscall layer.
+pub fn ping(ip: u32, timeout_ms: u64, pid: u64) -> PingOutcome {
+    let n = net();
+    let now = crate::timer::ticks();
+    if let Some(i) = n.pings.iter().position(|p| p.used && p.pid == pid) {
+        let p = &mut n.pings[i];
+        if p.done {
+            let rtt = p.rtt_ticks.saturating_mul(1000) / crate::timer::HZ;
+            p.used = false;
+            return PingOutcome::Reply(rtt);
+        }
+        if now >= p.deadline {
+            p.used = false;
+            return PingOutcome::Timeout;
+        }
+        return PingOutcome::Pending(p.deadline);
+    }
+    if bad_ping_destination(n, ip) {
+        return PingOutcome::Failed;
+    }
+    for p in n.pings.iter_mut() {
+        if p.used && !crate::process::pid_is_alive(p.pid) {
+            p.used = false;
+        }
+    }
+    let Some(i) = n.pings.iter().position(|p| !p.used) else {
+        return PingOutcome::Failed;
+    };
+    let ticks = timeout_ms
+        .saturating_mul(crate::timer::HZ)
+        .div_ceil(1000)
+        .max(1);
+    let seq = n.ping_seq;
+    n.ping_seq = n.ping_seq.wrapping_add(1);
+    let mut id = (pid & 0xffff) as u16;
+    if id == 0 {
+        id = 1;
+    }
+    let deadline = now.saturating_add(ticks);
+    let local = is_local_ip(n, ip);
+    n.pings[i] = PingSlot {
+        used: true,
+        pid,
+        id,
+        seq,
+        ip,
+        sent_tick: now,
+        deadline,
+        done: false,
+        rtt_ticks: 0,
+    };
+    let mut req = [0u8; 16];
+    req[0] = 8;
+    req[1] = 0;
+    put16(&mut req, 4, id);
+    put16(&mut req, 6, seq);
+    req[8..].copy_from_slice(&PING_PAYLOAD);
+    let c = !csum_fold(csum_add(0, &req));
+    put16(&mut req, 2, c);
+    if local {
+        let mut rep = req;
+        rep[0] = 0;
+        rep[1] = 0;
+        put16(&mut rep, 2, 0);
+        let c = !csum_fold(csum_add(0, &rep));
+        put16(&mut rep, 2, c);
+        ping_handle_reply(n, ip, &rep, now);
+        let p = &mut n.pings[i];
+        if p.done {
+            let rtt = p.rtt_ticks.saturating_mul(1000) / crate::timer::HZ;
+            p.used = false;
+            return PingOutcome::Reply(rtt);
+        }
+        p.used = false;
+        return PingOutcome::Failed;
+    }
+    if !n.up || !ip_send(n, ip, 1, &req) {
+        n.pings[i].used = false;
+        return PingOutcome::Failed;
+    }
+    PingOutcome::Pending(deadline)
 }
 
 /// Last reference to the socket's open file went away.
@@ -711,10 +942,15 @@ pub fn recv_ready(sock: usize) -> bool {
 /// (same subnet or gateway) must exist. TCP loopback/self-connect is not
 /// implemented in P13.
 pub(crate) fn tcp_connect_allowed(n: &Net, ip: u32, port: u16) -> bool {
-    if port == 0 || n.ip == 0 || !n.up || ip == 0 || ip >= 0xe000_0000 || is_broadcast(n, ip) {
+    if port == 0 || ip == 0 || ip >= 0xe000_0000 || is_broadcast(n, ip) {
         return false;
     }
-    if ip == n.ip || ip >> 24 == 127 {
+    // Local loopback/own-IP destinations work without a NIC and bypass the
+    // route/gateway checks; segments enter the local TCP input queue.
+    if is_local_ip(n, ip) {
+        return true;
+    }
+    if n.ip == 0 || !n.up {
         return false;
     }
     if n.mask != 0 && on_subnet(n, ip) && ip & !n.mask == 0 {

@@ -924,14 +924,18 @@ fn read_raw(dst: &mut [u8]) -> Io {
     Io::Done(n)
 }
 
-/// Emit raw bytes. Valid UTF-8 goes through `print!` (serial + console);
-/// binary data falls back to serial-only so it cannot garble the framebuffer.
+/// Emit raw user bytes. Valid UTF-8 goes through serial + console; binary
+/// data falls back to serial-only so it cannot garble the framebuffer. User
+/// output bypasses the kernel log ring (`/proc/dmesg`).
 pub(crate) fn print_bytes(bytes: &[u8]) {
     match core::str::from_utf8(bytes) {
-        Ok(s) => crate::print!("{}", s),
+        Ok(s) => {
+            crate::serial::write_str_user(s);
+            crate::console::write_str(s);
+        }
         Err(_) => {
             for &b in bytes {
-                crate::serial::write_byte(b);
+                crate::serial::write_byte_user(b);
             }
         }
     }

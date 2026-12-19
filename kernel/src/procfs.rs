@@ -1,11 +1,12 @@
 //! `/proc`: read-only generated files, snapshotted at open.
 //!
 //! `meminfo` and `uptime` use the kernel's own numbers; `ps` lists every live
-//! process and `<pid>` is one status line. Content is generated into a
-//! bounded heap buffer (`BUF_CAP` fits 16 process lines plus the largest single
-//! status; `try_reserve_exact` fails the open instead of panicking) owned by
-//! the VFS handle; reads copy from it and never regenerate. Listings add the
-//! live pids to the three fixed names.
+//! process and `<pid>` is one status line; `dmesg` copies the 16 KiB kernel
+//! log ring. Non-dmesg content is generated into a bounded 1024-byte heap
+//! buffer (`try_reserve_exact` fails the open instead of panicking) owned by
+//! the VFS handle; dmesg allocates exactly the current ring length (at most
+//! 16384 bytes). Reads copy from the snapshot and never regenerate. Listings
+//! add the live pids to the four fixed names.
 
 use crate::process::{proc_info, proc_snapshot, ProcInfo, MAX_PROCS};
 use crate::vfs::VfsError;
@@ -124,9 +125,9 @@ fn status(out: &mut Out, info: &ProcInfo) {
     };
 }
 
-/// The three fixed names followed by live pids in ascending order.
+/// The four fixed names followed by live pids in ascending order.
 pub fn list() -> Vec<(String, u32, bool)> {
-    let mut out: Vec<(String, u32, bool)> = ["meminfo", "uptime", "ps"]
+    let mut out: Vec<(String, u32, bool)> = ["meminfo", "uptime", "ps", "dmesg"]
         .iter()
         .map(|name| (String::from(*name), 0, false))
         .collect();
@@ -172,7 +173,7 @@ pub fn list() -> Vec<(String, u32, bool)> {
 
 pub fn lookup(name: &str) -> Option<(u64, bool)> {
     match name {
-        "meminfo" | "uptime" | "ps" => Some((0, false)),
+        "meminfo" | "uptime" | "ps" | "dmesg" => Some((0, false)),
         _ => {
             let pid = name.parse::<u64>().ok()?;
             proc_info(pid)?;
@@ -183,6 +184,10 @@ pub fn lookup(name: &str) -> Option<(u64, bool)> {
 
 /// Generate the file content into its bounded snapshot buffer.
 pub fn open(name: &str) -> Result<Snapshot, VfsError> {
+    if name == "dmesg" {
+        let buf = crate::klog::snapshot().ok_or(VfsError::Io)?;
+        return Ok(Snapshot { buf });
+    }
     let mut out = Out::new()?;
     match name {
         "meminfo" => {

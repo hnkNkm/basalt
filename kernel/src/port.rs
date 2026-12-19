@@ -32,6 +32,18 @@ impl Port {
     }
 
     #[inline]
+    pub fn outw(&self, value: u16) {
+        unsafe {
+            asm!(
+                "out dx, ax",
+                in("dx") self.0,
+                in("ax") value,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+    }
+
+    #[inline]
     pub fn inl(&self) -> u32 {
         let value: u32;
         unsafe {

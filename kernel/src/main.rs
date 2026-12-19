@@ -27,6 +27,7 @@ mod input;
 mod ioapic;
 mod irq;
 mod keyboard;
+mod klog;
 mod memfuncs;
 mod mouse;
 mod net;
@@ -89,6 +90,7 @@ fn kernel_main(bi: &BootInfo) -> ! {
     cpu::init(); // SMEP/SMAP/UMIP before any user process exists
 
     irq::init(bi); // PIC remap + PIT, sti, then LAPIC timer + IOAPIC (PIC/PIT fallback)
+    acpi::init_power(bi); // FADT/DSDT _S5_ for SYS_POWEROFF / kernel `poweroff`
     mouse::init();
 
     print!(

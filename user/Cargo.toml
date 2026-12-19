@@ -2,6 +2,9 @@
 name = "user"
 version.workspace = true
 edition.workspace = true
+# Every binary is declared explicitly below; stray src/bin/*.rs files must not
+# silently become build/lint targets (the manifest is the single source).
+autobins = false
 
 [lib]
 name = "ulib"
@@ -34,6 +37,10 @@ path = "src/bin/heap.rs"
 [[bin]]
 name = "fdtest"
 path = "src/bin/fdtest.rs"
+
+[[bin]]
+name = "vfst"
+path = "src/bin/vfst.rs"
 
 [[bin]]
 name = "spin_a"
@@ -258,3 +265,63 @@ path = "src/bin/shmt.rs"
 [[bin]]
 name = "ptyt"
 path = "src/bin/ptyt.rs"
+
+[[bin]]
+name = "sync"
+path = "src/bin/sync.rs"
+
+[[bin]]
+name = "poweroff"
+path = "src/bin/poweroff.rs"
+
+[[bin]]
+name = "touch"
+path = "src/bin/touch.rs"
+
+[[bin]]
+name = "tee"
+path = "src/bin/tee.rs"
+
+[[bin]]
+name = "cmp"
+path = "src/bin/cmp.rs"
+
+[[bin]]
+name = "diff"
+path = "src/bin/diff.rs"
+
+[[bin]]
+name = "hexdump"
+path = "src/bin/hexdump.rs"
+
+[[bin]]
+name = "find"
+path = "src/bin/find.rs"
+
+[[bin]]
+name = "ps"
+path = "src/bin/ps.rs"
+
+[[bin]]
+name = "base64"
+path = "src/bin/base64.rs"
+
+[[bin]]
+name = "tar"
+path = "src/bin/tar.rs"
+
+[[bin]]
+name = "uniq"
+path = "src/bin/uniq.rs"
+
+[[bin]]
+name = "ntp"
+path = "src/bin/ntp.rs"
+
+[[bin]]
+name = "dmesg"
+path = "src/bin/dmesg.rs"
+
+[[bin]]
+name = "ping"
+path = "src/bin/ping.rs"

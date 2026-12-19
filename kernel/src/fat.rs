@@ -1768,11 +1768,13 @@ fn write_rename_sector(lba: u64, edits: &[(usize, RawEntry)]) -> Result<(), &'st
     }
 }
 
-/// Same-directory file rename. Both the old source entry and the new/updated
-/// target entry must be in one 512-byte directory sector: one sector write
-/// changes both, so a power loss cannot leave two names sharing one chain.
-/// Other layouts are refused (the editor keeps its buffer). The target's old
-/// chain is freed only after that sector and FLUSH CACHE are durable.
+/// Same-directory file rename. When the old source entries and the new/updated
+/// target entries share one 512-byte directory sector, one sector write
+/// changes both (same-sector fast path). Otherwise it uses create-new ->
+/// flush -> delete-old -> flush; a crash between those writes can leave two
+/// names on one chain, which the editor's recovery sweep resolves. The
+/// target's old chain is freed only after the directory switch is durable; a
+/// failure never frees the source chain (and the editor keeps its buffer).
 pub fn rename(src: &str, dst: &str, replace: bool) -> Result<(), &'static str> {
     transaction(|| {
         let s = resolve(src)?;

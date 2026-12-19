@@ -35,14 +35,14 @@ pub use common::{
     SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FB_INFO,
     SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID,
     SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT,
-    SYS_MUNMAP, SYS_NET_CONFIG, SYS_OPEN, SYS_PIPE, SYS_PTY_OPEN, SYS_READ, SYS_RECVFROM,
-    SYS_RENAME, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE,
-    SYS_SHM_MAP, SYS_SHM_OPEN, SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP,
-    SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK,
-    SYS_UPTIME, SYS_WAIT, SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGPGRP,
-    TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, UDP_MAX_PAYLOAD, VEOF, VERASE, VKILL, VMIN, VTIME,
-    WAIT_ANY_CHILD, WAIT_ANY_INPUT, WAIT_ANY_PIPE, WAIT_ANY_SOCKET, WAIT_ANY_TIMEOUT, WCONTINUED,
-    WNOHANG, WUNTRACED,
+    SYS_MUNMAP, SYS_NET_CONFIG, SYS_OPEN, SYS_PING, SYS_PIPE, SYS_POWEROFF, SYS_PTY_OPEN, SYS_READ,
+    SYS_RECVFROM, SYS_RENAME, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME,
+    SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN, SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN,
+    SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME,
+    SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS, TCSETS,
+    TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, UDP_MAX_PAYLOAD, VEOF, VERASE, VKILL,
+    VMIN, VTIME, WAIT_ANY_CHILD, WAIT_ANY_INPUT, WAIT_ANY_PIPE, WAIT_ANY_SOCKET, WAIT_ANY_TIMEOUT,
+    WCONTINUED, WNOHANG, WUNTRACED,
 };
 
 use core::ffi::{c_char, CStr};
@@ -775,6 +775,22 @@ pub fn rename(src: &CStr, dst: &CStr, flags: u64) -> i64 {
 /// `sync()`: flush dirty FAT nodes/copies and the AHCI write cache.
 pub fn sync() -> i64 {
     unsafe { raw_syscall(SYS_SYNC, 0, 0, 0) as i64 }
+}
+
+/// `poweroff()`: sync all filesystem state and power off through ACPI S5.
+/// Returns only on failure (-1): sync failed or ACPI S5 is unavailable.
+pub fn poweroff() -> i64 {
+    unsafe { raw_syscall(SYS_POWEROFF, 0, 0, 0) as i64 }
+}
+
+/// `ping(ip, timeout_ms, out_rtt_ms)`: one ICMP echo request. Returns 0 on
+/// reply, -1 on timeout/error; the optional out pointer receives RTT ms.
+pub fn ping(ip: u32, timeout_ms: u64, out_rtt_ms: Option<&mut u64>) -> i64 {
+    let ptr = match out_rtt_ms {
+        Some(v) => v as *mut u64 as u64,
+        None => 0,
+    };
+    unsafe { raw_syscall(SYS_PING, ip as u64, timeout_ms, ptr) as i64 }
 }
 
 /// `settime(unix_seconds)`: set the CMOS RTC (UTC). Returns 0 or -1.
