@@ -24,10 +24,21 @@
 //! `batch_active` stays in `Sched`: it gates the kernel-shell `run` batch,
 //! not the terminal, and callers pass it explicitly.
 
-use common::{Termios, ICANON};
+use common::{Termios, Winsize, ICANON};
 use kcore::tty::{Editor, Event};
 
-/// Console tty state. No allocation (IRQ paths read the policy fields).
+/// Which terminal a tty handle or a process's controlling terminal names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TtyKind {
+    /// The one physical console tty (`Sched.tty`).
+    Console,
+    /// The slave side of one pseudo-terminal pair (`pty` index 0 or 1).
+    Pty(u8),
+}
+
+/// Terminal state shared by the console and the pty slave: attributes, line
+/// editor, foreground group, session owner, raw timeout deadline and text
+/// size. No allocation (IRQ paths read the policy fields).
 pub struct Tty {
     fg_pgrp: u64,
     job_control: bool,
@@ -35,9 +46,17 @@ pub struct Tty {
     editor: Editor,
     /// Deadline (timer ticks) of a raw `VMIN=0, VTIME>0` read; 0 = none.
     raw_deadline: u64,
-    /// Session id that owns the console as its controlling terminal (0 = none).
+    /// Session id that owns this terminal as its controlling terminal (0 =
+    /// none).
     owner_sid: u64,
+    /// Text grid for `TIOCGWINSZ` on a pty; the console reports its own
+    /// framebuffer grid and ignores this field.
+    winsize: Winsize,
 }
+
+/// Default pty text size: the same 80x24 fallback the full-screen apps use.
+const DEFAULT_ROWS: u16 = 24;
+const DEFAULT_COLS: u16 = 80;
 
 impl Tty {
     pub const fn new() -> Self {
@@ -48,6 +67,12 @@ impl Tty {
             editor: Editor::new(),
             raw_deadline: 0,
             owner_sid: 0,
+            winsize: Winsize {
+                rows: DEFAULT_ROWS,
+                cols: DEFAULT_COLS,
+                xpixel: 0,
+                ypixel: 0,
+            },
         }
     }
 
@@ -78,6 +103,12 @@ impl Tty {
         self.editor.clear();
         self.raw_deadline = 0;
         self.owner_sid = 0;
+        self.winsize = Winsize {
+            rows: DEFAULT_ROWS,
+            cols: DEFAULT_COLS,
+            xpixel: 0,
+            ypixel: 0,
+        };
     }
 
     /// The current attributes (a plain copy; `Termios` has no pointers).
@@ -125,6 +156,28 @@ impl Tty {
 
     pub fn canonical(&self) -> bool {
         self.termios.lflag & ICANON != 0
+    }
+
+    /// Text grid reported by `TIOCGWINSZ` on the pty slave.
+    pub fn winsize(&self) -> Winsize {
+        self.winsize
+    }
+
+    /// True when the canonical editor holds a complete line (including a
+    /// zero-length VEOF line).
+    pub fn editor_ready(&self) -> bool {
+        self.editor.is_ready()
+    }
+
+    /// Move up to `dst.len()` bytes out of a ready canonical line.
+    pub fn take_line(&mut self, dst: &mut [u8]) -> usize {
+        self.editor.take(dst)
+    }
+
+    /// Feed one input byte through the canonical/raw line editor and return
+    /// the echo/event for the caller to route to its own output sink.
+    pub fn feed(&mut self, b: u8) -> kcore::tty::Feed {
+        self.editor.feed(&self.termios, b)
     }
 
     /// Feed queued console bytes through the editor. `Some(n)` is a completed

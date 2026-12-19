@@ -82,3 +82,12 @@ app       PAGER.ELF                    build/esp/pager.elf
 data      BIG.BIN                      build/esp/big.bin
 app       FBTEST.ELF                   build/esp/fbtest.elf
 app       INPUTTEST.ELF                build/esp/inputtest.elf
+app       SOCKT.ELF                    build/esp/sockt.elf
+app       WAITT.ELF                    build/esp/waitt.elf
+app       SHMT.ELF                     build/esp/shmt.elf
+app       PTYT.ELF                     build/esp/ptyt.elf
+service COMP.ELF build/esp/comp.elf
+service NETD.ELF build/esp/netd.elf
+app       TERM.ELF                     build/esp/term.elf
+app PROCT.ELF build/esp/proct.elf
+app TCPT.ELF build/esp/tcpt.elf

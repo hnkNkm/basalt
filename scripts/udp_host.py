@@ -10,10 +10,14 @@
                                       wait up to SECS for a datagram that is
                                       exactly TEXT (sent by the guest to
                                       10.0.2.2:PORT) -> "host: udp recv ok"
+  udp_host.py dns PORT NAME IP SECS   bind 127.0.0.1:PORT, print
+                                      "host: dns listening", answer one A query
+                                      for NAME with IP -> "host: dns ok"
 
 Exit status 0 on success; a failure prints "host: FAIL ..." and exits 1.
 """
 import socket
+import struct
 import sys
 import time
 
@@ -72,6 +76,40 @@ def listen(port, text, secs):
     print("host: udp recv ok", flush=True)
 
 
+def dns(port, name, ip, secs):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", port))
+    s.settimeout(secs)
+    print("host: dns listening", flush=True)
+    try:
+        data, addr = s.recvfrom(4096)
+    except socket.timeout:
+        fail("no DNS query from the guest")
+    if len(data) < 17:
+        fail("short DNS query")
+    qd = struct.unpack("!H", data[4:6])[0]
+    if qd < 1:
+        fail("DNS query has no question")
+    i = 12
+    labels = []
+    while i < len(data) and data[i] != 0:
+        if data[i] & 0xC0 or i + 1 + data[i] > len(data):
+            fail("bad DNS query name")
+        labels.append(data[i + 1 : i + 1 + data[i]])
+        i += 1 + data[i]
+    if i + 5 > len(data):
+        fail("truncated DNS question")
+    qtype, qclass = struct.unpack("!HH", data[i + 1 : i + 5])
+    want = name.rstrip(".").encode()
+    if b".".join(labels) != want or qtype != 1 or qclass != 1:
+        fail("unexpected DNS query %r type %d class %d" % (b".".join(labels), qtype, qclass))
+    question = data[12 : i + 5]
+    header = data[:2] + b"\x81\x80" + b"\x00\x01\x00\x01\x00\x00\x00\x00"
+    answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton(ip)
+    s.sendto(header + question + answer, addr)
+    print("host: dns ok", flush=True)
+
+
 def main():
     a = sys.argv[1:]
     if len(a) == 2 and a[0] == "ports":
@@ -80,6 +118,8 @@ def main():
         echo(int(a[1]), int(a[2]))
     elif len(a) == 4 and a[0] == "listen":
         listen(int(a[1]), a[2], float(a[3]))
+    elif len(a) == 5 and a[0] == "dns":
+        dns(int(a[1]), a[2], a[3], float(a[4]))
     else:
         print(__doc__)
         sys.exit(2)

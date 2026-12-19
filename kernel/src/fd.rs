@@ -139,6 +139,15 @@ pub enum FileKind {
     Udp {
         sock: usize,
     },
+    /// TCP connection endpoint: index into the kernel TCP connection table.
+    TcpConn(u8),
+    /// TCP listening endpoint: index into the kernel TCP listener table.
+    TcpListener(u8),
+    /// Master side of a pseudo-terminal pair (full-duplex bytes).
+    PtyMaster(u8),
+    /// Slave side of a pseudo-terminal pair; reads/writes go through that
+    /// pair's tty state.
+    PtySlave(u8),
 }
 
 /// One open-file description (shared by every fd referring to it).
@@ -187,6 +196,21 @@ pub fn new_pipe() -> Result<(FileRef, FileRef), &'static str> {
 /// A new open file for UDP socket slot `sock`.
 pub fn new_udp(sock: usize) -> FileRef {
     new_ref(FileKind::Udp { sock })
+}
+
+/// A new open file for TCP connection slot `conn`.
+pub fn new_tcp_conn(conn: u8) -> FileRef {
+    new_ref(FileKind::TcpConn(conn))
+}
+
+/// A new open file for pair `idx`'s pty master end.
+pub fn new_pty_master(idx: u8) -> FileRef {
+    new_ref(FileKind::PtyMaster(idx))
+}
+
+/// A new open file for pair `idx`'s pty slave end.
+pub fn new_pty_slave(idx: u8) -> FileRef {
+    new_ref(FileKind::PtySlave(idx))
 }
 
 /// Give up one reference to an open file; if it was the last, run the
@@ -268,6 +292,15 @@ impl FdTable {
         }
     }
 
+    /// Borrow the open file behind `fd` without cloning (wait_any readiness
+    /// and wake scans). Caller must not keep the borrow across table changes.
+    pub fn peek(&self, fd: u64) -> Option<&FileRef> {
+        match self.slots.get(fd as usize) {
+            Some(Some(f)) => Some(f),
+            _ => None,
+        }
+    }
+
     /// Remove `fd` from the table and hand its reference to the caller, who
     /// must `release` it (outside any table borrow).
     pub fn take(&mut self, fd: u64) -> Result<FileRef, &'static str> {
@@ -327,6 +360,12 @@ impl FdTable {
         Err("fd: no free descriptor")
     }
 
+    /// True when a file descriptor 3 or above is free (accept checks this
+    /// before dequeuing a completed connection so nothing is consumed).
+    pub fn has_free_file_fd(&self) -> bool {
+        self.slots[FIRST_FILE_FD..].iter().any(|s| s.is_none())
+    }
+
     /// Put a new open file into the first free descriptor (3 and up) with
     /// `cloexec` applied; on failure it is handed back so the caller drops it
     /// outside the borrow.
@@ -353,6 +392,18 @@ impl FdTable {
     /// On failure the ends are handed back so the caller drops them outside
     /// the table borrow (dropping a pipe end wakes processes).
     pub fn install_pipe(
+        &mut self,
+        r: FileRef,
+        w: FileRef,
+        cloexec: bool,
+    ) -> Result<(u64, u64), (FileRef, FileRef)> {
+        self.install_pair(r, w, cloexec)
+    }
+
+    /// Install two open files in the two lowest free descriptors (any number,
+    /// 0 included) with `cloexec` set on both; nothing is installed unless
+    /// both fit. Used by `pipe` and `pty_open`.
+    pub fn install_pair(
         &mut self,
         r: FileRef,
         w: FileRef,
@@ -517,18 +568,89 @@ impl OpenFile {
 
     /// The socket slot when this is a UDP socket.
     pub fn udp_sock(&self) -> Option<usize> {
-        match &*self.kind.borrow() {
-            FileKind::Udp { sock } => Some(*sock),
+        match self.kind.try_borrow().ok().as_deref() {
+            Some(FileKind::Udp { sock }) => Some(*sock),
             _ => None,
         }
     }
 
-    /// True for a pipe end.
-    pub fn is_pipe(&self) -> bool {
+    /// The TCP connection slot when this is a stream connection endpoint.
+    pub fn tcp_conn(&self) -> Option<u8> {
+        match self.kind.try_borrow().ok().as_deref() {
+            Some(FileKind::TcpConn(c)) => Some(*c),
+            _ => None,
+        }
+    }
+
+    /// The TCP listener slot when this is a listening stream endpoint.
+    pub fn tcp_listener(&self) -> Option<u8> {
+        match self.kind.try_borrow().ok().as_deref() {
+            Some(FileKind::TcpListener(l)) => Some(*l),
+            _ => None,
+        }
+    }
+
+    /// Turn a bound, closed stream endpoint into a listener.
+    pub fn tcp_listen(&self, backlog: u8) -> Result<(), &'static str> {
+        let mut k = self.kind.borrow_mut();
+        match &mut *k {
+            FileKind::TcpConn(conn) => {
+                let c = *conn;
+                let li = crate::tcp::listen(c, backlog).ok_or("fd: cannot listen")?;
+                *k = FileKind::TcpListener(li);
+                Ok(())
+            }
+            _ => Err("fd: not a stream socket"),
+        }
+    }
+
+    /// Readiness of any socket descriptor for `SYS_WAIT_ANY` and validation
+    /// (`Some` for UDP, TCP stream or TCP listener; `None` for other kinds).
+    pub fn socket_ready(&self) -> Option<bool> {
+        let k = self.kind.try_borrow().ok()?;
+        match &*k {
+            FileKind::Udp { sock } => Some(crate::net::recv_ready(*sock)),
+            FileKind::TcpConn(c) => Some(crate::tcp::read_ready(*c)),
+            FileKind::TcpListener(l) => Some(crate::tcp::accept_ready(*l)),
+            _ => None,
+        }
+    }
+
+    /// True for a write end whose `write` may return a partial count or block
+    /// (pipes, pty ends and TCP stream connections).
+    pub fn is_stream_write(&self) -> bool {
         matches!(
-            &*self.kind.borrow(),
-            FileKind::PipeRead(_) | FileKind::PipeWrite(_)
+            self.kind.try_borrow().ok().as_deref(),
+            Some(
+                FileKind::PipeWrite(_)
+                    | FileKind::PtyMaster(_)
+                    | FileKind::PtySlave(_)
+                    | FileKind::TcpConn(_)
+            )
         )
+    }
+
+    /// The tty a readable handle talks to: fd-0 stdin or a readable `/dev/tty`
+    /// (console), or the pty slave.
+    pub fn tty_input_kind(&self) -> Option<crate::tty::TtyKind> {
+        let k = self.kind.try_borrow().ok()?;
+        match &*k {
+            FileKind::Stdin => Some(crate::tty::TtyKind::Console),
+            FileKind::File { file } if file.console_input() => Some(crate::tty::TtyKind::Console),
+            FileKind::PtySlave(idx) => Some(crate::tty::TtyKind::Pty(*idx)),
+            _ => None,
+        }
+    }
+
+    /// A pipe read end: `(pipe id, ready)` where ready means data is queued
+    /// or every writer has closed (EOF). `None` for any other descriptor.
+    pub fn pipe_read_info(&self) -> Option<(u64, bool)> {
+        let k = self.kind.try_borrow().ok()?;
+        let FileKind::PipeRead(p) = &*k else {
+            return None;
+        };
+        let pp = p.try_borrow().ok()?;
+        Some((pp.id, pp.len > 0 || pp.writers == 0))
     }
 
     /// True for console output: stdout/stderr and a writable `/dev/tty`.
@@ -536,16 +658,6 @@ impl OpenFile {
         match &*self.kind.borrow() {
             FileKind::Stdout | FileKind::Stderr => true,
             FileKind::File { file } => file.console_output(),
-            _ => false,
-        }
-    }
-
-    /// True for console input: the stdin object and a readable `/dev/tty`.
-    /// The line discipline (`stdin_gate`) and `Wait::Stdin` apply to both.
-    pub fn is_console_input(&self) -> bool {
-        match &*self.kind.borrow() {
-            FileKind::Stdin => true,
-            FileKind::File { file } => file.console_input(),
             _ => false,
         }
     }
@@ -566,6 +678,9 @@ impl OpenFile {
         }
         let mut k = self.kind.borrow_mut();
         match &mut *k {
+            FileKind::PtyMaster(idx) => Ok(crate::pty::master_read(*idx, dst)),
+            FileKind::PtySlave(idx) => Ok(crate::pty::slave_read(*idx, dst)),
+            FileKind::TcpConn(conn) => crate::tcp::read(*conn, dst),
             FileKind::Stdin => {
                 if crate::process::console_tty().canonical() {
                     return Ok(read_canonical(dst));
@@ -610,6 +725,7 @@ impl OpenFile {
             FileKind::Stdout | FileKind::Stderr => Err("fd: not readable"),
             FileKind::Dir { .. } => Err("fd: is a directory"),
             FileKind::PipeWrite(_) => Err("fd: write end of a pipe"),
+            FileKind::TcpListener(_) => Err("fd: not readable"),
             FileKind::Udp { .. } => Err("fd: socket (use recvfrom)"),
         }
     }
@@ -621,6 +737,9 @@ impl OpenFile {
     pub fn write(&self, src: &[u8]) -> Result<Io, &'static str> {
         let mut k = self.kind.borrow_mut();
         match &mut *k {
+            FileKind::PtyMaster(idx) => crate::pty::master_write(*idx, src),
+            FileKind::PtySlave(idx) => crate::pty::slave_write(*idx, src),
+            FileKind::TcpConn(conn) => crate::tcp::write(*conn, src),
             FileKind::Stdout | FileKind::Stderr => {
                 print_bytes(src);
                 Ok(Io::Done(src.len()))
@@ -656,6 +775,7 @@ impl OpenFile {
             FileKind::Dir { .. } => Err("fd: file is read-only"),
             FileKind::Stdin => Err("fd: not writable"),
             FileKind::PipeRead(_) => Err("fd: read end of a pipe"),
+            FileKind::TcpListener(_) => Err("fd: not writable"),
             FileKind::Udp { .. } => Err("fd: socket (use sendto)"),
         }
     }
@@ -716,6 +836,10 @@ impl Drop for OpenFile {
                 }
             }
             FileKind::Udp { sock } => crate::net::close(*sock),
+            FileKind::TcpConn(conn) => crate::tcp::close_conn(*conn),
+            FileKind::TcpListener(listener) => crate::tcp::close_listener(*listener),
+            FileKind::PtyMaster(idx) => crate::pty::master_closed(*idx),
+            FileKind::PtySlave(idx) => crate::pty::slave_closed(*idx),
             _ => {}
         }
     }

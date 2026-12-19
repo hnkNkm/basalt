@@ -5,3 +5,7 @@ mmapt hole
 mmapt ro
 forkt
 smpt
+waitt
+shmt
+ptyt
+sockt

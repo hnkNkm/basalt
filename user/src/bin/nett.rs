@@ -1,7 +1,8 @@
 //! UDP socket regression (needs no NIC: it uses the local delivery path).
 //! Numbered checks, each failing as `net: FAIL <n>`:
 //!
-//!  1. `socket()` works, a stream socket type is -1;
+//!  1. `socket()` works, `SOCK_STREAM` creates a closed endpoint (and can be
+//!     closed immediately);
 //!  2. `bind` rules: port 0, a second bind, a port in use, a bad fd and a
 //!     non-socket fd are all -1;
 //!  3. `read`/`write` on a socket fd are -1;
@@ -17,7 +18,11 @@
 //!     once every reference is closed;
 //!  9. a receiver blocked in `recvfrom` survives a SIGUSR1 handler and then
 //!     gets its datagram (a pipe synchronizes "handler installed"); 10. a blocked receiver dies of SIGINT (130);
-//! 11. at most 8 sockets exist, and closing them frees the slots.
+//! 11. at most 16 sockets exist, and closing them frees the slots;
+//! 12. limited broadcast (255.255.255.255) and subnet broadcast (10.0.2.255)
+//!     are accepted, delivered to sockets bound to the UDP port with the
+//!     sender address/port, while 0.0.0.0 and the subnet network address are
+//!     still refused.
 //!
 //! Prints `net: ok` (exit 0) or `net: FAIL <n>` (exit 1).
 
@@ -28,13 +33,16 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use ulib::{
     bind, close, exit, fork, ip4, kill, pipe, raw_syscall, raw_syscall4, read, recvfrom, sendto,
     sigaction, sleep_ms, socket, wait, write, Line, SockAddr, MSG_DONTWAIT, SIGINT, SIGUSR1,
-    SOCK_DGRAM, SYS_RECVFROM, SYS_SENDTO, SYS_SOCKET, UDP_MAX_PAYLOAD,
+    SOCK_DGRAM, SOCK_STREAM, SYS_RECVFROM, SYS_SENDTO, SYS_SOCKET, UDP_MAX_PAYLOAD,
 };
 
 const KERNEL_PTR: u64 = 0xffff_ffff_8010_0000;
 const UNMAPPED_PTR: u64 = 0x6000_0000;
 const OUR_IP: u32 = ip4(10, 0, 2, 15);
 const LOOPBACK: u32 = ip4(127, 0, 0, 1);
+const LIMITED_BCAST: u32 = ip4(255, 255, 255, 255);
+const SUBNET_BCAST: u32 = ip4(10, 0, 2, 255);
+const NETWORK_ADDR: u32 = ip4(10, 0, 2, 0);
 const NONBLOCK: u16 = MSG_DONTWAIT;
 
 static USR1_RUNS: AtomicU64 = AtomicU64::new(0);
@@ -96,12 +104,14 @@ pub extern "C" fn _start() -> ! {
     // 1
     let a = sock();
     let b = sock();
-    check(unsafe { raw_syscall(SYS_SOCKET, 1, 0, 0) } as i64 == -1, 1); // SOCK_STREAM
+    let st = unsafe { raw_syscall(SYS_SOCKET, SOCK_STREAM, 0, 0) } as i64;
+    check(st >= 3, 1);
+    check(close(st as u64) == 0, 1);
     check(
         unsafe { raw_syscall(SYS_SOCKET, SOCK_DGRAM, 0, 0) } as i64 >= 3,
         1,
     );
-    // (that third socket leaks until exit on purpose: it is slot 3 of 8)
+    // (that third socket leaks until exit on purpose: it is slot 3 of 16)
 
     // 2
     check(bind(a, 0) == -1, 2);
@@ -314,7 +324,7 @@ pub extern "C" fn _start() -> ! {
     check(kill(pid as u64, SIGINT) == 0, 10);
     check(status_of(pid) == 130, 10);
 
-    // 11: the table holds 8 sockets (a2, b, s, the leaked one + 4 more).
+    // 11: the table holds 16 sockets (a2, b, s, the leaked one + 12 more).
     let mut fds = [0u64; 16];
     let mut n = 0;
     loop {
@@ -322,14 +332,36 @@ pub extern "C" fn _start() -> ! {
         if f < 0 {
             break;
         }
+        check(n < fds.len(), 11);
         fds[n] = f as u64;
         n += 1;
     }
-    check(n == 4, 11);
+    check(n == 12, 11);
     for &f in &fds[..n] {
         check(close(f) == 0, 11);
     }
     check(socket() >= 3, 11);
+
+    // 12: broadcast send (no ARP; local loopback delivery to a bound port).
+    let r = sock();
+    check(bind(r, 9010) == 0, 12);
+    check(sendto(b, b"bcast", &to(LIMITED_BCAST, 9010)) == 5, 12);
+    let mut from3 = SockAddr::default();
+    check(
+        recvfrom(r, &mut buf, &mut from3) == 5
+            && &buf[..5] == b"bcast"
+            && from3.ip == OUR_IP
+            && from3.port == b_port,
+        12,
+    );
+    check(sendto(b, b"subb", &to(SUBNET_BCAST, 9010)) == 4, 12);
+    check(
+        recvfrom(r, &mut buf, &mut from3) == 4 && &buf[..4] == b"subb",
+        12,
+    );
+    check(sendto(b, b"x", &to(NETWORK_ADDR, 9010)) == -1, 12);
+    check(sendto(b, b"x", &to(ip4(0, 0, 0, 0), 9010)) == -1, 12);
+    check(sendto(b, b"x", &to(LIMITED_BCAST, 0)) == -1, 12);
 
     Line::new().str("net: ok\n").flush();
     exit(0)

@@ -12,6 +12,8 @@ SMP=${SMP:-4}
 # guest and `nc -u 127.0.0.1 7777` on the host talk to each other). NET=0 = no
 # NIC.
 NET=${NET:-1}
+# TCP port forwarded to the guest's port 7 (for `tcpt listen 7`).
+TCP_PORT=${TCP_PORT:-7778}
 # Empty = QEMU default (TCG on macOS); ACCEL=kvm for a Linux host with KVM.
 ACCEL=${ACCEL:-}
 if [ -n "$ACCEL" ]; then
@@ -21,7 +23,7 @@ else
 fi
 QEMU_EXTRA=${QEMU_EXTRA:-}
 if [ "$NET" = 1 ]; then
-    NETARGS="-netdev user,id=n0,hostfwd=udp:127.0.0.1:${NET_PORT:-7777}-:7 -device virtio-net-pci,netdev=n0,disable-legacy=on"
+    NETARGS="-netdev user,id=n0,hostfwd=udp:127.0.0.1:${NET_PORT:-7777}-:7,hostfwd=tcp:127.0.0.1:${TCP_PORT}-:7 -device virtio-net-pci,netdev=n0,disable-legacy=on"
 else
     NETARGS="-nic none"
 fi

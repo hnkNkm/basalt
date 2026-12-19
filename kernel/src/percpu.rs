@@ -25,8 +25,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering}
 pub const MAX_CPUS: usize = 8;
 
 /// `Sched::current` while a CPU is idle in the scheduler (the shell uses
-/// `process::NO_CURRENT`, which is `MAX_PROCS`; both are >= `MAX_PROCS`).
-pub const CUR_IDLE: usize = 9;
+/// `process::NO_CURRENT`, which is `MAX_PROCS` (16); both are >= `MAX_PROCS`).
+pub const CUR_IDLE: usize = 17;
 
 pub struct Cpu {
     /// Local APIC id.
@@ -230,7 +230,11 @@ fn map_stack(top: u64, pages: u64) -> Result<(), &'static str> {
 /// this stack starts with `rsp` below it (`ap_stack_top`).
 pub fn setup_stacks(i: usize) -> Result<u64, &'static str> {
     map_stack(idle_top(i), IDLE_PAGES)?;
-    map_stack(df_top(i), DF_PAGES)?;
+    // The boot CPU's #DF IST stack is mapped by `process::init` at
+    // `DF_STACK_TOP` and installed as IST1 there; only APs use this window.
+    if i != 0 {
+        map_stack(df_top(i), DF_PAGES)?;
+    }
     let size = core::mem::size_of::<InterruptFrame>() as u64;
     let f = (idle_top(i) - 0x200 - size) & !0xf;
     // SAFETY: the page was just mapped writable and is not used by anyone.

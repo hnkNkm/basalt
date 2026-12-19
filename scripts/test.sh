@@ -79,7 +79,8 @@ if [ -z "${P5_SHARD:-}" ]; then
     mcopy -o -i build/os.img scripts/t/hostin2.txt ::HOSTIN.TXT
     : > serial.log
     if [ "$NET" = 1 ]; then
-        python3 scripts/udp_host.py ports $((2 * shard_count)) > build/shard-ports.txt
+        python3 scripts/udp_host.py ports $((3 * shard_count)) > build/shard-ports.txt
+        python3 scripts/tcp_host.py ports $((4 * shard_count)) > build/shard-tcp-ports.txt
     fi
     i=0
     for s in $SHARD_LIST; do
@@ -90,9 +91,15 @@ if [ -z "${P5_SHARD:-}" ]; then
         chmod u+w "$D/VARS.fd"
         i=$((i + 1))
         if [ "$NET" = 1 ]; then
-            p1=$(cut -d' ' -f $((2 * i - 1)) build/shard-ports.txt)
-            p2=$(cut -d' ' -f $((2 * i)) build/shard-ports.txt)
-            printf '%s %s\n' "$p1" "$p2" > "$D/ports"
+            p1=$(cut -d' ' -f $((3 * i - 2)) build/shard-ports.txt)
+            p2=$(cut -d' ' -f $((3 * i - 1)) build/shard-ports.txt)
+            p3=$(cut -d' ' -f $((3 * i)) build/shard-ports.txt)
+            printf '%s %s %s\n' "$p1" "$p2" "$p3" > "$D/ports"
+            t1=$(cut -d' ' -f $((4 * i - 3)) build/shard-tcp-ports.txt)
+            t2=$(cut -d' ' -f $((4 * i - 2)) build/shard-tcp-ports.txt)
+            t3=$(cut -d' ' -f $((4 * i - 1)) build/shard-tcp-ports.txt)
+            t4=$(cut -d' ' -f $((4 * i)) build/shard-tcp-ports.txt)
+            printf '%s %s %s %s\n' "$t1" "$t2" "$t3" "$t4" > "$D/tcp-ports"
         fi
         rm -f "$D/status" "$D/seconds" "$D/pass"
     done
@@ -226,8 +233,19 @@ if [ "$NET" = 1 ]; then
     set -- $(cat "$D/ports")
     NET_P1=$1
     NET_P2=$2
-    NETARGS="-netdev user,id=n0,hostfwd=udp:127.0.0.1:$NET_P1-:7 -device virtio-net-pci,netdev=n0,disable-legacy=on"
+    NET_P3=$3
+    set -- $(cat "$D/tcp-ports")
+    NET_TCP_ECHO=$1
+    NET_TCP_HTTP=$2
+    NET_TCP_CLOSED=$3
+    NET_TCP_FWD=$4
+    NETARGS="-netdev user,id=n0,hostfwd=udp:127.0.0.1:$NET_P1-:7,hostfwd=tcp:127.0.0.1:$NET_TCP_FWD-:7 -device virtio-net-pci,netdev=n0,disable-legacy=on"
 else
+    NET_P3=
+    NET_TCP_ECHO=
+    NET_TCP_HTTP=
+    NET_TCP_CLOSED=
+    NET_TCP_FWD=
     NETARGS="-nic none"
 fi
 
@@ -472,6 +490,61 @@ run_interactive() {
     wait_log_count "$2" $((ready_before + 1)) "'$1' to start" "${4:-$PROMPT_TIMEOUT}" || return 1
     send_keys "$3"
     wait_prompt $((before + 1)) "$1"
+}
+
+# run_gui_session LABEL: run comp.elf in the kernel shell, verify the P11
+# markers, run an external command from focused term1, click term2 through
+# the PS/2 mouse and run a shell builtin there, then exit term2 so the
+# compositor stops term1 and returns to the kernel prompt.
+run_gui_session() {
+    gui_label=$1
+    gui_prompt_before=$(prompt_count)
+    gui_gfx_before=$(log_count '^gfx: up$')
+    gui_fb_before=$(log_count '^fb: 1280x800 4096000 bytes$')
+    gui_surf_before=$(log_count '^surface 640x400 ×2$')
+    gui_focus1_before=$(log_count '^focus term1$')
+    gui_focus2_before=$(log_count '^focus term2$')
+    gui_ready_before=$(log_count '^term: ready$')
+    gui_greet_before=$(log_count "^sh: type 'help'")
+    gui_hello_before=$(log_count '^hello from user mode$')
+    gui_term2_before=$(log_count '^term2-ok$')
+    gui_damage_before=$(log_count '^damage [0-9][0-9]*$')
+    send_keys "run comp.elf"
+    wait_log_count '^gfx: up$' $((gui_gfx_before + 1)) "GUI $gui_label gfx up" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^fb: 1280x800 4096000 bytes$' $((gui_fb_before + 1)) "GUI $gui_label fb line" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^surface 640x400 ×2$' $((gui_surf_before + 1)) "GUI $gui_label surfaces" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^focus term1$' $((gui_focus1_before + 1)) "GUI $gui_label initial focus" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^term: ready$' $((gui_ready_before + 2)) "GUI $gui_label both terminals ready" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count "^sh: type 'help'" $((gui_greet_before + 2)) "GUI $gui_label both shells" "$PROMPT_TIMEOUT" || return 1
+    # Focused term1: run the external `hello` command (spawn NEW_FG uses the
+    # pty controlling terminal).
+    send_text "hello"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    wait_log_count '^hello from user mode$' $((gui_hello_before + 1)) "GUI $gui_label hello output" "$PROMPT_TIMEOUT" || return 1
+    # Click term2: the compositor cursor starts at (0, 0); six small PS/2
+    # relative moves reach (720, 96), inside the term2 tile (640..1279).
+    gui_moves=0
+    while [ "$gui_moves" -lt 6 ]; do
+        printf 'mouse_move 120 16\n' >&3
+        sleep 0.05
+        gui_moves=$((gui_moves + 1))
+    done
+    printf 'mouse_button 1\n' >&3
+    wait_log_count '^focus term2$' $((gui_focus2_before + 1)) "GUI $gui_label click-to-focus term2" "$PROMPT_TIMEOUT" || return 1
+    printf 'mouse_button 0\n' >&3
+    # Focused term2: shell builtin through the pty.
+    send_text "echo term2-ok"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    wait_log_count '^term2-ok$' $((gui_term2_before + 1)) "GUI $gui_label term2 output" "$PROMPT_TIMEOUT" || return 1
+    # Exit the focused shell; compositor shuts down the other terminal and
+    # returns to the kernel prompt.
+    send_text "exit"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    wait_prompt $((gui_prompt_before + 1)) "run comp.elf ($gui_label)" "$SPIN_TIMEOUT" || return 1
+    wait_log_count '^damage [0-9][0-9]*$' $((gui_damage_before + 1)) "GUI $gui_label damage marker" "$PROMPT_TIMEOUT" || return 1
 }
 
 # run_inputtest: run inputtest.elf in the kernel shell after injecting a
@@ -839,7 +912,7 @@ sh_write_warmup() {
 }
 
 # sh_write_session: the measured write session. Ends with NOTE.TXT (two
-# lines), K2.ELF (a copy of the 130+ KB kernel image: more than 256 sectors)
+# lines), K2.ELF (a copy of the 130+ KB kernel image: more than 128 sectors)
 # and no COPY.TXT / SUB / LEAK.TXT; the host-side checks after QEMU exits
 # verify exactly that state on the disk image.
 sh_write_session() {
@@ -1019,16 +1092,55 @@ sh_sig_session() {
     sh_interrupt "sigt int" '^sigt: waiting$' || return 1
 }
 
-# sh_net_session: `nett` (UDP sockets, loopback delivery; needs no NIC). With
-# a NIC: `udpecho 7 3 &` serves three datagrams the host sends to the forwarded
-# port (NET_ECHO_OK once the host got all three back byte for byte), then a
-# host listener receives what the guest's `udpsend` sends to 10.0.2.2
-# (NET_RECV_OK). The host side is scripts/udp_host.py.
+wait_host_tcp_ready() {
+    tcp_host_file=$1
+    tries=0
+    while ! grep -q '^host: tcp listening$' "$tcp_host_file" 2>/dev/null; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 100 ]; then
+            echo "test: FAIL - host TCP listener did not start: $(cat "$tcp_host_file" 2>/dev/null)" >&2
+            return 1
+        fi
+        sleep "$POLL"
+    done
+}
+
+# sh_net_session: `nett` (UDP sockets, loopback delivery; needs no NIC) and
+# `netd wait_any` (socket readiness/timeout). With a NIC: `netd dhcp` performs
+# a real DHCP exchange and configures the kernel; a host fake DNS responder
+# answers `netd dns` (NET_DHCP_OK/NET_DNS_OK); `udpecho 7 3 &` serves three
+# datagrams the host sends to the forwarded port (NET_ECHO_OK); a host listener
+# receives what `udpsend` sends to 10.0.2.2 (NET_RECV_OK). P13 TCP then runs
+# `tcpt checks` (stream limit/refused), an outbound host echo/HTTP exchange and
+# a host-to-guest listener echo via QEMU hostfwd to port 7. Host side is
+# scripts/udp_host.py and scripts/tcp_host.py.
 sh_net_session() {
     sh_cmd "nett" "$SPIN_TIMEOUT" || return 1
+    sh_cmd "netd wait_any" "$SPIN_TIMEOUT" || return 1
     if [ "$NET" != 1 ]; then
         return 0
     fi
+    sh_cmd "netd dhcp" "$SPIN_TIMEOUT" || return 1
+    NET_DHCP_OK=1
+    rm -f build/dns.out
+    python3 scripts/udp_host.py dns "$NET_P3" example.test 10.0.2.99 60 >build/dns.out 2>&1 &
+    listener=$!
+    tries=0
+    while ! grep -q '^host: dns listening$' build/dns.out 2>/dev/null; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 100 ]; then
+            echo "test: FAIL - host DNS responder did not start" >&2
+            return 1
+        fi
+        sleep "$POLL"
+    done
+    sh_cmd "netd dns 10.0.2.2 $NET_P3 example.test" "$SPIN_TIMEOUT" || return 1
+    if ! wait "$listener"; then
+        echo "test: FAIL - host DNS responder: $(cat build/dns.out)" >&2
+        return 1
+    fi
+    listener=
+    NET_DNS_OK=1
     listen_before=$(log_count 'udpecho: listening on 7$')
     served_before=$(log_count 'udpecho: 1400 bytes from')
     sh_cmd "udpecho 7 3 &" || return 1
@@ -1040,6 +1152,7 @@ sh_net_session() {
     NET_ECHO_OK=1
     wait_log_count 'udpecho: 1400 bytes from' $((served_before + 1)) "the third echoed datagram" "$PROMPT_TIMEOUT" || return 1
     sh_cmd "echo echoed" || return 1
+    rm -f build/udp_recv.out
     python3 scripts/udp_host.py listen "$NET_P2" hello-basalt 60 >build/udp_recv.out 2>&1 &
     listener=$!
     tries=0
@@ -1058,16 +1171,72 @@ sh_net_session() {
     fi
     listener=
     NET_RECV_OK=1
+    # P13 TCP (the interface is configured and the NIC is up).
+    sh_cmd "tcpt checks $NET_TCP_CLOSED" "$SPIN_TIMEOUT" || return 1
+    NET_TCP_CHECKS_OK=1
+    rm -f build/tcp_echo.out
+    python3 scripts/tcp_host.py echo "$NET_TCP_ECHO" 30 >build/tcp_echo.out 2>&1 &
+    listener=$!
+    wait_host_tcp_ready build/tcp_echo.out || return 1
+    sh_cmd "tcpt outbound 10.0.2.2 $NET_TCP_ECHO" "$SPIN_TIMEOUT" || return 1
+    if ! wait "$listener"; then
+        echo "test: FAIL - host tcp echo: $(cat build/tcp_echo.out)" >&2
+        return 1
+    fi
+    listener=
+    if ! grep -q '^host: tcp ok$' build/tcp_echo.out; then
+        echo "test: FAIL - host tcp echo did not print ok" >&2
+        return 1
+    fi
+    NET_TCP_ECHO_OK=1
+    rm -f build/tcp_http.out
+    python3 scripts/tcp_host.py http "$NET_TCP_HTTP" 30 >build/tcp_http.out 2>&1 &
+    listener=$!
+    wait_host_tcp_ready build/tcp_http.out || return 1
+    sh_cmd "tcpt http 10.0.2.2 $NET_TCP_HTTP" "$SPIN_TIMEOUT" || return 1
+    if ! wait "$listener"; then
+        echo "test: FAIL - host tcp http: $(cat build/tcp_http.out)" >&2
+        return 1
+    fi
+    listener=
+    if ! grep -q '^host: tcp ok$' build/tcp_http.out; then
+        echo "test: FAIL - host tcp http did not print ok" >&2
+        return 1
+    fi
+    NET_TCP_HTTP_OK=1
+    listen_before=$(log_count 'tcp: listen$')
+    accept_before=$(log_count '^tcp: accept$')
+    echo_before=$(log_count '^tcp: echo$')
+    eof_before=$(log_count '^tcp: eof$')
+    close_before=$(log_count '^tcp: close$')
+    done_before=$(log_count '^\[[0-9][0-9]*\] done (status 0)$')
+    sh_cmd "tcpt listen 7 &" || return 1
+    wait_log_count 'tcp: listen$' $((listen_before + 1)) "tcpt listen" "$PROMPT_TIMEOUT" || return 1
+    if ! python3 scripts/tcp_host.py connect-echo "$NET_TCP_FWD" hello-guest 8 >build/tcp_connect.out 2>&1; then
+        echo "test: FAIL - host tcp connect-echo: $(cat build/tcp_connect.out)" >&2
+        return 1
+    fi
+    wait_log_count '^tcp: accept$' $((accept_before + 1)) "tcpt accept" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^tcp: echo$' $((echo_before + 1)) "tcpt echo" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^tcp: eof$' $((eof_before + 1)) "tcpt eof" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^tcp: close$' $((close_before + 1)) "tcpt close" "$PROMPT_TIMEOUT" || return 1
+    if ! grep -q '^host: tcp ok$' build/tcp_connect.out; then
+        echo "test: FAIL - host tcp connect-echo did not print ok" >&2
+        return 1
+    fi
+    NET_TCP_CONNECT_OK=1
+    sh_cmd "echo tcp-listen-done" || return 1
+    wait_log_count '^\[[0-9][0-9]*\] done (status 0)$' $((done_before + 1)) "tcpt listen job done" "$PROMPT_TIMEOUT" || return 1
 }
 
-# sh_jobslots_session: fill the shell job table as far as MAX_PROCS=8 allows
-# (the shell plus 7 live stages). The table itself is 16 entries; job numbers
-# are the lowest free slots, so with an empty table they are 1..7. `fg` is a
+# sh_jobslots_session: fill the shell job table as far as MAX_PROCS=16 allows
+# (the shell plus 15 live stages). The table itself is 16 entries; job numbers
+# are the lowest free slots, so with an empty table they are 1..15. `fg` is a
 # builtin, so it can wait for the highest job without needing a free process
 # slot; the others finish while it waits and the next prompt reaps them.
 sh_jobslots_session() {
     i=0
-    while [ "$i" -lt 7 ]; do
+    while [ "$i" -lt 15 ]; do
         sh_cmd "sleep 4000 &" || return 1
         i=$((i + 1))
     done
@@ -1366,6 +1535,16 @@ drive_shard() {
         run_cmd "run fbtest.elf" || return 1
         run_inputtest || return 1
         run_cmd "run selfstop.elf" "$SPIN_TIMEOUT" || return 1
+        # P10 wait_any/shm/pty/socket-type ELFs: warm their snapshots before
+        # the baseline meminfo.
+        run_cmd "run sockt.elf" || return 1
+        run_cmd "run waitt.elf" "$SPIN_TIMEOUT" || return 1
+        run_cmd "run shmt.elf" "$SPIN_TIMEOUT" || return 1
+        run_cmd "run ptyt.elf" "$SPIN_TIMEOUT" || return 1
+        # P11 process limit and GUI: warm ELF snapshots before the baseline
+        # meminfo.
+        run_cmd "run proct.elf" "$SPIN_TIMEOUT" || return 1
+        run_gui_session warmup || return 1
     fi
 
     if [ "$SHARD" = sh ] || [ "$SHARD" = fs ] || [ "$SHARD" = net ]; then
@@ -1513,6 +1692,24 @@ drive_shard() {
     # the orphan's too) must come back.
     run_cmd "run spawnt.elf" "$SPIN_TIMEOUT" || return 1
     run_cmd "meminfo" || return 1
+
+    # P10 wait_any, shared memory, PTY and socket-type checks (warmed up
+    # above); each measured run sits between two meminfo snapshots and must
+    # return every frame (mappings, pty buffers, child stacks).
+    run_cmd "run sockt.elf" || return 1
+    run_cmd "meminfo" || return 1
+    run_cmd "run waitt.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "meminfo" || return 1
+    run_cmd "run shmt.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "meminfo" || return 1
+    run_cmd "run ptyt.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "meminfo" || return 1
+    # P11 process limit and GUI: each measured run is bracketed by meminfo;
+    # the two 1 MiB shm surfaces and every GUI child must be reclaimed.
+    run_cmd "run proct.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "meminfo" || return 1
+    run_gui_session measured || return 1
+    run_cmd "meminfo" || return 1
     fi
 
     if [ "$SHARD" = sh ]; then
@@ -1542,13 +1739,13 @@ drive_shard() {
         sh_cmd "ttyt session" || return 1
         sh_cmd "winsz" || return 1
         sh_tty_session || return 1
-        # Dead-slot reaping proof. 8 slots - 1 (sh) = 7 usable. spawnt itself
+        # Dead-slot reaping proof. 16 slots - 1 (sh) = 15 usable. spawnt itself
         # needs 1 and, at its peak, one live child (args, panic, then the
         # sleep orphan) = 2 free slots. Every run leaves one orphaned sleep
-        # that ends up Dead; run n starts with n-1 leaked slots, so run 7 is
+        # that ends up Dead; run n starts with n-1 leaked slots, so run 15 is
         # the first that fails unless Dead slots are reaped.
         i=0
-        while [ "$i" -lt 7 ]; do
+        while [ "$i" -lt 15 ]; do
             sh_cmd_orphan "spawnt" 'sleep: ok$' "$SPIN_TIMEOUT" || return 1
             i=$((i + 1))
         done
@@ -1818,6 +2015,10 @@ check_common() {
         echo "test: FAIL - free frame count did not return after run/exit (frame leak)"
         status=1
     fi
+    if ! awk '/^frames:.* used [0-9]+/{match($0, /used [0-9]+/); u=substr($0, RSTART+5, RLENGTH-5); if (u > 4096) bad=1; n++} END{exit (n>=3 && !bad)?0:1}' "$LOG"; then
+        echo "test: FAIL - used frames exceeded the 16 MiB CUI/GUI budget (4096 frames, fb excluded)"
+        status=1
+    fi
     return 0
 }
 check_common
@@ -1909,6 +2110,14 @@ fi
 
 if grep -q "probe: LEAK" "$LOG"; then
     echo "test: FAIL - probe.elf leaked supervisor bytes (probe: LEAK)"
+    status=1
+fi
+if grep -q '^probe: netcfg FAIL$' "$LOG"; then
+    echo "test: FAIL - probe.elf net_config ABI validation failed"
+    status=1
+fi
+if grep -q '^probe: tcp FAIL$' "$LOG"; then
+    echo "test: FAIL - probe.elf TCP socket ABI validation failed"
     status=1
 fi
 
@@ -2443,6 +2652,36 @@ if ! awk '/^> run selfstop\.elf$/{st=1; next} st==1 && /^selfstop: stopping$/{st
     status=1
 fi
 
+# P10 programs through the kernel shell: each warm-up (run 1) and measured
+# (run 2) prints its success marker; the measured run sits between meminfo
+# frame counts that must match.
+if ! awk '/^> run sockt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^sock: stream ok$/{en=1} /^sock: ok$/{okn++; if (runs==2) done=1} END{exit (done && okn==2 && en && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - sockt.elf did not print 'sock: stream ok' and 'sock: ok' on both runs or leaked frames around the measured run"
+    status=1
+fi
+if ! awk '/^> run waitt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^wait_any: timeout$/{t=1} /^wait_any: ok$/{okn++; if (runs==2) done=1} END{exit (done && okn==2 && t && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - waitt.elf did not print 'wait_any: timeout' and 'wait_any: ok' on both runs or leaked frames around the measured run"
+    status=1
+fi
+if ! awk '/^> run shmt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^shm: ok$/{okn++; if (runs==2) done=1} END{exit (done && okn==2 && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - shmt.elf did not print 'shm: ok' on both runs or leaked frames around the measured run"
+    status=1
+fi
+if ! awk '/^> run ptyt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^pty: ok$/{okn++; if (runs==2) done=1} END{exit (done && okn==2 && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - ptyt.elf did not print 'pty: ok' on both runs or leaked frames around the measured run"
+    status=1
+fi
+# P11 process limit and GUI markers on both runs; measured proct/GUI runs sit
+# between equal meminfo free counts.
+if ! awk '/^> run proct\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^procs: 16$/{okn++; if (runs==2) done=1} END{exit (done && okn==2 && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - proct.elf did not print 'procs: 16' on both runs or leaked frames around the measured run"
+    status=1
+fi
+if ! awk '/^> run comp\.elf$/{runs++; in_comp=1; if (runs==2) before=last; next} /^> /{in_comp=0} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^gfx: up$/{gfx++} /^fb: 1280x800 4096000 bytes$/{fb++} /^surface 640x400 ×2$/{surf++} /^term: ready$/{ready++} /^focus term1$/{f1++} /^focus term2$/{f2++} /^hello from user mode$/ && in_comp {hello++} /^term2-ok$/{t2++} /^damage [0-9]+$/{dmg++; if (runs==2) done=1} END{exit (done && gfx==2 && fb==2 && surf==2 && ready==4 && f1==2 && f2==2 && hello==2 && t2==2 && dmg==2 && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - comp.elf GUI markers/counts did not match on both runs or leaked frames around the measured run"
+    status=1
+fi
+
 fi
 if [ "$SHARD" = sh ]; then
 # CPU hardening: the boot line (QEMU `-cpu max` provides all three), then the
@@ -2470,12 +2709,12 @@ fi
 
 fi
 if [ "$SHARD" = sh ]; then
-# Dead-slot reaping: seven spawnt runs in one sh session (see the arithmetic
-# at the loop in drive_shell), all ok. The only other legitimate "not found"
-# lines in the session are the write session's `ls sub` after `rmdir sub` and
-# `ls my-long-note.txt` after `rm my-long-note.txt`.
-if ! awk "$SHS"' ins && /^spawntest: ok$/{n++} ins && /spawntest: FAIL/{bad=1} ins && /not found/ && !/nosuch/ && !/^ls: sub: not found$/ && !/^ls: my-long-note\.txt: not found$/ && !/^sh: exec: kernel\.elf: not found$/{bad=1} END{exit (n==7 && !bad)?0:1}' "$LOG"; then
-    echo "test: FAIL - sh: seven spawnt runs in one session did not all print 'spawntest: ok' (Dead slots not reaped?) or a program other than 'nosuch' was 'not found'"
+# Dead-slot reaping: fifteen spawnt runs in one sh session (see the
+# arithmetic at the loop in drive_shell), all ok. The only other legitimate
+# "not found" lines in the session are the write session's `ls sub` after
+# `rmdir sub` and `ls my-long-note.txt` after `rm my-long-note.txt`.
+if ! awk "$SHS"' ins && /^spawntest: ok$/{n++} ins && /spawntest: FAIL/{bad=1} ins && /not found/ && !/nosuch/ && !/^ls: sub: not found$/ && !/^ls: my-long-note\.txt: not found$/ && !/^sh: exec: kernel\.elf: not found$/{bad=1} END{exit (n==15 && !bad)?0:1}' "$LOG"; then
+    echo "test: FAIL - sh: fifteen spawnt runs in one session did not all print 'spawntest: ok' (Dead slots not reaped?) or a program other than 'nosuch' was 'not found'"
     status=1
 fi
 
@@ -3143,6 +3382,21 @@ if grep -q "smp: FAIL" "$LOG"; then
     status=1
 fi
 
+# P10 userland programs (measured sh session; tests/ext.sh also runs them in
+# the warm-up session so their ELF snapshots are warm).
+sh_expect 1 "waitt" '^wait_any: timeout$' '^wait_any: ok$'
+sh_expect 1 "shmt" '^shm: ok$'
+sh_expect 1 "ptyt" '^pty: ok$'
+sh_expect 1 "sockt" '^sock: stream ok$' '^sock: ok$'
+
+fi
+if grep -q "wait_any: FAIL\|shm: FAIL\|pty: FAIL\|sock: FAIL" "$LOG"; then
+    echo "test: FAIL - a P10 userland test reported a failing check"
+    status=1
+fi
+if grep -q '^gfx: FAIL\|^term: FAIL\|^procs: FAIL' "$LOG"; then
+    echo "test: FAIL - a P11 GUI or process-limit test reported a failing check"
+    status=1
 fi
 if [ "$SHARD" = net ]; then
 # Networking. The boot marker exists only when QEMU gave the guest a NIC
@@ -3161,12 +3415,23 @@ else
         status=1
     fi
 fi
-if grep -q "net: FAIL\|udpecho: .*failed\|udpsend: .*failed" "$LOG"; then
+if grep -q "net: FAIL\|tcp: FAIL\|udpecho: .*failed\|udpsend: .*failed\|netd: .*FAIL" "$LOG"; then
     echo "test: FAIL - a network program reported a failure"
     status=1
 fi
 sh_expect 1 "nett" '^net: ok$'
+sh_expect 1 "netd wait_any" '^wait_any: sock timeout$' '^wait_any: sock$'
 if [ "$NET" = 1 ]; then
+    sh_expect 1 "netd dhcp" '^netd: dhcp 10\.0\.2\.15$' '^netd: dhcp dns 10\.0\.2\.3$' '^netd: dhcp ok$'
+    sh_expect 1 "netd dns 10.0.2.2 $NET_P3 example.test" '^dns: ok 10\.0\.2\.99$'
+    if [ "${NET_DHCP_OK:-0}" != 1 ] || [ "${NET_DNS_OK:-0}" != 1 ] || ! grep -q '^host: dns ok$' build/dns.out; then
+        echo "test: FAIL - host: netd DHCP/DNS did not complete on both host and guest"
+        status=1
+    fi
+    if [ "$(log_count '^netd: dhcp ok$')" -lt 2 ] || [ "$(log_count '^dns: ok 10\.0\.2\.99$')" -lt 2 ] || [ "$(log_count '^wait_any: sock$')" -lt 2 ] || [ "$(log_count '^udp: echo$')" -lt 2 ]; then
+        echo "test: FAIL - P12 markers missing from a warm-up or measured net session"
+        status=1
+    fi
     if ! awk "$SHS"' ins && /^\$ udpecho 7 3 &$/{st=1; next} ins && st>=1 && /udpecho: listening on 7$/{l=1} ins && st>=1 && /udpecho: 14 bytes from 10\.0\.2\.2:[0-9]+$/{a=1} ins && st>=1 && /udpecho: 200 bytes from 10\.0\.2\.2:[0-9]+$/{b=1} ins && st>=1 && /udpecho: 1400 bytes from 10\.0\.2\.2:[0-9]+$/{c=1} ins && l && a && b && c && /^\[[0-9]+\] done \(status 0\)$/{ok=1} END{exit ok?0:1}' "$LOG"; then
         echo "test: FAIL - sh: 'udpecho 7 3 &' did not serve the 14/200/1400-byte datagrams from 10.0.2.2 and finish with '[N] done (status 0)'"
         status=1
@@ -3180,7 +3445,30 @@ if [ "$NET" = 1 ]; then
         echo "test: FAIL - host: the listener did not receive the guest's datagram"
         status=1
     fi
-    cat build/udp_echo.out build/udp_recv.out
+    sh_expect 1 "tcpt checks $NET_TCP_CLOSED" '^tcp: limit$' '^tcp: refused$'
+    sh_expect 1 "tcpt outbound 10.0.2.2 $NET_TCP_ECHO" '^tcp: connect$' '^tcp: echo$' '^tcp: eof$' '^tcp: close$'
+    sh_expect 1 "tcpt http 10.0.2.2 $NET_TCP_HTTP" '^tcp: connect$' '^tcp: http$' '^tcp: close$'
+    if [ "${NET_TCP_CHECKS_OK:-0}" != 1 ] || [ "${NET_TCP_ECHO_OK:-0}" != 1 ] \
+        || [ "${NET_TCP_HTTP_OK:-0}" != 1 ] || [ "${NET_TCP_CONNECT_OK:-0}" != 1 ] \
+        || ! grep -q '^host: tcp ok$' build/tcp_echo.out \
+        || ! grep -q '^host: tcp ok$' build/tcp_http.out \
+        || ! grep -q '^host: tcp ok$' build/tcp_connect.out; then
+        echo "test: FAIL - host: TCP echo/http/connect-echo tests did not all complete"
+        status=1
+    fi
+    if [ "$(log_count '^tcp: limit$')" -lt 2 ] \
+        || [ "$(log_count '^tcp: refused$')" -lt 2 ] \
+        || [ "$(log_count '^tcp: connect$')" -lt 4 ] \
+        || [ "$(log_count '^tcp: echo$')" -lt 4 ] \
+        || [ "$(log_count '^tcp: eof$')" -lt 4 ] \
+        || [ "$(log_count '^tcp: close$')" -lt 6 ] \
+        || [ "$(log_count 'tcp: listen$')" -lt 2 ] \
+        || [ "$(log_count '^tcp: accept$')" -lt 2 ] \
+        || [ "$(log_count '^tcp: http$')" -lt 2 ]; then
+        echo "test: FAIL - P13 TCP markers missing from a warm-up or measured net session"
+        status=1
+    fi
+    cat build/udp_echo.out build/udp_recv.out build/tcp_echo.out build/tcp_http.out build/tcp_connect.out
 fi
 
 fi
@@ -3266,8 +3554,8 @@ fi
 # Background: `[N] <pid>`, jobs lists it, echo runs at once, the finished
 # job is reported at a later prompt.
 sh_expect 1 "sleep 4000 & echo bglist" '^\[[0-9]+\] [0-9]+$' '^bglist$'
-if ! grep -q '^\[7\] [0-9]* running sleep$' "$LOG"; then
-    echo "test: FAIL - sh: the empty job table did not number 7 live jobs 1..7 (MAX_PROCS=8 caps live jobs)"
+if ! grep -q '^\[15\] [0-9]* running sleep$' "$LOG"; then
+    echo "test: FAIL - sh: the empty job table did not number 15 live jobs 1..15 (MAX_PROCS=16 caps live jobs)"
     status=1
 fi
 sh_expect 2 "jobs" '^\[[0-9]+\] [0-9]+ running sleep$'
@@ -3334,16 +3622,17 @@ if ! awk "$SHS"' ins && /^\$ ls kernel\.elf$/{k=1; next} ins && k && /^KERNEL\.E
     status=1
 fi
 
-# K2.ELF is a copy of KERNEL.ELF: equal sizes, and larger than 256 sectors
-# (131072 bytes), i.e. at least one full 256-sector WRITE DMA command.
+# K2.ELF is a copy of KERNEL.ELF: equal sizes, and larger than 128 sectors
+# (65536 bytes; the kernel image is >131072 bytes), i.e. at least one full
+# 128-sector WRITE DMA command.
 if ! awk "$SHS"' ins && /^\$ ls kernel\.elf$/{k=1; next} ins && k && /^KERNEL\.ELF +[0-9]+$/{match($0, /[0-9]+$/); a=substr($0, RSTART)+0; k=0} ins && /^\$ ls k2\.elf$/{j=1; next} ins && j && /^K2\.ELF +[0-9]+$/{match($0, /[0-9]+$/); b=substr($0, RSTART)+0; j=0} END{exit (a>131072 && a==b)?0:1}' "$LOG"; then
     echo "test: FAIL - sh: 'ls k2.elf' did not show the same size as 'ls kernel.elf' (> 131072 bytes)"
     status=1
 fi
 
 fi
-if ! grep -q "^\[os\] fat: bounce buffer 256 sectors$" "$LOG"; then
-    echo "test: FAIL - the FAT bounce buffer is not 256 sectors (32 consecutive frames): the 256-sector DMA path is not exercised"
+if ! grep -q "^\[os\] fat: bounce buffer 128 sectors$" "$LOG"; then
+    echo "test: FAIL - the FAT bounce buffer is not 128 sectors (16 consecutive frames): the 128-sector DMA path is not exercised"
     status=1
 fi
 

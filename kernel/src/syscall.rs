@@ -13,21 +13,24 @@
 use crate::fd::{self, Io};
 use crate::idt::InterruptFrame;
 use crate::print;
-use crate::process::{self, Wait, WaitResult};
+use crate::process::{self, Wait, WaitAnyResult, WaitResult};
+use crate::tty::TtyKind;
 use alloc::string::String;
 use alloc::vec::Vec;
 use common::{
-    DirEnt, SockAddr, Stat, Termios, Winsize, CWD_MAX, F_GETFD, F_SETFD, KIND_DIR, KIND_FILE,
-    MSG_DONTWAIT, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, RENAME_REPLACE,
-    SIGFRAME_STATUS, SOCK_DGRAM, SPAWN_PGID_NEW_FG, STDIN_FILENO, SYS_BIND, SYS_BRK, SYS_CHDIR,
-    SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FB_INFO, SYS_FCNTL, SYS_FORK, SYS_GETCPU,
-    SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_INPUT, SYS_IOCTL, SYS_KILL,
-    SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ,
-    SYS_RECVFROM, SYS_RENAME, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME,
-    SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT,
-    SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WRITE,
-    SYS_YIELD, TCGETS, TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP,
-    UDP_MAX_PAYLOAD,
+    DirEnt, SockAddr, Stat, Termios, WaitSpec, Winsize, CWD_MAX, F_GETFD, F_SETFD, KIND_DIR,
+    KIND_FILE, MAX_WAIT_ANY, MSG_DONTWAIT, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC,
+    O_WRONLY, RENAME_REPLACE, SIGFRAME_STATUS, SOCK_DGRAM, SOCK_STREAM, SPAWN_PGID_NEW_FG,
+    STDIN_FILENO, SYS_ACCEPT, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_CONNECT, SYS_DUP,
+    SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FB_INFO, SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD,
+    SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN,
+    SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG, SYS_OPEN, SYS_PIPE,
+    SYS_PTY_OPEN, SYS_READ, SYS_RECVFROM, SYS_RENAME, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID,
+    SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN, SYS_SIGACTION,
+    SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_SYNC,
+    SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WAIT_ANY,
+    SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP,
+    UDP_MAX_PAYLOAD, WAIT_ANY_TIMEOUT,
 };
 use kcore::path::{self, Cwd};
 
@@ -168,6 +171,30 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         SYS_UPTIME => regs.rax = crate::timer::ticks() * 1000 / crate::timer::HZ,
         SYS_TIME => regs.rax = crate::rtc::unix_time(),
         SYS_FB_INFO => regs.rax = sys_fb_info(regs.rdi),
+        SYS_WAIT_ANY => match sys_wait_any(regs.rdi, regs.rsi, regs.rdx) {
+            WaitAnySys::Done(v) => regs.rax = v,
+            WaitAnySys::Block => {
+                // Restart semantics: nothing was consumed; re-execute the
+                // syscall after a readiness wake or the deadline.
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Block(Wait::Any);
+            }
+        },
+        SYS_SHM_OPEN => regs.rax = sys_shm_open(regs.rdi, regs.rsi, regs.rdx),
+        SYS_SHM_MAP => {
+            regs.rax = match process::shm_map(regs.rdi, regs.rsi) {
+                Ok(addr) => addr,
+                Err(_) => SYSCALL_ERR,
+            };
+        }
+        SYS_SHM_CLOSE => {
+            regs.rax = if process::shm_close(regs.rdi) {
+                0
+            } else {
+                SYSCALL_ERR
+            };
+        }
+        SYS_PTY_OPEN => regs.rax = sys_pty_open(regs.rdi),
         SYS_INPUT => match sys_input(regs.rdi, regs.rsi, regs.rdx) {
             SysIo::Done(v) => regs.rax = v,
             SysIo::Restart => {}
@@ -237,6 +264,7 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
                 _ => SYSCALL_ERR,
             }
         }
+        SYS_NET_CONFIG => regs.rax = sys_net_config(regs.rdi, regs.rsi, regs.rdx),
         SYS_SOCKET => regs.rax = sys_socket(regs.rdi),
         SYS_BIND => regs.rax = sys_bind(regs.rdi, regs.rsi),
         SYS_SENDTO => regs.rax = sys_sendto(regs.rdi, regs.rsi, regs.rdx, regs.r10),
@@ -249,6 +277,29 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
             SysIo::Block(wait) => {
                 // Nothing queued: nothing was consumed, so re-execute the
                 // `int` once a datagram arrived (or a signal handler ran).
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Block(wait);
+            }
+        },
+        SYS_CONNECT => match sys_connect(regs.rdi, regs.rsi) {
+            SysIo::Done(v) => regs.rax = v,
+            SysIo::Restart => {
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Resume;
+            }
+            SysIo::Block(wait) => {
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Block(wait);
+            }
+        },
+        SYS_LISTEN => regs.rax = sys_listen(regs.rdi, regs.rsi),
+        SYS_ACCEPT => match sys_accept(regs.rdi, regs.rsi) {
+            SysIo::Done(v) => regs.rax = v,
+            SysIo::Restart => {
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Resume;
+            }
+            SysIo::Block(wait) => {
                 unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
                 return Flow::Block(wait);
             }
@@ -349,50 +400,59 @@ fn console_stdin(fd: u64) -> bool {
             .unwrap_or(false)
 }
 
-/// `tcsetpgrp(fd, pgid)`: fd 0 must be the console stdin. The group must
-/// exist; a caller outside the current foreground group gets SIGTTOU and the
-/// call restarts unless it blocks/ignores SIGTTOU (POSIX).
-fn sys_tcsetpgrp(fd: u64, pgid: u64) -> TcResult {
-    if !console_stdin(fd) {
-        return TcResult::Failed;
+/// The tty a readable terminal handle (console input or pty slave) refers to,
+/// as used by `SYS_IOCTL`.
+fn tty_handle(fd: u64) -> Option<TtyKind> {
+    process::fds().peek(fd).and_then(|f| f.tty_input_kind())
+}
+
+/// The tty an `fd` names for `tcsetpgrp`/`tcgetpgrp`: fd 0 console stdin as
+/// before, or any descriptor holding the pty slave open file.
+fn tc_tty(fd: u64) -> Option<TtyKind> {
+    if console_stdin(fd) {
+        return Some(TtyKind::Console);
     }
+    match process::fds().peek(fd).and_then(|f| f.tty_input_kind()) {
+        Some(k @ TtyKind::Pty(_)) => Some(k),
+        _ => None,
+    }
+}
+
+/// `tcsetpgrp(fd, pgid)`: fd 0 is the console stdin, or `fd` is the pty slave.
+/// The group must exist; a caller outside that tty's foreground group gets
+/// SIGTTOU and the call restarts unless it blocks/ignores SIGTTOU (POSIX).
+fn sys_tcsetpgrp(fd: u64, pgid: u64) -> TcResult {
+    let Some(kind) = tc_tty(fd) else {
+        return TcResult::Failed;
+    };
     // pgid 0 means "no foreground group" to the kernel internals, but a user
-    // must not create that state: it would deny the shell its next stdin read.
+    // must not create that state: it would deny the shell its next read.
     if pgid == 0 {
         return TcResult::Failed;
     }
-    if !process::tty_access_allowed() {
+    if !process::tty_access_allowed_for(kind) {
         return TcResult::Restart;
     }
-    if process::tty_setpgrp(pgid, true) {
+    if process::tty_setpgrp_for(kind, pgid, true) {
         TcResult::Ok
     } else {
         TcResult::Failed
     }
 }
 
-/// `tcgetpgrp(fd)`: the console foreground group for fd 0, -1 otherwise.
+/// `tcgetpgrp(fd)`: the foreground group of the tty behind `fd`, or -1 for any
+/// other descriptor.
 fn sys_tcgetpgrp(fd: u64) -> u64 {
-    if !console_stdin(fd) {
-        return SYSCALL_ERR;
+    match tc_tty(fd) {
+        Some(kind) => process::tty_getpgrp_for(kind),
+        None => SYSCALL_ERR,
     }
-    process::tty_getpgrp()
 }
 
 /// `ioctl` result: a completed call, or a SIGTTOU restart (TIOCSPGRP).
 enum IoctlResult {
     Done(u64),
     Restart,
-}
-
-/// True when `fd` is a readable console handle: fd 0 with the Stdin object or
-/// a readable `/dev/tty`. All four requests classify the fd this way; the
-/// group requests still apply the tcsetpgrp permission/restart rules.
-fn console_input(fd: u64) -> bool {
-    process::fds()
-        .get(fd)
-        .map(|f| f.is_console_input())
-        .unwrap_or(false)
 }
 
 fn termios_size() -> u64 {
@@ -450,19 +510,21 @@ fn u64_to_user(ptr: u64, v: u64) -> bool {
     process::copy_to_user(ptr, &v.to_le_bytes()).is_ok()
 }
 
-/// `ioctl(fd, request, arg)`: `TCGETS`/`TCSETS` copy one `Termios`;
-/// `TIOCGWINSZ` copies one `Winsize`; `TIOCGPGRP`/`TIOCSPGRP` copy one `u64`
-/// pgrp; `TIOCSCTTY`/`TIOCNOTTY` attach/detach the controlling terminal. TCSETS validates the WHOLE block
-/// before committing anything. TIOCSPGRP follows `tcsetpgrp` exactly:
-/// pgrp 0 and a group with no alive member are -1, and a caller outside the
-/// foreground group gets SIGTTOU and restarts unless it blocks/ignores it.
+/// `ioctl(fd, request, arg)`: console tty or pty slave (`tty_handle`).
+/// `TCGETS`/`TCSETS` copy one `Termios`; `TIOCGWINSZ` copies one `Winsize`;
+/// `TIOCGPGRP`/`TIOCSPGRP` copy one `u64` pgrp; `TIOCSCTTY`/`TIOCNOTTY`
+/// attach/detach the controlling terminal of that tty kind. TCSETS validates
+/// the WHOLE block before committing anything. TIOCSPGRP follows `tcsetpgrp`
+/// exactly: pgrp 0 and a group with no alive member are -1, and a caller
+/// outside the foreground group gets SIGTTOU and restarts unless it
+/// blocks/ignores it.
 fn sys_ioctl(fd: u64, request: u64, arg: u64) -> IoctlResult {
-    if !console_input(fd) {
+    let Some(kind) = tty_handle(fd) else {
         return IoctlResult::Done(SYSCALL_ERR);
-    }
+    };
     match request {
         TCGETS => {
-            let t = process::console_tty().termios();
+            let t = process::tty_termios_for(kind);
             let v = if termios_to_user(arg, &t) {
                 0
             } else {
@@ -477,30 +539,24 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> IoctlResult {
             if kcore::tty::validate(&t).is_err() {
                 return IoctlResult::Done(SYSCALL_ERR);
             }
-            process::console_tty().set_termios(t);
+            process::tty_set_termios_for(kind, t);
             IoctlResult::Done(0)
         }
-        TIOCSCTTY => IoctlResult::Done(if process::tty_setsid_owner() {
+        TIOCSCTTY => IoctlResult::Done(if process::tty_setsid_owner_for(kind) {
             0
         } else {
             SYSCALL_ERR
         }),
-        TIOCNOTTY => IoctlResult::Done(if process::tty_relinquish() {
+        TIOCNOTTY => IoctlResult::Done(if process::tty_relinquish_for(kind) {
             0
         } else {
             SYSCALL_ERR
         }),
         TIOCGWINSZ => {
-            // The framebuffer may be absent (serial-only boot); then there is
-            // no character grid to report.
-            let Some((cols, rows)) = crate::console::size() else {
+            // The console reports its framebuffer grid (absent on a serial-only
+            // boot -> -1); the pty reports its own 80x24 default grid.
+            let Some(ws) = process::tty_winsize_for(kind) else {
                 return IoctlResult::Done(SYSCALL_ERR);
-            };
-            let ws = Winsize {
-                rows,
-                cols,
-                xpixel: 0,
-                ypixel: 0,
             };
             let v = if winsize_to_user(arg, &ws) {
                 0
@@ -510,7 +566,7 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> IoctlResult {
             IoctlResult::Done(v)
         }
         TIOCGPGRP => {
-            let pgid = process::tty_getpgrp();
+            let pgid = process::tty_getpgrp_for(kind);
             let v = if u64_to_user(arg, pgid) {
                 0
             } else {
@@ -523,14 +579,14 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> IoctlResult {
                 return IoctlResult::Done(SYSCALL_ERR);
             };
             // pgid 0 means "no foreground group" internally; a user must not
-            // create that state (the shell would lose its next stdin read).
+            // create that state (the shell would lose its next input read).
             if pgid == 0 {
                 return IoctlResult::Done(SYSCALL_ERR);
             }
-            if !process::tty_access_allowed() {
+            if !process::tty_access_allowed_for(kind) {
                 return IoctlResult::Restart;
             }
-            if process::tty_setpgrp(pgid, true) {
+            if process::tty_setpgrp_for(kind, pgid, true) {
                 IoctlResult::Done(0)
             } else {
                 IoctlResult::Done(SYSCALL_ERR)
@@ -559,8 +615,13 @@ fn sys_spawn(path_ptr: u64, argv_ptr: u64, argc: u64, pgid: u64) -> SpawnOutcome
     // value is either 0, the new-group sentinel, or a group to join (validated
     // by `process::spawn`). Sentinels are far above every pid, so a real
     // group can never be confused with one (A6).
-    if pgid == SPAWN_PGID_NEW_FG && !process::tty_access_allowed() {
-        return SpawnOutcome::Restart;
+    if pgid == SPAWN_PGID_NEW_FG {
+        let Some(kind) = process::current_ctty_tty() else {
+            return SpawnOutcome::Failed;
+        };
+        if !process::tty_access_allowed_for(kind) {
+            return SpawnOutcome::Restart;
+        }
     }
     if argc > process::MAX_ARGC as u64 {
         return SpawnOutcome::Failed;
@@ -600,6 +661,7 @@ fn sys_exec(frame: *mut InterruptFrame) {
         // Syscall context with no fd-table borrow live; the last-reference
         // drops may commit a FAT file or wake pipe peers (invariant 12).
         process::close_on_exec();
+        process::close_shm_on_exec();
     } else {
         unsafe { (*frame).regs.rax = SYSCALL_ERR };
     }
@@ -663,14 +725,14 @@ enum SysIo {
 
 /// `write(fd, buf, len)`: stdout/stderr, writable FAT descriptors (the data
 /// lands in the descriptor's buffer; the disk is written when the last
-/// reference closes) and pipe write ends. A file or console range is
-/// validated in full first, then copied in 4 KiB chunks through the physmap
-/// and handed to the fd layer; when a later chunk fails after some were
-/// written, the call returns the bytes written so far (the descriptor's
+/// reference closes), pipe write ends and pty ends. A file or console range
+/// is validated in full first, then copied in 4 KiB chunks through the
+/// physmap and handed to the fd layer; when a later chunk fails after some
+/// were written, the call returns the bytes written so far (the descriptor's
 /// position already moved past them), and -1 only when nothing was written.
-/// A pipe takes ONE chunk of at most 4096 bytes per call and returns that
-/// (possibly partial) count; it blocks only when nothing fits, so callers
-/// loop (`ulib::write_all`).
+/// A pipe/pty write takes ONE chunk of at most 4096 bytes per call and
+/// returns that (possibly partial) count; it blocks only when nothing fits,
+/// so callers loop (`ulib::write_all`).
 fn sys_write(fd: u64, ptr: u64, len: u64) -> SysIo {
     let Ok(file) = process::fds().get(fd) else {
         return SysIo::Done(SYSCALL_ERR);
@@ -686,7 +748,7 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysIo {
         return SysIo::Done(SYSCALL_ERR);
     }
     let mut buf = [0u8; MAX_READ_LEN as usize];
-    if file.is_pipe() {
+    if file.is_stream_write() {
         let chunk = core::cmp::min(len, buf.len() as u64) as usize;
         if process::validate_user_range(ptr, chunk as u64, false).is_err()
             || process::copy_from_user(&mut buf[..chunk], ptr).is_err()
@@ -720,6 +782,98 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysIo {
         done += wrote;
     }
     SysIo::Done(done)
+}
+
+/// Outcome of `SYS_WAIT_ANY`.
+enum WaitAnySys {
+    Done(u64),
+    Block,
+}
+
+/// `wait_any(entries, count, timeout_ms)`: copy `count` `WaitSpec` records and
+/// hand them to the scheduler. Nothing is consumed; the ready index is
+/// returned, `WAIT_ANY_TIMEOUT` on timeout, -1 on bad arguments, and the
+/// caller blocks as `Wait::Any` (re-executed on wake).
+fn sys_wait_any(ptr: u64, count: u64, timeout_ms: u64) -> WaitAnySys {
+    if count == 0 || count > MAX_WAIT_ANY as u64 {
+        return WaitAnySys::Done(SYSCALL_ERR);
+    }
+    let n = count as usize;
+    let mut raw = [0u8; MAX_WAIT_ANY * 16];
+    if process::copy_from_user(&mut raw[..n * 16], ptr).is_err() {
+        return WaitAnySys::Done(SYSCALL_ERR);
+    }
+    let mut specs = [WaitSpec { kind: 0, id: 0 }; MAX_WAIT_ANY];
+    for (i, s) in specs.iter_mut().take(n).enumerate() {
+        let o = i * 16;
+        s.kind = le_u64(&raw[o..o + 8]);
+        s.id = le_u64(&raw[o + 8..o + 16]);
+    }
+    match process::wait_any(&specs[..n], timeout_ms) {
+        WaitAnyResult::Ready(i) => WaitAnySys::Done(i),
+        WaitAnyResult::Timeout => WaitAnySys::Done(WAIT_ANY_TIMEOUT as u64),
+        WaitAnyResult::Error => WaitAnySys::Done(SYSCALL_ERR),
+        WaitAnyResult::Block => WaitAnySys::Block,
+    }
+}
+
+fn le_u64(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
+}
+
+/// `shm_open(name, size, flags)`: copy the NUL-terminated UTF-8 name (1..=31
+/// bytes) into a fixed buffer with no heap allocation, then create/open the
+/// object in the caller's handle table.
+fn sys_shm_open(name_ptr: u64, size: u64, flags: u64) -> u64 {
+    let mut name = [0u8; 32];
+    let Ok(len) = process::copy_cstr_from_user_into(name_ptr, &mut name) else {
+        return SYSCALL_ERR;
+    };
+    if len == 0 || core::str::from_utf8(&name[..len]).is_err() {
+        return SYSCALL_ERR;
+    }
+    match process::shm_open(&name[..len], size, flags) {
+        Some(id) => id,
+        None => SYSCALL_ERR,
+    }
+}
+
+/// `pty_open(out)`: validate the 16-byte writable output first, claim the
+/// single pair, install master/slave fds and copy them out. Every failure
+/// releases the pair (dropping both ends) and leaves the fd table unchanged.
+fn sys_pty_open(ptr: u64) -> u64 {
+    if process::validate_user_range(ptr, 16, true).is_err() {
+        return SYSCALL_ERR;
+    }
+    let Some(idx) = crate::pty::allocate() else {
+        return SYSCALL_ERR;
+    };
+    let master = fd::new_pty_master(idx);
+    let slave = fd::new_pty_slave(idx);
+    let installed = process::fds().install_pair(master, slave, false);
+    let (mfd, sfd) = match installed {
+        Ok(p) => p,
+        Err((m, s)) => {
+            drop(m);
+            drop(s);
+            return SYSCALL_ERR;
+        }
+    };
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&mfd.to_le_bytes());
+    out[8..].copy_from_slice(&sfd.to_le_bytes());
+    if process::copy_to_user(ptr, &out).is_err() {
+        for n in [mfd, sfd] {
+            let taken = process::fds().take(n);
+            if let Ok(f) = taken {
+                let _ = fd::release(f);
+            }
+        }
+        return SYSCALL_ERR;
+    }
+    0
 }
 
 /// `input(out, max_events, flags)`: copy queued `InputEvent` records. Flags 0
@@ -763,12 +917,14 @@ fn sys_input(ptr: u64, cap: u64, flags: u64) -> SysIo {
     }
 }
 
-/// `read(fd, buf, len)`: descriptor 0 returns a line (or a full buffer) once
-/// one is queued; with no complete line it blocks and consumes nothing. FAT
-/// descriptors return file bytes and 0 at EOF. A pipe returns what is queued,
-/// blocks while it is empty and has writers, and returns 0 once empty with
-/// no writer left. Requests are capped at 4096 bytes per call (documented in
-/// the README); the user loops for more.
+/// `read(fd, buf, len)`: console stdin/`/dev/tty` and the pty slave return a
+/// line (or a full buffer) once one is queued; with no complete line they
+/// block and consume nothing (the pty slave runs its own tty discipline). FAT
+/// descriptors return file bytes and 0 at EOF. A pipe returns what is
+/// queued, blocks while it is empty and has writers, and returns 0 once
+/// empty with no writer left; the pty master drains slave output and returns
+/// 0 at EOF. Requests are capped at 4096 bytes per call (documented in the
+/// README); the user loops for more.
 fn sys_read(fd: u64, ptr: u64, len: u64) -> SysIo {
     // The descriptor is checked BEFORE the length: a zero-length read on a
     // closed or bad fd is -1 (as a zero-length `write` is), not a silent 0.
@@ -779,11 +935,12 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysIo {
     if len == 0 {
         return SysIo::Done(0);
     }
-    // The console line discipline: only the foreground group may read fd 0.
-    // A background reader gets SIGTTIN to its group and restarts; with
-    // SIGTTIN blocked/ignored, or with no foreground group, it is -1 (A2).
-    if file.is_console_input() {
-        match process::stdin_gate() {
+    // The tty line discipline: only the foreground group may read the console
+    // stdin or the pty slave. A background reader gets SIGTTIN to its group
+    // and restarts; with SIGTTIN blocked/ignored, or with no foreground group,
+    // it is -1 (A2).
+    if let Some(kind) = file.tty_input_kind() {
+        match process::stdin_gate_for(kind) {
             process::StdinGate::Allow => {}
             process::StdinGate::Deny => return SysIo::Done(SYSCALL_ERR),
             process::StdinGate::Restart => return SysIo::Restart,
@@ -982,42 +1139,153 @@ fn sys_pipe(ptr: u64, flags: u64) -> u64 {
     0
 }
 
-/// `socket(type)`: a new UDP socket descriptor. `type` is `SOCK_DGRAM`,
-/// optionally ORed with `O_CLOEXEC` (sets the new descriptor's flag).
-fn sys_socket(kind: u64) -> u64 {
-    let cloexec = kind & O_CLOEXEC != 0;
-    if kind & !O_CLOEXEC != SOCK_DGRAM {
+/// `net_config(addr, netmask, gateway)`: replace the IPv4 interface config
+/// (used by user-space DHCP); scalar arguments only, invalid values leave the
+/// previous configuration untouched and return -1.
+fn sys_net_config(addr: u64, netmask: u64, gateway: u64) -> u64 {
+    if addr > u32::MAX as u64 || netmask > u32::MAX as u64 || gateway > u32::MAX as u64 {
         return SYSCALL_ERR;
     }
-    let Some(sock) = crate::net::socket() else {
-        return SYSCALL_ERR;
+    if crate::net::configure(addr as u32, netmask as u32, gateway as u32) {
+        0
+    } else {
+        SYSCALL_ERR
+    }
+}
+
+/// `socket(type)`: a new TCP (`SOCK_STREAM`) or UDP (`SOCK_DGRAM`) socket
+/// descriptor, optionally ORed with `O_CLOEXEC` (sets the new fd flag).
+fn sys_socket(kind: u64) -> u64 {
+    let cloexec = kind & O_CLOEXEC != 0;
+    let base = kind & !O_CLOEXEC;
+    let file = match base {
+        SOCK_DGRAM => {
+            let Some(sock) = crate::net::socket() else {
+                return SYSCALL_ERR;
+            };
+            fd::new_udp(sock)
+        }
+        SOCK_STREAM => {
+            let Some(conn) = crate::tcp::socket() else {
+                return SYSCALL_ERR;
+            };
+            fd::new_tcp_conn(conn)
+        }
+        _ => return SYSCALL_ERR,
     };
-    let file = fd::new_udp(sock);
     let installed = process::fds().install_new(file, cloexec);
     match installed {
         Ok(n) => n,
         Err(file) => {
-            drop(file); // closes the socket, outside the table borrow
+            drop(file); // closes the socket/TCP endpoint outside the table
             SYSCALL_ERR
         }
     }
 }
 
-/// The socket slot behind `fd`, if it is a socket.
+/// The UDP socket slot behind `fd`, if it is a UDP socket.
 fn socket_of(fd: u64) -> Option<usize> {
     let file = process::fds().get(fd).ok()?;
     file.udp_sock()
 }
 
-/// `bind(fd, port)`.
+/// `bind(fd, port)`: UDP or stream endpoint.
 fn sys_bind(fd: u64, port: u64) -> u64 {
-    let Some(sock) = socket_of(fd) else {
-        return SYSCALL_ERR;
-    };
-    if port == 0 || port > 0xffff || !crate::net::bind(sock, port as u16) {
+    if port == 0 || port > 0xffff {
         return SYSCALL_ERR;
     }
-    0
+    let Ok(file) = process::fds().get(fd) else {
+        return SYSCALL_ERR;
+    };
+    if let Some(sock) = file.udp_sock() {
+        return if crate::net::bind(sock, port as u16) {
+            0
+        } else {
+            SYSCALL_ERR
+        };
+    }
+    if let Some(conn) = file.tcp_conn() {
+        return if crate::tcp::bind(conn, port as u16) {
+            0
+        } else {
+            SYSCALL_ERR
+        };
+    }
+    SYSCALL_ERR
+}
+
+/// `connect(fd, addr)`: active open on a stream endpoint.
+fn sys_connect(fd: u64, addr: u64) -> SysIo {
+    let Ok(file) = process::fds().get(fd) else {
+        return SysIo::Done(SYSCALL_ERR);
+    };
+    let Some(conn) = file.tcp_conn() else {
+        return SysIo::Done(SYSCALL_ERR);
+    };
+    let Some(to) = read_sockaddr(addr) else {
+        return SysIo::Done(SYSCALL_ERR);
+    };
+    match crate::tcp::connect(conn, to.ip, to.port) {
+        crate::tcp::ConnectOutcome::Established => SysIo::Done(0),
+        crate::tcp::ConnectOutcome::Pending => SysIo::Block(Wait::TcpConnect(conn as u64)),
+        crate::tcp::ConnectOutcome::Failed => SysIo::Done(SYSCALL_ERR),
+    }
+}
+
+/// `listen(fd, backlog)`: turn a bound stream endpoint into a listener.
+fn sys_listen(fd: u64, backlog: u64) -> u64 {
+    if backlog == 0 {
+        return SYSCALL_ERR;
+    }
+    let Ok(file) = process::fds().get(fd) else {
+        return SYSCALL_ERR;
+    };
+    let clamped = backlog.min(8) as u8;
+    if file.tcp_listen(clamped).is_ok() {
+        0
+    } else {
+        SYSCALL_ERR
+    }
+}
+
+/// `accept(fd, out)`: dequeue an established connection from a listener.
+fn sys_accept(fd: u64, out: u64) -> SysIo {
+    let Ok(file) = process::fds().get(fd) else {
+        return SysIo::Done(SYSCALL_ERR);
+    };
+    let Some(listener) = file.tcp_listener() else {
+        return SysIo::Done(SYSCALL_ERR);
+    };
+    if out != 0 && process::validate_user_range(out, 8, true).is_err() {
+        return SysIo::Done(SYSCALL_ERR);
+    }
+    if !process::fds().has_free_file_fd() {
+        return SysIo::Done(SYSCALL_ERR);
+    }
+    let Some((conn, ip, port)) = crate::tcp::accept(listener) else {
+        return SysIo::Block(Wait::TcpAccept(listener as u64));
+    };
+    let new_file = fd::new_tcp_conn(conn);
+    let new_fd = match process::fds().install_new(new_file, false) {
+        Ok(n) => n,
+        Err(f) => {
+            drop(f);
+            return SysIo::Done(SYSCALL_ERR);
+        }
+    };
+    if out != 0 {
+        let mut raw = [0u8; 8];
+        raw[0..4].copy_from_slice(&ip.to_le_bytes());
+        raw[4..6].copy_from_slice(&port.to_le_bytes());
+        raw[6..8].copy_from_slice(&0u16.to_le_bytes());
+        if process::copy_to_user(out, &raw).is_err() {
+            if let Ok(f) = process::fds().take(new_fd) {
+                let _ = fd::release(f);
+            }
+            return SysIo::Done(SYSCALL_ERR);
+        }
+    }
+    SysIo::Done(new_fd)
 }
 
 fn read_sockaddr(ptr: u64) -> Option<SockAddr> {

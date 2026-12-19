@@ -9,6 +9,7 @@ path = "src/lib.rs"
 
 [dependencies]
 common = { path = "../common" }
+font8x8 = { version = "0.3.1", default-features = false, features = ["unicode"] }
 
 [[bin]]
 name = "hello"
@@ -217,3 +218,39 @@ path = "src/bin/fbtest.rs"
 [[bin]]
 name = "inputtest"
 path = "src/bin/inputtest.rs"
+
+[[bin]]
+name = "comp"
+path = "src/bin/comp.rs"
+
+[[bin]]
+name = "term"
+path = "src/bin/term.rs"
+
+[[bin]]
+name = "proct"
+path = "src/bin/proct.rs"
+
+[[bin]]
+name = "netd"
+path = "src/bin/netd.rs"
+
+[[bin]]
+name = "tcpt"
+path = "src/bin/tcpt.rs"
+
+[[bin]]
+name = "sockt"
+path = "src/bin/sockt.rs"
+
+[[bin]]
+name = "waitt"
+path = "src/bin/waitt.rs"
+
+[[bin]]
+name = "shmt"
+path = "src/bin/shmt.rs"
+
+[[bin]]
+name = "ptyt"
+path = "src/bin/ptyt.rs"

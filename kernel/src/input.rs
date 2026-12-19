@@ -72,6 +72,14 @@ pub fn mouse_buttons(mask: u32) {
     });
 }
 
+/// True when the event ring holds at least one event. Lock-free, callable
+/// from syscall and IRQ context under the BKL.
+pub fn ready() -> bool {
+    let t = RING.tail.load(Ordering::Relaxed);
+    let h = RING.head.load(Ordering::Acquire);
+    t != h
+}
+
 /// Copy up to `out.len()` queued events. IRQ-safe (single consumer under BKL).
 pub fn read(out: &mut [InputEvent]) -> usize {
     let mut n = 0;

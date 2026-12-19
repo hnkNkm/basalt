@@ -5,8 +5,6 @@
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
 mod elf;
 mod page;
 mod serial;
@@ -26,8 +24,8 @@ use common::{
     PHYSMAP_BASE,
 };
 
-const BOOT_STACK_PAGES: u64 = BOOT_STACK_SIZE / PAGE_SIZE; // 256 KiB
-const BOOTINFO_PAGES: u64 = 16; // 64 KiB (struct + compacted memory map)
+const BOOT_STACK_PAGES: u64 = BOOT_STACK_SIZE / PAGE_SIZE; // 64 KiB
+const BOOTINFO_PAGES: u64 = 4; // 16 KiB (struct + compacted memory map)
 
 /// MSR + control-register bits needed before the final page tables are used.
 const IA32_EFER: u32 = 0xc000_0080;
@@ -148,11 +146,10 @@ fn efi_main() -> Status {
         .file_size();
     kernel_file.set_position(0).expect("boot: rewind");
 
-    // Read the whole kernel image into a pool allocation.
-    let img = alloc_vec_read(&mut kernel_file, file_size as usize);
-    boot_print!("boot: kernel.elf {} bytes\n", img.len());
-
-    let image = elf::parse(&img);
+    // Parse the ELF header/phdrs directly from the file; segment payloads are
+    // streamed below so the whole kernel.elf never lives in a loader buffer.
+    let image = elf::parse(&mut kernel_file, file_size);
+    boot_print!("boot: kernel.elf {} bytes\n", file_size);
     let min_v = image.min_vaddr();
     let max_v = image.max_vaddr();
     let span_pages = (max_v - min_v) / PAGE_SIZE;
@@ -170,18 +167,38 @@ fn efi_main() -> Status {
         span_pages
     );
 
-    // Copy segments through the firmware's identity map. Explicitly zero the
-    // BSS (memsz > filesz) tail even though UEFI allocations are zeroed.
-    unsafe {
-        for seg in &image.segments {
+    // Stream segment payloads from the UEFI file through the firmware's
+    // identity map into the kernel frames. Explicitly zero the BSS
+    // (memsz > filesz) tail even though UEFI allocations are zeroed.
+    {
+        let mut chunk = [0u8; 16384];
+        for seg in image.segments() {
             let dst = (kernel_phys + (seg.vaddr - min_v)) as *mut u8;
-            let src = img.as_ptr().add(seg.file_offset as usize);
-            core::ptr::copy_nonoverlapping(src, dst, seg.filesz as usize);
-            core::ptr::write_bytes(
-                dst.add(seg.filesz as usize),
-                0,
-                (seg.memsz - seg.filesz) as usize,
-            );
+            let mut done = 0u64;
+            if seg.filesz > 0 {
+                kernel_file
+                    .set_position(seg.file_offset)
+                    .expect("boot: cannot seek kernel segment");
+                while done < seg.filesz {
+                    let want = core::cmp::min((seg.filesz - done) as usize, chunk.len());
+                    let n = match kernel_file.read(&mut chunk[..want]) {
+                        Ok(0) => panic!("boot: kernel.elf truncated"),
+                        Ok(n) => n,
+                        Err(e) => panic!("boot: read error: {}", e.status()),
+                    };
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(chunk.as_ptr(), dst.add(done as usize), n);
+                    }
+                    done += n as u64;
+                }
+            }
+            unsafe {
+                core::ptr::write_bytes(
+                    dst.add(seg.filesz as usize),
+                    0,
+                    (seg.memsz - seg.filesz) as usize,
+                );
+            }
         }
     }
 
@@ -231,6 +248,9 @@ fn efi_main() -> Status {
 
     // Boot info + memory map staging area.
     let bi_pages = BOOTINFO_PAGES;
+    if align_up(size_of::<BootInfo>() as u64, 8) > bi_pages * PAGE_SIZE {
+        panic!("boot: BootInfo does not fit in BOOTINFO_PAGES");
+    }
     let bi_phys = boot::allocate_pages(
         AllocateType::AnyPages,
         MemoryType::LOADER_DATA,
@@ -262,7 +282,7 @@ fn efi_main() -> Status {
     //   .data/.bss/.got  PF_R|PF_W -> PRESENT|WRITABLE|NX
     // Padding inside a section's last page inherits that section's
     // permissions; no page is ever both writable and executable.
-    for seg in &image.segments {
+    for seg in image.segments() {
         let mut flags = page::PRESENT;
         if seg.flags & 2 != 0 {
             flags |= page::WRITABLE;
@@ -376,8 +396,10 @@ fn efi_main() -> Status {
     // ------------------------------------------------- exit boot services
     let final_map = unsafe { boot::exit_boot_services(None) };
     let mut n: u64 = 0;
+    let bi_used = align_up(size_of::<BootInfo>() as u64, 8);
+    let memmap_cap = (bi_pages * PAGE_SIZE - bi_used) / size_of::<MemEntry>() as u64;
     for d in final_map.entries() {
-        if n >= bi_pages * PAGE_SIZE / size_of::<MemEntry>() as u64 - 4 {
+        if n >= memmap_cap {
             break;
         }
         let slot = unsafe {
@@ -420,22 +442,4 @@ fn efi_main() -> Status {
 
 fn align_up(v: u64, a: u64) -> u64 {
     (v + a - 1) & !(a - 1)
-}
-
-/// Read `size` bytes from `file` into a growable buffer.
-fn alloc_vec_read(
-    file: &mut uefi::proto::media::file::RegularFile,
-    size: usize,
-) -> alloc::vec::Vec<u8> {
-    let mut v = alloc::vec::Vec::with_capacity(size);
-
-    let mut chunk = [0u8; 16384];
-    loop {
-        match file.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => v.extend_from_slice(&chunk[..n]),
-            Err(e) => panic!("boot: read error: {}", e.status()),
-        }
-    }
-    v
 }

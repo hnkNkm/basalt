@@ -231,6 +231,7 @@ pub fn init() {
             sectors / 2048
         );
     }
+    crate::frames::free_frame(id);
 }
 
 static mut CT: u64 = 0; // command table physical address

@@ -19,7 +19,7 @@ pub const BOOTINFO_VIRT: u64 = 0xffff_ffff_7ff0_0000;
 pub const BOOT_STACK_TOP: u64 = 0xffff_ffff_7fe0_0000;
 
 /// Size of the boot stack mapped by the loader below `BOOT_STACK_TOP`.
-pub const BOOT_STACK_SIZE: u64 = 64 * PAGE_SIZE;
+pub const BOOT_STACK_SIZE: u64 = 16 * PAGE_SIZE;
 
 /// Top of the lower canonical half. Every user virtual address must be
 /// strictly below this; addresses at or above it belong to the kernel.
@@ -252,30 +252,39 @@ pub const SYS_SIGRETURN: u64 = 32;
 /// `rdi` = 1: the number of CPUs online (indices `0..n`); anything else is -1.
 pub const SYS_GETCPU: u64 = 33;
 
-/// `socket(type)`: `rdi` = `SOCK_DGRAM` (the only type: UDP over IPv4),
+/// `socket(type)`: `rdi` = `SOCK_STREAM` (1, TCP) or `SOCK_DGRAM` (2, UDP),
 /// optionally ORed with `O_CLOEXEC` (which sets `FD_CLOEXEC` on the new
-/// descriptor). Returns a new descriptor (3 and up) that only the socket calls
-/// accept (`read`/`write`/`lseek` fail on it; `close`, `dup`, `dup2` and
-/// `fork` work like for any descriptor and share the one socket). -1 for
-/// another type or extra bit, no free descriptor or no free socket (8 exist).
+/// descriptor). Returns a new descriptor (3 and up).
+/// - `SOCK_STREAM` creates a closed TCP endpoint (up to 16 live stream
+///   endpoints; a 17th fails with -1). `read`/`write` work on connected
+///   streams; `lseek`/`sendto`/`recvfrom` fail with -1. `close`, `dup`,
+///   `dup2` and `fork` work like any descriptor and share the stream object;
+///   the last reference sends FIN.
+/// - `SOCK_DGRAM` creates a UDP socket (up to 16); only socket calls accept it.
+///
+/// Returns -1 for another type or extra bit, or no free descriptor/slot.
 pub const SYS_SOCKET: u64 = 34;
 /// `bind(fd, port)`: `rdi` = socket descriptor, `rsi` = port 1..=65535 (host
-/// order). 0, or -1 for a bad/non-socket fd, port 0, a socket that is already
-/// bound (also by an implicit `sendto` bind), or a port another socket owns.
+/// order). 0, or -1 for a bad/non-socket fd, port 0, already bound, or a port
+/// another endpoint owns (UDP and TCP port namespaces are independent; TCP
+/// allocation avoids every local TCP port in use, including TIME_WAIT).
 pub const SYS_BIND: u64 = 35;
 /// `sendto(fd, buf, len, addr)`: `rdi` = socket, `rsi`/`rdx` = payload and its
 /// length (at most `UDP_MAX_PAYLOAD`), `r10` = pointer to a `SockAddr` with the
 /// destination `ip`/`port` (`flags` ignored). An unbound socket is bound to an
 /// ephemeral port (49152 and up) first. Returns `len`, or -1 (bad fd or
-/// pointer, too long, port 0, no route, a refused destination (255.255.255.255
-/// and the subnet's network/broadcast addresses 10.0.2.0/10.0.2.255: no
-/// broadcast support), or the datagram could not be queued: a full TX ring, or
-/// a second datagram while another waits for an ARP answer). UDP gives no
-/// delivery report: a datagram to a port nobody listens on is sent (or,
-/// locally, dropped) and still returns `len`; likewise a datagram accepted
-/// while its next hop's MAC is being resolved is dropped later, silently but
-/// counted, when nobody answers the ARP requests. Destinations 10.0.2.15 and
-/// 127.x.x.x are delivered locally without the NIC.
+/// pointer, too long, port 0, no route, multicast/reserved or the configured
+/// subnet's network address, or the datagram could not be queued: a full TX
+/// ring, or a second datagram while another waits for an ARP answer). The
+/// limited broadcast 255.255.255.255 and the configured subnet broadcast are
+/// accepted: they go to Ethernet ff:ff:ff:ff:ff:ff without ARP and are also
+/// looped back to local sockets bound to the destination port (with no NIC the
+/// local copy is the only delivery). UDP gives no delivery report: a datagram
+/// to a port nobody listens on is sent (or, locally, dropped) and still
+/// returns `len`; likewise a datagram accepted while its next hop's MAC is
+/// being resolved is dropped later, silently but counted, when nobody answers
+/// the ARP requests. Destinations at the configured interface IP and 127.x.x.x
+/// are delivered locally without the NIC.
 pub const SYS_SENDTO: u64 = 36;
 /// `recvfrom(fd, buf, len, addr)`: `rdi` = socket, `rsi`/`rdx` = destination
 /// buffer and its size, `r10` = pointer to a `SockAddr` or 0. With `addr`, the
@@ -814,23 +823,67 @@ pub const SYS_FB_INFO: u64 = 50;
 pub const SYS_INPUT: u64 = 51;
 /// `wait_any(entries, count, timeout_ms)`: wait for one of `count` objects
 /// (child/pipe/socket/input) or the timeout. Returns the ready index, -2 on
-/// timeout, -1 on error.
+/// timeout, -1 on error. No entry is consumed: `wait`/`read`/`recvfrom` still
+/// reap or read it afterwards.
 pub const SYS_WAIT_ANY: u64 = 52;
-/// `shm_open(name, size, flags)`: create (flag) or open a named shared-memory
-/// object and return its id.
+/// Maximum number of `WaitSpec` entries accepted by `SYS_WAIT_ANY`.
+pub const MAX_WAIT_ANY: usize = 8;
+/// `shm_open(name, size, flags)`: create (`SHM_CREATE`, `size > 0`) or open
+/// an existing (`flags` 0, `size` 0) named shared-memory object and return a
+/// per-process handle id, or -1. Names are 1..=31-byte UTF-8; objects are
+/// page-rounded, up to 256 pages (1 MiB), and zero-filled.
 pub const SYS_SHM_OPEN: u64 = 53;
 /// `shm_map(id, hint)`: map the object read-write in the mmap window and
-/// return the user address (detach with `munmap`).
+/// return the user address (detach with `munmap`). `id` must be an open
+/// handle of the caller; pages exist immediately and are shared across every
+/// mapping of the object.
 pub const SYS_SHM_MAP: u64 = 54;
-/// `shm_close(id)`: drop the caller's object-table reference; mapped pages
-/// stay valid until unmapped/destroyed.
+/// `shm_close(id)`: drop the caller's handle; when the object's last handle
+/// closes its name and base frames are released, while existing mappings stay
+/// valid until unmapped/destroyed.
 pub const SYS_SHM_CLOSE: u64 = 55;
-/// `pty_open(out)`: allocate one master/slave pair and store the two fds in
-/// `out[0]`/`out[1]`. P10 ships one pair; the slave has its own cooked tty
-/// state (no second console).
+/// `pty_open(out)`: allocate one free master/slave pair and store the two fds
+/// in `out[0]`/`out[1]` (16 writable bytes). Two pairs exist system-wide since
+/// P11; a third concurrent call fails while both are in use. Both ends are
+/// full-duplex byte streams; the slave has its own tty state (termios, editor,
+/// foreground group, session owner).
 pub const SYS_PTY_OPEN: u64 = 56;
+/// `net_config(addr, netmask, gateway)`: set the IPv4 interface configuration
+/// used by the kernel UDP/IP stack. The three `u32` values use the same
+/// host-order representation as `ip4`/`SockAddr.ip`; there are no pointers.
+/// The all-zero triple marks the interface unconfigured (used by the DHCP
+/// bootstrap). Otherwise the netmask must be contiguous (/30 or broader), the
+/// address a host address of that subnet, and the gateway 0 or a host address
+/// on the same subnet. Returns 0, or -1 on invalid arguments (the previous
+/// configuration is left unchanged). DNS is user-space policy and is not part
+/// of this syscall.
+pub const SYS_NET_CONFIG: u64 = 57;
 
-/// `SOCK_STREAM`: reserved but not implemented (no TCP in P10).
+/// `connect(fd, addr)`: active open on a `SOCK_STREAM` fd. `rdi` = fd,
+/// `rsi` = pointer to a readable 8-byte `SockAddr` (ip/port; flags ignored).
+/// The endpoint must be closed (bound or unbound; unbound gets a TCP ephemeral
+/// port), the destination a unicast host address, the interface configured,
+/// and a route/NIC available. Blocks until ESTABLISHED (restart semantics on
+/// signal) -> 0, or -1 on RST, retry exhaustion or bad arguments. A connected
+/// endpoint, listener, UDP socket or non-socket fd is -1. TCP loopback and
+/// self-connect are not supported in P13.
+pub const SYS_CONNECT: u64 = 58;
+/// `listen(fd, backlog)`: turn a bound, closed `SOCK_STREAM` fd into a
+/// listening socket (the fd itself becomes the listener). `rdi` = fd,
+/// `rsi` = backlog (1..; values above 8 are clamped to 8; 0 is -1). Requires a
+/// bound port; already listening/connected/unbound/UDP/other fds are -1.
+/// Up to 4 listeners exist; listening does not consume a connection slot, so
+/// one listener + 16 accepted/connected endpoints is possible.
+pub const SYS_LISTEN: u64 = 59;
+/// `accept(fd, addr)`: dequeue an established connection from a listening
+/// stream fd. `rdi` = listener fd, `rsi` = writable `SockAddr` out pointer
+/// (8 bytes) or 0; when non-zero the pointer is validated before anything is
+/// consumed and receives the peer ip/port (flags 0). Returns a new fd (3 and
+/// up, FD_CLOEXEC clear) or -1 (bad fd/pointer, no free fd). Blocks while the
+/// accept queue is empty (restart semantics). Only listening fds are valid.
+pub const SYS_ACCEPT: u64 = 60;
+
+/// `SOCK_STREAM`: TCP stream socket type (`SYS_SOCKET`, P13).
 pub const SOCK_STREAM: u64 = 1;
 /// `input` event kind: key.
 pub const INPUT_KEY: u32 = 1;
@@ -844,7 +897,10 @@ pub const INPUT_MOUSE_BUTTON: u32 = 2;
 pub const INPUT_NONBLOCK: u64 = 1;
 /// `shm_open` flag: create the object.
 pub const SHM_CREATE: u64 = 1;
-/// `wait_any` object kinds.
+/// `wait_any` object kinds. `WAIT_ANY_SOCKET` accepts a UDP socket, a TCP
+/// stream (readable when data is queued or EOF/error is pending) or a TCP
+/// listener (readable when its accept queue is non-empty); readiness never
+/// consumes data or a connection.
 pub const WAIT_ANY_CHILD: u64 = 1;
 pub const WAIT_ANY_PIPE: u64 = 2;
 pub const WAIT_ANY_SOCKET: u64 = 3;

@@ -6,9 +6,12 @@
 #![no_main]
 
 use ulib::{
-    exit, puts, raw_syscall, MMAP_BASE, MMAP_END, PROT_READ, PROT_WRITE, SIGUSR1, STDOUT_FILENO,
-    SYS_CHDIR, SYS_EXEC, SYS_GETCWD, SYS_IOCTL, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_SIGACTION,
-    SYS_WRITE, TCGETS, TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCSPGRP,
+    bind, close, dup, dup2, exit, fcntl_getfd, ip4, lseek, puts, raw_syscall, read, recvfrom,
+    sendto, write, SockAddr, FD_CLOEXEC, MMAP_BASE, MMAP_END, MSG_DONTWAIT, O_CLOEXEC, PROT_READ,
+    PROT_WRITE, SIGUSR1, SOCK_DGRAM, SOCK_STREAM, STDOUT_FILENO, SYS_ACCEPT, SYS_CHDIR,
+    SYS_CONNECT, SYS_EXEC, SYS_GETCWD, SYS_IOCTL, SYS_LISTEN, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP,
+    SYS_NET_CONFIG, SYS_READ, SYS_SIGACTION, SYS_SOCKET, SYS_WRITE, TCGETS, TCSETS, TIOCGPGRP,
+    TIOCGWINSZ, TIOCSPGRP,
 };
 
 static PROBE_OK: &str = "probe: no leak\n";
@@ -81,6 +84,127 @@ pub extern "C" fn _start() -> ! {
     }
     if ioctl_bad {
         puts("probe: ioctl FAIL\n");
+        exit(1);
+    }
+    // `net_config` is scalar-only (no pointers) but validates every argument
+    // and must leave the interface unchanged on rejection (invariant 9).
+    let ip = ip4(10, 0, 2, 15);
+    let mask = ip4(255, 255, 255, 0);
+    let gw = ip4(10, 0, 2, 2);
+    let mut netcfg_bad = false;
+    for &(a, m, g) in &[
+        (0u64, mask as u64, 0u64),
+        (0, 0, gw as u64),
+        (ip as u64, 0, 0),
+        (ip as u64, ip4(255, 0, 255, 0) as u64, gw as u64),
+        (ip4(255, 255, 255, 255) as u64, mask as u64, 0),
+        (ip4(224, 0, 0, 1) as u64, mask as u64, 0),
+        (ip4(10, 0, 2, 0) as u64, mask as u64, 0),
+        (ip as u64, mask as u64, ip4(10, 0, 3, 2) as u64),
+        (1u64 << 32, mask as u64, gw as u64),
+    ] {
+        netcfg_bad |= unsafe { raw_syscall(SYS_NET_CONFIG, a, m, g) } != u64::MAX;
+    }
+    // Restoring the boot default is a valid no-op for the network tests.
+    netcfg_bad |= unsafe { raw_syscall(SYS_NET_CONFIG, ip as u64, mask as u64, gw as u64) } != 0;
+    if netcfg_bad {
+        puts("probe: netcfg FAIL\n");
+        exit(1);
+    }
+    // P13 stream socket ABI: pointer validation, backlog rules, stream vs
+    // UDP dispatch, closed/non-socket fds and FD_CLOEXEC behavior.
+    let err = u64::MAX;
+    let never = 63u64;
+    let mut tcp_bad = false;
+    for &ptr in &bad {
+        tcp_bad |= unsafe { raw_syscall(SYS_CONNECT, never, ptr, 0) } != err;
+        tcp_bad |= unsafe { raw_syscall(SYS_ACCEPT, never, ptr, 0) } != err;
+    }
+    let s = unsafe { raw_syscall(SYS_SOCKET, SOCK_STREAM, 0, 0) } as i64;
+    if s < 3 {
+        tcp_bad = true;
+    } else {
+        for &ptr in &bad {
+            tcp_bad |= unsafe { raw_syscall(SYS_CONNECT, s as u64, ptr, 0) } != err;
+        }
+        tcp_bad |= unsafe { raw_syscall(SYS_LISTEN, s as u64, 0, 0) } != err;
+        tcp_bad |= unsafe { raw_syscall(SYS_LISTEN, s as u64, 1, 0) } != err; // unbound
+        tcp_bad |= lseek(s as u64, 0, 0) != -1;
+        let dst = SockAddr {
+            ip: ip4(10, 0, 2, 2),
+            port: 9001,
+            flags: 0,
+        };
+        tcp_bad |= sendto(s as u64, b"x", &dst) != -1;
+        let mut addr = SockAddr {
+            ip: 0,
+            port: 0,
+            flags: MSG_DONTWAIT,
+        };
+        let mut small = [0u8; 4];
+        tcp_bad |= recvfrom(s as u64, &mut small, &mut addr) != -1;
+        tcp_bad |= read(s as u64, &mut small) != -1;
+        tcp_bad |= write(s as u64, b"x") != -1;
+        for &ptr in &bad {
+            tcp_bad |= unsafe { raw_syscall(SYS_READ, s as u64, ptr, 1) } != err;
+            tcp_bad |= unsafe { raw_syscall(SYS_WRITE, s as u64, ptr, 1) } != err;
+        }
+        tcp_bad |= bind(s as u64, 45740) != 0;
+        tcp_bad |= unsafe { raw_syscall(SYS_LISTEN, s as u64, 0, 0) } != err;
+        tcp_bad |= unsafe { raw_syscall(SYS_LISTEN, s as u64, 1, 0) } != 0;
+        for &ptr in &bad[..2] {
+            tcp_bad |= unsafe { raw_syscall(SYS_ACCEPT, s as u64, ptr, 0) } != err;
+        }
+        let ro = unsafe { raw_syscall(SYS_MMAP, 0, 4096, PROT_READ) };
+        if ro == err || ro == 0 {
+            tcp_bad = true;
+        } else {
+            tcp_bad |= unsafe { raw_syscall(SYS_ACCEPT, s as u64, ro, 0) } != err;
+            tcp_bad |= unsafe { raw_syscall(SYS_MUNMAP, ro, 4096, 0) } != 0;
+        }
+        tcp_bad |= close(s as u64) != 0;
+        tcp_bad |= unsafe { raw_syscall(SYS_LISTEN, never, 1, 0) } != err;
+        tcp_bad |= unsafe { raw_syscall(SYS_ACCEPT, never, &mut small as *mut _ as u64, 0) } != err;
+    }
+    let u = unsafe { raw_syscall(SYS_SOCKET, SOCK_DGRAM, 0, 0) } as i64;
+    if u < 3 {
+        tcp_bad = true;
+    } else {
+        let dst = SockAddr {
+            ip: ip4(10, 0, 2, 2),
+            port: 9001,
+            flags: 0,
+        };
+        tcp_bad |= unsafe {
+            raw_syscall(SYS_LISTEN, u as u64, 1, 0) != err
+                || raw_syscall(SYS_CONNECT, u as u64, &dst as *const SockAddr as u64, 0) != err
+                || raw_syscall(SYS_ACCEPT, u as u64, &dst as *const SockAddr as u64, 0) != err
+        };
+        tcp_bad |= close(u as u64) != 0;
+    }
+    let cf = unsafe { raw_syscall(SYS_SOCKET, SOCK_STREAM | O_CLOEXEC, 0, 0) } as i64;
+    if cf < 3 {
+        tcp_bad = true;
+    } else {
+        tcp_bad |= fcntl_getfd(cf as u64) != FD_CLOEXEC as i64;
+        let cd = dup(cf as u64);
+        if cd < 3 {
+            tcp_bad = true;
+        } else {
+            tcp_bad |= fcntl_getfd(cd as u64) != 0;
+            tcp_bad |= close(cd as u64) != 0;
+        }
+        let cd2 = dup2(cf as u64, 50);
+        if cd2 != 50 {
+            tcp_bad = true;
+        } else {
+            tcp_bad |= fcntl_getfd(50) != 0;
+            tcp_bad |= close(50) != 0;
+        }
+        tcp_bad |= close(cf as u64) != 0;
+    }
+    if tcp_bad {
+        puts("probe: tcp FAIL\n");
         exit(1);
     }
     if leak {

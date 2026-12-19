@@ -37,8 +37,8 @@ struct Node {
     name: [u8; NAME_MAX],
     name_len: u8,
     size: u64,
-    /// Physical frame of each populated page (0 = none).
-    pages: [u64; MAX_PAGES],
+    /// Physical frame of each populated page (0 = none; frames fit u32).
+    pages: [u32; MAX_PAGES],
     opens: u16,
     /// The directory entry is gone; pages/inode live until the last close.
     unlinked: bool,
@@ -50,7 +50,7 @@ const EMPTY: Node = Node {
     name: [0; NAME_MAX],
     name_len: 0,
     size: 0,
-    pages: [0; MAX_PAGES],
+    pages: [0u32; MAX_PAGES],
     opens: 0,
     unlinked: false,
 };
@@ -109,7 +109,7 @@ fn free_node_slot(idx: usize) {
         let n = &mut nodes()[idx];
         for page in n.pages.iter_mut() {
             if *page != 0 {
-                free_frame(*page);
+                free_frame(u64::from(*page));
                 total = total.saturating_sub(1);
                 *page = 0;
             }
@@ -125,7 +125,7 @@ fn free_pages(idx: usize) {
         let n = &mut nodes()[idx];
         for page in n.pages.iter_mut() {
             if *page != 0 {
-                free_frame(*page);
+                free_frame(u64::from(*page));
                 total = total.saturating_sub(1);
                 *page = 0;
             }
@@ -272,7 +272,7 @@ pub fn read(h: &Handle, off: u64, dst: &mut [u8]) -> Result<usize, VfsError> {
             // SAFETY: a page owned by this file, inside the physmap window.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    (PHYSMAP_BASE + phys + po as u64) as *const u8,
+                    (PHYSMAP_BASE + u64::from(phys) + po as u64) as *const u8,
                     dst[done..].as_mut_ptr(),
                     chunk,
                 );
@@ -316,11 +316,16 @@ pub fn write(h: &Handle, off: u64, src: &[u8]) -> Result<usize, VfsError> {
                 take = core::cmp::min(take, (i as u64 * PAGE_SIZE - off) as usize);
                 break;
             };
+            let Ok(frame) = u32::try_from(phys) else {
+                free_frame(phys);
+                take = core::cmp::min(take, (i as u64 * PAGE_SIZE - off) as usize);
+                break;
+            };
             // SAFETY: a fresh frame, zeroed through the physmap.
             unsafe {
                 core::ptr::write_bytes((PHYSMAP_BASE + phys) as *mut u8, 0, PAGE_SIZE as usize);
             }
-            nodes()[idx].pages[i] = phys;
+            nodes()[idx].pages[i] = frame;
             total += 1;
         }
     }
@@ -339,7 +344,7 @@ pub fn write(h: &Handle, off: u64, src: &[u8]) -> Result<usize, VfsError> {
         unsafe {
             core::ptr::copy_nonoverlapping(
                 src[done..].as_ptr(),
-                (PHYSMAP_BASE + phys + po as u64) as *mut u8,
+                (PHYSMAP_BASE + u64::from(phys) + po as u64) as *mut u8,
                 chunk,
             );
         }

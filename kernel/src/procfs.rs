@@ -2,7 +2,7 @@
 //!
 //! `meminfo` and `uptime` use the kernel's own numbers; `ps` lists every live
 //! process and `<pid>` is one status line. Content is generated into a
-//! bounded heap buffer (`BUF_CAP` fits 8 process lines plus the largest single
+//! bounded heap buffer (`BUF_CAP` fits 16 process lines plus the largest single
 //! status; `try_reserve_exact` fails the open instead of panicking) owned by
 //! the VFS handle; reads copy from it and never regenerate. Listings add the
 //! live pids to the three fixed names.
@@ -13,7 +13,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-/// Enough for 8 `ps` lines (~50 B each) or one status line plus slack.
+/// Enough for 16 `ps` lines (~50 B each) or one status line plus slack.
 pub const BUF_CAP: usize = 1024;
 
 pub struct Snapshot {

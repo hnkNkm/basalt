@@ -27,13 +27,15 @@ use crate::frames::{self, alloc_frame, free_frame};
 use crate::gdt::{USER_CODE_SEL, USER_DATA_SEL};
 use crate::idt::{CpuRegs, InterruptFrame};
 use crate::paging::{NX, PCD, PRESENT, WRITABLE};
+use crate::tty::TtyKind;
 use alloc::vec::Vec;
 use common::{
-    BootInfo, SigFrame, CONT_TAG, ISIG, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE,
-    PHYSMAP_BASE, PROT_READ, PROT_WRITE, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT,
-    SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_DFL, SIG_HUP, SIG_IGN,
-    SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STOP_TAG, USER_TOP, WCONTINUED, WNOHANG,
-    WUNTRACED,
+    BootInfo, SigFrame, Termios, WaitSpec, Winsize, CONT_TAG, ISIG, MAX_WAIT_ANY, MMAP_BASE,
+    MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE, PHYSMAP_BASE, PROT_READ, PROT_WRITE, SIGCHLD,
+    SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN,
+    SIGTTOU, SIGUSR1, SIG_DFL, SIG_HUP, SIG_IGN, SPAWN_PGID_INHERIT, SPAWN_PGID_NEW,
+    SPAWN_PGID_NEW_FG, STOP_TAG, USER_TOP, WAIT_ANY_CHILD, WAIT_ANY_INPUT, WAIT_ANY_PIPE,
+    WAIT_ANY_SOCKET, WCONTINUED, WNOHANG, WUNTRACED,
 };
 use core::arch::asm;
 use core::cell::UnsafeCell;
@@ -63,9 +65,17 @@ const DEV_NOFREE: u64 = 1 << 52;
 /// of W while the frame is shared.
 const PTE_COW: u64 = 1 << 9;
 
-/// User stack: 8 pages with the top at this address.
+/// Software PTE bit 10: a shared-memory mapping. Its frame is intentionally
+/// shared (the object holds a base reference and every mapping a share), so
+/// `mprotect` back to writable must restore `WRITABLE` directly instead of
+/// marking the page copy-on-write. `fork` still sets `PTE_COW` on these pages
+/// like on any other writable leaf, so a forked mapping breaks CoW on write.
+const PTE_SHARED: u64 = 1 << 10;
+
+/// User stack: top at this address; 2 pages are mapped initially and rest
+/// are demand-mapped on ring-3 faults down to `USER_STACK_FLOOR`.
 const USER_STACK_TOP: u64 = 0x0000_0000_7fff_f000;
-const USER_STACK_PAGES: u64 = 8;
+const USER_STACK_PAGES: u64 = 2;
 
 /// User heap window: 64 MiB starting at 512 MiB, well clear of the ELF image
 /// (0x400000) and the user stack (top 0x7ffff000). `brk` only moves the break;
@@ -73,7 +83,7 @@ const USER_STACK_PAGES: u64 = 8;
 const USER_HEAP_BASE: u64 = 0x0000_0000_2000_0000;
 const USER_HEAP_MAX: u64 = 64 << 20;
 
-/// Initial user-stack mapping: 8 pages below `USER_STACK_TOP`.
+/// Initial user-stack mapping: 2 pages (8 KiB) below `USER_STACK_TOP`.
 const USER_STACK_INITIAL_LOW: u64 = USER_STACK_TOP - USER_STACK_PAGES * 0x1000;
 /// Demand stack growth is capped at 64 additional pages (256 KiB).
 const USER_STACK_MAX_GROWTH: u64 = 64 * 0x1000;
@@ -87,13 +97,14 @@ const KERNEL_STACK_TOP: u64 = 0xffff_ffff_ff00_0000;
 const KERNEL_STACK_PAGES: u64 = 8;
 const KERNEL_STACK_STRIDE: u64 = 0x2_0000;
 
-/// Number of process slots (and the `run` argument limit). Eight slots'
-/// kernel stacks occupy `[0xffffffffff000000 - 7*0x20000 - 0x8000,
-/// 0xffffffffff000000)` = `0xfffffffffef18000..0xffffffffff000000`: inside
-/// the single 2 MiB page-table range `0xfffffffffee00000..0xffffffffff000000`
-/// (so no extra page tables), far above the AHCI ABAR (`0xffffffffc0000000`)
-/// and the heap, and below the DF stack (`0xffffffffff0fc000..`).
-pub const MAX_PROCS: usize = 8;
+/// Number of process slots (and the `run` argument limit). Sixteen slots'
+/// kernel stacks occupy `[0xffffffffff000000 - 15*0x20000 - 0x8000,
+/// 0xffffffffff000000)` = `0xfffffffffee18000..0xffffffffff000000`: still
+/// inside the single 2 MiB page-table range
+/// `0xfffffffffee00000..0xffffffffff000000` (so no extra page tables), far
+/// above the AHCI ABAR (`0xffffffffc0000000`) and the heap, and below the DF
+/// stack (`0xffffffffff0fc000..`).
+pub const MAX_PROCS: usize = 16;
 /// `Sched::current` sentinel: no process owns the CPU (shell context).
 const NO_CURRENT: usize = MAX_PROCS;
 /// `Sched::current` while a CPU idles in the scheduler (`percpu::CUR_IDLE`).
@@ -154,9 +165,38 @@ pub enum Wait {
     /// `recvfrom` on a socket with nothing queued; woken (by `wake_udp`) when
     /// a datagram is delivered to socket `n`. The syscall is re-executed.
     Udp(u64),
+    /// `connect` on a TCP stream: waiting for SYN-ACK or failure. Woken by
+    /// `wake_tcp` when the handshake completes or the connection errors; the
+    /// syscall is re-executed.
+    TcpConnect(u64),
+    /// `accept` on a TCP listener with an empty accept queue. Woken when a
+    /// connection is queued; the syscall is re-executed.
+    TcpAccept(u64),
+    /// `read` on a TCP stream with no queued data and no EOF/error yet.
+    TcpRead(u64),
+    /// `write` on a TCP stream whose TX ring is full.
+    TcpWrite(u64),
     /// `input` with no queued event; woken by any keyboard/mouse event. The
     /// syscall is re-executed.
     Input,
+    /// `wait_any`: armed entries and deadline live in `Process::wait_any`;
+    /// woken when a watched object becomes ready or the deadline expires. The
+    /// syscall is re-executed on wake.
+    Any,
+    /// `read` on the pty master with an empty output ring; woken when the
+    /// slave writes/echoes or closes. The syscall is re-executed.
+    PtyMasterRead,
+    /// `write` on the pty master with a full input ring; woken when the slave
+    /// consumes input or closes. The syscall is re-executed.
+    PtyMasterWrite,
+    /// `read` on the pty slave with no input; woken when the master writes or
+    /// closes (and by a foreground-group change). The syscall is re-executed.
+    PtySlaveRead,
+    /// Raw pty slave read with `VMIN=0, VTIME>0` waiting for its deadline.
+    PtySlaveTimeout { until_tick: u64 },
+    /// `write` on the pty slave with a full output ring; woken when the master
+    /// reads or closes. The syscall is re-executed.
+    PtySlaveWrite,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -209,12 +249,12 @@ struct Process {
     /// (`sid = pgid = pid`). Pids are never reused, so a stale sid can never
     /// name a different process.
     sid: u64,
-    /// Whether this process has the console as its controlling terminal.
-    /// True for the boot session (kernel `run`/init and everything they
-    /// spawn/fork); `setsid` clears it. `/dev/tty` open is gated on it, and a
-    /// session leader that owns the console posts SIGHUP on exit or
-    /// `TIOCNOTTY`.
-    ctty: bool,
+    /// The controlling terminal: `Some(Console)`, `Some(Pty)`, or `None`.
+    /// The boot session starts with the console, `fork`/`spawn` copy it,
+    /// `exec` keeps it, `setsid` clears it, and `destroy_slot` resets it.
+    /// `/dev/tty` open is console-only; a session leader that owns a terminal
+    /// posts SIGHUP on exit or `TIOCNOTTY`.
+    ctty: Option<TtyKind>,
     /// Exit status recorded when the process dies: the `rdi` passed to
     /// `SYS_EXIT`, or `FAULT_STATUS_BASE + vector` for a ring-3 fault kill.
     /// Teardown does not clear it (`wait_child` reads it before freeing);
@@ -232,6 +272,11 @@ struct Process {
     /// Anonymous `mmap` areas (see `vma.rs`); pages inside are mapped on
     /// first touch and freed by `munmap` or with the address space.
     vmas: VmaTable,
+    /// Open shared-memory handles: `0` = free, otherwise `object index + 1`.
+    shm: [u8; crate::shm::MAX_SHM_HANDLES],
+    /// Armed `wait_any` request (entries, count, deadline; `deadline = 0`
+    /// means infinite). Used by wake scans under the BKL, no allocation.
+    wait_any: WaitAny,
     /// Physical frames of the slot's kernel stack.
     kstack: [u64; KERNEL_STACK_PAGES as usize],
     kstack_mapped: bool,
@@ -258,6 +303,39 @@ struct Process {
     on_cpu: u8,
 }
 
+/// Armed `wait_any` state stored in a process slot (plain `Copy` data).
+#[derive(Clone, Copy)]
+struct WaitAny {
+    entries: [WaitSpec; MAX_WAIT_ANY],
+    count: u8,
+    /// Timer tick deadline; 0 = infinite (while `armed`).
+    deadline: u64,
+    armed: bool,
+}
+
+impl WaitAny {
+    const fn new() -> Self {
+        WaitAny {
+            entries: [WaitSpec { kind: 0, id: 0 }; MAX_WAIT_ANY],
+            count: 0,
+            deadline: 0,
+            armed: false,
+        }
+    }
+}
+
+/// Outcome of `wait_any`.
+pub enum WaitAnyResult {
+    /// Lowest-index ready entry.
+    Ready(u64),
+    /// Deadline passed (or `timeout_ms` was 0 and nothing was ready).
+    Timeout,
+    /// Block the caller as `Wait::Any`.
+    Block,
+    /// Bad arguments.
+    Error,
+}
+
 impl Process {
     const fn new() -> Self {
         Process {
@@ -266,7 +344,7 @@ impl Process {
             ppid: 0,
             pgid: 0,
             sid: 0,
-            ctty: true,
+            ctty: Some(TtyKind::Console),
             exit_code: 0,
             pml4: 0,
             fds: FdTable::new(),
@@ -274,6 +352,8 @@ impl Process {
             brk: 0,
             stack_low: 0,
             vmas: VmaTable::new(),
+            shm: [0; crate::shm::MAX_SHM_HANDLES],
+            wait_any: WaitAny::new(),
             kstack: [0; KERNEL_STACK_PAGES as usize],
             kstack_mapped: false,
             frame_rsp: 0,
@@ -618,51 +698,112 @@ pub fn console_isig() -> bool {
     console_tty().termios().lflag & ISIG != 0
 }
 
-/// Does the current process have a controlling terminal? Used by `/dev/tty`
-/// open; the kernel shell (`NO_CURRENT`) has none.
+/// Does the current process have the public console as its controlling
+/// terminal? `/dev/tty` is console-only in P10 (a pty controlling terminal
+/// does not open it; use the pty slave fd instead).
 pub fn has_ctty() -> bool {
     let s = sched();
-    s.current < MAX_PROCS && s.slots[s.current].ctty
+    s.current < MAX_PROCS && s.slots[s.current].ctty == Some(TtyKind::Console)
 }
 
-/// `TIOCSCTTY`: attach the caller's session to the console. The caller must
-/// be that session's leader, not already have a controlling terminal, and
-/// the console must be owned by nobody or by this session. A leader's attach
-/// applies to every slot in its session (children may have been forked before
-/// the attach).
-pub fn tty_setsid_owner() -> bool {
+/// The current process's controlling terminal, if any.
+pub fn current_ctty_tty() -> Option<TtyKind> {
+    let s = sched();
+    if s.current >= MAX_PROCS {
+        return None;
+    }
+    s.slots[s.current].ctty
+}
+
+/// A pty pair was finally closed: drop any process's controlling-terminal
+/// marker for that pair so a later reuse cannot alias an old session.
+pub fn clear_ctty_for_pty(idx: u8) {
+    let s = sched();
+    let target = Some(TtyKind::Pty(idx));
+    for p in s.slots.iter_mut() {
+        if p.ctty == target {
+            p.ctty = None;
+        }
+    }
+}
+
+/// Foreground process group of `kind`'s tty given a live `Sched` borrow.
+fn tty_fg(s: &Sched, kind: TtyKind) -> u64 {
+    match kind {
+        TtyKind::Console => s.tty.fg_pgrp(),
+        TtyKind::Pty(idx) => crate::pty::fg_pgrp(idx),
+    }
+}
+
+pub fn tty_termios_for(kind: TtyKind) -> Termios {
+    match kind {
+        TtyKind::Console => sched().tty.termios(),
+        TtyKind::Pty(idx) => crate::pty::termios(idx),
+    }
+}
+
+pub fn tty_set_termios_for(kind: TtyKind, t: Termios) {
+    match kind {
+        TtyKind::Console => sched().tty.set_termios(t),
+        TtyKind::Pty(idx) => crate::pty::set_termios(idx, t),
+    }
+}
+
+pub fn tty_winsize_for(kind: TtyKind) -> Option<Winsize> {
+    match kind {
+        TtyKind::Console => crate::console::size().map(|(cols, rows)| Winsize {
+            rows,
+            cols,
+            xpixel: 0,
+            ypixel: 0,
+        }),
+        TtyKind::Pty(idx) => Some(crate::pty::winsize(idx)),
+    }
+}
+
+/// `TIOCSCTTY` on `kind`: attach the caller's session as its controlling
+/// terminal. The caller must be that session's leader, not already have a
+/// controlling terminal, and the terminal must be owned by nobody or by this
+/// session. A leader's attach applies to every slot in its session.
+pub fn tty_setsid_owner_for(kind: TtyKind) -> bool {
     let s = sched();
     let cur = s.current;
     if cur >= MAX_PROCS {
         return false;
     }
-    let (sid, pid, has_ctty) = {
+    let (sid, pid, ctty) = {
         let p = &s.slots[cur];
         (p.sid, p.pid, p.ctty)
     };
-    if sid != pid || has_ctty {
+    if sid != pid || ctty.is_some() {
         return false;
     }
-    let owner = s.tty.owner_sid();
+    let owner = match kind {
+        TtyKind::Console => s.tty.owner_sid(),
+        TtyKind::Pty(idx) => crate::pty::owner_sid(idx),
+    };
     if owner != 0 && owner != sid {
         return false;
     }
     for q in s.slots.iter_mut() {
         if q.sid == sid {
-            q.ctty = true;
+            q.ctty = Some(kind);
         }
     }
-    s.tty.set_owner_sid(sid);
+    match kind {
+        TtyKind::Console => s.tty.set_owner_sid(sid),
+        TtyKind::Pty(idx) => crate::pty::set_owner_sid(idx, sid),
+    }
     true
 }
 
-/// `TIOCNOTTY`: detach the caller's controlling terminal. A session leader
-/// detaches every slot in its session, posts SIGHUP to the console
+/// `TIOCNOTTY` on `kind`: detach the caller's controlling terminal. A session
+/// leader detaches every slot in its session, posts SIGHUP to that terminal's
 /// foreground group and releases ownership; a non-leader clears only itself.
-pub fn tty_relinquish() -> bool {
+pub fn tty_relinquish_for(kind: TtyKind) -> bool {
     let s = sched();
     let cur = s.current;
-    if cur >= MAX_PROCS || !s.slots[cur].ctty {
+    if cur >= MAX_PROCS || s.slots[cur].ctty != Some(kind) {
         return false;
     }
     let sid = s.slots[cur].sid;
@@ -670,16 +811,23 @@ pub fn tty_relinquish() -> bool {
     if sid == pid {
         for q in s.slots.iter_mut() {
             if q.sid == sid {
-                q.ctty = false;
+                q.ctty = None;
             }
         }
-        let fg = s.tty.fg_pgrp();
+        let fg = tty_fg(s, kind);
         post_group(s, fg, SIG_HUP);
-        if s.tty.owner_sid() == sid {
-            s.tty.set_owner_sid(0);
+        let owner = match kind {
+            TtyKind::Console => s.tty.owner_sid(),
+            TtyKind::Pty(idx) => crate::pty::owner_sid(idx),
+        };
+        if owner == sid {
+            match kind {
+                TtyKind::Console => s.tty.set_owner_sid(0),
+                TtyKind::Pty(idx) => crate::pty::set_owner_sid(idx, 0),
+            }
         }
     } else {
-        s.slots[cur].ctty = false;
+        s.slots[cur].ctty = None;
     }
     true
 }
@@ -694,6 +842,13 @@ pub fn close_on_exec() {
     for f in refs.into_iter().flatten() {
         let _ = crate::fd::release(f);
     }
+}
+
+/// Drop every open shared-memory handle (`exec`, after the new image is
+/// committed). The last reference to an object releases its base frames.
+pub fn close_shm_on_exec() {
+    let mut handles = core::mem::replace(&mut pcb().shm, [0; crate::shm::MAX_SHM_HANDLES]);
+    crate::shm::release_handles(&mut handles);
 }
 
 /// `SYS_BRK`: move the page-aligned heap break inside the fixed window.
@@ -899,9 +1054,15 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> Result<(), &'static str> {
             if e & PRESENT != 0 {
                 let new = if prot & PROT_WRITE == 0 {
                     e & !(WRITABLE | PTE_COW)
-                } else if frames::is_shared(e & PTE_ADDR) {
+                } else if e & PTE_COW != 0 && frames::is_shared(e & PTE_ADDR) {
                     // Shared with a forked relative: writable only through a
                     // copy on the first write.
+                    (e & !WRITABLE) | PTE_COW
+                } else if e & PTE_SHARED != 0 {
+                    // A shm mapping stays shared with its other mappings; its
+                    // frame is intentionally shared.
+                    (e | WRITABLE) & !PTE_COW
+                } else if frames::is_shared(e & PTE_ADDR) {
                     (e & !WRITABLE) | PTE_COW
                 } else {
                     (e | WRITABLE) & !PTE_COW
@@ -917,6 +1078,103 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> Result<(), &'static str> {
         page += 0x1000;
     }
     Ok(())
+}
+
+/// Open a shared-memory object for the caller (`SYS_SHM_OPEN`); the syscall
+/// layer has already validated the name/flags.
+pub fn shm_open(name: &[u8], size: u64, flags: u64) -> Option<u64> {
+    let p = pcb();
+    crate::shm::open(name, size, flags, &mut p.shm)
+}
+
+/// Close one of the caller's shared-memory handles.
+pub fn shm_close(id: u64) -> bool {
+    let p = pcb();
+    crate::shm::close(&mut p.shm, id)
+}
+
+/// Clear + release the first `mapped` mappings starting at `start` (shm_map
+/// rollback), then reclaim page tables over the whole `span`-page reserved
+/// range that the rollback emptied (including tables created by a failed
+/// `map_user`).
+fn shm_unmap_pages(pml4: u64, start: u64, mapped: usize, span: usize) {
+    for i in 0..mapped {
+        let va = start + i as u64 * PAGE_SIZE;
+        // SAFETY: the caller's own PML4 is active in syscall context.
+        unsafe {
+            if let Some(pte) = leaf_slot(pml4, va) {
+                let e = *pte;
+                if e & PRESENT != 0 {
+                    let phys = e & PTE_ADDR;
+                    *pte = 0;
+                    asm!("invlpg [{0}]", in(reg) va, options(nostack, preserves_flags));
+                    frames::release(phys);
+                }
+            }
+        }
+    }
+    // SAFETY: the caller's own PML4 is active in syscall context.
+    if span > 0 && unsafe { reclaim_tables(pml4, start, start + span as u64 * PAGE_SIZE) } {
+        unsafe {
+            asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack, preserves_flags))
+        };
+    }
+}
+
+/// `SYS_SHM_MAP`: create a read-write VMA in the mmap window (same rules and
+/// limits as anonymous `mmap`) and map every object page immediately through
+/// `frames::share` + `map_user` (RW, NX, user). All-or-nothing: a failure
+/// unmaps and releases everything and leaves the VMA table unchanged.
+pub fn shm_map(id: u64, hint: u64) -> Result<u64, &'static str> {
+    let p = pcb();
+    let oi = crate::shm::object_of(&p.shm, id).ok_or("shm: handle not open")?;
+    let pages = crate::shm::pages(oi).ok_or("shm: bad object")?;
+    let len = pages as u64 * PAGE_SIZE;
+    let avoid = fb_avoid();
+    if p.vmas.total() + len > MMAP_MAX_BYTES {
+        return Err("mmap: per-process limit reached");
+    }
+    let start = if hint == 0 {
+        p.vmas.find_free(len, avoid).ok_or("mmap: no free range")?
+    } else {
+        let end = hint.checked_add(len).ok_or("mmap: range overflow")?;
+        if hint & 0xfff != 0 || hint < MMAP_BASE || end > MMAP_END {
+            return Err("mmap: bad hint");
+        }
+        if !p.vmas.is_free(hint, end) || (hint < avoid.1 && end > avoid.0) {
+            return Err("mmap: hint range is not free");
+        }
+        hint
+    };
+    let mut mapped = 0usize;
+    while mapped < pages {
+        let phys = crate::shm::frame(oi, mapped).ok_or("shm: bad object")?;
+        if !frames::share(phys) {
+            shm_unmap_pages(p.pml4, start, mapped, pages);
+            return Err("shm: frame reference count overflow");
+        }
+        let va = start + mapped as u64 * PAGE_SIZE;
+        // SAFETY: user mmap window, fresh leaf; active PML4 is the caller's.
+        if let Err(e) = unsafe {
+            map_user(
+                p.pml4,
+                va,
+                phys,
+                PRESENT | WRITABLE | USER | NX | PTE_SHARED,
+            )
+        } {
+            frames::release(phys);
+            shm_unmap_pages(p.pml4, start, mapped, pages);
+            return Err(e);
+        }
+        unsafe { asm!("invlpg [{0}]", in(reg) va, options(nostack, preserves_flags)) };
+        mapped += 1;
+    }
+    if !p.vmas.insert(start, start + len, PROT_READ | PROT_WRITE) {
+        shm_unmap_pages(p.pml4, start, pages, pages);
+        return Err("shm: area table full");
+    }
+    Ok(start)
 }
 
 /// Resolve a write to a copy-on-write page of the ACTIVE address space `root`
@@ -939,7 +1197,7 @@ unsafe fn cow_break(root: u64, va: u64) -> Result<bool, &'static str> {
     }
     let old = e & PTE_ADDR;
     if !frames::is_shared(old) {
-        *pte = (e | WRITABLE) & !PTE_COW;
+        *pte = (e | WRITABLE) & !(PTE_COW | PTE_SHARED);
     } else {
         let new = alloc_frame().ok_or("out of frames for a copy-on-write page")?;
         core::ptr::copy_nonoverlapping(
@@ -947,7 +1205,7 @@ unsafe fn cow_break(root: u64, va: u64) -> Result<bool, &'static str> {
             (PHYSMAP_BASE + new) as *mut u8,
             PAGE_SIZE as usize,
         );
-        *pte = ((e & !PTE_ADDR & !PTE_COW) | WRITABLE) | new;
+        *pte = ((e & !PTE_ADDR & !(PTE_COW | PTE_SHARED)) | WRITABLE) | new;
         frames::release(old);
     }
     let page = va & !0xfff;
@@ -1125,7 +1383,10 @@ pub unsafe fn try_demand_page(
     }
     let page = cr2 & !0xfff;
     let heap = cr2 >= p.heap_base && cr2 < p.brk;
-    let stack = cr2 < p.stack_low && page >= USER_STACK_FLOOR;
+    // Any page in the stack growth window may fault in out of order (a large
+    // stack frame touched from its low end can skip pages that were not part
+    // of the small initial mapping).
+    let stack = (USER_STACK_FLOOR..USER_STACK_INITIAL_LOW).contains(&page);
     // An mmap area: PRESENT|USER|NX, writable only for PROT_WRITE. A write to
     // a read-only area is fatal without spending a frame on it.
     let mut flags = PRESENT | WRITABLE | USER | NX;
@@ -1147,7 +1408,7 @@ pub unsafe fn try_demand_page(
         free_frame(phys);
         return Err(e);
     }
-    if stack {
+    if stack && page < p.stack_low {
         p.stack_low = page;
     }
     asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags));
@@ -1329,6 +1590,25 @@ pub fn copy_from_user(dst: &mut [u8], ptr: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Copy a NUL-terminated user string into a fixed caller buffer, stopping at
+/// the NUL (which is not stored). `out.len()` bytes are examined at most; a
+/// missing NUL is an error. No heap allocation.
+pub fn copy_cstr_from_user_into(ptr: u64, out: &mut [u8]) -> Result<usize, &'static str> {
+    let cr3 = current_cr3();
+    for (i, slot) in out.iter_mut().enumerate() {
+        let va = ptr
+            .checked_add(i as u64)
+            .ok_or("user: string address overflow")?;
+        let phys = unsafe { translate_user(cr3, va, false) }.ok_or("user: unmapped user string")?;
+        let b = unsafe { *((PHYSMAP_BASE + phys) as *const u8) };
+        if b == 0 {
+            return Ok(i);
+        }
+        *slot = b;
+    }
+    Err("user: unterminated string")
+}
+
 /// Copy a NUL-terminated user string, stopping at the NUL (which is not
 /// returned). At most `max` bytes are examined; a missing NUL is an error.
 pub fn copy_cstr_from_user(ptr: u64, max: usize) -> Result<Vec<u8>, &'static str> {
@@ -1507,7 +1787,10 @@ pub fn run(paths: &[&str]) {
             None,
             Cwd::root(),
             pgid,
-            LoadSession { sid: 0, ctty: true },
+            LoadSession {
+                sid: 0,
+                ctty: Some(TtyKind::Console),
+            },
         ) {
             Ok(l) => {
                 print!(
@@ -1605,7 +1888,7 @@ enum PgidSpec {
 #[derive(Clone, Copy)]
 struct LoadSession {
     sid: u64,
-    ctty: bool,
+    ctty: Option<TtyKind>,
 }
 
 /// Load `path` into the first free slot as a Runnable process with the given
@@ -1699,6 +1982,8 @@ fn load(
     p.brk = USER_HEAP_BASE;
     p.stack_low = USER_STACK_INITIAL_LOW;
     p.vmas.clear();
+    p.shm = [0; crate::shm::MAX_SHM_HANDLES];
+    p.wait_any = WaitAny::new();
     p.cwd = cwd;
     // The table was emptied by `destroy_slot`; installing replaces nothing.
     p.fds = FdTable::new();
@@ -1794,10 +2079,10 @@ pub fn spawn(path: &str, argv: &[&[u8]], pgid: u64) -> Option<u64> {
         _ => return None,
     };
     let l = load(path, argv, ppid, Some(std), cwd, spec, session).ok()?;
-    if pgid == SPAWN_PGID_NEW_FG && !tty_setpgrp(l.pid, true) {
-        // Cannot happen (the group was just created), but never leave a
-        // child in a group the caller thinks is foreground.
-        return Some(l.pid);
+    if pgid == SPAWN_PGID_NEW_FG {
+        if let Some(kind) = session.ctty {
+            let _ = tty_setpgrp_for(kind, l.pid, true);
+        }
     }
     Some(l.pid)
 }
@@ -1955,6 +2240,7 @@ pub fn exec(frame: *mut InterruptFrame, path: &str, argv: &[&[u8]]) -> bool {
         p.brk = USER_HEAP_BASE;
         p.stack_low = USER_STACK_INITIAL_LOW;
         p.vmas.clear();
+        p.wait_any = WaitAny::new();
         p.sig.on_exec();
         old
     };
@@ -2105,6 +2391,7 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
         (*cframe).regs.rax = 0;
     }
     let fds = pcb().fds.clone_all();
+    let shm = pcb().shm;
     // Handlers and the blocked mask are inherited; pending signals are not.
     let mut sig = pcb().sig;
     sig.pending = 0;
@@ -2133,9 +2420,12 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     c.brk = brk;
     c.stack_low = stack_low;
     c.vmas = vmas;
+    c.shm = shm;
+    c.wait_any = WaitAny::new();
     c.cwd = cwd;
     c.fds = fds;
     c.state = State::Runnable;
+    crate::shm::retain_handles(&shm);
     // Commit: the parent's writable pages become copy-on-write as well, and
     // its stale writable TLB entries go away.
     unsafe {
@@ -2212,6 +2502,11 @@ unsafe fn destroy_slot(slot: usize) {
     // never an interrupt handler).
     let fds = core::mem::replace(&mut sched().slots[slot].fds, FdTable::new());
     drop(fds);
+    let mut shm = core::mem::replace(
+        &mut sched().slots[slot].shm,
+        [0; crate::shm::MAX_SHM_HANDLES],
+    );
+    crate::shm::release_handles(&mut shm);
     let p = &mut sched().slots[slot];
     p.state = State::Free;
     p.pml4 = 0;
@@ -2221,7 +2516,8 @@ unsafe fn destroy_slot(slot: usize) {
     p.ppid = 0;
     p.pgid = 0;
     p.sid = 0;
-    p.ctty = true;
+    p.ctty = Some(TtyKind::Console);
+    p.wait_any = WaitAny::new();
     p.stop_sig = 0;
     p.notified_stop = false;
     p.notified_cont = false;
@@ -2573,6 +2869,7 @@ fn post_signal(s: &mut Sched, i: usize, sig: u64) -> bool {
             wake_waiting_parent(s, pi, i);
             post_signal(s, pi, SIGCHLD);
         }
+        wake_any_child(s);
     }
     true
 }
@@ -2606,40 +2903,55 @@ fn pgrp_has_alive(s: &Sched, pgid: u64) -> bool {
     pgid != 0 && s.slots.iter().any(|p| p.pgid == pgid && p.state.is_alive())
 }
 
-/// The console tty's foreground process group (0 = none).
-pub fn tty_getpgrp() -> u64 {
-    sched().tty.fg_pgrp()
+/// Foreground process group of a tty (0 = none).
+pub fn tty_getpgrp_for(kind: TtyKind) -> u64 {
+    match kind {
+        TtyKind::Console => sched().tty.fg_pgrp(),
+        TtyKind::Pty(idx) => crate::pty::fg_pgrp(idx),
+    }
 }
 
-/// Make `pgid` the console foreground group and wake its stdin waiters (input
-/// may already be queued, A5). `job_control` enables Ctrl-Z; the kernel shell's
-/// `run` batch passes false. 0 clears the group (end of a batch). False for an
-/// unknown non-zero group.
-pub fn tty_setpgrp(pgid: u64, job_control: bool) -> bool {
+/// Make `pgid` the foreground group of `kind`'s tty and wake its input waiters
+/// (the input may already be queued, A5). `job_control` enables Ctrl-Z; the
+/// kernel shell's `run` batch passes false. 0 clears the group (end of a
+/// batch). False for an unknown non-zero group.
+pub fn tty_setpgrp_for(kind: TtyKind, pgid: u64, job_control: bool) -> bool {
     let s = sched();
     if pgid != 0 && !pgrp_has_alive(s, pgid) {
         return false;
     }
-    s.tty.set_foreground(pgid, job_control);
-    wake_stdin_group(s, pgid);
+    match kind {
+        TtyKind::Console => s.tty.set_foreground(pgid, job_control),
+        TtyKind::Pty(idx) => crate::pty::set_foreground(idx, pgid, job_control),
+    }
+    wake_stdin_group(s, kind, pgid);
     true
 }
 
-/// Wake the console readers of `pgid` (0 = none): `Wait::Stdin` and a timed
-/// raw `Wait::TtyTimeout`. Shared by every keyboard/serial IRQ (`wake_stdin`)
+/// Wake the readers of `pgid` (0 = none) on `kind`'s tty: console
+/// `Wait::Stdin`/`Wait::TtyTimeout` or pty `Wait::PtySlaveRead`/
+/// `Wait::PtySlaveTimeout`. Shared by every keyboard/serial IRQ (`wake_stdin`)
 /// and `tty_setpgrp`/`SPAWN_FG` (A5). A timed reader re-checks its stored
 /// deadline after the wake, so an early wake only re-blocks.
-fn wake_stdin_group(s: &mut Sched, pgid: u64) {
+fn wake_stdin_group(s: &mut Sched, kind: TtyKind, pgid: u64) {
     if !s.batch_active || pgid == 0 {
         return;
     }
     for p in s.slots.iter_mut() {
-        if p.pgid == pgid
-            && matches!(
+        if p.pgid != pgid {
+            continue;
+        }
+        let wake = match kind {
+            TtyKind::Console => matches!(
                 p.state,
                 State::Blocked(Wait::Stdin | Wait::TtyTimeout { .. })
-            )
-        {
+            ),
+            TtyKind::Pty(_) => matches!(
+                p.state,
+                State::Blocked(Wait::PtySlaveRead | Wait::PtySlaveTimeout { .. })
+            ),
+        };
+        if wake {
             p.state = State::Runnable;
         }
     }
@@ -2654,9 +2966,9 @@ fn post_group(s: &mut Sched, pgid: u64, sig: u64) {
     }
 }
 
-/// Outcome of the fd-0 foreground check (`SYS_READ`).
+/// Outcome of the fd foreground check (`SYS_READ`).
 pub enum StdinGate {
-    /// The caller is in the console foreground group: read normally.
+    /// The caller is in the tty's foreground group: read normally.
     Allow,
     /// SIGTTIN was posted to the caller's group: rewind `rip` and re-execute
     /// the syscall (A2); a stop happens at the exit tail, a handler runs then.
@@ -2665,18 +2977,24 @@ pub enum StdinGate {
     Deny,
 }
 
-/// May the caller read the console stdin? A background reader gets SIGTTIN
-/// posted to its whole group (Linux semantics; the default action stops it and
-/// the read restarts after `fg`/SIGCONT, so `cat` sees no error).
-pub fn stdin_gate() -> StdinGate {
+/// May the caller read `kind`'s tty? A background reader gets SIGTTIN posted
+/// to its whole group (Linux semantics; the default action stops it and the
+/// read restarts after `fg`/SIGCONT, so `cat` sees no error).
+pub fn stdin_gate_for(kind: TtyKind) -> StdinGate {
     let s = sched();
     let cur = s.current;
     if cur >= MAX_PROCS {
         return StdinGate::Deny;
     }
-    let fg = s.tty.fg_pgrp();
+    let fg = tty_fg(s, kind);
     if fg == 0 {
-        return StdinGate::Deny;
+        // A pty with no foreground group yet (before `tcsetpgrp`) is readable;
+        // the console keeps its boot-session behavior (no group = deny).
+        return if matches!(kind, TtyKind::Pty(_)) {
+            StdinGate::Allow
+        } else {
+            StdinGate::Deny
+        };
     }
     let pgid = s.slots[cur].pgid;
     if pgid == fg {
@@ -2690,20 +3008,21 @@ pub fn stdin_gate() -> StdinGate {
     StdinGate::Restart
 }
 
-/// POSIX `tcsetpgrp`/`SPAWN_FG` permission: may the caller change the console
-/// foreground group? False means SIGTTOU was posted to the caller's group and
-/// the syscall must restart (unless SIGTTOU is blocked/ignored, in which case
-/// it proceeds). The caller in the current foreground group, no foreground
-/// group, or a foreground group with no alive member always proceed. A shell
-/// that is not the foreground group (it is waiting for a stopped job) still
-/// takes the terminal back because it ignores SIGTTOU, as real shells do.
-pub fn tty_access_allowed() -> bool {
+/// POSIX `tcsetpgrp`/`SPAWN_FG` permission for `kind`'s tty: may the caller
+/// change its foreground group? False means SIGTTOU was posted to the
+/// caller's group and the syscall must restart (unless SIGTTOU is
+/// blocked/ignored, in which case it proceeds). The caller in the current
+/// foreground group, no foreground group, or a foreground group with no alive
+/// member always proceed. A shell that is not the foreground group (it is
+/// waiting for a stopped job) still takes the terminal back because it ignores
+/// SIGTTOU, as real shells do.
+pub fn tty_access_allowed_for(kind: TtyKind) -> bool {
     let s = sched();
     let cur = s.current;
     if cur >= MAX_PROCS {
         return false;
     }
-    let fg = s.tty.fg_pgrp();
+    let fg = tty_fg(s, kind);
     let my = s.slots[cur].pgid;
     if fg == 0 || my == fg {
         return true;
@@ -2762,6 +3081,46 @@ fn ctrl_key(sig: u64, job_control: bool) -> bool {
     s.tty.clear_editor();
     s.tty.clear_raw_deadline();
     crate::keyboard::flush();
+    true
+}
+
+/// Ctrl-C/Ctrl-Z on a pty slave input stream: post `sig` to every alive
+/// member of the pty foreground group `fg`. Called by the pty write/read
+/// paths, which read `fg`/`job_control` from the pty tty first (so this helper
+/// touches only `Sched`). Returns false when the key is not claimed (no
+/// batch, no foreground group, job control disabled for Ctrl-Z, no alive
+/// member, or every member ignores the signal).
+pub fn pty_ctrl_key(fg: u64, job_control: bool, sig: u64, require_job: bool) -> bool {
+    let s = sched();
+    if !s.batch_active || fg == 0 {
+        return false;
+    }
+    if require_job && !job_control {
+        return false;
+    }
+    let mut mask = 0u32;
+    for i in 0..MAX_PROCS {
+        if s.slots[i].state.is_alive() && s.slots[i].pgid == fg {
+            mask |= 1 << i;
+        }
+    }
+    if mask == 0 {
+        return false;
+    }
+    let mut any = false;
+    for i in 0..MAX_PROCS {
+        if mask & (1 << i) != 0 && !s.slots[i].sig.ignores(sig) {
+            any = true;
+        }
+    }
+    if !any {
+        return false;
+    }
+    for i in 0..MAX_PROCS {
+        if mask & (1 << i) != 0 {
+            post_signal(s, i, sig);
+        }
+    }
     true
 }
 
@@ -2872,9 +3231,10 @@ pub fn getpgid(pid: u64) -> Option<u64> {
 /// `SYS_SETSID`: start a new session. Fails when the caller is already a
 /// process-group leader (`pgid == pid`), exactly the POSIX condition: a
 /// leader cannot leave the group it names. On success `sid` and `pgid` become
-/// the caller's pid and the controlling terminal is dropped (`ctty = false`);
-/// `/dev/tty` is gated on this flag and `TIOCSCTTY` can set it again. Returns
-/// true (the syscall layer reports 0) or false (-1).
+/// the caller's pid and the controlling terminal is dropped (`ctty = None`);
+/// `/dev/tty` (console-only) is gated on `Some(Console)` and `TIOCSCTTY` can
+/// attach a console or pty slave again. Returns true (the syscall layer
+/// reports 0) or false (-1).
 pub fn setsid() -> bool {
     let s = sched();
     let cur = s.current;
@@ -2887,7 +3247,7 @@ pub fn setsid() -> bool {
     }
     p.sid = p.pid;
     p.pgid = p.pid;
-    p.ctty = false;
+    p.ctty = None;
     true
 }
 
@@ -2963,8 +3323,7 @@ unsafe fn ensure_stack_pages(a: u64, len: u64) -> Result<(), &'static str> {
     let lo = a & !0xfff;
     loop {
         if translate_user(cr3, page, false).is_none()
-            && page < p.stack_low
-            && page >= USER_STACK_FLOOR
+            && (USER_STACK_FLOOR..USER_STACK_TOP).contains(&page)
         {
             let phys = alloc_frame().ok_or("out of frames for a signal frame page")?;
             ((PHYSMAP_BASE + phys) as *mut u8).write_bytes(0, PAGE_SIZE as usize);
@@ -2972,7 +3331,9 @@ unsafe fn ensure_stack_pages(a: u64, len: u64) -> Result<(), &'static str> {
                 free_frame(phys);
                 return Err(e);
             }
-            p.stack_low = page;
+            if page < p.stack_low {
+                p.stack_low = page;
+            }
             asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags));
         }
         if page == lo {
@@ -3227,6 +3588,11 @@ pub fn terminate_current(code: u64) -> *mut InterruptFrame {
     // `sched()`).
     let fds = core::mem::replace(&mut sched().slots[cur].fds, FdTable::new());
     drop(fds);
+    let mut shm = core::mem::replace(
+        &mut sched().slots[cur].shm,
+        [0; crate::shm::MAX_SHM_HANDLES],
+    );
+    crate::shm::release_handles(&mut shm);
     // Exit codes are 62-bit: the top two bits encode `wait` stop/continue
     // events and must never be confused with a real exit, whatever value a
     // program passes to SYS_EXIT.
@@ -3281,11 +3647,20 @@ pub fn terminate_current(code: u64) -> *mut InterruptFrame {
         // sets bits/wakes; delivery is at each target's safe point.
         let sid = s.slots[cur].sid;
         let ctty = s.slots[cur].ctty;
-        if sid == pid && ctty {
-            let fg = s.tty.fg_pgrp();
-            post_group(s, fg, SIG_HUP);
-            if s.tty.owner_sid() == sid {
-                s.tty.set_owner_sid(0);
+        if sid == pid {
+            if let Some(kind) = ctty {
+                let fg = tty_fg(s, kind);
+                post_group(s, fg, SIG_HUP);
+                let owner = match kind {
+                    TtyKind::Console => s.tty.owner_sid(),
+                    TtyKind::Pty(idx) => crate::pty::owner_sid(idx),
+                };
+                if owner == sid {
+                    match kind {
+                        TtyKind::Console => s.tty.set_owner_sid(0),
+                        TtyKind::Pty(idx) => crate::pty::set_owner_sid(idx, 0),
+                    }
+                }
             }
         }
         // A3: process groups left orphaned (no member has a live parent outside
@@ -3326,6 +3701,7 @@ pub fn terminate_current(code: u64) -> *mut InterruptFrame {
             }
         }
     }
+    wake_any_child(sched());
     schedule(cur)
 }
 
@@ -3365,6 +3741,7 @@ pub fn stop_current(frame: *mut InterruptFrame, sig: u64) -> *mut InterruptFrame
         wake_waiting_parent(sched(), pi, cur);
         post_signal(sched(), pi, SIGCHLD);
     }
+    wake_any_child(sched());
     schedule(cur)
 }
 
@@ -3487,6 +3864,140 @@ pub fn wait_child(want: u64, status_ptr: u64, flags: u64) -> WaitResult {
         }
     } else {
         WaitResult::Error
+    }
+}
+
+/// Is `pid` a child of `ppid` that is live or an unreaped Zombie?
+fn child_valid(s: &Sched, ppid: u64, pid: u64) -> bool {
+    pid != 0
+        && s.slots.iter().any(|q| {
+            q.pid == pid && q.ppid == ppid && (q.state.is_alive() || q.state == State::Zombie)
+        })
+}
+
+/// Does `ppid` have a Zombie child matching `want` (0 = any)?
+fn child_zombie_exists(s: &Sched, ppid: u64, want: u64) -> bool {
+    s.slots.iter().any(|q| {
+        q.state == State::Zombie && q.ppid == ppid && q.pid != 0 && (want == 0 || q.pid == want)
+    })
+}
+
+fn clear_wait_any(p: &mut Process) {
+    p.wait_any.armed = false;
+    p.wait_any.count = 0;
+}
+
+/// Lowest-index ready entry for the caller `cur` (entries already validated).
+fn ready_index(s: &Sched, cur: usize, entries: &[WaitSpec]) -> Option<u64> {
+    let p = &s.slots[cur];
+    let me = p.pid;
+    for (i, e) in entries.iter().enumerate() {
+        let ready = match e.kind {
+            WAIT_ANY_CHILD => child_zombie_exists(s, me, e.id),
+            WAIT_ANY_PIPE => p
+                .fds
+                .peek(e.id)
+                .and_then(|f| f.pipe_read_info())
+                .map(|(_, r)| r)
+                .unwrap_or(false),
+            WAIT_ANY_SOCKET => p
+                .fds
+                .peek(e.id)
+                .and_then(|f| f.socket_ready())
+                .unwrap_or(false),
+            WAIT_ANY_INPUT => crate::input::ready(),
+            _ => false,
+        };
+        if ready {
+            return Some(i as u64);
+        }
+    }
+    None
+}
+
+/// `SYS_WAIT_ANY`: validate the entries, report the lowest ready index, or
+/// arm the block state. Deadline state survives a syscall restart (the
+/// `wait_any` fields stay armed while the process is Runnable again), so a
+/// signal or spurious wake cannot extend the original timeout.
+pub fn wait_any(entries: &[WaitSpec], timeout_ms: u64) -> WaitAnyResult {
+    if entries.is_empty() || entries.len() > MAX_WAIT_ANY {
+        return WaitAnyResult::Error;
+    }
+    let s = sched();
+    let cur = s.current;
+    if cur >= MAX_PROCS {
+        return WaitAnyResult::Error;
+    }
+    let me = s.slots[cur].pid;
+    for e in entries {
+        let ok = match e.kind {
+            WAIT_ANY_CHILD => e.id == 0 || child_valid(s, me, e.id),
+            WAIT_ANY_PIPE => s.slots[cur]
+                .fds
+                .peek(e.id)
+                .and_then(|f| f.pipe_read_info())
+                .is_some(),
+            WAIT_ANY_SOCKET => s.slots[cur]
+                .fds
+                .peek(e.id)
+                .and_then(|f| f.socket_ready())
+                .is_some(),
+            WAIT_ANY_INPUT => e.id == 0,
+            _ => false,
+        };
+        if !ok {
+            clear_wait_any(&mut s.slots[cur]);
+            return WaitAnyResult::Error;
+        }
+    }
+    let stored = s.slots[cur].wait_any;
+    let now = crate::timer::ticks();
+    if let Some(idx) = ready_index(s, cur, entries) {
+        clear_wait_any(&mut s.slots[cur]);
+        return WaitAnyResult::Ready(idx);
+    }
+    if timeout_ms == 0 {
+        clear_wait_any(&mut s.slots[cur]);
+        return WaitAnyResult::Timeout;
+    }
+    let deadline = if stored.armed {
+        stored.deadline
+    } else if timeout_ms == u64::MAX {
+        0
+    } else {
+        let ticks = timeout_ms.saturating_mul(crate::timer::HZ).div_ceil(1000);
+        now.saturating_add(ticks)
+    };
+    if deadline != 0 && now >= deadline {
+        clear_wait_any(&mut s.slots[cur]);
+        return WaitAnyResult::Timeout;
+    }
+    let p = &mut s.slots[cur];
+    p.wait_any.entries[..entries.len()].copy_from_slice(entries);
+    p.wait_any.count = entries.len() as u8;
+    p.wait_any.deadline = deadline;
+    p.wait_any.armed = true;
+    WaitAnyResult::Block
+}
+
+/// Does `p`'s armed `wait_any` watch an entry of `kind`?
+fn wait_any_has_kind(p: &Process, kind: u64) -> bool {
+    let n = (p.wait_any.count as usize).min(MAX_WAIT_ANY);
+    p.wait_any.entries[..n].iter().any(|e| e.kind == kind)
+}
+
+/// A child exited, stopped or continued: wake every slot blocked in
+/// `wait_any` with a CHILD entry so it re-checks readiness. Runs under the
+/// BKL from syscall/IRQ-tail context; it only flips `State`.
+fn wake_any_child(s: &mut Sched) {
+    for i in 0..MAX_PROCS {
+        let wake = {
+            let p = &s.slots[i];
+            matches!(p.state, State::Blocked(Wait::Any)) && wait_any_has_kind(p, WAIT_ANY_CHILD)
+        };
+        if wake {
+            s.slots[i].state = State::Runnable;
+        }
     }
 }
 
@@ -3618,7 +4129,7 @@ pub fn wake_stdin() {
         return; // no scheduler running: nothing can be Blocked
     }
     let pgid = s.tty.fg_pgrp();
-    wake_stdin_group(s, pgid);
+    wake_stdin_group(s, TtyKind::Console, pgid);
 }
 
 /// A pipe end changed state: make every process blocked on pipe `id` that can
@@ -3637,9 +4148,15 @@ pub fn wake_pipe(id: u64, writers: bool) {
     } else {
         Wait::PipeRead(id)
     };
-    for p in s.slots.iter_mut() {
-        if p.state == State::Blocked(target) {
-            p.state = State::Runnable;
+    for i in 0..MAX_PROCS {
+        let wake = {
+            let p = &s.slots[i];
+            p.state == State::Blocked(target)
+                || (matches!(p.state, State::Blocked(Wait::Any))
+                    && wait_any_has_kind(p, WAIT_ANY_PIPE))
+        };
+        if wake {
+            s.slots[i].state = State::Runnable;
         }
     }
 }
@@ -3651,9 +4168,15 @@ pub fn wake_input() {
     if !s.batch_active {
         return;
     }
-    for p in s.slots.iter_mut() {
-        if p.state == State::Blocked(Wait::Input) {
-            p.state = State::Runnable;
+    for i in 0..MAX_PROCS {
+        let wake = {
+            let p = &s.slots[i];
+            p.state == State::Blocked(Wait::Input)
+                || (matches!(p.state, State::Blocked(Wait::Any))
+                    && wait_any_has_kind(p, WAIT_ANY_INPUT))
+        };
+        if wake {
+            s.slots[i].state = State::Runnable;
         }
     }
 }
@@ -3666,8 +4189,100 @@ pub fn wake_udp(sock: usize) {
     if !s.batch_active {
         return;
     }
+    for i in 0..MAX_PROCS {
+        let wake = {
+            let p = &s.slots[i];
+            p.state == State::Blocked(Wait::Udp(sock as u64))
+                || (matches!(p.state, State::Blocked(Wait::Any))
+                    && wait_any_has_kind(p, WAIT_ANY_SOCKET))
+        };
+        if wake {
+            s.slots[i].state = State::Runnable;
+        }
+    }
+}
+
+/// TCP state changed (handshake, data, FIN, RST, accept queue or freed
+/// space): wake every TCP-blocked slot and every `wait_any` watching a
+/// socket. Called under the BKL from syscall, close/drop and net-tick context;
+/// it only flips `State`.
+pub fn wake_tcp() {
+    let s = sched();
+    if !s.batch_active {
+        return;
+    }
+    for i in 0..MAX_PROCS {
+        let wake = {
+            let p = &s.slots[i];
+            matches!(
+                p.state,
+                State::Blocked(
+                    Wait::TcpConnect(_) | Wait::TcpAccept(_) | Wait::TcpRead(_) | Wait::TcpWrite(_)
+                )
+            ) || (matches!(p.state, State::Blocked(Wait::Any))
+                && wait_any_has_kind(p, WAIT_ANY_SOCKET))
+        };
+        if wake {
+            s.slots[i].state = State::Runnable;
+        }
+    }
+}
+
+/// An empty pty master output ring gained bytes (or the slave closed): wake
+/// blocked master readers. Called from pty syscall/teardown paths under the
+/// BKL; state flips only.
+pub fn wake_pty_master_read() {
+    let s = sched();
+    if !s.batch_active {
+        return;
+    }
     for p in s.slots.iter_mut() {
-        if p.state == State::Blocked(Wait::Udp(sock as u64)) {
+        if p.state == State::Blocked(Wait::PtyMasterRead) {
+            p.state = State::Runnable;
+        }
+    }
+}
+
+/// Space appeared in the pty slave input ring (or the slave closed): wake
+/// blocked master writers.
+pub fn wake_pty_master_write() {
+    let s = sched();
+    if !s.batch_active {
+        return;
+    }
+    for p in s.slots.iter_mut() {
+        if p.state == State::Blocked(Wait::PtyMasterWrite) {
+            p.state = State::Runnable;
+        }
+    }
+}
+
+/// Input arrived on the pty slave (or the master closed): wake blocked slave
+/// readers, including timed raw reads so they re-check.
+pub fn wake_pty_slave_read() {
+    let s = sched();
+    if !s.batch_active {
+        return;
+    }
+    for p in s.slots.iter_mut() {
+        if matches!(
+            p.state,
+            State::Blocked(Wait::PtySlaveRead | Wait::PtySlaveTimeout { .. })
+        ) {
+            p.state = State::Runnable;
+        }
+    }
+}
+
+/// Space appeared in the pty output ring (or the master closed): wake
+/// blocked slave writers.
+pub fn wake_pty_slave_write() {
+    let s = sched();
+    if !s.batch_active {
+        return;
+    }
+    for p in s.slots.iter_mut() {
+        if p.state == State::Blocked(Wait::PtySlaveWrite) {
             p.state = State::Runnable;
         }
     }
@@ -3684,9 +4299,14 @@ pub fn wake_sleepers() {
     let now = crate::timer::ticks();
     for p in s.slots.iter_mut() {
         match p.state {
-            State::Blocked(Wait::Sleep { until_tick } | Wait::TtyTimeout { until_tick })
-                if until_tick <= now =>
-            {
+            State::Blocked(
+                Wait::Sleep { until_tick }
+                | Wait::TtyTimeout { until_tick }
+                | Wait::PtySlaveTimeout { until_tick },
+            ) if until_tick <= now => {
+                p.state = State::Runnable;
+            }
+            State::Blocked(Wait::Any) if p.wait_any.deadline != 0 && p.wait_any.deadline <= now => {
                 p.state = State::Runnable;
             }
             _ => {}

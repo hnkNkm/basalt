@@ -1,7 +1,7 @@
 //! Physical frame allocator: bitmap over the UEFI memory map, accessed
 //! through the physmap window. Bit set = frame in use.
 //!
-//! Frame sharing (fork + copy-on-write). A second table holds one `u16` per
+//! Frame sharing (fork + copy-on-write). A second table holds one `u8` per
 //! frame: the number of EXTRA references beyond the first (0 = exactly one
 //! owner, which is what every freshly allocated frame is, so no allocation
 //! site needs to know about it). `share` adds an owner, `release` drops one
@@ -26,7 +26,7 @@ pub struct Frames {
     bitmap: &'static mut [u8],
     total_frames: u64,
     /// Extra references per frame (see the module docs), `total_frames` long.
-    refs: &'static mut [u16],
+    refs: &'static mut [u8],
 }
 
 struct FramesCell(UnsafeCell<Option<Frames>>);
@@ -84,7 +84,9 @@ pub fn init(bi: &BootInfo) {
         }
     }
     // Reference-count table: one contiguous run of free frames, zeroed.
-    let table_frames = (total_frames * 2).div_ceil(PAGE_SIZE);
+    // One byte per frame: 32 frames at 512 MiB (128 KiB), half the old u16
+    // table; the counter saturates at 255 extra owners.
+    let table_frames = total_frames.div_ceil(PAGE_SIZE);
     let mut run = 0u64;
     let mut start = None;
     for frame in floor_frame..total_frames {
@@ -105,8 +107,8 @@ pub fn init(bi: &BootInfo) {
     // SAFETY: the run is free RAM inside the physmap, now owned by this table
     // for the life of the kernel; zeroed = every frame has no extra owner.
     f.refs = unsafe {
-        let p = (PHYSMAP_BASE + start * PAGE_SIZE) as *mut u16;
-        core::ptr::write_bytes(p as *mut u8, 0, (table_frames * PAGE_SIZE) as usize);
+        let p = (PHYSMAP_BASE + start * PAGE_SIZE) as *mut u8;
+        core::ptr::write_bytes(p, 0, (table_frames * PAGE_SIZE) as usize);
         core::slice::from_raw_parts_mut(p, total_frames as usize)
     };
 
@@ -162,7 +164,7 @@ pub fn free_frame(phys: u64) {
 pub fn share(phys: u64) -> bool {
     let f = frames().as_mut().expect("frames: not initialized");
     let r = &mut f.refs[(phys / PAGE_SIZE) as usize];
-    if *r == u16::MAX {
+    if *r == u8::MAX {
         return false;
     }
     *r += 1;

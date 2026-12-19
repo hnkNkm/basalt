@@ -2,7 +2,8 @@
 //! echoes every datagram back to its sender; prints `udpecho: listening on
 //! <port>` once and `udpecho: <n> bytes from <ip>:<port>` per datagram. With
 //! `count` it exits 0 after that many datagrams (so a test can run it as a
-//! background job that finishes); without, it serves until killed.
+//! background job that finishes) and prints `udp: echo` first; without a
+//! count, it serves until killed.
 
 #![no_std]
 #![no_main]
@@ -71,6 +72,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         }
         served += 1;
         if count != 0 && served >= count {
+            Line::new().str("udp: echo\n").flush();
             exit(0);
         }
     }

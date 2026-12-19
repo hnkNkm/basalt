@@ -11,6 +11,7 @@ mod heap;
 mod mem;
 
 pub mod filetree;
+pub mod gui;
 pub mod path;
 
 /// `alloc` for every program (`Vec`, `String`, `Box`, `format!`): the global
@@ -24,22 +25,24 @@ pub use common::{
     civil_from_days, civil_from_epoch, days_from_civil, epoch_from_civil, wifcontinued, wifstopped,
     wstopsig, DirEnt, FbInfo, InputEvent, SigFrame, SockAddr, Stat, Termios, WaitSpec, Winsize,
     CONT_TAG, CWD_MAX, ECHO, ECHOE, FD_CLOEXEC, F_GETFD, F_SETFD, ICANON, INPUT_KEY, INPUT_MOUSE,
-    INPUT_MOUSE_BUTTON, INPUT_MOUSE_MOVE, INPUT_NONBLOCK, ISIG, KIND_DIR, KIND_FILE, MMAP_BASE,
-    MMAP_END, MMAP_MAX_BYTES, MSG_DONTWAIT, NSIG, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC,
-    O_WRONLY, PROT_EXEC, PROT_READ, PROT_WRITE, RENAME_REPLACE, SEEK_CUR, SEEK_END, SEEK_SET,
-    SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGSTOP, SIGTERM, SIGTSTP,
-    SIGTTIN, SIGTTOU, SIGUSR1, SIG_BLOCK, SIG_DFL, SIG_HUP, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK,
-    SOCK_DGRAM, SOCK_STREAM, SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDERR_FILENO,
-    STDIN_FILENO, STDOUT_FILENO, STOP_TAG, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_DUP,
-    SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FB_INFO, SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD,
-    SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LSEEK,
-    SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RECVFROM,
-    SYS_RENAME, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME, SYS_SIGACTION,
-    SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_SYNC,
-    SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WAIT_ANY,
-    SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP,
-    UDP_MAX_PAYLOAD, VEOF, VERASE, VKILL, VMIN, VTIME, WAIT_ANY_CHILD, WAIT_ANY_INPUT,
-    WAIT_ANY_PIPE, WAIT_ANY_SOCKET, WAIT_ANY_TIMEOUT, WCONTINUED, WNOHANG, WUNTRACED,
+    INPUT_MOUSE_BUTTON, INPUT_MOUSE_MOVE, INPUT_NONBLOCK, ISIG, KIND_DIR, KIND_FILE, MAX_WAIT_ANY,
+    MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, MSG_DONTWAIT, NSIG, O_APPEND, O_CLOEXEC, O_CREAT,
+    O_RDONLY, O_TRUNC, O_WRONLY, PROT_EXEC, PROT_READ, PROT_WRITE, RENAME_REPLACE, SEEK_CUR,
+    SEEK_END, SEEK_SET, SHM_CREATE, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT,
+    SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_BLOCK, SIG_DFL, SIG_HUP,
+    SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SOCK_DGRAM, SOCK_STREAM, SPAWN_PGID_INHERIT, SPAWN_PGID_NEW,
+    SPAWN_PGID_NEW_FG, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, STOP_TAG, SYS_ACCEPT, SYS_BIND,
+    SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FB_INFO,
+    SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID,
+    SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT,
+    SYS_MUNMAP, SYS_NET_CONFIG, SYS_OPEN, SYS_PIPE, SYS_PTY_OPEN, SYS_READ, SYS_RECVFROM,
+    SYS_RENAME, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE,
+    SYS_SHM_MAP, SYS_SHM_OPEN, SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP,
+    SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK,
+    SYS_UPTIME, SYS_WAIT, SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGPGRP,
+    TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, UDP_MAX_PAYLOAD, VEOF, VERASE, VKILL, VMIN, VTIME,
+    WAIT_ANY_CHILD, WAIT_ANY_INPUT, WAIT_ANY_PIPE, WAIT_ANY_SOCKET, WAIT_ANY_TIMEOUT, WCONTINUED,
+    WNOHANG, WUNTRACED,
 };
 
 use core::ffi::{c_char, CStr};
@@ -284,6 +287,54 @@ pub fn wait_nohang(pid: u64, status: Option<&mut u64>) -> i64 {
     unsafe { raw_syscall(SYS_WAIT, pid, ptr, WNOHANG) as i64 }
 }
 
+/// `wait_any(entries, timeout_ms)`: wait until one of `entries` is ready (its
+/// index is returned) or the timeout expires (`WAIT_ANY_TIMEOUT`). `timeout_ms`
+/// 0 polls, `u64::MAX` waits forever. Nothing is consumed. -1 on bad
+/// arguments (including 0 or more than `MAX_WAIT_ANY` entries).
+pub fn wait_any(entries: &[WaitSpec], timeout_ms: u64) -> i64 {
+    if entries.is_empty() || entries.len() > MAX_WAIT_ANY {
+        return -1;
+    }
+    unsafe {
+        raw_syscall(
+            SYS_WAIT_ANY,
+            entries.as_ptr() as u64,
+            entries.len() as u64,
+            timeout_ms,
+        ) as i64
+    }
+}
+
+/// `shm_open(name, size, flags)`: create (`SHM_CREATE`, `size > 0`) or open an
+/// existing (`flags` 0, `size` 0) named shared-memory object. Returns the
+/// per-process handle id, or -1.
+pub fn shm_open(name: &CStr, size: usize, flags: u64) -> i64 {
+    unsafe { raw_syscall(SYS_SHM_OPEN, name.as_ptr() as u64, size as u64, flags) as i64 }
+}
+
+/// `shm_map(id, hint)`: map the caller's open shm handle read-write in the
+/// mmap window (`hint` 0 = first fit). Returns the address, or -1.
+pub fn shm_map(id: u64, hint: u64) -> i64 {
+    unsafe { raw_syscall(SYS_SHM_MAP, id, hint, 0) as i64 }
+}
+
+/// `shm_close(id)`: drop the caller's handle. 0 or -1.
+pub fn shm_close(id: u64) -> i64 {
+    unsafe { raw_syscall(SYS_SHM_CLOSE, id, 0, 0) as i64 }
+}
+
+/// `pty_open()`: allocate the master/slave pair and return `(master, slave)`
+/// fds, or `None` when the pair is already open or no descriptors are free.
+pub fn pty_open() -> Option<(u64, u64)> {
+    let mut fds = [0u64; 2];
+    let r = unsafe { raw_syscall(SYS_PTY_OPEN, fds.as_mut_ptr() as u64, 0, 0) as i64 };
+    if r == 0 {
+        Some((fds[0], fds[1]))
+    } else {
+        None
+    }
+}
+
 pub fn kill(pid: u64, sig: u64) -> i64 {
     unsafe { raw_syscall(SYS_KILL, pid, sig, 0) as i64 }
 }
@@ -440,9 +491,82 @@ pub fn cpu_count() -> u64 {
     unsafe { raw_syscall(SYS_GETCPU, 1, 0, 0) }
 }
 
+/// `input(events, flags)`: copy queued `InputEvent` records. Flags 0 blocks
+/// while the ring is empty; `INPUT_NONBLOCK` returns 0 immediately.
+pub fn input(events: &mut [InputEvent], flags: u64) -> i64 {
+    unsafe {
+        raw_syscall(
+            SYS_INPUT,
+            events.as_mut_ptr() as u64,
+            events.len() as u64,
+            flags,
+        ) as i64
+    }
+}
+
+/// `fb_info()`: the boot framebuffer description, or None on failure.
+pub fn fb_info() -> Option<FbInfo> {
+    let mut info = FbInfo {
+        addr: 0,
+        size: 0,
+        stride_px: 0,
+        width: 0,
+        height: 0,
+        rshift: 0,
+        gshift: 0,
+        bshift: 0,
+        bpp: 0,
+    };
+    let r = unsafe { raw_syscall(SYS_FB_INFO, &mut info as *mut FbInfo as u64, 0, 0) };
+    if r == 0 && info.addr != 0 && info.width != 0 && info.height != 0 && info.bpp == 32 {
+        Some(info)
+    } else {
+        None
+    }
+}
+
+/// `net_config(addr, netmask, gateway)`: configure the kernel IPv4 interface
+/// (host-order `ip4` values; all zero = unconfigured). 0 or -1.
+pub fn net_config(addr: u32, netmask: u32, gateway: u32) -> i64 {
+    unsafe { raw_syscall(SYS_NET_CONFIG, addr as u64, netmask as u64, gateway as u64) as i64 }
+}
+
+/// `socket(type)`: a new socket descriptor (`SOCK_STREAM`/`SOCK_DGRAM`,
+/// optionally ORed with `O_CLOEXEC`), or -1.
+pub fn socket_type(kind: u64) -> i64 {
+    unsafe { raw_syscall(SYS_SOCKET, kind, 0, 0) as i64 }
+}
+
 /// `socket(SOCK_DGRAM)`: a new UDP socket descriptor, or -1.
 pub fn socket() -> i64 {
-    unsafe { raw_syscall(SYS_SOCKET, SOCK_DGRAM, 0, 0) as i64 }
+    socket_type(SOCK_DGRAM)
+}
+
+/// `socket(SOCK_STREAM)`: a new closed TCP stream endpoint, or -1.
+pub fn socket_stream() -> i64 {
+    socket_type(SOCK_STREAM)
+}
+
+/// `connect(fd, to)`: active open on a stream socket; blocks until the
+/// connection is established (restart semantics on signals), 0 or -1.
+pub fn connect(fd: u64, to: &SockAddr) -> i64 {
+    unsafe { raw_syscall(SYS_CONNECT, fd, to as *const SockAddr as u64, 0) as i64 }
+}
+
+/// `listen(fd, backlog)`: turn a bound stream fd into a listener; 0 or -1.
+pub fn listen(fd: u64, backlog: u64) -> i64 {
+    unsafe { raw_syscall(SYS_LISTEN, fd, backlog, 0) as i64 }
+}
+
+/// `accept(fd, out)`: accept a connection from a listener, blocking while the
+/// queue is empty; optionally stores the peer address; returns the new fd >=3
+/// or -1.
+pub fn accept(fd: u64, out: Option<&mut SockAddr>) -> i64 {
+    let ptr = match out {
+        Some(a) => a as *mut SockAddr as u64,
+        None => 0,
+    };
+    unsafe { raw_syscall(SYS_ACCEPT, fd, ptr, 0) as i64 }
 }
 
 /// `bind(fd, port)`: 0, or -1 (bad fd, port 0, already bound, port in use).

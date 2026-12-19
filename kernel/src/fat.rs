@@ -4,8 +4,8 @@
 //! Supports bare-FAT images (BPB at LBA 0) and MBR partition layouts. FAT 0 is
 //! cached in the heap.
 //!
-//! All disk transfers bounce through one shared physical buffer (up to 32
-//! consecutive frames = 256 sectors, at least one frame = 8 sectors); results
+//! All disk transfers bounce through one shared physical buffer (up to 16
+//! consecutive frames = 128 sectors, at least one frame = 8 sectors); results
 //! are copied via the physmap alias. File data is never held in the heap:
 //! `read_at`/`write_at` move at most one bounce buffer per AHCI command and
 //! merge physically consecutive clusters into one command, so memory use does
@@ -125,9 +125,8 @@ fn alias(phys: u64) -> *mut u8 {
     (PHYSMAP_BASE + phys) as *mut u8
 }
 
-/// Most frames of the bounce buffer: 32 frames = 128 KiB = 256 sectors, one
-/// maximal AHCI command.
-const BOUNCE_MAX_FRAMES: usize = 32;
+/// Most frames of the bounce buffer: 16 frames = 64 KiB = 128 sectors.
+const BOUNCE_MAX_FRAMES: usize = 16;
 
 /// The shared bounce buffer; allocated on first use. It tries to take
 /// `BOUNCE_MAX_FRAMES` physically consecutive frames (the frame allocator
@@ -157,7 +156,7 @@ fn bounce() -> u64 {
     }
 }
 
-/// Capacity of the bounce buffer in sectors (8..=256).
+/// Capacity of the bounce buffer in sectors (8..=128).
 fn bounce_sectors() -> usize {
     bounce();
     unsafe { BOUNCE_SECTORS }

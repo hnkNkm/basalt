@@ -174,8 +174,14 @@ pub fn on_irq() {
     match sc {
         0x2a | 0x36 => SHIFT.store(true, Ordering::Relaxed),
         0x1d => CTRL_L.store(true, Ordering::Relaxed),
-        0x0e => RING.push(0x08), // backspace
-        0x1c => RING.push(b'\n'),
+        0x0e => {
+            RING.push(0x08);
+            crate::input::key(0x08);
+        }
+        0x1c => {
+            RING.push(b'\n');
+            crate::input::key(b'\n' as u32);
+        }
         // Ctrl+C: interrupt the foreground process, or queue ETX as input.
         0x2e if ctrl => ctrl_c(),
         // Ctrl+Z: stop the foreground process group (SIGTSTP).
