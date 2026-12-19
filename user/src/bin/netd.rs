@@ -18,8 +18,9 @@
 
 use core::ffi::c_char;
 use ulib::{
-    arg, bind, close, exit, ip4, net_config, parse_ip4, parse_num, puts, recvfrom, sendto, socket,
-    wait_any, Line, SockAddr, WaitSpec, MSG_DONTWAIT, WAIT_ANY_SOCKET, WAIT_ANY_TIMEOUT,
+    arg, bind, close, exit, ip4, net_config, open_cstr, parse_ip4, parse_num, puts, recvfrom,
+    sendto, socket, wait_any, write_all, Line, SockAddr, WaitSpec, MSG_DONTWAIT, O_CREAT, O_TRUNC,
+    O_WRONLY, WAIT_ANY_SOCKET, WAIT_ANY_TIMEOUT,
 };
 
 const DHCP_PORT: u16 = 68;
@@ -47,6 +48,67 @@ fn fail(mode: &str, n: u32) -> ! {
         .str("\n")
         .flush();
     exit(1)
+}
+
+fn cfg_append(buf: &mut [u8], len: &mut usize, s: &[u8]) -> bool {
+    if *len + s.len() > buf.len() {
+        return false;
+    }
+    buf[*len..*len + s.len()].copy_from_slice(s);
+    *len += s.len();
+    true
+}
+
+fn cfg_ip(buf: &mut [u8], len: &mut usize, ip: u32) -> bool {
+    let mut digits = [0u8; 3];
+    let mut first = true;
+    for shift in [24u32, 16, 8, 0] {
+        if !first && !cfg_append(buf, len, b".") {
+            return false;
+        }
+        first = false;
+        let mut v = (ip >> shift) & 0xff;
+        let mut n = 0usize;
+        loop {
+            digits[n] = b'0' + (v % 10) as u8;
+            n += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        while n > 0 {
+            n -= 1;
+            if !cfg_append(buf, len, &digits[n..n + 1]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Write `/tmp/net.cfg` (`ip`, `gw`, and `dns` when DHCP supplied one) so
+/// `curl` and other tools can find the configured nameserver. tmpfs is always
+/// mounted; a failure is a warning, not a DHCP failure.
+fn write_net_cfg(ip: u32, gw: u32, dns: u32) -> bool {
+    let mut buf = [0u8; 96];
+    let mut len = 0usize;
+    let mut ok = cfg_append(&mut buf, &mut len, b"ip ") && cfg_ip(&mut buf, &mut len, ip);
+    ok = ok && cfg_append(&mut buf, &mut len, b"\ngw ") && cfg_ip(&mut buf, &mut len, gw);
+    if dns != 0 {
+        ok = ok && cfg_append(&mut buf, &mut len, b"\ndns ") && cfg_ip(&mut buf, &mut len, dns);
+    }
+    ok = ok && cfg_append(&mut buf, &mut len, b"\n");
+    if !ok {
+        return false;
+    }
+    let fd = open_cstr(c"/tmp/net.cfg", O_WRONLY | O_CREAT | O_TRUNC);
+    if fd < 0 {
+        return false;
+    }
+    let wrote = write_all(fd as u64, &buf[..len]);
+    let closed = close(fd as u64) == 0;
+    wrote && closed
 }
 
 fn put16(b: &mut [u8], off: usize, v: u16) {
@@ -272,6 +334,7 @@ fn cmd_dhcp() -> ! {
         fail("dhcp", 7);
     }
     let _ = close(fd as u64);
+    let cfg_ok = write_net_cfg(ack.yiaddr, router, dns);
     Line::new()
         .str("netd: dhcp ")
         .ip(ack.yiaddr)
@@ -279,6 +342,9 @@ fn cmd_dhcp() -> ! {
         .flush();
     if dns != 0 {
         Line::new().str("netd: dhcp dns ").ip(dns).str("\n").flush();
+    }
+    if !cfg_ok {
+        puts("netd: dhcp warn: /tmp/net.cfg\n");
     }
     puts("netd: dhcp ok\n");
     exit(0)

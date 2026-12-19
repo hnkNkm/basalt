@@ -240,6 +240,10 @@ name = "tcpt"
 path = "src/bin/tcpt.rs"
 
 [[bin]]
+name = "curl"
+path = "src/bin/curl.rs"
+
+[[bin]]
 name = "sockt"
 path = "src/bin/sockt.rs"
 

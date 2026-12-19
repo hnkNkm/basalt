@@ -91,3 +91,4 @@ service NETD.ELF build/esp/netd.elf
 app       TERM.ELF                     build/esp/term.elf
 app PROCT.ELF build/esp/proct.elf
 app TCPT.ELF build/esp/tcpt.elf
+app CURL.ELF build/esp/curl.elf

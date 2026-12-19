@@ -10,9 +10,17 @@
                                       wait up to SECS for a datagram that is
                                       exactly TEXT (sent by the guest to
                                       10.0.2.2:PORT) -> "host: udp recv ok"
-  udp_host.py dns PORT NAME IP SECS   bind 127.0.0.1:PORT, print
-                                      "host: dns listening", answer one A query
-                                      for NAME with IP -> "host: dns ok"
+  udp_host.py dns PORT NAME IP SECS [ANSWER_IP [COUNT]]
+                                      bind 127.0.0.1:PORT, print
+                                      "host: dns listening", answer A queries
+                                      for NAME with ANSWER_IP (default: IP, so
+                                      the existing invocation with IP=10.0.2.99
+                                      answers 10.0.2.99) and print "host: dns
+                                      ok". COUNT defaults to 1 (answer one query
+                                      and exit, compatible with existing tests);
+                                      COUNT=0 serves every query until SECS
+                                      elapses (ok after at least one answer);
+                                      COUNT=N>1 answers N sequential queries.
 
 Exit status 0 on success; a failure prints "host: FAIL ..." and exits 1.
 """
@@ -76,15 +84,7 @@ def listen(port, text, secs):
     print("host: udp recv ok", flush=True)
 
 
-def dns(port, name, ip, secs):
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", port))
-    s.settimeout(secs)
-    print("host: dns listening", flush=True)
-    try:
-        data, addr = s.recvfrom(4096)
-    except socket.timeout:
-        fail("no DNS query from the guest")
+def dns_reply(data, name, ip):
     if len(data) < 17:
         fail("short DNS query")
     qd = struct.unpack("!H", data[4:6])[0]
@@ -106,7 +106,34 @@ def dns(port, name, ip, secs):
     question = data[12 : i + 5]
     header = data[:2] + b"\x81\x80" + b"\x00\x01\x00\x01\x00\x00\x00\x00"
     answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton(ip)
-    s.sendto(header + question + answer, addr)
+    return header + question + answer
+
+
+def dns(port, name, ip, secs, answer_ip=None, count=1):
+    # answer_ip=None keeps the historical behavior of answering with `ip`
+    # (existing tests pass 10.0.2.99). count=1 exits after one query; count=0
+    # serves until the SECS deadline; count=N>1 answers N sequential queries.
+    answer_ip = ip if answer_ip is None else answer_ip
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", port))
+    deadline = time.monotonic() + secs
+    print("host: dns listening", flush=True)
+    served = 0
+    while count == 0 or served < count:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        s.settimeout(left)
+        try:
+            data, addr = s.recvfrom(4096)
+        except socket.timeout:
+            break
+        s.sendto(dns_reply(data, name, answer_ip), addr)
+        served += 1
+    if served == 0:
+        fail("no DNS query from the guest")
+    if count > 0 and served < count:
+        fail("got %d of %d DNS queries" % (served, count))
     print("host: dns ok", flush=True)
 
 
@@ -118,8 +145,10 @@ def main():
         echo(int(a[1]), int(a[2]))
     elif len(a) == 4 and a[0] == "listen":
         listen(int(a[1]), a[2], float(a[3]))
-    elif len(a) == 5 and a[0] == "dns":
-        dns(int(a[1]), a[2], a[3], float(a[4]))
+    elif 5 <= len(a) <= 7 and a[0] == "dns":
+        answer_ip = a[5] if len(a) >= 6 and a[5] != "-" else None
+        count = int(a[6]) if len(a) == 7 else 1
+        dns(int(a[1]), a[2], a[3], float(a[4]), answer_ip, count)
     else:
         print(__doc__)
         sys.exit(2)

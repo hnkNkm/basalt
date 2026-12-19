@@ -80,7 +80,7 @@ if [ -z "${P5_SHARD:-}" ]; then
     : > serial.log
     if [ "$NET" = 1 ]; then
         python3 scripts/udp_host.py ports $((3 * shard_count)) > build/shard-ports.txt
-        python3 scripts/tcp_host.py ports $((4 * shard_count)) > build/shard-tcp-ports.txt
+        python3 scripts/tcp_host.py ports $((5 * shard_count)) > build/shard-tcp-ports.txt
     fi
     i=0
     for s in $SHARD_LIST; do
@@ -95,11 +95,12 @@ if [ -z "${P5_SHARD:-}" ]; then
             p2=$(cut -d' ' -f $((3 * i - 1)) build/shard-ports.txt)
             p3=$(cut -d' ' -f $((3 * i)) build/shard-ports.txt)
             printf '%s %s %s\n' "$p1" "$p2" "$p3" > "$D/ports"
-            t1=$(cut -d' ' -f $((4 * i - 3)) build/shard-tcp-ports.txt)
-            t2=$(cut -d' ' -f $((4 * i - 2)) build/shard-tcp-ports.txt)
-            t3=$(cut -d' ' -f $((4 * i - 1)) build/shard-tcp-ports.txt)
-            t4=$(cut -d' ' -f $((4 * i)) build/shard-tcp-ports.txt)
-            printf '%s %s %s %s\n' "$t1" "$t2" "$t3" "$t4" > "$D/tcp-ports"
+            t1=$(cut -d' ' -f $((5 * i - 4)) build/shard-tcp-ports.txt)
+            t2=$(cut -d' ' -f $((5 * i - 3)) build/shard-tcp-ports.txt)
+            t3=$(cut -d' ' -f $((5 * i - 2)) build/shard-tcp-ports.txt)
+            t4=$(cut -d' ' -f $((5 * i - 1)) build/shard-tcp-ports.txt)
+            t5=$(cut -d' ' -f $((5 * i)) build/shard-tcp-ports.txt)
+            printf '%s %s %s %s %s\n' "$t1" "$t2" "$t3" "$t4" "$t5" > "$D/tcp-ports"
         fi
         rm -f "$D/status" "$D/seconds" "$D/pass"
     done
@@ -239,6 +240,7 @@ if [ "$NET" = 1 ]; then
     NET_TCP_HTTP=$2
     NET_TCP_CLOSED=$3
     NET_TCP_FWD=$4
+    NET_HTTP=$5
     NETARGS="-netdev user,id=n0,hostfwd=udp:127.0.0.1:$NET_P1-:7,hostfwd=tcp:127.0.0.1:$NET_TCP_FWD-:7 -device virtio-net-pci,netdev=n0,disable-legacy=on"
 else
     NET_P3=
@@ -246,6 +248,7 @@ else
     NET_TCP_HTTP=
     NET_TCP_CLOSED=
     NET_TCP_FWD=
+    NET_HTTP=
     NETARGS="-nic none"
 fi
 
@@ -254,11 +257,15 @@ mkfifo "$MONITOR" "$SERIAL_IN" "$SERIAL_OUT"
 qemu_pid=
 serial_pid=
 listener=
+host_dns_pid=
+host_http_pid=
 cleanup_shard() {
     trap - EXIT INT TERM
     [ -n "$qemu_pid" ] && kill "$qemu_pid" 2>/dev/null || true
     [ -n "$serial_pid" ] && kill "$serial_pid" 2>/dev/null || true
     [ -n "$listener" ] && kill "$listener" 2>/dev/null || true
+    [ -n "$host_dns_pid" ] && kill "$host_dns_pid" 2>/dev/null || true
+    [ -n "$host_http_pid" ] && kill "$host_http_pid" 2>/dev/null || true
     exec 3>&- 2>/dev/null || true
     exec 4>&- 2>/dev/null || true
     exec 5>&- 2>/dev/null || true
@@ -1105,6 +1112,23 @@ wait_host_tcp_ready() {
     done
 }
 
+# wait_host_line FILE PATTERN LABEL: bounded wait for a host helper's ready
+# marker in its captured output.
+wait_host_line() {
+    host_file=$1
+    host_pat=$2
+    host_label=$3
+    tries=0
+    while ! grep -q "$host_pat" "$host_file" 2>/dev/null; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 100 ]; then
+            echo "test: FAIL - host $host_label did not start: $(cat "$host_file" 2>/dev/null)" >&2
+            return 1
+        fi
+        sleep "$POLL"
+    done
+}
+
 # sh_net_session: `nett` (UDP sockets, loopback delivery; needs no NIC) and
 # `netd wait_any` (socket readiness/timeout). With a NIC: `netd dhcp` performs
 # a real DHCP exchange and configures the kernel; a host fake DNS responder
@@ -1112,8 +1136,11 @@ wait_host_tcp_ready() {
 # datagrams the host sends to the forwarded port (NET_ECHO_OK); a host listener
 # receives what `udpsend` sends to 10.0.2.2 (NET_RECV_OK). P13 TCP then runs
 # `tcpt checks` (stream limit/refused), an outbound host echo/HTTP exchange and
-# a host-to-guest listener echo via QEMU hostfwd to port 7. Host side is
-# scripts/udp_host.py and scripts/tcp_host.py.
+# a host-to-guest listener echo via QEMU hostfwd to port 7. P13.1 curl then
+# runs against a host fake DNS responder (fake.test -> 10.0.2.2) and
+# scripts/http_host.py (19 requests per session, including redirects, the
+# 32 KiB /big body, chunked, HEAD and 404). Host side is scripts/udp_host.py,
+# scripts/tcp_host.py and scripts/http_host.py.
 sh_net_session() {
     sh_cmd "nett" "$SPIN_TIMEOUT" || return 1
     sh_cmd "netd wait_any" "$SPIN_TIMEOUT" || return 1
@@ -1227,6 +1254,59 @@ sh_net_session() {
     NET_TCP_CONNECT_OK=1
     sh_cmd "echo tcp-listen-done" || return 1
     wait_log_count '^\[[0-9][0-9]*\] done (status 0)$' $((done_before + 1)) "tcpt listen job done" "$PROMPT_TIMEOUT" || return 1
+    # P13.1 curl HTTP/1.1 client: a host fake DNS responder answers fake.test
+    # with 10.0.2.2 (twice: once via -n, once via /tmp/net.cfg) and
+    # http_host.py serves the 19 requests of this session.
+    rm -f build/http.out build/curl_dns.out
+    python3 scripts/udp_host.py dns "$NET_P3" fake.test 10.0.2.2 60 10.0.2.2 2 >build/curl_dns.out 2>&1 &
+    host_dns_pid=$!
+    wait_host_line build/curl_dns.out '^host: dns listening$' "curl DNS responder" || return 1
+    python3 scripts/http_host.py serve "$NET_HTTP" 19 90 10.0.2.2 >build/http.out 2>&1 &
+    host_http_pid=$!
+    wait_host_line build/http.out '^host: http listening$' "HTTP server" || return 1
+    sh_cmd "cat /tmp/net.cfg" || return 1
+    sh_cmd "curl http://10.0.2.2:$NET_HTTP/hello" || return 1
+    sh_cmd "curl -i http://10.0.2.2:$NET_HTTP/hello" || return 1
+    sh_cmd "curl -I http://10.0.2.2:$NET_HTTP/hello" || return 1
+    sh_cmd "curl -o /tmp/h.bin http://10.0.2.2:$NET_HTTP/big" 60 || return 1
+    sh_cmd "wc /tmp/h.bin" || return 1
+    sh_cmd "rm /tmp/h.bin" || return 1
+    sh_cmd "curl http://10.0.2.2:$NET_HTTP/chunked" || return 1
+    sh_cmd "curl -L http://10.0.2.2:$NET_HTTP/redirect" || return 1
+    sh_cmd "curl -L http://10.0.2.2:$NET_HTTP/redir-abs" || return 1
+    sh_cmd "curl -L http://10.0.2.2:$NET_HTTP/redir-loop" || return 1
+    sh_cmd "curl -L http://10.0.2.2:$NET_HTTP/redir-https" || return 1
+    sh_cmd "curl https://example.test/" || return 1
+    sh_cmd "curl -s https://example.test/" || return 1
+    sh_cmd "curl -n 10.0.2.2:$NET_P3 http://fake.test:$NET_HTTP/hello" || return 1
+    sh_cmd "wr /tmp/net.cfg dns 10.0.2.2 $NET_P3" || return 1
+    sh_cmd "curl http://fake.test:$NET_HTTP/hello" || return 1
+    sh_cmd "curl -o /tmp/nf.txt http://10.0.2.2:$NET_HTTP/notfound" || return 1
+    sh_cmd "cat /tmp/nf.txt" || return 1
+    sh_cmd "rm /tmp/nf.txt" || return 1
+    sh_cmd "curl http://10.0.2.2:$NET_TCP_CLOSED/" || return 1
+    sh_cmd "curl ftp://example.test/" || return 1
+    sh_cmd "curl" || return 1
+    sh_cmd "rm /tmp/net.cfg" || return 1
+    if ! wait "$host_dns_pid"; then
+        echo "test: FAIL - host curl DNS responder: $(cat build/curl_dns.out 2>/dev/null)" >&2
+        return 1
+    fi
+    host_dns_pid=
+    if ! wait "$host_http_pid"; then
+        echo "test: FAIL - host HTTP server: $(cat build/http.out 2>/dev/null)" >&2
+        return 1
+    fi
+    host_http_pid=
+    if grep -q '^host: FAIL' build/http.out build/curl_dns.out 2>/dev/null; then
+        echo "test: FAIL - host curl DNS/HTTP helper reported FAIL" >&2
+        return 1
+    fi
+    if ! grep -q '^host: http ok$' build/http.out || ! grep -q '^host: dns ok$' build/curl_dns.out; then
+        echo "test: FAIL - host curl DNS/HTTP helper did not print ok" >&2
+        return 1
+    fi
+    NET_CURL_OK=1
 }
 
 # sh_jobslots_session: fill the shell job table as far as MAX_PROCS=16 allows
@@ -1894,6 +1974,47 @@ sh_expect() {
         }
         END { exit ok ? 0 : 1 }' "$LOG"; then
         echo "test: FAIL - sh: occurrence $occ of '$cmd' did not print the expected lines ($*) followed by a prompt"
+        status=1
+    fi
+}
+
+# sh_block CMD MODE PATTERN...: inspect the measured sh session's block for
+# `$ CMD` (the lines after the echoed command up to the next `$ ` prompt).
+# MODE "each" requires every pattern somewhere in the block, "none" requires
+# no pattern in the block, "order" requires the patterns in order with other
+# lines allowed between them.
+sh_block() {
+    block_cmd=$1
+    block_mode=$2
+    shift 2
+    if ! SH_PATS=$(printf '%s\n' "$@") SH_CMD=$block_cmd SH_MODE=$block_mode SH_NP=$# awk '
+        BEGIN { np = ENVIRON["SH_NP"] + 0; cmd = "$ " ENVIRON["SH_CMD"]; mode = ENVIRON["SH_MODE"]; split(ENVIRON["SH_PATS"], P, "\n") }
+        /^> run sh\.elf$/ { runs++; ins = (runs == 2); inb = 0; next }
+        /^> / { ins = 0; inb = 0 }
+        ins && !inb && $0 == cmd { inb = 1; next }
+        ins && inb {
+            if ($0 ~ /^\$ /) { inb = 0; done = 1; next }
+            lines[++n] = $0
+        }
+        END {
+            if (!done) exit 1
+            if (mode == "each") {
+                for (i = 1; i <= np; i++) {
+                    f = 0
+                    for (j = 1; j <= n; j++) if (lines[j] ~ P[i]) f = 1
+                    if (!f) exit 1
+                }
+            } else if (mode == "none") {
+                for (i = 1; i <= np; i++)
+                    for (j = 1; j <= n; j++) if (lines[j] ~ P[i]) exit 1
+            } else if (mode == "order") {
+                k = 1
+                for (j = 1; j <= n; j++) if (k <= np && lines[j] ~ P[k]) k++
+                if (k <= np) exit 1
+            }
+            exit 0
+        }' "$LOG"; then
+        echo "test: FAIL - sh: block for '$block_cmd' failed ($block_mode: $*)"
         status=1
     fi
 }
@@ -3468,7 +3589,65 @@ if [ "$NET" = 1 ]; then
         echo "test: FAIL - P13 TCP markers missing from a warm-up or measured net session"
         status=1
     fi
-    cat build/udp_echo.out build/udp_recv.out build/tcp_echo.out build/tcp_http.out build/tcp_connect.out
+    # P13.1 curl: /tmp/net.cfg written by netd dhcp, HTTP requests, errors,
+    # redirects and DNS (-n and the config file path).
+    sh_expect 1 "cat /tmp/net.cfg" '^ip 10\.0\.2\.15$' '^gw 10\.0\.2\.2$' '^dns 10\.0\.2\.3$'
+    sh_expect 1 "curl http://10.0.2.2:$NET_HTTP/hello" '^hello-http$'
+    sh_block "curl -i http://10.0.2.2:$NET_HTTP/hello" order '^HTTP/1\.1 200 OK[[:space:]]*$' '^X-Test: basalt[[:space:]]*$' '^hello-http$'
+    sh_block "curl -I http://10.0.2.2:$NET_HTTP/hello" each '^HTTP/1\.1 200 OK[[:space:]]*$' '^X-Test: basalt[[:space:]]*$'
+    sh_block "curl -I http://10.0.2.2:$NET_HTTP/hello" none '^hello-http'
+    sh_block "curl -o /tmp/h.bin http://10.0.2.2:$NET_HTTP/big" none '^sh: curl:' '^curl:'
+    sh_expect 1 "wc /tmp/h.bin" '^512 512 32768 /tmp/h\.bin$'
+    sh_expect 1 "curl http://10.0.2.2:$NET_HTTP/chunked" '^chunk-one$' '^chunk-two$'
+    sh_expect 1 "curl -L http://10.0.2.2:$NET_HTTP/redirect" '^hello-http$'
+    sh_expect 1 "curl -L http://10.0.2.2:$NET_HTTP/redir-abs" '^hello-http$'
+    sh_expect 1 "curl -L http://10.0.2.2:$NET_HTTP/redir-loop" '^curl: too many redirects$' '^sh: curl: exited with status 1$'
+    sh_expect 1 "curl -L http://10.0.2.2:$NET_HTTP/redir-https" '^curl: https not supported \(no TLS\)$' '^sh: curl: exited with status 1$'
+    sh_expect 1 "curl https://example.test/" '^curl: https not supported \(no TLS\)$' '^sh: curl: exited with status 1$'
+    sh_block "curl -s https://example.test/" each '^sh: curl: exited with status 1$'
+    sh_block "curl -s https://example.test/" none '^curl:'
+    sh_expect 1 "curl -n 10.0.2.2:$NET_P3 http://fake.test:$NET_HTTP/hello" '^hello-http$'
+    sh_expect 1 "curl http://fake.test:$NET_HTTP/hello" '^hello-http$'
+    sh_block "curl -o /tmp/nf.txt http://10.0.2.2:$NET_HTTP/notfound" none '^sh: curl:' '^curl:'
+    sh_expect 1 "cat /tmp/nf.txt" '^not-found$'
+    sh_expect 1 "curl http://10.0.2.2:$NET_TCP_CLOSED/" '^curl: connect failed$' '^sh: curl: exited with status 1$'
+    sh_expect 1 "curl ftp://example.test/" '^curl: unsupported scheme$' '^sh: curl: exited with status 1$'
+    sh_block "curl" each '^curl: usage: curl \[options\] URL$' '^sh: curl: exited with status 2$'
+    if [ "${NET_CURL_OK:-0}" != 1 ] \
+        || ! grep -q '^host: http ok$' build/http.out \
+        || ! grep -q '^host: dns ok$' build/curl_dns.out \
+        || grep -q '^host: FAIL' build/http.out build/curl_dns.out; then
+        echo "test: FAIL - host: curl DNS/HTTP helpers did not complete cleanly"
+        status=1
+    fi
+    http_reqs=$(grep -c -E '^host: http (GET|HEAD) ' build/http.out 2>/dev/null || true)
+    if [ "$http_reqs" -ne 19 ] \
+        || [ "$(grep -c '^host: http HEAD /hello 200$' build/http.out 2>/dev/null || true)" -ne 1 ] \
+        || [ "$(grep -c '^host: http GET /redir-loop 302$' build/http.out 2>/dev/null || true)" -ne 6 ]; then
+        echo "test: FAIL - host: HTTP server served $http_reqs requests (expected 19; 1 HEAD, 6 redir-loop)"
+        status=1
+    fi
+    if [ "$(log_count '^dns 10\.0\.2\.3$')" -lt 2 ] \
+        || [ "$(log_count '^gw 10\.0\.2\.2$')" -lt 2 ] \
+        || [ "$(log_count '^ip 10\.0\.2\.15$')" -lt 2 ] \
+        || [ "$(log_count '^hello-http$')" -lt 12 ] \
+        || [ "$(log_count '^chunk-one$')" -lt 2 ] \
+        || [ "$(log_count '^chunk-two$')" -lt 2 ] \
+        || [ "$(log_count '^HTTP/1\.1 200 OK')" -lt 4 ] \
+        || [ "$(log_count '^X-Test: basalt')" -lt 4 ] \
+        || [ "$(log_count '^not-found$')" -lt 2 ] \
+        || [ "$(log_count '^512 512 32768 /tmp/h\.bin$')" -lt 2 ] \
+        || [ "$(log_count '^curl: https not supported (no TLS)$')" -lt 4 ] \
+        || [ "$(log_count '^curl: unsupported scheme$')" -lt 2 ] \
+        || [ "$(log_count '^curl: connect failed$')" -lt 2 ] \
+        || [ "$(log_count '^curl: too many redirects$')" -lt 2 ] \
+        || [ "$(log_count '^curl: usage: curl \[options\] URL$')" -lt 2 ] \
+        || [ "$(log_count '^sh: curl: exited with status 1$')" -lt 12 ] \
+        || [ "$(log_count '^sh: curl: exited with status 2$')" -lt 2 ]; then
+        echo "test: FAIL - P13.1 curl markers missing from a warm-up or measured net session"
+        status=1
+    fi
+    cat build/udp_echo.out build/udp_recv.out build/tcp_echo.out build/tcp_http.out build/tcp_connect.out build/http.out build/curl_dns.out
 fi
 
 fi
