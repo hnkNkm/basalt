@@ -91,10 +91,18 @@ static CTRL_R: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::
 /// Global PS/2 kana-mode flag (default off). Only the keyboard driver and
 /// `SYS_IOCTL` (`TIOCGKANA`/`TIOCSKANA`) touch it, under the BKL.
 static KANA_MODE: AtomicBool = AtomicBool::new(false);
-/// Pending romaji prefix: byte 0 at bits 0..7, byte 1 at bits 8..15, length
-/// at bits 16..23. At most two lowercase ASCII letters (a candidate is always
-/// a proper prefix of a 1..=3-letter table entry).
+/// Pending PS/2 romaji prefix: byte 0 at bits 0..7, byte 1 at bits 8..15,
+/// length at bits 16..23. At most two lowercase ASCII letters (a candidate is
+/// always a proper prefix of a 1..=3-letter table entry).
 static IME_PENDING: AtomicU32 = AtomicU32::new(0);
+/// Serial romaji IME flag (default off), toggled by NUL on COM1 (Ctrl+Space
+/// in the host terminal / QEMU stdio). Independent of the PS/2 `KANA_MODE`,
+/// except that turning PS/2 kana off (`kana off` / `TIOCSKANA` 0) disables it
+/// too.
+static SERIAL_IME: AtomicBool = AtomicBool::new(false);
+/// Pending serial romaji prefix (same encoding as `IME_PENDING`), kept
+/// separate so PS/2 and serial input never combine into one word.
+static SERIAL_PENDING: AtomicU32 = AtomicU32::new(0);
 
 /// Kana IME table: each entry packs the romaji key (up to 3 lowercase
 /// letters, 5 bits each in bits 0..14, length in bits 15..17) and the output
@@ -253,12 +261,12 @@ static KANA_TABLE: &[u64] = &[
     ent(b"ryo", 0x308A, 0x3087),
 ];
 
-fn pending_get() -> ([u8; 2], usize) {
-    let v = IME_PENDING.load(Ordering::Relaxed);
+fn pending_get(p: &AtomicU32) -> ([u8; 2], usize) {
+    let v = p.load(Ordering::Relaxed);
     ([v as u8, (v >> 8) as u8], ((v >> 16) & 3) as usize)
 }
 
-fn pending_set(bytes: &[u8]) {
+fn pending_set(p: &AtomicU32, bytes: &[u8]) {
     debug_assert!(bytes.len() <= 2);
     let mut v = (bytes.len() as u32) << 16;
     if !bytes.is_empty() {
@@ -267,11 +275,11 @@ fn pending_set(bytes: &[u8]) {
     if bytes.len() > 1 {
         v |= (bytes[1] as u32) << 8;
     }
-    IME_PENDING.store(v, Ordering::Relaxed);
+    p.store(v, Ordering::Relaxed);
 }
 
-fn pending_clear() {
-    IME_PENDING.store(0, Ordering::Relaxed);
+fn pending_clear(p: &AtomicU32) {
+    p.store(0, Ordering::Relaxed);
 }
 
 /// Global PS/2 kana mode (`TIOCGKANA`).
@@ -280,16 +288,32 @@ pub fn kana_mode() -> bool {
 }
 
 /// Set the global PS/2 kana mode (`TIOCSKANA`). Toggling clears any
-/// uncommitted romaji prefix silently.
+/// uncommitted romaji prefix silently. Turning the mode off also disables the
+/// serial romaji IME (and clears its pending prefix).
 pub fn set_kana_mode(on: bool) {
-    pending_clear();
+    pending_clear(&IME_PENDING);
     KANA_MODE.store(on, Ordering::Relaxed);
+    if !on {
+        set_serial_ime(false);
+    }
 }
 
-/// Toggle the global PS/2 kana mode (Ctrl+Space in `on_irq`). Clears any
-/// uncommitted romaji prefix and emits no input byte/event.
+/// Toggle the global PS/2 kana mode (Ctrl+Space / Ctrl+Shift+Space / F2 in
+/// `on_irq`). Clears any uncommitted romaji prefix and emits no input
+/// byte/event.
 pub fn toggle_kana_mode() {
     set_kana_mode(!kana_mode());
+}
+
+/// Enable/disable the serial romaji IME (NUL on COM1 toggles it). Clears the
+/// serial pending prefix and emits no input byte/event.
+fn set_serial_ime(on: bool) {
+    pending_clear(&SERIAL_PENDING);
+    SERIAL_IME.store(on, Ordering::Relaxed);
+}
+
+fn toggle_serial_ime() {
+    set_serial_ime(!SERIAL_IME.load(Ordering::Relaxed));
 }
 
 fn emit_bytes(bytes: &[u8]) {
@@ -360,12 +384,12 @@ fn emit_romaji(cp1: u32, cp2: u32) {
 /// Handle one lowercase ASCII letter in kana mode: complete a table entry,
 /// extend a pending prefix, emit small っ on a doubled consonant, or commit
 /// `n`/flush pending letters literally.
-fn ime_lower(c: u8) {
-    let (pending, plen) = pending_get();
+fn ime_lower(p: &AtomicU32, c: u8) {
+    let (pending, plen) = pending_get(p);
     if plen == 1 && pending[0] == b'n' {
         if c == b'n' {
             emit_cp(0x3093); // ん (nn)
-            pending_clear();
+            pending_clear(p);
             return;
         }
         let vowel_or_y = matches!(c, b'a' | b'i' | b'u' | b'e' | b'o' | b'y');
@@ -373,8 +397,8 @@ fn ime_lower(c: u8) {
             // Standalone n before a consonant commits ん, then the key is
             // processed from an empty prefix.
             emit_cp(0x3093);
-            pending_clear();
-            ime_lower(c);
+            pending_clear(p);
+            ime_lower(p, c);
             return;
         }
     }
@@ -388,11 +412,11 @@ fn ime_lower(c: u8) {
     cand[plen] = c;
     if let Some((cp1, cp2)) = kana_lookup(&cand[..clen]) {
         emit_romaji(cp1, cp2);
-        pending_clear();
+        pending_clear(p);
         return;
     }
     if kana_prefix_exists(&cand[..clen]) {
-        pending_set(&cand[..clen]);
+        pending_set(p, &cand[..clen]);
         return;
     }
     // Doubled consonant: っ and keep the consonant pending (kk -> っk).
@@ -403,7 +427,7 @@ fn ime_lower(c: u8) {
     // t + c: っ followed by a pending c (matchi -> まっち via ch).
     if plen == 1 && pending[0] == b't' && c == b'c' {
         emit_cp(0x3063);
-        pending_set(b"c");
+        pending_set(p, b"c");
         return;
     }
     if plen > 0 {
@@ -414,8 +438,8 @@ fn ime_lower(c: u8) {
             emit_ascii(pending[j]);
             j += 1;
         }
-        pending_clear();
-        ime_lower(c);
+        pending_clear(p);
+        ime_lower(p, c);
         return;
     }
     // A lone lowercase letter with no romaji entry/prefix (e.g. l/q/v/x)
@@ -434,27 +458,27 @@ fn ime_lower(c: u8) {
 ///   queues a newline;
 /// - Backspace cancels a pending prefix without queuing 0x08, else queues
 ///   0x08 (handled in `on_irq`).
-fn kana_key(c: u8) {
+fn kana_key(p: &AtomicU32, c: u8) {
     if c == 0x1b {
-        pending_clear();
+        pending_clear(p);
         emit_ascii(0x1b);
         return;
     }
     if c.is_ascii_lowercase() {
-        ime_lower(c);
+        ime_lower(p, c);
         return;
     }
-    let (pending, plen) = pending_get();
+    let (pending, plen) = pending_get(p);
     if plen == 1 && pending[0] == b'n' {
         emit_cp(0x3093);
-        pending_clear();
+        pending_clear(p);
     } else if plen > 0 {
         let mut j = 0;
         while j < plen {
             emit_ascii(pending[j]);
             j += 1;
         }
-        pending_clear();
+        pending_clear(p);
     }
     if c == b'-' {
         emit_cp(0x30FC); // ー
@@ -463,18 +487,18 @@ fn kana_key(c: u8) {
     }
 }
 
-fn kana_enter() {
-    let (pending, plen) = pending_get();
+fn kana_enter(p: &AtomicU32) {
+    let (pending, plen) = pending_get(p);
     if plen == 1 && pending[0] == b'n' {
         emit_cp(0x3093);
-        pending_clear();
+        pending_clear(p);
     } else if plen > 0 {
         let mut j = 0;
         while j < plen {
             emit_ascii(pending[j]);
             j += 1;
         }
-        pending_clear();
+        pending_clear(p);
     }
 }
 
@@ -510,12 +534,31 @@ pub fn flush() {
 /// Feed one byte received on COM1 through the same path as a translated
 /// scancode. CR/LF both complete a line, DEL and BS both delete, ETX goes
 /// through `process::on_interrupt_key`, and all other control bytes are
-/// dropped. UTF-8 bytes (`>= 0x80`) pass through unchanged as data; serial
-/// input bypasses the kana IME and discards any uncommitted PS/2 romaji
-/// prefix so the two input paths cannot combine. Producer side only (IRQ4,
-/// IF=0).
+/// dropped. UTF-8 bytes (`>= 0x80`) pass through unchanged as data. Serial
+/// input always discards any uncommitted PS/2 romaji prefix so the two paths
+/// cannot combine.
+///
+/// NUL (0x00, what Ctrl+Space delivers in the host terminal / QEMU stdio)
+/// silently toggles the serial romaji IME and clears its pending prefix; it
+/// emits no data byte or `INPUT_KEY`. While that IME is on (default off),
+/// lowercase ASCII runs through the same romaji->hiragana state machine as
+/// the PS/2 IME with a separate pending prefix; other printable ASCII flushes
+/// pending and is emitted (`-` becomes ー), Enter flushes pending and queues a
+/// newline, BS/DEL cancel a pending prefix without queuing 0x08, ESC cancels
+/// pending and queues ESC, UTF-8 clears pending and passes through unchanged,
+/// and other C0 bytes clear pending and follow their normal path. With the
+/// serial IME off, serial input bypasses the kana IME exactly as before.
+/// Producer side only (IRQ4, IF=0).
 pub fn inject_serial(b: u8) {
-    pending_clear();
+    pending_clear(&IME_PENDING);
+    if b == 0x00 {
+        toggle_serial_ime();
+        return;
+    }
+    if SERIAL_IME.load(Ordering::Relaxed) {
+        inject_serial_ime(b);
+        return;
+    }
     match b {
         0x03 => ctrl_c(),
         0x1a => ctrl_z(),
@@ -526,6 +569,43 @@ pub fn inject_serial(b: u8) {
         b if b >= 0x80 => RING.push(b),
         b if b == b' ' || b.is_ascii_graphic() => RING.push(b),
         _ => {}
+    }
+}
+
+/// Serial-side romaji IME byte dispatch (enabled by NUL on COM1). IRQ4 only
+/// (IF=0, BKL); uses atomics plus the input ring/event queue, no allocation.
+fn inject_serial_ime(b: u8) {
+    match b {
+        0x03 => {
+            pending_clear(&SERIAL_PENDING);
+            ctrl_c();
+        }
+        0x1a => {
+            pending_clear(&SERIAL_PENDING);
+            ctrl_z();
+        }
+        0x0d | 0x0a => {
+            kana_enter(&SERIAL_PENDING);
+            RING.push(b'\n');
+        }
+        0x08 | 0x7f => {
+            if pending_get(&SERIAL_PENDING).1 > 0 {
+                pending_clear(&SERIAL_PENDING);
+            } else {
+                RING.push(0x08);
+            }
+        }
+        // ESC is data for a raw tty (and is ignored by both shells).
+        0x1b => {
+            pending_clear(&SERIAL_PENDING);
+            RING.push(0x1b);
+        }
+        b if b >= 0x80 => {
+            pending_clear(&SERIAL_PENDING);
+            RING.push(b);
+        }
+        b if b == b' ' || b.is_ascii_graphic() => kana_key(&SERIAL_PENDING, b),
+        _ => pending_clear(&SERIAL_PENDING),
     }
 }
 
@@ -572,8 +652,8 @@ pub fn on_irq() {
         0x0e => {
             // Kana mode: Backspace cancels a pending romaji prefix first;
             // otherwise it queues the erase byte as usual.
-            if KANA_MODE.load(Ordering::Relaxed) && pending_get().1 > 0 {
-                pending_clear();
+            if KANA_MODE.load(Ordering::Relaxed) && pending_get(&IME_PENDING).1 > 0 {
+                pending_clear(&IME_PENDING);
             } else {
                 RING.push(0x08);
                 crate::input::key(0x08);
@@ -581,7 +661,7 @@ pub fn on_irq() {
         }
         0x1c => {
             if KANA_MODE.load(Ordering::Relaxed) {
-                kana_enter();
+                kana_enter(&IME_PENDING);
             }
             RING.push(b'\n');
             crate::input::key(b'\n' as u32);
@@ -590,16 +670,22 @@ pub fn on_irq() {
         0x2e if ctrl => ctrl_c(),
         // Ctrl+Z: stop the foreground process group (SIGTSTP).
         0x2c if ctrl => ctrl_z(),
-        // Ctrl+Space (make code 0x39 only; break codes returned above):
-        // toggle the global kana/IME mode silently. No space byte or
-        // INPUT_KEY event is emitted for either Ctrl.
+        // F2 (make code 0x3c) is an alternate silent kana toggle; hosts
+        // usually do not reserve it. Like Ctrl+Space it acts on make codes
+        // only (break 0xbc returns above); F2 typematic repeats would toggle
+        // on every repeat.
+        0x3c => toggle_kana_mode(),
+        // Ctrl+Space / Ctrl+Shift+Space (make code 0x39 only; break codes
+        // returned above): toggle the global kana/IME mode silently. No
+        // space byte or INPUT_KEY event is emitted for either Ctrl; Shift
+        // does not change the toggle.
         0x39 if ctrl => toggle_kana_mode(),
         _ => {
             if let Some(c) = lookup(sc, SHIFT.load(Ordering::Relaxed)) {
                 // Other Ctrl+letter combinations are dropped.
                 if !(ctrl && c.is_ascii_alphabetic()) {
                     if KANA_MODE.load(Ordering::Relaxed) && !ctrl {
-                        kana_key(c);
+                        kana_key(&IME_PENDING, c);
                     } else {
                         RING.push(c);
                         crate::input::key(c as u32);

@@ -560,6 +560,16 @@ send_ctrl_space() {
     printf 'sendkey ctrl-spc\n' >&3
     sleep "$KEY_DELAY"
 }
+# send_f2: PS/2 F2 (alternate kana/IME toggle; emits no input).
+send_f2() {
+    printf 'sendkey f2\n' >&3
+    sleep "$KEY_DELAY"
+}
+# send_ctrl_shift_space: PS/2 Ctrl+Shift+Space (alternate kana/IME toggle).
+send_ctrl_shift_space() {
+    printf 'sendkey ctrl-shift-spc\n' >&3
+    sleep "$KEY_DELAY"
+}
 
 # Type a command over COM1, then press Enter (part of the line).
 send_keys() {
@@ -1452,6 +1462,95 @@ sh_japanese_session() {
     sh_tty_canon_finish "ctrl-space clears pending" || return 1
     send_ctrl_space
     sh_cmd "kana status" || return 1
+
+    # F2 is an alternate silent PS/2 kana toggle (hosts usually do not
+    # reserve it): partial serial line + F2 + rest -> exact `a b`, no stray
+    # byte/event.
+    before=$(sh_prompt_count)
+    printf 'echo a' >&4
+    send_f2
+    printf ' b\n' >&4
+    wait_sh_prompt $((before + 1)) "F2 partial line" || return 1
+    sh_cmd "kana status" || return 1
+    # F2 on: PS/2 gakkou -> がっこう.
+    sh_tty_canon_start || return 1
+    send_text "gakkou"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "f2 kana on" || return 1
+    # F2 off: PS/2 ascii stays ascii and status reports off.
+    send_f2
+    sh_tty_canon_start || return 1
+    send_text "xyz"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "f2 kana off ascii" || return 1
+    sh_cmd "kana status" || return 1
+    # F2 clears a pending romaji prefix: s (pending), F2 off, x (ASCII),
+    # F2 on, a -> あ => xあ.
+    sh_tty_canon_start || return 1
+    send_f2
+    send_text "s"
+    send_f2
+    send_text "x"
+    send_f2
+    send_text "a"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "f2 clears pending" || return 1
+    send_f2
+
+    # Ctrl+Shift+Space also toggles silently (hosts may reserve Ctrl+Space).
+    before=$(sh_prompt_count)
+    printf 'echo a' >&4
+    send_ctrl_shift_space
+    printf ' b\n' >&4
+    wait_sh_prompt $((before + 1)) "Ctrl+Shift+Space partial line" || return 1
+    sh_cmd "kana status" || return 1
+    # On: PS/2 shain -> しゃいん.
+    sh_tty_canon_start || return 1
+    send_text "shain"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "ctrl-shift-space kana on" || return 1
+    # Off: Shift release must not stick; PS/2 qwe stays lowercase and status
+    # reports off.
+    send_ctrl_shift_space
+    sh_tty_canon_start || return 1
+    send_text "qwe"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    sh_tty_canon_finish "ctrl-shift-space kana off ascii" || return 1
+    sh_cmd "kana status" || return 1
+
+    # Serial romaji IME: Ctrl+Space in the host terminal / QEMU stdio sends
+    # NUL on COM1. One NUL toggles the serial IME on silently; serial
+    # lowercase romaji then converts like PS/2 (spaces, nn, -, pending n
+    # flushed by space/Enter, digits, uppercase and UTF-8 pass through).
+    sh_tty_canon_start || return 1
+    printf '\000' >&4
+    printf 'nihongo kanji gakkou shain nn ko-hi hon 123 ABC 日本語\n' >&4
+    sh_tty_canon_finish "serial IME romaji line" || return 1
+    # Pending prefix Backspace over serial cancels `k` without an erase
+    # byte; a normal DEL then deletes ASCII x; i -> い.
+    printf '\000' >&4
+    sh_tty_canon_start || return 1
+    printf '\000' >&4
+    printf 'k\177x\177i\n' >&4
+    sh_tty_canon_finish "serial IME pending backspace" || return 1
+    # NUL again toggles the serial IME off: serial ASCII is unchanged and the
+    # PS/2 kana mode was never touched by the serial toggles.
+    printf '\000' >&4
+    sh_cmd "echo serial-ime-off" || return 1
+    sh_cmd "kana status" || return 1
+    # While the serial IME is on, `kana off` typed via PS/2 turns both off
+    # (documented): the following serial ASCII command is not converted.
+    printf '\000' >&4
+    before=$(sh_prompt_count)
+    send_text "kana off"
+    printf 'sendkey ret\n' >&3
+    wait_sh_prompt $((before + 1)) "kana off clears serial IME" || return 1
+    sh_cmd "echo serial-off-by-kana" || return 1
 }
 
 # sh_exit: type `exit` (status 0), wait for the kernel prompt.
@@ -3399,7 +3498,10 @@ sh_expect 1 "cat /tmp/jp2.txt" '^こんにちは$'
 sh_expect 1 "sh /tmp/knotty.sh < demo.txt" '^\$ kana$' '^sh: kana: not a tty$' '^sh: script /tmp/knotty\.sh done$'
 sh_expect 1 "kana on" '^kana: on$'
 sh_expect 1 "kana off" '^kana: off$'
+sh_expect 2 "kana off" '^kana: off$'
 sh_expect 1 "echo ascii-after-kana-off" '^ascii-after-kana-off$'
+sh_expect 1 "echo serial-ime-off" '^serial-ime-off$'
+sh_expect 1 "echo serial-off-by-kana" '^serial-off-by-kana$'
 
 # Shell vars/loops, UTF-8 filenames (tmpfs + FAT LFN), and text tools from
 # tests/jptools.sh (warm-up + measured; the script cleans everything up).
@@ -3469,13 +3571,28 @@ sh_expect 2 "kana status" '^kana: off$'
 sh_expect 3 "kana status" '^kana: off$'
 sh_expect 4 "kana status" '^kana: off$'
 sh_expect 5 "kana status" '^kana: off$'
+sh_expect 6 "kana status" '^kana: on$'
+sh_expect 7 "kana status" '^kana: off$'
+sh_expect 8 "kana status" '^kana: on$'
+sh_expect 9 "kana status" '^kana: off$'
+sh_expect 10 "kana status" '^kana: off$'
 sh_expect 1 "echo a b" '^a b$'
-for ctrl_line in 'にほんご' 'abc' '日本語' 'aあ'; do
+sh_expect 2 "echo a b" '^a b$'
+sh_expect 3 "echo a b" '^a b$'
+for ctrl_line in 'にほんご' 'abc' '日本語' 'aあ' 'がっこう' 'xyz' 'xあ' 'しゃいん' 'qwe'; do
     if ! awk -v line="$ctrl_line" "$SHS"' ins && $0 == "ttyt: canon line " line {ok=1} END{exit ok?0:1}' "$LOG"; then
-        echo "test: FAIL - sh: Ctrl+Space IME test did not return 'ttyt: canon line $ctrl_line'"
+        echo "test: FAIL - sh: Ctrl+Space/PS/2 IME test did not return 'ttyt: canon line $ctrl_line'"
         status=1
     fi
 done
+if [ "$(grep -c '^ttyt: canon line にほんご かんじ がっこう しゃいん ん こーひ ほん 123 ABC 日本語$' "$LOG")" -ne 2 ]; then
+    echo "test: FAIL - sh: serial IME did not return the romaji line in warm-up and measured sessions"
+    status=1
+fi
+if [ "$(grep -c '^ttyt: canon line い$' "$LOG")" -ne 2 ]; then
+    echo "test: FAIL - sh: serial IME pending Backspace did not return 'い' in warm-up and measured sessions"
+    status=1
+fi
 
 # commit on Enter (line continues with x), candidate cycling, Backspace/Esc
 # cancel restore, longest-match leftovers, literal space, shell execution.

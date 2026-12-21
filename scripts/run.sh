@@ -41,6 +41,12 @@ if [ ! -f build/VARS.fd ]; then
     chmod u+w build/VARS.fd
 fi
 
+# Interactive input hint: QEMU's window uses the PS/2 keyboard/guest IME,
+# while the host terminal is the COM1 serial console (serial stdio).
+printf '%s\n' \
+    'run: focus the QEMU window to use the PS/2 keyboard/guest IME; toggle kana with Ctrl+Shift+Space or F2 (macOS may reserve Ctrl+Space for host input-source switching).' \
+    'run: in this host terminal (serial stdio) the PS/2 IME does not apply: Ctrl+Space sends NUL and toggles the serial romaji IME; host IME/paste UTF-8 passes through.' >&2
+
 exec qemu-system-x86_64 \
     -machine q35 -cpu max -smp "$SMP" -m 512M $NETARGS $ACCELARGS $QEMU_EXTRA \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
