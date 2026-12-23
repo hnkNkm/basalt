@@ -6,7 +6,8 @@ use crate::print;
 use alloc::string::String;
 use common::utf8_decode;
 
-const VERSION: &str = "os 0.1.0 (x86_64, hobby kernel)";
+/// The kernel version string (the `version` builtin and `/proc/version`).
+pub(crate) const VERSION: &str = "os 0.1.0 (x86_64, hobby kernel)";
 
 /// Init program started before the first kernel prompt (the user-space shell).
 const INIT_PATH: &str = "sh.elf";

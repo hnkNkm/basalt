@@ -136,7 +136,7 @@ fn status(out: &mut Out, info: &ProcInfo) {
 /// The fixed names (including `self`) followed by live pids in ascending
 /// order.
 pub fn list() -> Vec<(String, u32, bool)> {
-    let mut out: Vec<(String, u32, bool)> = ["meminfo", "uptime", "ps", "dmesg", "self"]
+    let mut out: Vec<(String, u32, bool)> = ["meminfo", "uptime", "ps", "dmesg", "version", "self"]
         .iter()
         .map(|name| (String::from(*name), 0, false))
         .collect();
@@ -183,7 +183,7 @@ pub fn list() -> Vec<(String, u32, bool)> {
 
 pub fn lookup(name: &str) -> Option<(u64, bool)> {
     match name {
-        "meminfo" | "uptime" | "ps" | "dmesg" => Some((0, false)),
+        "meminfo" | "uptime" | "ps" | "dmesg" | "version" => Some((0, false)),
         "self" => {
             let pid = try_current_pid()?;
             proc_info(pid)?;
@@ -222,6 +222,9 @@ pub fn open(name: &str) -> Result<Snapshot, VfsError> {
         "uptime" => {
             let (s, cs) = crate::timer::uptime_secs();
             let _ = writeln!(out, "up {}.{:02} s", s, cs);
+        }
+        "version" => {
+            let _ = write!(out, "{}", crate::shell::VERSION);
         }
         "ps" => ps(&mut out),
         "self" => {

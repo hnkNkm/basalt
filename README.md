@@ -376,6 +376,20 @@ P11 の GUI はカーネルにポリシーを置かない。`comp.elf` (manifest
 | `tr.elf` | `tr [-d] [-s] SET1 [SET2]`: バイト単位 (ASCII/C ロケール) の変換・削除・連続圧縮。`SET1 SET2` は SET2 が短ければ最後のバイトを繰り返す。`-d SET` 削除、`-s SET` 圧縮、`-s SET1 SET2` 変換+SET2 圧縮、`-ds SET1 SET2` 削除+SET2 圧縮。範囲 `a-z`、エスケープ (`\n`, `\t`, `\ooo` 等)、`[:alpha:]` 等のクラス。4 KiB ストリーム入出力、セット展開は 512 B 上限。set/usage エラーは 2、read/write は 1 | `HELLO WORLD` |
 | `xargs.elf` | `xargs [-0] [-n N] [-I STR] COMMAND [ARGS...]`: stdin を空白区切り (シングル/ダブルクォート、バックスラッシュ対応) または `-0` で NUL 区切りにして COMMAND の引数に追加し、最大 16 argv (COMMAND/ARGS 込み) で spawn。`-n N` は 1 回あたり最大 N トークン (上限に clamp)、`-I STR` は入力行 (または `-0` 項目) ごとに ARGS 中の全 STR を置換して 1 回実行。子の stdin は `/dev/null`。COMMAND は必須 (既定 echo は画像に無い)。トークン/引数 255 B 上限、引数なし入力では COMMAND を 1 回実行 (`-I` は 0 行なら実行しない)。未発見コマンドは 127、子の非 0 は 1、入力/クォートエラーは 1、usage 2 | `foo` |
 | `sed.elf` | `sed [-n] [-E] [-i] [-e SCRIPT]... [SCRIPT] [file...]`: ストリームエディタ。`s/PAT/REP/[g]` (任意の区切り文字、BRE 既定/`-E` ERE、`&` 全体、`\1`..`\9` 後方参照、`g` 全置換)、`d`、`p`、`q`、単一アドレス `N`/`$`/`/PAT/`。`-n` 自動出力抑制、`-i` は `ulib::AtomicFile` で各ファイルをアトミックに書き戻し (stdin 不可)。スクリプト 1 KiB/24 コマンド、行/置換後 16 KiB 上限、最終改行を保持。usage/スクリプト/正規表現エラーは 2、ファイル/IO エラーは 1 | `0ne` |
+| `env.elf` | 環境変数の一覧 (`env`、`SYS_ENV_DUMP` を 1 行 1 エントリ) または `NAME=value...` 適用後のコマンド実行 (`spawn`+`wait`、PATH は env の PATH・既定 `/:/bin`)。代入のみなら 0 で終了。`-i` なし (継承して変更のみ) | `T6=v` |
+| `printf.elf` | `printf FORMAT [ARGS...]`: ulib 共通書式エンジン (sh builtin と同一)。`%s %c %d %i %u %x %X %%` + FORMAT 内 `\n \t \r \\`。幅/精度なし。数値引数が整数でなければ `printf: invalid number` で 1 | `ext-7` |
+| `seq.elf` | `seq [FIRST [INC]] LAST`: 整数列。i64 のみ、10 万行上限 (`seq: too many` で 1)。降順は 2 引数形式で FIRST>LAST のとき自動 -1 | `1 2 3` |
+| `basename.elf` / `dirname.elf` | パス最終要素 (SUFFIX 除去) / 親ディレクトリ (`/` 最上位、`.` 裸名)。末尾スラッシュは畳む | `c.txt` / `/a/b` |
+| `mktemp.elf` | `mktemp [-d] [TEMPLATE]` (既定 `/tmp/tmp.XXXXXX`): 末尾の連続 `X` を `<pid16進>-<連番>` に置き換えて tmpfs に作成 (`-d` は mkdir)、名前を 1 行出力。`O_EXCL` が ABI に無いため一意性は pid 由来 (制限) | `/tmp/tmp.1f0-694` |
+| `uname.elf` | `uname [-a|-s|-m|-r]`: 既定/-s `basalt`、-m `x86_64`、-r/-a は `/proc/version` のカーネル版数行 | `basalt` |
+| `time.elf` | `time CMD...`: コマンドの前後 `uptime_ms` 差を stderr に `real <ms>ms` (1 write)。終了コードはコマンドの。値は実行ごとに変わる (10 ms 粒度、boot シャード sleep/uptime と同じ例外) | `real 3010ms` |
+| `timeout.elf` | `timeout SECONDS CMD...`: 期限切れに子を SIGKILL・回収して **124** (GNU 慣例)、そうでなければ子の終了コード。停止中の子も期限まで待つ (`wait_any`) | 124 |
+| `nohup.elf` | `nohup CMD...`: SIGHUP を無視 (`sig_ignore` は exec を越えて保持) して自身を CMD に `exec` 置換。`nohup.out` リダイレクトなし (stdout はそのまま、制限) | (exec 先の出力) |
+| `nl.elf` | `nl [FILE...]`: 全行を `%6d\t` で採番。引数なし/`-` は stdin。`-b` 系なし | `     1\talpha` |
+| `expr.elf` | `expr ARG...`: 共通算術エンジン (`user/src/arith.rs`、sh の `$((...))` と同一の演算子/優先順位/wrapping i64)。引数を空白結合して評価、結果 0 は終了コード 1 (POSIX)。名前は未定義エラー | `3` |
+| `md5sum.elf` | `md5sum [FILE...]` / `md5sum -`: RFC 1321 の自前実装 (ストリーミング固定状態、ヒープなし)。`<hex>␣␣<name>` (2 空白)。`-c` なし。stdin は明示 `-` | `0bee89b0...  -` |
+| `sha256sum.elf` | `sha256sum [FILE...]` / `sha256sum -`: tls クレートの SHA-256 (`tls::sha256`、関数単位 GC でこの ELF にのみリンク)。出力形式 md5sum と同じ | `edeaaff3...  -` |
+| `dd.elf` | `dd if=IN of=OUT [bs=N] [count=N] [skip=N] [seek=N]`: ブロックコピー (既定 bs 512、上限 1 MiB は実行中のみの 1 ヒープ確保)。skip/seek はブロック数。stderr に `N bytes in, M bytes out`。`conv` なし | `6 bytes in, 6 bytes out` |
 | `touch.elf` | `touch <path>...`: 各パスを `O_WRONLY\|O_CREAT` (trunc なし) で開き、無ければ空ファイルを作る。既存ファイルの内容とサイズは変えず、`SYS_UTIME` で mtime を更新する (FAT は 2 秒 UTC、tmpfs は厳密。devfs/procfs の拒否は無視)。ディレクトリ等の失敗は `touch: <path>: cannot create` で残りを続行し終了コード 1、引数なしは usage で 2 | なし |
 | `tee.elf` | `tee [-a] [file...]`: stdin を 4 KiB ずつ stdout と各ファイルへコピー (既定は作成/切り詰め、`-a` は追記、`-` は無視、最大 63 ファイル)。開けないファイルは `tee: <file>: cannot open`、書き込み失敗は `write error` で他へ継続し終了コード 1。stdin 読み込み失敗は終了コード 1、usage は 2 | stdout へ転送 |
 | `cmp.elf` | `cmp [-s] [-l] file1 file2`: 4 KiB ずつストリーム比較。既定は最初の差分を `<file1> <file2> differ: byte <N>, line <L>`、長さ違いは `EOF on <短い方>` で終了コード 1。`-s` は無出力で終了コードのみ、`-l` は各差分を `<offset> <octal1> <octal2>` (3 桁 8 進) で列挙し `-s` 併用時は無出力。同一は 0、差分/EOF は 1、open/read/usage エラーは 2 | `differ: byte N, line L` 等 |
