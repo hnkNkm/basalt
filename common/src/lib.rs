@@ -229,7 +229,7 @@ pub const SYS_GETCWD: u64 = 30;
 pub const CWD_MAX: usize = 255;
 
 /// `sigaction(sig, handler, restorer)`: set the disposition of `sig`
-/// (`SIG_HUP`, `SIGINT`, `SIGPIPE`, `SIGALRM`, `SIGUSR1`, `SIGTERM`, `SIGCHLD`, `SIGCONT`,
+/// (`SIG_HUP`, `SIGINT`, `SIGQUIT`, `SIGPIPE`, `SIGALRM`, `SIGUSR1`, `SIGTERM`, `SIGCHLD`, `SIGCONT`,
 /// `SIGTSTP`, `SIGTTIN`, `SIGTTOU`; `SIGKILL`, `SIGSTOP` and unknown numbers are -1). `handler` is `SIG_DFL` (0), `SIG_IGN` (1) or the user address of
 /// `extern "C" fn(signo)`; for a real handler `restorer` is the user address
 /// of the trampoline that executes `SYS_SIGRETURN` (the handler's return
@@ -405,6 +405,10 @@ pub struct SockAddr {
 /// Hangup (controlling terminal leader exit/`TIOCNOTTY`); default terminates.
 pub const SIG_HUP: u64 = 1;
 pub const SIGINT: u64 = 2;
+/// Quit request; default terminates (131 = 128 + 3). Catchable, ignorable
+/// and blockable like `SIGTERM`; no generator is wired to it yet (nothing
+/// interprets Ctrl-`\`), it is deliverable through `kill`.
+pub const SIGQUIT: u64 = 3;
 pub const SIGKILL: u64 = 9;
 pub const SIGUSR1: u64 = 10;
 /// Broken pipe / socket peer gone; default terminates (141). Generated on a

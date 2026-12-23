@@ -49,6 +49,9 @@
 //! 29. a child with the default SIGALRM disposition dies with 142.
 //! 30. `fork` does not inherit the parent's alarm (the child's alarm(0) is 0
 //!     and the parent's is still armed).
+//! 31. SIGQUIT is supported: a sleeping child dies of the default action
+//!     with 131, a handler runs before `kill` returns, and `SIG_IGN` drops
+//!     it.
 //!
 //! Prints `sigt: in handler` once and `sig: ok`, or `sig: FAIL <n>` (exit 1).
 //! The same binary is its own helper: `sigt.elf exit0`, `read`, `badrip`,
@@ -67,8 +70,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use ulib::{
     alarm, arg, close, dup, dup2, exec, exit, fork, getpid, kill, pipe, puts, read, sig_bit,
     sig_default, sig_ignore, sigaction, sigaction_raw, sigprocmask, sleep_ms, spawn, uptime_ms,
-    wait, wait_nohang, write, Line, SigFrame, SIGALRM, SIGCHLD, SIGINT, SIGKILL, SIGPIPE, SIGTERM,
-    SIGUSR1, SIG_BLOCK, SIG_HUP, SIG_SETMASK, SIG_UNBLOCK, STDIN_FILENO, STDOUT_FILENO,
+    wait, wait_nohang, write, Line, SigFrame, SIGALRM, SIGCHLD, SIGINT, SIGKILL, SIGPIPE, SIGQUIT,
+    SIGTERM, SIGUSR1, SIG_BLOCK, SIG_HUP, SIG_SETMASK, SIG_UNBLOCK, STDIN_FILENO, STDOUT_FILENO,
     SYS_SIGRETURN,
 };
 
@@ -93,6 +96,8 @@ static MAXD: AtomicU64 = AtomicU64::new(0);
 /// SIGPIPE handler count (check 25) and SIGALRM handler count (checks 27-28).
 static PIPE_RUNS: AtomicU64 = AtomicU64::new(0);
 static ALRM_RUNS: AtomicU64 = AtomicU64::new(0);
+/// SIGQUIT handler count (check 31).
+static QUIT_RUNS: AtomicU64 = AtomicU64::new(0);
 
 const HANDLER_MSG: &[u8] = b"sigt: in handler\n";
 
@@ -136,6 +141,10 @@ extern "C" fn on_int(_sig: u64) {
 
 extern "C" fn on_pipe(_sig: u64) {
     PIPE_RUNS.fetch_add(1, Ordering::SeqCst);
+}
+
+extern "C" fn on_quit(_sig: u64) {
+    QUIT_RUNS.fetch_add(1, Ordering::SeqCst);
 }
 
 extern "C" fn on_alrm(_sig: u64) {
@@ -521,9 +530,12 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     check(sigprocmask(SIG_BLOCK, 0) == 0, 15);
 
     // 19: a bad `how` and a set bit naming no supported signal are -1 and
-    // change nothing (signal 3 = SIGQUIT is not implemented).
+    // change nothing. SIGQUIT (signal 3) is supported: blocking and
+    // unblocking its bit works, bit 4 names no supported signal.
     check(sigprocmask(3, 0) == -1, 19);
     check(sigprocmask(SIG_BLOCK, sig_bit(3)) == -1, 19);
+    check(sigprocmask(SIG_BLOCK, 0) == 0, 19);
+    check(sigprocmask(SIG_BLOCK, sig_bit(4)) == -1, 19);
     check(sigprocmask(SIG_BLOCK, 0) == 0, 19);
 
     // 16: SIGKILL is silently dropped from every applied set, and a child
@@ -719,6 +731,26 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     check(status_of(ignore_kid) == 0, 29);
     check(status_of(block_kid) == 0, 29);
     check(close(inw) == 0 && close(rdr) == 0, 28);
+
+    // 31: SIGQUIT is a supported signal: a sleeping child dies of the
+    // default action with 131, a handler runs before `kill` returns, and
+    // `SIG_IGN` drops it.
+    let kid = fork();
+    check(kid >= 0, 31);
+    if kid == 0 {
+        sleep_ms(100_000);
+        exit(0);
+    }
+    check(kill(kid as u64, SIGQUIT) == 0, 31);
+    check(status_of(kid) == 131, 31);
+    check(sigaction(SIGQUIT, on_quit) == 0, 31);
+    QUIT_RUNS.store(0, Ordering::SeqCst);
+    check(kill(getpid() as u64, SIGQUIT) == 0, 31);
+    check(QUIT_RUNS.load(Ordering::SeqCst) == 1, 31);
+    check(sig_ignore(SIGQUIT) == 0, 31);
+    check(kill(getpid() as u64, SIGQUIT) == 0, 31);
+    check(QUIT_RUNS.load(Ordering::SeqCst) == 1, 31);
+    check(sig_default(SIGQUIT) == 0, 31);
 
     puts("sig: ok\n");
     exit(0)

@@ -445,6 +445,7 @@ fn sig_valid(sig: u64) -> bool {
         sig,
         SIG_HUP
             | SIGINT
+            | SIGQUIT
             | SIGKILL
             | SIGUSR1
             | SIGPIPE
@@ -462,6 +463,7 @@ fn sig_valid(sig: u64) -> bool {
 /// Bit mask of every supported signal.
 const SIG_MASK: u32 = (1 << SIG_HUP)
     | (1 << SIGINT)
+    | (1 << SIGQUIT)
     | (1 << SIGKILL)
     | (1 << SIGUSR1)
     | (1 << SIGPIPE)
