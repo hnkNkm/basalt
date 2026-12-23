@@ -29,17 +29,18 @@ pub use common::{
     utf8_decode, utf8_encode, utf8_trim_incomplete_len, utf8_unit_len, wifcontinued, wifstopped,
     wstopsig, DirEnt, FbInfo, FsInfo, InputEvent, JdictEntry, PollFd, SigFrame, SockAddr, Stat,
     Statx, Termios, Utf8Accumulator, Utf8Feed, WaitSpec, Winsize, CONT_TAG, CWD_MAX,
-    DHCP_DEFAULT_LEASE_SECS, ECHO, ECHOE, FD_CLOEXEC, F_GETFD, F_SETFD, ICANON, INPUT_KEY,
-    INPUT_MOUSE, INPUT_MOUSE_BUTTON, INPUT_MOUSE_MOVE, INPUT_NONBLOCK, ISIG, JDICT_MAX_CANDIDATES,
-    JDICT_MAX_READING, JDICT_MAX_SUFFIX_BYTES, KIND_DIR, KIND_FILE, MAX_FDS, MAX_POLL_FDS,
-    MAX_WAIT_ANY, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, MSG_DONTWAIT, NSIG, O_APPEND, O_CLOEXEC,
-    O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT,
-    PROT_EXEC, PROT_READ, PROT_WRITE, RENAME_REPLACE, SEEK_CUR, SEEK_END, SEEK_SET, SHM_CREATE,
-    SIGALRM, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGPIPE, SIGQUIT,
-    SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_BLOCK, SIG_DFL, SIG_HUP, SIG_IGN,
-    SIG_SETMASK, SIG_UNBLOCK, SOCK_DGRAM, SOCK_STREAM, SPAWN_PGID_INHERIT, SPAWN_PGID_NEW,
-    SPAWN_PGID_NEW_FG, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, STOP_TAG, SYS_ACCEPT, SYS_ALARM,
-    SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT,
+    DHCP_DEFAULT_LEASE_SECS, ECHO, ECHOE, ENV_MAX, ENV_NAME_MAX, ENV_VALUE_MAX, FD_CLOEXEC,
+    F_GETFD, F_SETFD, ICANON, INPUT_KEY, INPUT_MOUSE, INPUT_MOUSE_BUTTON, INPUT_MOUSE_MOVE,
+    INPUT_NONBLOCK, ISIG, JDICT_MAX_CANDIDATES, JDICT_MAX_READING, JDICT_MAX_SUFFIX_BYTES,
+    KIND_DIR, KIND_FILE, MAX_FDS, MAX_POLL_FDS, MAX_WAIT_ANY, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES,
+    MSG_DONTWAIT, NSIG, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, POLLERR,
+    POLLHUP, POLLIN, POLLNVAL, POLLOUT, PROT_EXEC, PROT_READ, PROT_WRITE, RENAME_REPLACE, SEEK_CUR,
+    SEEK_END, SEEK_SET, SHM_CREATE, SIGALRM, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS,
+    SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1,
+    SIG_BLOCK, SIG_DFL, SIG_HUP, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SOCK_DGRAM, SOCK_STREAM,
+    SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDERR_FILENO, STDIN_FILENO,
+    STDOUT_FILENO, STOP_TAG, SYS_ACCEPT, SYS_ALARM, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE,
+    SYS_CONNECT, SYS_DUP, SYS_DUP2, SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET, SYS_EXEC, SYS_EXIT,
     SYS_FB_INFO, SYS_FCNTL, SYS_FORK, SYS_FS_INFO, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS,
     SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN, SYS_LSEEK,
     SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG, SYS_NET_MAC, SYS_OPEN, SYS_PING,
@@ -837,6 +838,34 @@ pub fn rmdir(path: &CStr) -> i64 {
 /// destination; [`RENAME_REPLACE`] replaces it.
 pub fn rename(src: &CStr, dst: &CStr, flags: u64) -> i64 {
     unsafe { raw_syscall(SYS_RENAME, src.as_ptr() as u64, dst.as_ptr() as u64, flags) as i64 }
+}
+
+/// `env_set(name, value)`: store `NAME=value` in this process's environment
+/// (an EMPTY value deletes the name). 0 or -1 (bad name/value, missing
+/// delete, full table, hostile pointer).
+pub fn env_set(name: &CStr, value: &CStr) -> i64 {
+    unsafe { raw_syscall(SYS_ENV_SET, name.as_ptr() as u64, value.as_ptr() as u64, 0) as i64 }
+}
+
+/// `env_get(name, buf)`: copy this process's value for `name` plus its NUL
+/// into `buf`; returns the value length without the NUL, or -1 (missing
+/// name, too-small buffer, hostile pointer).
+pub fn env_get(name: &CStr, buf: &mut [u8]) -> i64 {
+    unsafe {
+        raw_syscall(
+            SYS_ENV_GET,
+            name.as_ptr() as u64,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+        ) as i64
+    }
+}
+
+/// `env_dump(idx, buf)`: copy the idx-th used entry as `NAME=value` plus NUL
+/// (slot order); returns the line length without the NUL, 0 past the last
+/// entry, or -1 on bad arguments.
+pub fn env_dump(idx: u64, buf: &mut [u8]) -> i64 {
+    unsafe { raw_syscall(SYS_ENV_DUMP, idx, buf.as_mut_ptr() as u64, buf.len() as u64) as i64 }
 }
 
 /// `sync()`: flush dirty FAT nodes/copies and the AHCI write cache.

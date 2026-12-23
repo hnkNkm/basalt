@@ -40,19 +40,20 @@
 
 use core::arch::asm;
 use ulib::{
-    chdir, close, dup, dup2, exit, fcntl_getfd, fcntl_setfd, fork, fs_info, getdents, getpgid,
-    getpid, getsid, kill, lseek, mkdir, mmap, munmap, open_cstr, pipe, pipe_flags, raw_syscall,
-    read, rmdir, setpgid, setsid, sig_bit, sig_default, sig_ignore, sigaction_raw, sigprocmask,
-    stat, statx, tcgetpgrp, tcgets, tcsets, tiocgkana, tiocgpgrp, tiocgwinsz, tiocskana, tiocspgrp,
-    unlink, utime, wait, wait_nohang, write, yield_now, DirEnt, FsInfo, Stat, Statx, Termios,
-    Winsize, ECHO, ECHOE, FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, O_APPEND,
-    O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, RENAME_REPLACE,
-    SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGPIPE, SIGQUIT, SIGTTOU, SIGUSR1, SIG_BLOCK,
-    SIG_UNBLOCK, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_FCNTL,
-    SYS_FS_INFO, SYS_GETCWD, SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ,
-    SYS_RENAME, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_STATX, SYS_SYNC, SYS_UNLINK,
-    SYS_UTIME, SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCSKANA,
-    TIOCSPGRP, VEOF, VERASE, VKILL, VMIN, VTIME,
+    chdir, close, dup, dup2, env_dump, env_get, env_set, exit, fcntl_getfd, fcntl_setfd, fork,
+    fs_info, getdents, getpgid, getpid, getsid, kill, lseek, mkdir, mmap, munmap, open_cstr, pipe,
+    pipe_flags, raw_syscall, read, rmdir, setpgid, setsid, sig_bit, sig_default, sig_ignore,
+    sigaction_raw, sigprocmask, spawn, stat, statx, tcgetpgrp, tcgets, tcsets, tiocgkana,
+    tiocgpgrp, tiocgwinsz, tiocskana, tiocspgrp, unlink, utime, wait, wait_nohang, write,
+    yield_now, DirEnt, FsInfo, Stat, Statx, Termios, Winsize, ECHO, ECHOE, ENV_MAX, ENV_NAME_MAX,
+    ENV_VALUE_MAX, FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, O_APPEND, O_CLOEXEC,
+    O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, RENAME_REPLACE, SEEK_CUR,
+    SEEK_END, SEEK_SET, SIGKILL, SIGPIPE, SIGQUIT, SIGTTOU, SIGUSR1, SIG_BLOCK, SIG_UNBLOCK,
+    SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET,
+    SYS_EXEC, SYS_FCNTL, SYS_FS_INFO, SYS_GETCWD, SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN,
+    SYS_PIPE, SYS_READ, SYS_RENAME, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_STATX,
+    SYS_SYNC, SYS_UNLINK, SYS_UTIME, SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP,
+    TIOCGWINSZ, TIOCSKANA, TIOCSPGRP, VEOF, VERASE, VKILL, VMIN, VTIME,
 };
 
 /// A kernel-text pointer and an address no user mapping covers.
@@ -1492,6 +1493,145 @@ pub extern "C" fn _start() -> ! {
     );
     check(stat(c"demo.txt", &mut st) == 0 && st.size == 73, 348);
     check(rmdir(c"FDT.RD") == 0, 348);
+
+    // 349. env_set/env_get round trip, in-place replace, empty-value delete
+    // and strict missing-delete.
+    let mut vbuf = [0u8; ENV_VALUE_MAX + 1];
+    check(
+        env_set(c"FDT_A", c"one") == 0 && env_get(c"FDT_A", &mut vbuf) == 3,
+        349,
+    );
+    check(&vbuf[..3] == b"one", 349);
+    check(
+        env_set(c"FDT_A", c"two") == 0 && env_get(c"FDT_A", &mut vbuf) == 3,
+        349,
+    );
+    check(&vbuf[..3] == b"two", 349);
+    check(
+        env_set(c"FDT_A", c"") == 0 && env_get(c"FDT_A", &mut vbuf) == -1,
+        349,
+    );
+    check(env_set(c"FDT_MISSING", c"") == -1, 349);
+    check(env_get(c"FDT_MISSING", &mut vbuf) == -1, 349);
+
+    // 350. limits and hostile pointers: a too-small env_get length, a
+    // 32-byte name, a 256-byte value, '=' in a name, kernel/unmapped
+    // pointers, a read-only output page and the 17th distinct name are -1
+    // and change nothing.
+    let name32 = *b"0123456789abcdef0123456789abcdef";
+    let value256 = [b'v'; 256];
+    let mut name_buf = [0u8; 33];
+    name_buf[..32].copy_from_slice(&name32);
+    let mut value_buf = [0u8; 257];
+    value_buf[..256].copy_from_slice(&value256);
+    // A too-small env_get length writes nothing (before the table fills).
+    check(
+        env_set(c"FDT_S", c"abc") == 0 && env_get(c"FDT_S", &mut vbuf[..3]) == -1,
+        350,
+    );
+    check(env_get(c"FDT_S", &mut vbuf) == 3, 350); // the full buffer works
+    check(env_set(c"FDT_S", c"") == 0, 350);
+    for i in 0..ENV_MAX as u8 {
+        let mut nb = [0u8; 4];
+        nb[0] = b'E';
+        nb[1] = b'0' + i / 10;
+        nb[2] = b'0' + i % 10;
+        check(env_set(from_nul(&nb, 3), c"v") == 0, 350);
+    }
+    check(env_set(c"FDT_FULL", c"v") == -1, 350); // table full
+    check(
+        env_set(
+            core::ffi::CStr::from_bytes_until_nul(&name_buf).unwrap(),
+            c"v",
+        ) == -1,
+        350,
+    ); // 32-byte name
+    check(
+        env_set(
+            c"FDT_LONG",
+            core::ffi::CStr::from_bytes_until_nul(&value_buf).unwrap(),
+        ) == -1,
+        350,
+    ); // 256-byte value
+    check(env_set(c"A=B", c"v") == -1, 350); // '=' in a name
+    check(
+        unsafe {
+            raw_syscall(SYS_ENV_SET, KERNEL_PTR, c"x".as_ptr() as u64, 0) == ERR
+                && raw_syscall(SYS_ENV_SET, UNMAPPED_PTR, c"x".as_ptr() as u64, 0) == ERR
+                && raw_syscall(SYS_ENV_SET, c"X".as_ptr() as u64, KERNEL_PTR, 0) == ERR
+                && raw_syscall(SYS_ENV_SET, c"X".as_ptr() as u64, UNMAPPED_PTR, 0) == ERR
+        },
+        350,
+    );
+    check(
+        unsafe {
+            raw_syscall(SYS_ENV_GET, KERNEL_PTR, vbuf.as_mut_ptr() as u64, 8) == ERR
+                && raw_syscall(SYS_ENV_GET, UNMAPPED_PTR, vbuf.as_mut_ptr() as u64, 8) == ERR
+                && raw_syscall(SYS_ENV_GET, c"X".as_ptr() as u64, KERNEL_PTR, 8) == ERR
+                && raw_syscall(SYS_ENV_GET, c"X".as_ptr() as u64, UNMAPPED_PTR, 8) == ERR
+                && raw_syscall(SYS_ENV_GET, c"X".as_ptr() as u64, text, 8) == ERR
+        },
+        350,
+    );
+    check(
+        unsafe {
+            raw_syscall(SYS_ENV_DUMP, 0, KERNEL_PTR, 8) == ERR
+                && raw_syscall(SYS_ENV_DUMP, 0, UNMAPPED_PTR, 8) == ERR
+                && raw_syscall(SYS_ENV_DUMP, 0, text, 8) == ERR
+                && raw_syscall(SYS_ENV_DUMP, 999, vbuf.as_mut_ptr() as u64, 8) == ERR
+        },
+        350,
+    );
+    // The refusals above changed nothing: the table holds the E00..E15
+    // entries of this check only.
+    check(env_dump(ENV_MAX as u64, &mut vbuf) == 0, 350);
+    check(env_dump(ENV_MAX as u64 + 1, &mut vbuf) == -1, 350);
+
+    // 351. dump enumerates "NAME=value" lines in slot order and ends with 0.
+    let mut line = [0u8; ENV_NAME_MAX + ENV_VALUE_MAX + 1];
+    // Free the first E slot; the next insert reuses it, so FDT_A is the
+    // FIRST entry of the enumeration.
+    check(env_set(c"E00", c"") == 0, 351);
+    check(env_set(c"FDT_A", c"one") == 0, 351);
+    let n = env_dump(0, &mut line);
+    check(n == 9 && &line[..9] == b"FDT_A=one", 351);
+    check(line[9] == 0, 351);
+    let n = env_dump(1, &mut line);
+    check(n == 5 && &line[..5] == b"E01=v", 351);
+    check(line[5] == 0, 351);
+    check(env_dump(ENV_MAX as u64, &mut line) == 0, 351); // terminator
+    check(env_dump(0, &mut line[..5]) == -1, 351); // 9 bytes + NUL do not fit
+
+    // 352. fork copies the table and the copy is independent (the child
+    // reports the parent's value through a pipe); a spawned child (empty
+    // table) cannot see the parent's entry.
+    let Some((r, w)) = pipe() else { fail(352) };
+    let kid = fork();
+    check(kid >= 0, 352);
+    if kid == 0 {
+        let mut b = [0u8; 16];
+        let n = env_get(c"FDT_A", &mut b);
+        let _ = write(w, &(n as u64).to_le_bytes());
+        exit(0);
+    }
+    let mut got = [0u8; 8];
+    check(read(r, &mut got) == 8, 352);
+    check(u64::from_le_bytes(got) == 3, 352); // "one" copied to the child
+    check(wait(kid as u64, None) == kid, 352);
+    check(close(r) == 0 && close(w) == 0, 352);
+    let kid = spawn(c"/args.elf", &[c"args.elf", c"x"]);
+    check(kid > 0 && wait(kid as u64, None) == kid, 352); // a clean exit
+    check(env_get(c"FDT_A", &mut vbuf) == 3, 352); // parent unchanged
+                                                   // Cleanup: FDT_A and E01..E15 (E00 was already removed by check 351).
+    check(env_set(c"FDT_A", c"") == 0, 352);
+    for i in 1..ENV_MAX as u8 {
+        let mut nb = [0u8; 4];
+        nb[0] = b'E';
+        nb[1] = b'0' + i / 10;
+        nb[2] = b'0' + i % 10;
+        check(env_set(from_nul(&nb, 3), c"") == 0, 352);
+    }
+    check(env_dump(0, &mut vbuf) == 0, 352); // the table is empty again
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)

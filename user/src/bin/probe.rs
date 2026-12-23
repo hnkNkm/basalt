@@ -292,6 +292,30 @@ pub extern "C" fn _start() -> ! {
         puts("probe: tcp FAIL\n");
         exit(1);
     }
+    // Environment ABI 69-71: hostile name/value/output pointers and a
+    // read-only page are rejected before the table is touched (the value
+    // pointers are rejected by the same translate rule as every syscall).
+    let mut env_bad = false;
+    let mut buf = [0u8; 16];
+    for &ptr in &bad {
+        env_bad |= unsafe { raw_syscall(SYS_ENV_SET, ptr, c"x".as_ptr() as u64, 0) } != u64::MAX;
+        env_bad |= unsafe { raw_syscall(SYS_ENV_SET, c"X".as_ptr() as u64, ptr, 0) } != u64::MAX;
+        env_bad |= unsafe { raw_syscall(SYS_ENV_GET, ptr, buf.as_mut_ptr() as u64, 8) } != u64::MAX;
+        env_bad |= unsafe { raw_syscall(SYS_ENV_GET, c"X".as_ptr() as u64, ptr, 8) } != u64::MAX;
+        env_bad |= unsafe { raw_syscall(SYS_ENV_DUMP, 0, ptr, 8) } != u64::MAX;
+    }
+    let ro = unsafe { raw_syscall(SYS_MMAP, 0, 4096, PROT_READ) };
+    if ro == u64::MAX || ro == 0 {
+        env_bad = true;
+    } else {
+        env_bad |= unsafe { raw_syscall(SYS_ENV_GET, c"X".as_ptr() as u64, ro, 8) } != u64::MAX;
+        env_bad |= unsafe { raw_syscall(SYS_ENV_DUMP, 0, ro, 8) } != u64::MAX;
+        env_bad |= unsafe { raw_syscall(SYS_MUNMAP, ro, 4096, 0) } != 0;
+    }
+    if env_bad {
+        puts("probe: env FAIL\n");
+        exit(1);
+    }
     if leak {
         puts(PROBE_LEAK);
     } else {

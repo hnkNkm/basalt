@@ -337,6 +337,24 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     check(chdir(c"../../..") == 0 && cwd_is(b"/"), 13);
     check(rmdir(c"exd") == 0, 13);
 
+    // 18: exec KEEPS the environment: set FDT_A, fork+exec this binary in
+    // `envkeep` mode, and the new image reads the same value back.
+    check(env_set(c"FDT_A", c"keepme") == 0, 18);
+    check(
+        fork_exec(c"/exect.elf", &[c"exect.elf", c"envkeep"]) == 0,
+        18,
+    );
+
+    // 19: spawn copies the parent's table (the child of a spawn reads the
+    // same entry).
+    let pid = spawn(c"/exect.elf", &[c"exect.elf", c"envkeep"]);
+    check(pid > 0 && status_of(pid) == 0, 19);
+    check(
+        env_get(c"FDT_A", &mut envbuf) == 6 && &envbuf[..6] == b"keepme",
+        19,
+    );
+    check(env_set(c"FDT_A", c"") == 0, 19);
+
     puts("exec: ok\n");
     exit(0)
 }
