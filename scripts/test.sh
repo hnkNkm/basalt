@@ -1959,6 +1959,7 @@ sh_tools_warmup() {
     sh_script tests/sh5b.sh || return 1
     sh_script tests/sh6.sh || return 1
     sh_script tests/sh6b.sh || return 1
+    sh_script tests/sh6c.sh || return 1
 }
 
 # sh_tools_session: the measured tools session. It leaves only CPR (the
@@ -1970,6 +1971,7 @@ sh_tools_session() {
     sh_script tests/sh5b.sh || return 1
     sh_script tests/sh6.sh || return 1
     sh_script tests/sh6b.sh || return 1
+    sh_script tests/sh6c.sh || return 1
 }
 
 # sh_edit_warmup: load edit.elf and exercise raw-mode entry, insert, save and
@@ -6290,6 +6292,33 @@ if [ "$(grep -c '^sh: local: not in a function$' "$LOG")" -lt 2 ] \
     || [ "$(grep -c '^sh: type: nosuchcmd6: not found$' "$LOG")" -lt 2 ] \
     || [ "$(grep -c '^sh: subshell stopped, killed$' "$LOG")" -ne 0 ]; then
     echo "test: FAIL - sh: Wave 6b error markers missing or unexpected"
+    status=1
+fi
+if [ "$(grep -c '^sh6c: ok$' "$LOG")" -ne 2 ]; then
+    echo "test: FAIL - sh: Wave 6c script did not finish in warm-up and measured sessions"
+    status=1
+fi
+if ! awk '
+    BEGIN {
+        n = split("trap-usr1-ran trap-alrm-ran e-status-1 u-status-1 e-or-ok e-if-ok e-neg-ok e-while-ok u-defined-ok u-pos-[]", req, " ")
+    }
+    { c[$0]++ }
+    END {
+        bad = 0
+        for (i = 1; i <= n; i++) if (c[req[i]] < 2) { print "missing Wave 6c marker: " req[i]; bad = 1 }
+        exit bad ? 1 : 0
+    }' "$LOG"; then
+    echo "test: FAIL - sh: Wave 6c trap/set markers missing from warm-up/measured"
+    status=1
+fi
+if [ "$(grep -c '^trap-usr1-ran$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^trap-exit-ran$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^+ echo set-x-line$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^sh: trap: NOSUCHSIG: bad signal$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^e=off, u=off, x=off$' "$LOG")" -lt 4 ] \
+    || [ "$(grep -c '^e=on, u=on, x=off$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^sh: unset variable$' "$LOG")" -lt 2 ]; then
+    echo "test: FAIL - sh: Wave 6c trap/set error markers missing"
     status=1
 fi
 if ! awk '/^\[[0-9]+\] done \(status [01]\)$/ { n++ } END { exit n >= 10 ? 0 : 1 }' "$LOG"; then

@@ -157,12 +157,13 @@ use ulib::path::Path;
 use ulib::{
     arg, chdir, close, dup, dup2, env_dump, env_set, exec, exit, fork, getcwd, getdents, getpid,
     kill, kill_group, open_cstr, pipe_flags, puts, read, set_cloexec, setpgid, sig_default,
-    sig_ignore, sleep_ms, spawn_flags, stat, tcgetpgrp, tcsetpgrp, tcsets, tiocgkana, tiocskana,
-    utf8_unit_len, wait_flags, wifcontinued, wifstopped, write_all, DirEnt, Line, Stat, Termios,
-    CWD_MAX, ENV_MAX, ENV_NAME_MAX, ENV_VALUE_MAX, KIND_DIR, KIND_FILE, MAX_ARGC, MAX_FDS,
-    O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGCONT, SIGINT, SIGKILL, SIGTERM,
-    SIGTSTP, SIGTTIN, SIGTTOU, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDERR_FILENO, STDIN_FILENO,
-    STDOUT_FILENO, WCONTINUED, WNOHANG, WUNTRACED,
+    sig_ignore, sigaction, sleep_ms, spawn_flags, stat, tcgetpgrp, tcsetpgrp, tcsets, tiocgkana,
+    tiocskana, utf8_unit_len, wait_flags, wifcontinued, wifstopped, write_all, DirEnt, Line, Stat,
+    Termios, CWD_MAX, ENV_MAX, ENV_NAME_MAX, ENV_VALUE_MAX, KIND_DIR, KIND_FILE, MAX_ARGC, MAX_FDS,
+    NSIG, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGALRM, SIGCHLD, SIGCONT,
+    SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_HUP,
+    SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, WCONTINUED,
+    WNOHANG, WUNTRACED,
 };
 
 /// Longest input line. The kernel editor accepts 1024 bytes; sh keeps its own
@@ -281,6 +282,184 @@ const NO_LOCAL: LocalSave = LocalSave {
 
 static mut LOCALS: [[LocalSave; MAX_LOCALS_FRAME]; MAX_FUNC_DEPTH as usize] =
     [[NO_LOCAL; MAX_LOCALS_FRAME]; MAX_FUNC_DEPTH as usize];
+/// `trap` table: one pending command per signal. The handler marks the
+/// signal pending; `run_trap_cmd` executes the text at the next command
+/// boundary (or at once when already at a safe point).
+#[derive(Clone, Copy)]
+struct Trap {
+    armed: bool,
+    /// Command text (NUL-free shell text).
+    cmd_len: u16,
+    cmd: [u8; 256],
+}
+
+const NO_TRAP: Trap = Trap {
+    armed: false,
+    cmd_len: 0,
+    cmd: [0; 256],
+};
+
+static mut TRAPS: [Trap; NSIG] = [NO_TRAP; NSIG];
+/// Signals marked by a handler since the last drain (bit per signal number).
+static mut TRAP_PENDING: u32 = 0;
+/// `set -e`: exit on a nonzero simple-command status.
+static mut SET_E: bool = false;
+/// `set -x`: print every executed command to stderr.
+static mut SET_X: bool = false;
+/// `set -u`: an undefined variable expansion is an error.
+static mut SET_U: bool = false;
+
+#[allow(clippy::deref_addrof)] // static-mut accessor uses &raw, never a plain reference
+fn traps() -> &'static mut [Trap; NSIG] {
+    // SAFETY: single-threaded shell state.
+    unsafe { &mut *(&raw mut TRAPS) }
+}
+
+fn trap_pending() -> u32 {
+    unsafe { core::ptr::read(&raw const TRAP_PENDING) }
+}
+
+fn set_trap_pending(bits: u32) {
+    unsafe { core::ptr::write(&raw mut TRAP_PENDING, bits) };
+}
+
+fn set_e() -> bool {
+    unsafe { core::ptr::read(&raw const SET_E) }
+}
+
+fn set_x() -> bool {
+    unsafe { core::ptr::read(&raw const SET_X) }
+}
+
+fn set_u() -> bool {
+    unsafe { core::ptr::read(&raw const SET_U) }
+}
+
+fn set_flag_e(on: bool) {
+    unsafe { core::ptr::write(&raw mut SET_E, on) };
+}
+
+fn set_flag_x(on: bool) {
+    unsafe { core::ptr::write(&raw mut SET_X, on) };
+}
+
+fn set_flag_u(on: bool) {
+    unsafe { core::ptr::write(&raw mut SET_U, on) };
+}
+
+/// Signal number a trap name or decimal refers to, or `None`. `EXIT`/`0`
+/// maps to the pseudo-signal 0 (handled at shell exit).
+fn trap_sig_number(name: &[u8]) -> Option<u64> {
+    let n = match name.strip_prefix(b"SIG").unwrap_or(name) {
+        b"EXIT" => return Some(0),
+        b"HUP" => SIG_HUP,
+        b"INT" => SIGINT,
+        b"QUIT" => SIGQUIT,
+        b"USR1" => SIGUSR1,
+        b"ALRM" => SIGALRM,
+        b"TERM" => SIGTERM,
+        b"CHLD" => SIGCHLD,
+        b"PIPE" => SIGPIPE,
+        b"TSTP" => SIGTSTP,
+        b"TTIN" => SIGTTIN,
+        b"TTOU" => SIGTTOU,
+        b"CONT" => SIGCONT,
+        _ => {
+            let mut v = 0u64;
+            for &c in name {
+                if !c.is_ascii_digit() {
+                    return None;
+                }
+                v = v.saturating_mul(10).saturating_add((c - b'0') as u64);
+            }
+            return match v {
+                0 => Some(0),
+                1..=23 => Some(v),
+                _ => None,
+            };
+        }
+    };
+    Some(n)
+}
+
+/// Name shown for a signal number in `trap` listings.
+fn trap_sig_name(sig: u64) -> &'static str {
+    match sig {
+        0 => "EXIT",
+        SIG_HUP => "HUP",
+        SIGINT => "INT",
+        SIGQUIT => "QUIT",
+        SIGUSR1 => "USR1",
+        SIGALRM => "ALRM",
+        SIGTERM => "TERM",
+        SIGCHLD => "CHLD",
+        SIGPIPE => "PIPE",
+        SIGTSTP => "TSTP",
+        SIGTTIN => "TTIN",
+        SIGTTOU => "TTOU",
+        SIGCONT => "CONT",
+        _ => "?",
+    }
+}
+
+extern "C" fn trap_handler(sig: u64) {
+    // Handler context: only mark the signal. `drain_traps` (at a command
+    // boundary) or `run_pending_traps_now` (when already safe) executes it.
+    unsafe {
+        core::ptr::write(&raw mut TRAP_PENDING, trap_pending() | (1u32 << sig));
+    }
+}
+
+/// Run one trap's command text through the line engine with the shell's
+/// control state saved and restored (a trap must not disturb the interrupted
+/// command's loop/function state). `exit` inside the text still exits.
+fn run_trap_cmd(trap: &Trap) {
+    let mut body = [0u8; 257];
+    let n = trap.cmd_len as usize;
+    body[..n].copy_from_slice(&trap.cmd[..n]);
+    let saved_loop = loop_depth();
+    let saved_kind = control_kind();
+    let saved_levels = control_levels();
+    let saved_st = status();
+    let mut src = LineSource::Mem {
+        data: &body[..n],
+        pos: 0,
+    };
+    let _ = run_text_source(&mut src, false, false);
+    set_loop_depth(saved_loop);
+    set_control(saved_kind, saved_levels);
+    set_status(saved_st);
+}
+
+/// Drain every pending trap (call at a command boundary). Non-pending
+/// signals are skipped; a handler set while draining stays pending for the
+/// next boundary.
+fn drain_traps() {
+    if pipeline_child() || subst_depth() > 0 {
+        // A forked child (pipeline stage / substitution) inherited the
+        // dispositions; its own exit path handles them. Never touch the
+        // parent's state from here.
+        return;
+    }
+    loop {
+        let pending = trap_pending();
+        if pending == 0 {
+            return;
+        }
+        let mut sig = 0usize;
+        while sig < NSIG {
+            if pending & (1u32 << sig) != 0 {
+                set_trap_pending(pending & !(1u32 << sig));
+                let t = traps()[sig];
+                if t.armed {
+                    run_trap_cmd(&t);
+                }
+                break; // re-read pending (a nested handler may have set bits)
+            }
+            sig += 1;
+        }
+    }
+}
 
 #[allow(clippy::deref_addrof)]
 fn locals_frame(depth: u8) -> &'static mut [LocalSave; MAX_LOCALS_FRAME] {
@@ -2669,6 +2848,11 @@ fn expand_dollar(
     *started = true;
     let mut value = [0u8; VAR_VALUE_MAX];
     let n = var_value(&name[..nlen], &mut value);
+    if n == 0 && set_u() {
+        // `set -u`: an undefined variable is an error (positional parameters
+        // are exempt: `$1` beyond `$#` expands empty as before).
+        return Err("unset variable\n");
+    }
     let mut k = 0;
     while k < n {
         word_push(word, mask, wlen, value[k], quoted)?;
@@ -3672,6 +3856,107 @@ fn run_builtin(argv: &[&CStr]) -> u64 {
                 i += 1;
             }
         }
+    } else if cmd == b"trap" {
+        // `trap` (list), `trap ['cmd'] SIGNAL...` (arm when the text is
+        // non-empty and not `-`; disarm/restore otherwise; `''` also DISARMS
+        // here -- a POSIX `trap '' SIG` means ignore, but this shell keeps
+        // one table entry per signal and models ignore as disarm-to-default,
+        // which for HUP/QUIT/TERM/USR1/ALRM is a visible divergence the
+        // README documents).
+        if argc == 1 {
+            let mut i = 0usize;
+            while i < NSIG {
+                let t = &traps()[i];
+                if t.armed {
+                    err_write(b"trap -- '");
+                    err_write(&t.cmd[..t.cmd_len as usize]);
+                    err_write(b"' ");
+                    err_puts(trap_sig_name(i as u64));
+                }
+                i += 1;
+            }
+        } else if argc < 3 {
+            err_puts("usage: trap ['cmd'] SIGNAL...\n");
+            ret = 2;
+        } else {
+            let text = argv[1].to_bytes();
+            let mut s = 2;
+            while s < argc {
+                let a = argv[s].to_bytes();
+                let Some(sig) = trap_sig_number(a) else {
+                    report_arg(cmd, a, "bad signal\n");
+                    ret = 1;
+                    s += 1;
+                    continue;
+                };
+                if text.is_empty() || text == b"-" {
+                    // Disarm: clear the entry and restore the disposition.
+                    traps()[sig as usize] = NO_TRAP;
+                    let _ = sig_default(sig);
+                    if matches!(sig, SIGINT | SIGTSTP | SIGTTIN | SIGTTOU) {
+                        // Back to the shell's OWN ignoring (a bare `trap -
+                        // INT` must not leave Ctrl-C able to kill the
+                        // shell), not SIG_DFL.
+                        let _ = sig_ignore(sig);
+                    }
+                } else if text.len() > 256 {
+                    report(cmd, "command too long\n");
+                    ret = 1;
+                } else {
+                    let mut t = Trap {
+                        armed: true,
+                        cmd_len: text.len() as u16,
+                        cmd: [0; 256],
+                    };
+                    t.cmd[..text.len()].copy_from_slice(text);
+                    traps()[sig as usize] = t;
+                    if sig != 0 {
+                        let _ = sigaction(sig, trap_handler);
+                    }
+                }
+                s += 1;
+            }
+        }
+    } else if cmd == b"set" {
+        // `set` (list option state), `set -e|-x|-u...` / `set +e...`
+        // (multiple letters per argument allowed).
+        if argc == 1 {
+            Line::new()
+                .str("e=")
+                .str(if set_e() { "on" } else { "off" })
+                .str(", u=")
+                .str(if set_u() { "on" } else { "off" })
+                .str(", x=")
+                .str(if set_x() { "on" } else { "off" })
+                .str("\n")
+                .flush();
+        } else {
+            let mut i = 1;
+            while i < argc {
+                let a = argv[i].to_bytes();
+                if a.len() < 2 || !matches!(a[0], b'-' | b'+') {
+                    report_arg(cmd, a, "bad option\n");
+                    ret = 1;
+                    i += 1;
+                    continue;
+                }
+                let on = a[0] == b'-';
+                let mut k = 1;
+                while k < a.len() {
+                    match a[k] {
+                        b'e' => set_flag_e(on),
+                        b'u' => set_flag_u(on),
+                        b'x' => set_flag_x(on),
+                        _ => {
+                            report_arg(cmd, a, "bad option\n");
+                            ret = 1;
+                        }
+                    }
+                    k += 1;
+                }
+                i += 1;
+            }
+        }
     } else if cmd == b"shift" {
         // `shift [N]`: drop the first N (default 1) positional parameters of
         // the current frame (function, source or top level). N above `$#`
@@ -3950,6 +4235,8 @@ fn is_builtin(cmd: &[u8]) -> bool {
         || cmd == b"read"
         || cmd == b"type"
         || cmd == b"local"
+        || cmd == b"trap"
+        || cmd == b"set"
         || cmd == b"exec"
         || cmd == b"jobs"
         || cmd == b"fg"
@@ -4509,6 +4796,13 @@ fn run_wait(argv: &[&CStr]) -> u64 {
 fn sh_quit(code: u64) -> ! {
     if pipeline_child() {
         exit(code)
+    }
+    // `trap 'cmd' EXIT` runs before the teardown (its own `exit` would
+    // recurse; a guard flag makes the second call a plain exit).
+    if traps()[0].armed && !exit_trap_running() {
+        set_exit_trap_running(true);
+        run_trap_cmd(&traps()[0]);
+        set_exit_trap_running(false);
     }
     let mut i = 0;
     while i < MAX_JOBS {
@@ -6969,6 +7263,10 @@ fn run_text_source(src: &mut LineSource, preserve: bool, consume_return: bool) -
     let mut cmd_buf = [0u8; CMD_BUF];
     let mut rtoks = [NO_RTOK; MAX_RTOK];
     loop {
+        // Command boundary: run a pending trap (the handler only marks the
+        // signal; the text runs between commands so the interrupted frame's
+        // state stays intact).
+        drain_traps();
         let len;
         loop {
             match src.next_line(&mut line_buf) {
@@ -7288,8 +7586,14 @@ fn run_compound(src: &[u8], toks: &[RawTok]) -> u64 {
     }
 }
 
-/// Tokenize, expand variables/globs and run one list command.
+/// Tokenize, expand variables/globs and run one list command. `set -x`
+/// traces the command here (one write), `set -e` exits on a nonzero status
+/// unless the caller set `errexit_exempt` for this command (a condition).
 fn run_command(raw: &[u8], background: bool) -> u64 {
+    run_command_ex(raw, background, false)
+}
+
+fn run_command_ex(raw: &[u8], background: bool, errexit_exempt: bool) -> u64 {
     let mut tok_buf = [0u8; TOK_BUF];
     let mut starts = [0usize; MAX_TOK];
     let mut ends = [0usize; MAX_TOK];
@@ -7305,11 +7609,38 @@ fn run_command(raw: &[u8], background: bool) -> u64 {
     if ntok == 0 {
         return 0;
     }
+    if set_x() && ntok > 0 {
+        // Trace: `+ word word ...` in one stderr write (no interleaving).
+        let mut line = [0u8; 512];
+        let mut len = 0usize;
+        line[len] = b'+';
+        len += 1;
+        let mut k = 0usize;
+        while k < ntok && len + 1 < line.len() {
+            let w = &tok_buf[starts[k]..ends[k]];
+            if len + w.len() + 1 >= line.len() {
+                break;
+            }
+            if k > 0 {
+                line[len] = b' ';
+                len += 1;
+            }
+            line[len..len + w.len()].copy_from_slice(w);
+            len += w.len();
+            k += 1;
+        }
+        line[len] = b'\n';
+        len += 1;
+        let _ = write_all(STDERR_FILENO, &line[..len]);
+    }
     match apply_assignments(&tok_buf, &mut starts, &mut ends, &mut ntok) {
         Some(true) => {
             if subst_seen() {
                 let s = subst_status();
                 set_status(s);
+                if set_e() && s != 0 && !errexit_exempt {
+                    errexit_exit(s);
+                }
                 return s;
             }
             return status();
@@ -7320,14 +7651,38 @@ fn run_command(raw: &[u8], background: bool) -> u64 {
             return 1;
         }
     }
-    match parse(&tok_buf, &starts, &ends, ntok) {
+    let st = match parse(&tok_buf, &starts, &ends, ntok) {
         Ok(p) => run_line(&tok_buf, &starts, &ends, &p, background),
         Err(msg) => {
             err_write(b"sh: ");
             err_puts(msg);
             1
         }
+    };
+    if set_e() && st != 0 && !errexit_exempt && !background {
+        // A background launch reports its own status later; -e does not
+        // fire on it (POSIX).
+        errexit_exit(st);
     }
+    st
+}
+
+/// `set -e` termination: print nothing extra (the command already reported
+/// its failure) and exit with the status. In a forked child only that child
+/// exits (sh_quit handles the pipeline-child guard).
+fn errexit_exit(st: u64) -> ! {
+    sh_quit(st)
+}
+
+/// Guard so an `exit` INSIDE an EXIT-trap command cannot recurse.
+static mut EXIT_TRAP_RUNNING: bool = false;
+
+fn exit_trap_running() -> bool {
+    unsafe { core::ptr::read(&raw const EXIT_TRAP_RUNNING) }
+}
+
+fn set_exit_trap_running(on: bool) {
+    unsafe { core::ptr::write(&raw mut EXIT_TRAP_RUNNING, on) };
 }
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
@@ -7462,6 +7817,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     }
     loop {
         reap_jobs();
+        drain_traps();
         let len = match script.as_mut() {
             Some(sc) => match sc.next_visible_line(&mut buf) {
                 Some(n) => n,
