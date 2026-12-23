@@ -533,7 +533,12 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     // change nothing. SIGQUIT (signal 3) is supported: blocking and
     // unblocking its bit works, bit 4 names no supported signal.
     check(sigprocmask(3, 0) == -1, 19);
-    check(sigprocmask(SIG_BLOCK, sig_bit(3)) == -1, 19);
+    check(sigprocmask(SIG_BLOCK, sig_bit(SIGQUIT)) == 0, 19);
+    check(sigprocmask(SIG_BLOCK, 0) == sig_bit(SIGQUIT) as i64, 19);
+    check(
+        sigprocmask(SIG_UNBLOCK, sig_bit(SIGQUIT)) == sig_bit(SIGQUIT) as i64,
+        19,
+    );
     check(sigprocmask(SIG_BLOCK, 0) == 0, 19);
     check(sigprocmask(SIG_BLOCK, sig_bit(4)) == -1, 19);
     check(sigprocmask(SIG_BLOCK, 0) == 0, 19);

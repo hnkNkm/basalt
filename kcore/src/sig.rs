@@ -89,8 +89,11 @@ mod tests {
     fn bad_how_and_unsupported_bits_are_refused() {
         assert_eq!(apply(3, 0, 0, SUPPORTED), None);
         assert_eq!(apply(u64::MAX, 0, 0, SUPPORTED), None);
-        // Bit 3 (SIGQUIT) is not a supported signal.
-        assert_eq!(apply(0, 0, 1 << 3, SUPPORTED), None);
+        // SIGQUIT (bit 3) is supported and blockable.
+        assert_eq!(apply(0, 0, QUIT as u64, SUPPORTED), Some(QUIT));
+        assert_eq!(apply(1, INT | QUIT, QUIT as u64, SUPPORTED), Some(INT));
+        // Bit 4 names no supported signal.
+        assert_eq!(apply(0, 0, 1 << 4, SUPPORTED), None);
         // SIGHUP is supported and blockable.
         assert_eq!(apply(0, 0, HUP as u64, SUPPORTED), Some(HUP));
         // Bits above 31 must not be truncated into a valid mask.
