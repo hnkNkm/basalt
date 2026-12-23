@@ -494,7 +494,11 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     check(sigaction_raw(SIGUSR1, KERNEL_PTR, ok_restorer) == -1, 9);
     check(sigaction_raw(SIGUSR1, ok_restorer, KERNEL_PTR) == -1, 9);
     check(sigaction_raw(SIGUSR1, ok_restorer, 0) == -1, 9);
-    check(sigaction_raw(3, ok_restorer, ok_restorer) == -1, 9); // not a supported signal
+    check(sigaction_raw(4, ok_restorer, ok_restorer) == -1, 9); // not a supported signal
+                                                                // Signal 3 (SIGQUIT) is supported now: a valid handler/restorer works.
+    check(sigaction_raw(SIGQUIT, ok_restorer, ok_restorer) == 0, 9);
+    check(sig_ignore(SIGQUIT) == 0, 9);
+    check(sig_default(SIGQUIT) == 0, 9);
 
     // 14: a blocked signal stays pending across `kill(self)` and a sleep (it
     // does not preempt the sleep), and `SIG_UNBLOCK` delivers it before the
