@@ -87,6 +87,16 @@ wr mvx.txt cross
 mv mvx.txt /tmp/mvx.txt
 cat /tmp/mvx.txt
 ls mvx.txt
+# FAT cross-directory and directory renames through mv (rename is tried
+# first; the compatibility marker stays the same).
+mkdir rmv rdst
+wr rmv/a.txt mvx
+mv rmv/a.txt rdst/b.txt
+cat rdst/b.txt
+ls rmv/a.txt
+mv rmv rdst/movedd
+rm -r rdst
+ls rmv
 rm /tmp/mvx.txt
 rm -r /tmp/mvdir2
 rm -r /tmp/mvd

@@ -35,16 +35,17 @@ use core::arch::asm;
 use ulib::{
     chdir, close, dup, dup2, exit, fcntl_getfd, fcntl_setfd, fork, fs_info, getdents, getpgid,
     getpid, getsid, kill, lseek, mkdir, mmap, munmap, open_cstr, pipe, pipe_flags, raw_syscall,
-    read, rmdir, setpgid, setsid, sig_default, sig_ignore, sigaction_raw, stat, statx, tcgetpgrp,
-    tcgets, tcsets, tiocgkana, tiocgpgrp, tiocgwinsz, tiocskana, tiocspgrp, unlink, utime, wait,
-    wait_nohang, write, yield_now, DirEnt, FsInfo, Stat, Statx, Termios, Winsize, ECHO, ECHOE,
-    FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY,
-    O_RDWR, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, RENAME_REPLACE, SEEK_CUR, SEEK_END, SEEK_SET,
-    SIGKILL, SIGPIPE, SIGTTOU, SIGUSR1, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR,
-    SYS_EXEC, SYS_FCNTL, SYS_FS_INFO, SYS_GETCWD, SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN,
-    SYS_PIPE, SYS_READ, SYS_RENAME, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_STATX,
-    SYS_SYNC, SYS_UNLINK, SYS_UTIME, SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP,
-    TIOCGWINSZ, TIOCSKANA, TIOCSPGRP, VEOF, VERASE, VKILL, VMIN, VTIME,
+    read, rmdir, setpgid, setsid, sig_bit, sig_default, sig_ignore, sigaction_raw, sigprocmask,
+    stat, statx, tcgetpgrp, tcgets, tcsets, tiocgkana, tiocgpgrp, tiocgwinsz, tiocskana, tiocspgrp,
+    unlink, utime, wait, wait_nohang, write, yield_now, DirEnt, FsInfo, Stat, Statx, Termios,
+    Winsize, ECHO, ECHOE, FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, O_APPEND,
+    O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, RENAME_REPLACE,
+    SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGPIPE, SIGQUIT, SIGTTOU, SIGUSR1, SIG_BLOCK,
+    SIG_UNBLOCK, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_FCNTL,
+    SYS_FS_INFO, SYS_GETCWD, SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ,
+    SYS_RENAME, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_STATX, SYS_SYNC, SYS_UNLINK,
+    SYS_UTIME, SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCSKANA,
+    TIOCSPGRP, VEOF, VERASE, VKILL, VMIN, VTIME,
 };
 
 /// A kernel-text pointer and an address no user mapping covers.
@@ -295,7 +296,10 @@ pub extern "C" fn _start() -> ! {
     );
 
     // Writable descriptors: invalid flag combinations and open errors.
-    check(open_cstr(c"demo.txt", O_RDONLY | O_WRONLY) == -1, 45);
+    // `O_RDONLY | O_WRONLY` is the `O_RDWR` bit pattern (value 3): it now
+    // opens read-write. `O_RDONLY` still accepts no other bit.
+    let rw = open_cstr(c"demo.txt", O_RDONLY | O_WRONLY);
+    check(rw >= 3 && close(rw as u64) == 0, 45);
     check(open_cstr(c"demo.txt", O_RDONLY | O_CREAT) == -1, 46);
     check(open_cstr(c"demo.txt", O_WRONLY | 32) == -1, 47);
     check(open_cstr(c"fdt.tmp", O_WRONLY) == -1, 48); // missing, no O_CREAT
@@ -842,7 +846,13 @@ pub extern "C" fn _start() -> ! {
     check(sigaction_raw(SIGKILL, 0x40_0000, 0x40_0000) == -1, 264);
     check(sigaction_raw(0, 0x40_0000, 0x40_0000) == -1, 265);
     check(sigaction_raw(64, 0x40_0000, 0x40_0000) == -1, 266);
-    check(kill(getpid() as u64, 3) == -1, 267); // not a supported signal
+    check(kill(getpid() as u64, 4) == -1, 267); // not a supported signal
+                                                // Signal 3 (SIGQUIT) is supported: its mask bit blocks and unblocks.
+    check(sigprocmask(SIG_BLOCK, sig_bit(SIGQUIT)) == 0, 267);
+    check(
+        sigprocmask(SIG_UNBLOCK, sig_bit(SIGQUIT)) == sig_bit(SIGQUIT) as i64,
+        267,
+    );
     check(unsafe { raw_syscall(SYS_WAIT, 0, 0, 8) } == ERR, 268); // unknown flag
     check(wait_nohang(0, None) == -1, 269); // no child at all
     let mut sst = 0u64;

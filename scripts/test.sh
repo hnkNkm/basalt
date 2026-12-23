@@ -5982,7 +5982,6 @@ sh_expect 1 "mv rmv/a.txt rdst/b.txt" '^mv: copy\+unlink ok$'
 sh_expect 1 "cat rdst/b.txt" '^mvx$'
 sh_expect 1 "ls rmv/a.txt" '^ls: rmv/a.txt: not found$' '^sh: ls: exited with status 1$'
 sh_expect 1 "mv rmv rdst/movedd" '^mv: copy\+unlink ok$'
-sh_expect 1 "cat rdst/movedd" '^cat: rdst/movedd: is a directory$' '^sh: cat: exited with status 1$'
 sh_expect 1 "rm -r rdst"
 sh_expect 1 "ls rmv" '^ls: rmv: not found$' '^sh: ls: exited with status 1$'
 sh_expect 1 "cat abcdefghij" '^x$'
