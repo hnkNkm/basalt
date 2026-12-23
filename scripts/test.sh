@@ -783,6 +783,19 @@ run_gui_session() {
     printf 'sendkey ret\n' >&3
     sleep "$KEY_DELAY"
     wait_log_count '^term2-ok$' $((gui_term2_before + 1)) "GUI $gui_label term2 output" "$PROMPT_TIMEOUT" || return 1
+    # GUI Ctrl-C: the keyboard driver mirrors ETX into INPUT_KEY (the
+    # console termios is raw while comp.elf owns it), the compositor
+    # forwards the byte to the focused pty master, and the pty ISIG
+    # discipline posts SIGINT to the foreground group. The focused term2
+    # shell reports the busy job with status 130, mirrored to serial.
+    gui_busy_before=$(log_count '^busy: start$')
+    gui_int_before=$(log_count '^sh: busy: exited with status 130$')
+    send_text "busy"
+    printf 'sendkey ret\n' >&3
+    sleep "$KEY_DELAY"
+    wait_log_count '^busy: start$' $((gui_busy_before + 1)) "GUI $gui_label busy start" "$PROMPT_TIMEOUT" || return 1
+    send_ctrl_c
+    wait_log_count '^sh: busy: exited with status 130$' $((gui_int_before + 1)) "GUI $gui_label Ctrl-C reaches the pty" "$SPIN_TIMEOUT" || return 1
     # Exit the focused shell; compositor shuts down the other terminal and
     # returns to the kernel prompt.
     send_text "exit"
@@ -4552,8 +4565,8 @@ if ! awk '/^> run proct\.elf$/{runs++; if (runs==2) before=last} /^frames:/{matc
     echo "test: FAIL - proct.elf did not print 'procs: 16' on both runs or leaked frames around the measured run"
     status=1
 fi
-if ! awk '/^> run comp\.elf$/{runs++; in_comp=1; if (runs==2) before=last; next} /^> /{in_comp=0} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^gfx: up$/{gfx++} /^fb: 1280x800 4096000 bytes$/{fb++} /^surface 640x400 ×2$/{surf++} /^term: ready$/{ready++} /^focus term1$/{f1++} /^focus term2$/{f2++} /^hello from user mode$/ && in_comp {hello++} /^日本語テスト$/ && in_comp {jp1++} /^こんにちは$/ && in_comp {jp2++} /^ttyt: canon line にほんご$/ && in_comp {jk++} /^ttyt: canon line 日本語$/ && in_comp {jk2++} /^term2-ok$/{t2++} /^damage [0-9]+$/{dmg++; if (runs==2) done=1} END{exit (done && gfx==2 && fb==2 && surf==2 && ready==4 && f1==2 && f2==2 && hello==2 && jp1==2 && jp2==2 && jk==2 && jk2==2 && t2==2 && dmg==2 && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
-    echo "test: FAIL - comp.elf GUI markers/counts (including Japanese mirror/kana input) did not match on both runs or leaked frames around the measured run"
+if ! awk '/^> run comp\.elf$/{runs++; in_comp=1; if (runs==2) before=last; next} /^> /{in_comp=0} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^gfx: up$/{gfx++} /^fb: 1280x800 4096000 bytes$/{fb++} /^surface 640x400 ×2$/{surf++} /^term: ready$/{ready++} /^focus term1$/{f1++} /^focus term2$/{f2++} /^hello from user mode$/ && in_comp {hello++} /^日本語テスト$/ && in_comp {jp1++} /^こんにちは$/ && in_comp {jp2++} /^ttyt: canon line にほんご$/ && in_comp {jk++} /^ttyt: canon line 日本語$/ && in_comp {jk2++} /^term2-ok$/{t2++} /^sh: busy: exited with status 130$/ && in_comp {cc++} /^damage [0-9]+$/{dmg++; if (runs==2) done=1} END{exit (done && gfx==2 && fb==2 && surf==2 && ready==4 && f1==2 && f2==2 && hello==2 && jp1==2 && jp2==2 && jk==2 && jk2==2 && t2==2 && cc==2 && dmg==2 && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - comp.elf GUI markers/counts (including Japanese mirror/kana input and the GUI Ctrl-C status 130) did not match on both runs or leaked frames around the measured run"
     status=1
 fi
 
