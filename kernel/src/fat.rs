@@ -1986,131 +1986,281 @@ fn write_rename_sector(lba: u64, edits: &[(usize, RawEntry)]) -> Result<(), &'st
     }
 }
 
-/// Same-directory file rename. When the old source entries and the new/updated
-/// target entries share one 512-byte directory sector, one sector write
-/// changes both (same-sector fast path). Otherwise it uses create-new ->
-/// flush -> delete-old -> flush; a crash between those writes can leave two
-/// names on one chain, which the editor's recovery sweep resolves. The
+/// Rename a file or directory inside the FAT volume. Files: a same-directory
+/// rename rewrites one sector when the old source entries and the new/updated
+/// target entries share it (same-sector fast path); a cross-directory move
+/// always uses create-new -> flush -> delete-old -> flush (the two parents'
+/// entries cannot share a sector), so a crash between the writes can leave
+/// two names on one chain, which the editor's recovery sweep resolves. The
 /// target's old chain is freed only after the directory switch is durable; a
 /// failure never frees the source chain (and the editor keeps its buffer).
+/// Directories rename in the same parent like a plain file rename; across
+/// parents the moved directory's `..` entry is rewritten to the new parent
+/// (cluster 0 for the root) after the switch is durable. An existing
+/// destination is always refused for a directory source (no replace), and a
+/// destination parent inside the directory being moved is refused first.
+/// Open nodes follow the new (lba, off) of a moved file entry; directory
+/// entries hold no open nodes, and the entries INSIDE a moved directory keep
+/// their positions (only the parent's reference moves).
 pub fn rename(src: &str, dst: &str, replace: bool) -> Result<(), &'static str> {
     transaction(|| {
         let s = resolve(src)?;
         let si = s.idx.ok_or("fat: no such file")?;
         let se = s.slots[si].e;
-        if se[11] & ATTR_DIRECTORY != 0 {
-            return Err("fat: is a directory");
-        }
+        let src_is_dir = se[11] & ATTR_DIRECTORY != 0;
         let d = resolve(dst)?;
-        if s.parent != d.parent {
-            return Err("fat: cross-directory rename not supported");
-        }
         if d.idx == Some(si) {
             // FAT is case-insensitive: `rename a A` resolves to the same entry.
             return Ok(());
         }
-        if let Some(di) = d.idx {
-            if !replace {
+        let same_dir = s.parent == d.parent;
+
+        // ---- Directory source ----
+        if src_is_dir {
+            let src_first = entry_cluster(&se);
+            if !valid_cluster(src_first) {
+                return Err("fat: bad directory entry");
+            }
+            // The root renames nothing (`resolve("/")` fails earlier); a
+            // destination parent inside the moved tree would orphan the new
+            // entry, so refuse it before anything is written.
+            if dir_is_within(d.parent, src_first)? {
+                return Err("fat: cannot move into itself");
+            }
+            if d.idx.is_some() {
                 return Err("fat: already exists");
             }
-            let de = d.slots[di].e;
-            if de[11] & ATTR_DIRECTORY != 0 {
-                return Err("fat: is a directory");
-            }
-            if find_node(s.slots[si].lba, s.slots[si].off).is_some()
-                || find_node(d.slots[di].lba, d.slots[di].off).is_some()
-            {
-                return Err("fat: file is open");
-            }
-            let old_first = entry_cluster(&de);
-            let new_first = entry_cluster(&se);
-            // Keep the target's short name (and therefore its LFN checksum),
-            // replacing the rest with the source file's metadata.
-            let mut ent = de;
-            ent[11..32].copy_from_slice(&se[11..32]);
-            let run = entry_run(&s.slots, si);
-            if run.iter().all(|&k| s.slots[k].lba == d.slots[di].lba) {
-                let mut edits = Vec::with_capacity(1 + run.len());
-                edits.push((d.slots[di].off, ent));
-                for k in run {
-                    let mut old = s.slots[k].e;
-                    old[0] = 0xe5;
-                    edits.push((s.slots[k].off, old));
-                }
-                write_rename_sector(d.slots[di].lba, &edits)?;
+            if same_dir {
+                // Same parent: reuse the plain file-rename path below (the
+                // entry keeps its directory attribute, first cluster and
+                // `.`; only the name changes).
+                rename_plain(&s, si, &d, se)
             } else {
-                // Slow path across sectors: the target is rewritten first and
-                // the source deleted second. A crash between the two leaves
-                // two names on one chain; recovery resolves that window.
-                write_entry(d.slots[di].lba, d.slots[di].off, &ent)?;
-                device_flush()?;
-                mark_deleted(&s.slots, si)?;
+                rename_dir_across(&s, si, &d, se, src_first)
             }
-            device_flush()?;
-            if valid_cluster(old_first) && old_first != new_first {
-                free_chain(old_first);
-                flush_fat()?;
-                device_flush()?;
-            }
-            return Ok(());
-        }
-
-        // Plain rename has no old target: all new LFN/short slots and the old
-        // name's slots must still be in one sector, so one write creates the
-        // new name and deletes the old one without a shared-chain window.
-        let (short, mut ents) = plan_name(&d.name, &s.slots)?;
-        let pl = plan_slots(s.parent, &s.slots, ents.len() + 1)?;
-        let mut newent = se;
-        newent[0..11].copy_from_slice(&short);
-        ents.push(newent);
-        let run = entry_run(&s.slots, si);
-        let mut lba = run
-            .first()
-            .map(|&k| s.slots[k].lba)
-            .ok_or("fat: bad rename source")?;
-        for &k in &run {
-            if s.slots[k].lba != lba {
-                lba = 0;
-                break;
-            }
-        }
-        for &(l, _) in pl.pos.iter().take(ents.len()) {
-            if l != lba {
-                lba = 0;
-            }
-        }
-        if let Some((l, _)) = pl.zero_next {
-            if l != lba {
-                lba = 0;
-            }
-        }
-        if lba == 0 {
-            // Slow path across sectors: create the new name first, flush it,
-            // then delete the old name. A crash between the two leaves both
-            // names on one chain; recovery resolves that window.
-            place_entries(&pl, &ents)?;
-            device_flush()?;
-            mark_deleted(&s.slots, si).and_then(|()| device_flush())?;
+        } else if same_dir {
+            // ---- File source, same directory ----
+            rename_file_same_dir(&s, si, &d, se, replace)
         } else {
-            let mut edits = Vec::with_capacity(ents.len() + run.len() + 1);
-            for ((_l, off), e) in pl.pos.iter().zip(&ents) {
-                edits.push((*off, *e));
-            }
+            // ---- File source, different directories ----
+            rename_file_across(&s, si, &d, se, replace)
+        }
+    })
+}
+
+/// Same-directory FILE rename: same-sector fast path or the
+/// create-new -> flush -> delete-old -> flush slow path, and the explicit
+/// replace of an existing target (open source/target refused).
+fn rename_file_same_dir(
+    s: &Target,
+    si: usize,
+    d: &Target,
+    se: RawEntry,
+    replace: bool,
+) -> Result<(), &'static str> {
+    if let Some(di) = d.idx {
+        if !replace {
+            return Err("fat: already exists");
+        }
+        let de = d.slots[di].e;
+        if de[11] & ATTR_DIRECTORY != 0 {
+            return Err("fat: is a directory");
+        }
+        if find_node(s.slots[si].lba, s.slots[si].off).is_some()
+            || find_node(d.slots[di].lba, d.slots[di].off).is_some()
+        {
+            return Err("fat: file is open");
+        }
+        let old_first = entry_cluster(&de);
+        let new_first = entry_cluster(&se);
+        // Keep the target's short name (and therefore its LFN checksum),
+        // replacing the rest with the source file's metadata.
+        let mut ent = de;
+        ent[11..32].copy_from_slice(&se[11..32]);
+        let run = entry_run(&s.slots, si);
+        if run.iter().all(|&k| s.slots[k].lba == d.slots[di].lba) {
+            let mut edits = Vec::with_capacity(1 + run.len());
+            edits.push((d.slots[di].off, ent));
             for k in run {
                 let mut old = s.slots[k].e;
                 old[0] = 0xe5;
                 edits.push((s.slots[k].off, old));
             }
-            if let Some((_, off)) = pl.zero_next {
-                edits.push((off, [0u8; 32]));
-            }
-            write_rename_sector(lba, &edits)?;
+            write_rename_sector(d.slots[di].lba, &edits)?;
+        } else {
+            // Slow path across sectors: the target is rewritten first and
+            // the source deleted second. A crash between the two leaves
+            // two names on one chain; recovery resolves that window.
+            write_entry(d.slots[di].lba, d.slots[di].off, &ent)?;
+            device_flush()?;
+            mark_deleted(&s.slots, si)?;
+        }
+        device_flush()?;
+        if valid_cluster(old_first) && old_first != new_first {
+            free_chain(old_first);
+            flush_fat()?;
             device_flush()?;
         }
-        let newpos = pl.pos[ents.len() - 1];
-        retarget_nodes(s.slots[si].lba, s.slots[si].off, newpos.0, newpos.1);
-        Ok(())
-    })
+        return Ok(());
+    }
+    rename_plain(s, si, d, se)
+}
+
+/// Cross-directory FILE rename: the new entry is created in the destination
+/// parent (LFN alias checked there), flushed, and only then is the source
+/// entry deleted and flushed; the crash window is the same two-names-on-one-
+/// chain the recovery sweep resolves. An existing destination is refused
+/// without `replace` and refused outright when it is a directory or open;
+/// a plain (non-replacing) move of an OPEN source is allowed (the node
+/// follows the new entry).
+fn rename_file_across(
+    s: &Target,
+    si: usize,
+    d: &Target,
+    se: RawEntry,
+    replace: bool,
+) -> Result<(), &'static str> {
+    let mut old_first = 0u32;
+    if let Some(di) = d.idx {
+        if !replace {
+            return Err("fat: already exists");
+        }
+        let de = d.slots[di].e;
+        if de[11] & ATTR_DIRECTORY != 0 {
+            return Err("fat: is a directory");
+        }
+        if find_node(s.slots[si].lba, s.slots[si].off).is_some()
+            || find_node(d.slots[di].lba, d.slots[di].off).is_some()
+        {
+            return Err("fat: file is open");
+        }
+        old_first = entry_cluster(&de);
+    }
+    // The new name's LFN alias is planned against the DESTINATION slots.
+    let (short, mut ents) = plan_name(&d.name, &d.slots)?;
+    let pl = plan_slots(d.parent, &d.slots, ents.len() + 1)?;
+    let mut newent = se;
+    newent[0..11].copy_from_slice(&short);
+    ents.push(newent);
+    // Flush the destination directory's growth (if any) before the entry
+    // that refers to the new slots is durable.
+    flush_fat()?;
+    place_entries(&pl, &ents)?;
+    device_flush()?;
+    // Replace: rewrite the old destination entry with the source metadata,
+    // then delete the source. The old destination chain is freed only after
+    // both switches are durable.
+    if let Some(di) = d.idx {
+        let de = d.slots[di].e;
+        let mut ent = de;
+        ent[11..32].copy_from_slice(&se[11..32]);
+        write_entry(d.slots[di].lba, d.slots[di].off, &ent)?;
+        device_flush()?;
+    }
+    mark_deleted(&s.slots, si).and_then(|()| device_flush())?;
+    let newpos = pl.pos[ents.len() - 1];
+    retarget_nodes(s.slots[si].lba, s.slots[si].off, newpos.0, newpos.1);
+    // Replace: the old destination chain is freed only now, after both
+    // directory switches are durable.
+    if d.idx.is_some() && valid_cluster(old_first) && old_first != entry_cluster(&se) {
+        free_chain(old_first);
+        flush_fat()?;
+        device_flush()?;
+    }
+    Ok(())
+}
+
+/// Cross-parent DIRECTORY rename: create the new entry in the destination
+/// parent, flush, delete the old entry, flush, then rewrite the moved
+/// directory's `..` entry to the new parent (cluster 0 for the root) and
+/// flush again. A crash between the deletes leaves the directory reachable
+/// from both parents (the recovery sweep resolves duplicate names); between
+/// the delete and the `..` fixup the `..` still names the old parent, which
+/// fsck reports and fixes without structural damage.
+fn rename_dir_across(
+    s: &Target,
+    si: usize,
+    d: &Target,
+    se: RawEntry,
+    src_first: u32,
+) -> Result<(), &'static str> {
+    let (short, mut ents) = plan_name(&d.name, &d.slots)?;
+    let pl = plan_slots(d.parent, &d.slots, ents.len() + 1)?;
+    let mut newent = se;
+    newent[0..11].copy_from_slice(&short);
+    ents.push(newent);
+    flush_fat()?;
+    place_entries(&pl, &ents)?;
+    device_flush()?;
+    mark_deleted(&s.slots, si).and_then(|()| device_flush())?;
+    // `..` fixup: slot 1 of the moved directory's first cluster.
+    let dd_lba = cluster_lba(src_first);
+    let mut dd = read_entry(dd_lba, 32)?;
+    if &dd[0..2] != b".." {
+        return Err("fat: directory has no ..");
+    }
+    set_entry_cluster(&mut dd, d.parent.unwrap_or(0));
+    write_entry(dd_lba, 32, &dd)?;
+    device_flush()
+}
+
+/// A rename whose destination does not exist (or a same-parent directory
+/// rename): all new LFN/short slots and the old name's slots must still be in
+/// one sector, so one write creates the new name and deletes the old one
+/// without a shared-chain window.
+fn rename_plain(s: &Target, si: usize, d: &Target, se: RawEntry) -> Result<(), &'static str> {
+    let (short, mut ents) = plan_name(&d.name, &s.slots)?;
+    let pl = plan_slots(s.parent, &s.slots, ents.len() + 1)?;
+    let mut newent = se;
+    newent[0..11].copy_from_slice(&short);
+    ents.push(newent);
+    let run = entry_run(&s.slots, si);
+    let mut lba = run
+        .first()
+        .map(|&k| s.slots[k].lba)
+        .ok_or("fat: bad rename source")?;
+    for &k in &run {
+        if s.slots[k].lba != lba {
+            lba = 0;
+            break;
+        }
+    }
+    for &(l, _) in pl.pos.iter().take(ents.len()) {
+        if l != lba {
+            lba = 0;
+        }
+    }
+    if let Some((l, _)) = pl.zero_next {
+        if l != lba {
+            lba = 0;
+        }
+    }
+    if lba == 0 {
+        // Slow path across sectors: create the new name first, flush it,
+        // then delete the old name. A crash between the two leaves both
+        // names on one chain; recovery resolves that window.
+        place_entries(&pl, &ents)?;
+        device_flush()?;
+        mark_deleted(&s.slots, si).and_then(|()| device_flush())?;
+    } else {
+        let mut edits = Vec::with_capacity(ents.len() + run.len() + 1);
+        for ((_l, off), e) in pl.pos.iter().zip(&ents) {
+            edits.push((*off, *e));
+        }
+        for k in run {
+            let mut old = s.slots[k].e;
+            old[0] = 0xe5;
+            edits.push((s.slots[k].off, old));
+        }
+        if let Some((_, off)) = pl.zero_next {
+            edits.push((off, [0u8; 32]));
+        }
+        write_rename_sector(lba, &edits)?;
+        device_flush()?;
+    }
+    let newpos = pl.pos[ents.len() - 1];
+    retarget_nodes(s.slots[si].lba, s.slots[si].off, newpos.0, newpos.1);
+    Ok(())
 }
 
 /// Flush every live dirty file node, then remaining FAT cache sectors and the

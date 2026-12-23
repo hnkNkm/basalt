@@ -620,9 +620,12 @@ pub fn rmdir(path: &str) -> Result<(), VfsError> {
     path_op(path, PathOp::Rmdir)
 }
 
-/// Rename a file in one FAT mount. The two paths must resolve to the FAT
-/// backend (no mount crossing or pseudo-filesystem); the FAT layer enforces
-/// same-directory files and the `replace` flag. Mount points never rename.
+/// Rename a file or directory inside one FAT mount (or a file within tmpfs).
+/// The two paths must resolve to the SAME backend (no mount crossing or
+/// pseudo-filesystem); the FAT layer implements same-directory and
+/// cross-directory moves of files and directories (rewriting the moved
+/// directory's `..` entry) and enforces the `replace` flag; tmpfs still
+/// renames files only. Mount points never rename.
 pub fn rename(src: &str, dst: &str, replace: bool) -> Result<(), VfsError> {
     if mount_at(src).is_some() || mount_at(dst).is_some() {
         return Err(VfsError::MountPoint);

@@ -5974,6 +5974,17 @@ sh_expect 1 "cat /tmp/mvdir2/a.txt" '^dir$'
 sh_expect 1 "mv mvx.txt /tmp/mvx.txt" '^mv: copy\+unlink ok$'
 sh_expect 1 "cat /tmp/mvx.txt" '^cross$'
 sh_expect 1 "ls mvx.txt" '^ls: mvx.txt: not found$' '^sh: ls: exited with status 1$'
+# FAT cross-directory and directory renames through mv (rename is tried
+# first; the compatibility marker stays the same).
+sh_expect 1 "mkdir rmv rdst"
+sh_expect 1 "wr rmv/a.txt mvx"
+sh_expect 1 "mv rmv/a.txt rdst/b.txt" '^mv: copy\+unlink ok$'
+sh_expect 1 "cat rdst/b.txt" '^mvx$'
+sh_expect 1 "ls rmv/a.txt" '^ls: rmv/a.txt: not found$' '^sh: ls: exited with status 1$'
+sh_expect 1 "mv rmv rdst/movedd" '^mv: copy\+unlink ok$'
+sh_expect 1 "cat rdst/movedd" '^cat: rdst/movedd: is a directory$' '^sh: cat: exited with status 1$'
+sh_expect 1 "rm -r rdst"
+sh_expect 1 "ls rmv" '^ls: rmv: not found$' '^sh: ls: exited with status 1$'
 sh_expect 1 "cat abcdefghij" '^x$'
 sh_expect 1 "head abcdefghij" '^x$'
 sh_expect 1 "tail abcdefghij" '^x$'
@@ -6395,7 +6406,7 @@ for f in NOTE.TXT K2.ELF WRNC.TXT D1 BIG.BIN BIG2.BIN; do
         status=1
     fi
 done
-for f in COPY.TXT SUB LEAK.TXT FDT.TMP FDT.STR FDTD EXD W1.BIN HEAPCHK.BIN CASE.TXT CASEDIR RENDIR RENDIR2 SAVE.HOLD MODMETA.TXT ATOMIC.TXT MVSRC.TXT MVDST.TXT HALFTAR.TAR DFPROBE.TXT DUDIR; do
+for f in COPY.TXT SUB LEAK.TXT FDT.TMP FDT.STR FDTD EXD W1.BIN HEAPCHK.BIN CASE.TXT CASEDIR RENDIR SAVE.HOLD MODMETA.TXT ATOMIC.TXT MVSRC.TXT MVDST.TXT HALFTAR.TAR DFPROBE.TXT DUDIR RMV RDST; do
     if grep -qiE "^::/$f/?\$" "$HOSTDIR/root.txt"; then
         echo "test: FAIL - host: mdir :: still lists $f"
         status=1

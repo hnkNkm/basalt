@@ -20,7 +20,13 @@
 //!         following its moved entry, and sync;
 //!   41-44 statx/utime/fs_info: devfs/procfs/root mtime 0 and utime refusal,
 //!         tmpfs exact mtime, FAT DOS time round trip/clamping/refusals and
-//!         root-FAT capacity accounting (free bytes track allocate/free).
+//!         root-FAT capacity accounting (free bytes track allocate/free);
+//!   45-48 FAT cross-directory rename: a file moved between directories
+//!         (content and an OPEN node follow the new entry), a directory
+//!         renamed in the same parent, a directory moved across parents (the
+//!         `..` fixup), and the failures (mount crossing, an existing
+//!         destination directory, a move into itself, an existing file
+//!         destination).
 //!
 //! Prints `vfst: ok`, or `vfst: FAIL <n>` and exits 1.
 #![no_std]
@@ -983,18 +989,12 @@ fn fat_rename(buf: &mut Buf) {
     let n = read_file(c"/RENDIR/C.TXT", buf);
     check(n == 3 && &buf[..3] == b"old", 38);
 
-    // 39. directories, cross-directory and mount crossing are refused; the
-    // source remains after each controlled failure.
+    // 39. Mount crossing is refused; the source remains after each
+    // controlled failure (cross-directory moves are check 45).
     check(mkdir(c"/RENDIR/SUB") == 0, 39);
-    check(rename(c"/RENDIR/C.TXT", c"/RENDIR/SUB/C.TXT", 0) == ERR, 39);
-    check(stat(c"/RENDIR/C.TXT", &mut st) == 0, 39);
-    check(rename(c"/RENDIR/SUB", c"/RENDIR/SUB2", 0) == ERR, 39);
-    check(mkdir(c"/RENDIR2") == 0, 39);
-    check(rename(c"/RENDIR/C.TXT", c"/RENDIR2/C.TXT", 0) == ERR, 39);
     check(rename(c"/RENDIR/C.TXT", c"/tmp/REN_C.TXT", 0) == ERR, 39);
     check(stat(c"/RENDIR/C.TXT", &mut st) == 0, 39);
     check(rmdir(c"/RENDIR/SUB") == 0, 39);
-    check(rmdir(c"/RENDIR2") == 0, 39);
 
     // 40. an open node follows the moved entry; sync commits a dirty node.
     let fd = open_cstr(c"/RENDIR/NODEA.TXT", O_WRONLY | O_CREAT | O_TRUNC);
