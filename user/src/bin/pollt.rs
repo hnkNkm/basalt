@@ -247,6 +247,16 @@ pub extern "C" fn _start() -> ! {
     let mut sf = [fd(STDIN_FILENO as i32, POLLIN | POLLOUT)];
     check(poll(&mut sf, 0) == 0 && sf[0].revents == 0, 10);
 
+    // 11: an O_RDWR descriptor is readable and writable at once.
+    let f = open_cstr(c"/tmp/pollrw.tmp", O_RDWR | O_CREAT | O_TRUNC);
+    check(f >= 3, 11);
+    let mut rfds = [fd(f as i32, POLLIN | POLLOUT)];
+    check(
+        poll(&mut rfds, 0) == 1 && rfds[0].revents == POLLIN | POLLOUT,
+        11,
+    );
+    check(close(f as u64) == 0 && unlink(c"/tmp/pollrw.tmp") == 0, 11);
+
     Line::new().str("poll: ok\n").flush();
     exit(0)
 }

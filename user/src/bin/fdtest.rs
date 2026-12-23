@@ -39,12 +39,12 @@ use ulib::{
     tcgets, tcsets, tiocgkana, tiocgpgrp, tiocgwinsz, tiocskana, tiocspgrp, unlink, utime, wait,
     wait_nohang, write, yield_now, DirEnt, FsInfo, Stat, Statx, Termios, Winsize, ECHO, ECHOE,
     FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY,
-    O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGPIPE,
-    SIGTTOU, SIGUSR1, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_FCNTL,
-    SYS_FS_INFO, SYS_GETCWD, SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ,
-    SYS_RENAME, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_STATX, SYS_SYNC, SYS_UNLINK,
-    SYS_UTIME, SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCSKANA,
-    TIOCSPGRP, VEOF, VERASE, VKILL, VMIN, VTIME,
+    O_RDWR, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL,
+    SIGPIPE, SIGTTOU, SIGUSR1, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_EXEC,
+    SYS_FCNTL, SYS_FS_INFO, SYS_GETCWD, SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN, SYS_PIPE,
+    SYS_READ, SYS_RENAME, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_STATX, SYS_SYNC,
+    SYS_UNLINK, SYS_UTIME, SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ,
+    TIOCSKANA, TIOCSPGRP, VEOF, VERASE, VKILL, VMIN, VTIME,
 };
 
 /// A kernel-text pointer and an address no user mapping covers.
@@ -1388,6 +1388,49 @@ pub extern "C" fn _start() -> ! {
         },
         346,
     );
+
+    // 347. O_RDWR: one descriptor reads, writes and seeks through one shared
+    // position; O_APPEND writes at the live end; strictness is unchanged
+    // (no access mode / unknown bit / O_RDONLY stays bare / procfs is
+    // read-only / directories have no read-write fd).
+    let mut rbuf = [0u8; 8];
+    let fd = open_cstr(c"fdt.rw", O_RDWR | O_CREAT | O_TRUNC);
+    check(fd >= 3 && write(fd as u64, b"abc") == 3, 347);
+    check(
+        lseek(fd as u64, 0, SEEK_SET) == 0
+            && read(fd as u64, &mut rbuf) == 3
+            && &rbuf[..3] == b"abc",
+        347,
+    );
+    check(
+        lseek(fd as u64, 1, SEEK_SET) == 1 && write(fd as u64, b"X") == 1,
+        347,
+    );
+    // The write moved the shared position to 2: the read continues there.
+    check(read(fd as u64, &mut rbuf[..1]) == 1 && rbuf[0] == b'c', 347);
+    check(
+        lseek(fd as u64, 0, SEEK_SET) == 0
+            && read(fd as u64, &mut rbuf) == 3
+            && &rbuf[..3] == b"aXc",
+        347,
+    );
+    check(close(fd as u64) == 0, 347);
+    let fd = open_cstr(c"fdt.rw", O_RDWR | O_APPEND);
+    check(fd >= 3 && lseek(fd as u64, 0, SEEK_SET) == 0, 347);
+    // O_APPEND writes at the live end despite the seek to 0.
+    check(write(fd as u64, b"!") == 1 && close(fd as u64) == 0, 347);
+    let fd = open_cstr(c"fdt.rw", O_RDONLY);
+    check(
+        fd >= 3 && read(fd as u64, &mut rbuf) == 4 && &rbuf[..4] == b"aXc!",
+        347,
+    );
+    check(close(fd as u64) == 0, 347);
+    check(open_cstr(c"fdt.rw", 0) == -1, 347);
+    check(open_cstr(c"fdt.rw", O_RDWR | 32) == -1, 347);
+    check(open_cstr(c"demo.txt", O_RDONLY | O_TRUNC) == -1, 347);
+    check(open_cstr(c"/proc/uptime", O_RDWR) == -1, 347);
+    check(open_cstr(c"efi", O_RDWR) == -1, 347);
+    check(unlink(c"fdt.rw") == 0, 347);
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)

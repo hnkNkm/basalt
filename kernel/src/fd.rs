@@ -514,9 +514,19 @@ impl FdTable {
                 }
             }
             crate::vfs::OpenMode::Write {
-                create: flags & O_CREAT != 0,
-                trunc: flags & O_TRUNC != 0,
-                append: flags & O_APPEND != 0,
+                create,
+                trunc,
+                append,
+            } => FileKind::File {
+                file: crate::vfs::open(
+                    path,
+                    crate::vfs::OpenMode::Write {
+                        create,
+                        trunc,
+                        append,
+                    },
+                )
+                .map_err(|_| "fd: cannot open path")?,
             },
             crate::vfs::OpenMode::ReadWrite {
                 create,
