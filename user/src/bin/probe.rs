@@ -9,9 +9,10 @@ use ulib::{
     bind, close, dup, dup2, exit, fcntl_getfd, ip4, lseek, puts, raw_syscall, read, recvfrom,
     sendto, write, SockAddr, FD_CLOEXEC, MMAP_BASE, MMAP_END, MSG_DONTWAIT, O_CLOEXEC, PROT_READ,
     PROT_WRITE, SIGUSR1, SOCK_DGRAM, SOCK_STREAM, STDOUT_FILENO, SYS_ACCEPT, SYS_CHDIR,
-    SYS_CONNECT, SYS_EXEC, SYS_FS_INFO, SYS_GETCWD, SYS_IOCTL, SYS_LISTEN, SYS_MMAP, SYS_MPROTECT,
-    SYS_MUNMAP, SYS_NET_CONFIG, SYS_NET_MAC, SYS_READ, SYS_SIGACTION, SYS_SOCKET, SYS_STATX,
-    SYS_UTIME, SYS_WRITE, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCSKANA, TIOCSPGRP,
+    SYS_CONNECT, SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET, SYS_EXEC, SYS_FS_INFO, SYS_GETCWD,
+    SYS_IOCTL, SYS_LISTEN, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG, SYS_NET_MAC,
+    SYS_READ, SYS_SIGACTION, SYS_SOCKET, SYS_STATX, SYS_UTIME, SYS_WRITE, TCGETS, TCSETS,
+    TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCSKANA, TIOCSPGRP,
 };
 
 static PROBE_OK: &str = "probe: no leak\n";
@@ -289,6 +290,30 @@ pub extern "C" fn _start() -> ! {
     }
     if tcp_bad {
         puts("probe: tcp FAIL\n");
+        exit(1);
+    }
+    // Environment ABI 69-71: hostile name/value/output pointers and a
+    // read-only page are rejected before the table is touched (the value
+    // pointers are rejected by the same translate rule as every syscall).
+    let mut env_bad = false;
+    let mut buf = [0u8; 16];
+    for &ptr in &bad {
+        env_bad |= unsafe { raw_syscall(SYS_ENV_SET, ptr, c"x".as_ptr() as u64, 0) } != u64::MAX;
+        env_bad |= unsafe { raw_syscall(SYS_ENV_SET, c"X".as_ptr() as u64, ptr, 0) } != u64::MAX;
+        env_bad |= unsafe { raw_syscall(SYS_ENV_GET, ptr, buf.as_mut_ptr() as u64, 8) } != u64::MAX;
+        env_bad |= unsafe { raw_syscall(SYS_ENV_GET, c"X".as_ptr() as u64, ptr, 8) } != u64::MAX;
+        env_bad |= unsafe { raw_syscall(SYS_ENV_DUMP, 0, ptr, 8) } != u64::MAX;
+    }
+    let ro = unsafe { raw_syscall(SYS_MMAP, 0, 4096, PROT_READ) };
+    if ro == u64::MAX || ro == 0 {
+        env_bad = true;
+    } else {
+        env_bad |= unsafe { raw_syscall(SYS_ENV_GET, c"X".as_ptr() as u64, ro, 8) } != u64::MAX;
+        env_bad |= unsafe { raw_syscall(SYS_ENV_DUMP, 0, ro, 8) } != u64::MAX;
+        env_bad |= unsafe { raw_syscall(SYS_MUNMAP, ro, 4096, 0) } != 0;
+    }
+    if env_bad {
+        puts("probe: env FAIL\n");
         exit(1);
     }
     if leak {

@@ -229,7 +229,7 @@ pub const SYS_GETCWD: u64 = 30;
 pub const CWD_MAX: usize = 255;
 
 /// `sigaction(sig, handler, restorer)`: set the disposition of `sig`
-/// (`SIG_HUP`, `SIGINT`, `SIGPIPE`, `SIGALRM`, `SIGUSR1`, `SIGTERM`, `SIGCHLD`, `SIGCONT`,
+/// (`SIG_HUP`, `SIGINT`, `SIGQUIT`, `SIGPIPE`, `SIGALRM`, `SIGUSR1`, `SIGTERM`, `SIGCHLD`, `SIGCONT`,
 /// `SIGTSTP`, `SIGTTIN`, `SIGTTOU`; `SIGKILL`, `SIGSTOP` and unknown numbers are -1). `handler` is `SIG_DFL` (0), `SIG_IGN` (1) or the user address of
 /// `extern "C" fn(signo)`; for a real handler `restorer` is the user address
 /// of the trampoline that executes `SYS_SIGRETURN` (the handler's return
@@ -405,6 +405,10 @@ pub struct SockAddr {
 /// Hangup (controlling terminal leader exit/`TIOCNOTTY`); default terminates.
 pub const SIG_HUP: u64 = 1;
 pub const SIGINT: u64 = 2;
+/// Quit request; default terminates (131 = 128 + 3). Catchable, ignorable
+/// and blockable like `SIGTERM`; no generator is wired to it yet (nothing
+/// interprets Ctrl-`\`), it is deliverable through `kill`.
+pub const SIGQUIT: u64 = 3;
 pub const SIGKILL: u64 = 9;
 pub const SIGUSR1: u64 = 10;
 /// Broken pipe / socket peer gone; default terminates (141). Generated on a
@@ -488,14 +492,24 @@ pub const MAX_FDS: usize = 64;
 pub const STDOUT_FILENO: u64 = 1;
 pub const STDERR_FILENO: u64 = 2;
 
-/// `open` flags. Exactly one of `O_RDONLY` / `O_WRONLY` must be given
-/// (`O_RDONLY` alone; the others only with `O_WRONLY`).
+/// `open` flags. Exactly one of the three access modes must be given:
+/// `O_RDONLY` (alone), `O_WRONLY` or `O_RDWR` (each with the create/truncate/
+/// append bits).
 pub const O_RDONLY: u64 = 1;
 /// Open for writing. Data is written through to disk as it is written (no
 /// whole-file buffer, no size cap beyond FAT's own); the size and first
 /// cluster are committed when the last reference to the open file goes away
 /// (`close`, or when the process's descriptors are torn down).
 pub const O_WRONLY: u64 = 2;
+/// Open for both reading and writing on one descriptor. The value is the
+/// `O_RDONLY | O_WRONLY` bit pattern, so the low two bits are a clean access
+/// mode (1 read-only, 2 write-only, 3 read-write). Combinable with
+/// `O_CREAT` / `O_TRUNC` / `O_APPEND` / `O_CLOEXEC` like the `O_WRONLY`
+/// family. One descriptor holds ONE shared position: a `write` continues
+/// where the previous `write`/`read` ended, and `lseek` repositions both
+/// (this OS does not keep separate read/write offsets). Devices are still
+/// not seekable and procfs refuses any writable open.
+pub const O_RDWR: u64 = 3;
 /// Create the file if it does not exist (an 8.3 name, or a long file name
 /// stored with LFN entries and a generated alias).
 pub const O_CREAT: u64 = 4;
@@ -504,8 +518,9 @@ pub const O_TRUNC: u64 = 8;
 /// Every `write` goes to the end of the file.
 pub const O_APPEND: u64 = 16;
 /// Set `FD_CLOEXEC` on the new descriptor: `exec` closes it after the new
-/// image is committed. Combinable with `O_RDONLY` and with the `O_WRONLY`
-/// family, and accepted (alone) as the flag argument of `SYS_PIPE`; `socket`
+/// image is committed. Combinable with `O_RDONLY`, with the `O_WRONLY` and
+/// `O_RDWR` families, and accepted (alone) as the flag argument of
+/// `SYS_PIPE`; `socket`
 /// accepts it ORed into the type, like Linux's `SOCK_CLOEXEC`. 1 << 19, the
 /// Linux value, so it never collides with the low open bits.
 pub const O_CLOEXEC: u64 = 1 << 19;
@@ -1635,6 +1650,35 @@ pub const SYS_ALARM: u64 = 67;
 /// connection; a blocked poll is interrupted by an unblocked signal (the
 /// handler runs and the poll restarts with its original deadline).
 pub const SYS_POLL: u64 = 68;
+/// `env_set(name, value)`: store `NAME=value` in the CALLING process's
+/// environment table (both NUL-terminated user cstrs). An EMPTY value deletes
+/// the name. Returns 0, or -1 for a kernel/unmapped pointer, a name that is
+/// empty, contains `=` or is [`ENV_NAME_MAX`] bytes or longer, a value that
+/// is [`ENV_VALUE_MAX`] bytes or longer, a delete of a missing name, or a new
+/// name while the table is full. `fork` copies the table, `spawn` gives the
+/// child the parent's copy, `exec` keeps it, and a fresh slot starts empty.
+/// The kernel itself never reads it (policy lives in user space); nothing is
+/// passed on the child's stack.
+pub const SYS_ENV_SET: u64 = 69;
+/// `env_get(name, buf, len)`: copy the calling process's value for `name`
+/// plus its NUL into `buf` and return the value length without the NUL. -1
+/// for a missing name, a bad pointer, or `len` smaller than the value plus
+/// its NUL (nothing is written then).
+pub const SYS_ENV_GET: u64 = 70;
+/// `env_dump(idx, buf, len)`: copy the idx-th used entry of the calling
+/// process's environment as `NAME=value` plus NUL into `buf` (entries are
+/// enumerated in slot order) and return the line length without the NUL.
+/// `idx` past the last entry returns 0 (the terminator); -1 for a bad
+/// pointer or a too-small `len`.
+pub const SYS_ENV_DUMP: u64 = 71;
+/// Environment table capacity per process. The table lives in the process
+/// slot (static `.data`, ~4.6 KiB per slot, ~72 KiB = 18 frames across the
+/// 16 slots).
+pub const ENV_MAX: usize = 16;
+/// Name buffer size per entry (31 bytes + NUL room).
+pub const ENV_NAME_MAX: usize = 32;
+/// Value buffer size per entry (255 bytes + NUL room).
+pub const ENV_VALUE_MAX: usize = 256;
 
 /// DHCP lease default (seconds) used when a server omits option 51.
 pub const DHCP_DEFAULT_LEASE_SECS: u32 = 86_400;

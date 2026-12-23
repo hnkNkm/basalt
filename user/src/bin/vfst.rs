@@ -20,7 +20,13 @@
 //!         following its moved entry, and sync;
 //!   41-44 statx/utime/fs_info: devfs/procfs/root mtime 0 and utime refusal,
 //!         tmpfs exact mtime, FAT DOS time round trip/clamping/refusals and
-//!         root-FAT capacity accounting (free bytes track allocate/free).
+//!         root-FAT capacity accounting (free bytes track allocate/free);
+//!   45-48 FAT cross-directory rename: a file moved between directories
+//!         (content and an OPEN node follow the new entry), a directory
+//!         renamed in the same parent, a directory moved across parents (the
+//!         `..` fixup), and the failures (mount crossing, an existing
+//!         destination directory, a move into itself, an existing file
+//!         destination).
 //!
 //! Prints `vfst: ok`, or `vfst: FAIL <n>` and exits 1.
 #![no_std]
@@ -983,18 +989,12 @@ fn fat_rename(buf: &mut Buf) {
     let n = read_file(c"/RENDIR/C.TXT", buf);
     check(n == 3 && &buf[..3] == b"old", 38);
 
-    // 39. directories, cross-directory and mount crossing are refused; the
-    // source remains after each controlled failure.
+    // 39. Mount crossing is refused; the source remains after each
+    // controlled failure (cross-directory moves are check 45).
     check(mkdir(c"/RENDIR/SUB") == 0, 39);
-    check(rename(c"/RENDIR/C.TXT", c"/RENDIR/SUB/C.TXT", 0) == ERR, 39);
-    check(stat(c"/RENDIR/C.TXT", &mut st) == 0, 39);
-    check(rename(c"/RENDIR/SUB", c"/RENDIR/SUB2", 0) == ERR, 39);
-    check(mkdir(c"/RENDIR2") == 0, 39);
-    check(rename(c"/RENDIR/C.TXT", c"/RENDIR2/C.TXT", 0) == ERR, 39);
     check(rename(c"/RENDIR/C.TXT", c"/tmp/REN_C.TXT", 0) == ERR, 39);
     check(stat(c"/RENDIR/C.TXT", &mut st) == 0, 39);
     check(rmdir(c"/RENDIR/SUB") == 0, 39);
-    check(rmdir(c"/RENDIR2") == 0, 39);
 
     // 40. an open node follows the moved entry; sync commits a dirty node.
     let fd = open_cstr(c"/RENDIR/NODEA.TXT", O_WRONLY | O_CREAT | O_TRUNC);
@@ -1017,6 +1017,93 @@ fn fat_rename(buf: &mut Buf) {
         40,
     );
     check(rmdir(c"/RENDIR") == 0, 40);
+
+    // 45. cross-directory file rename: the entry moves, the content and an
+    // OPEN node follow the new entry, the old name is gone.
+    check(
+        mkdir(c"/RENDIR") == 0 && mkdir(c"/RENDIR/D1") == 0 && mkdir(c"/RENDIR/D2") == 0,
+        45,
+    );
+    let fd = open_cstr(c"/RENDIR/D1/MV.TXT", O_WRONLY | O_CREAT | O_TRUNC);
+    check(fd >= 0 && write(fd as u64, b"mov") == 3, 45);
+    check(
+        rename(c"/RENDIR/D1/MV.TXT", c"/RENDIR/D2/MVD.TXT", 0) == 0,
+        45,
+    );
+    // The open node followed the new entry: this write lands in D2/MVD.TXT.
+    check(write(fd as u64, b"e") == 1 && close(fd as u64) == 0, 45);
+    check(stat(c"/RENDIR/D1/MV.TXT", &mut st) == ERR, 45);
+    let n = read_file(c"/RENDIR/D2/MVD.TXT", buf);
+    check(n == 4 && &buf[..4] == b"move", 45);
+
+    // 46. a directory renames in the same parent and its contents move with
+    // it (the entries inside keep their positions).
+    check(mkdir(c"/RENDIR/S1") == 0, 46);
+    let fd = open_cstr(c"/RENDIR/S1/IN.TXT", O_WRONLY | O_CREAT | O_TRUNC);
+    check(
+        fd >= 0 && write(fd as u64, b"in") == 2 && close(fd as u64) == 0,
+        46,
+    );
+    check(rename(c"/RENDIR/S1", c"/RENDIR/S1B", 0) == 0, 46);
+    check(
+        stat(c"/RENDIR/S1", &mut st) == ERR
+            && stat(c"/RENDIR/S1B", &mut st) == 0
+            && st.kind == KIND_DIR as u64,
+        46,
+    );
+    let n = read_file(c"/RENDIR/S1B/IN.TXT", buf);
+    check(n == 2 && &buf[..2] == b"in", 46);
+
+    // 47. a directory moves across parents: the `..` fixup makes the moved
+    // tree readable through the new parent (the host fsck below also
+    // validates the `..` clusters).
+    check(mkdir(c"/RENDIR/P1") == 0 && mkdir(c"/RENDIR/P2") == 0, 47);
+    check(mkdir(c"/RENDIR/P1/MV") == 0, 47);
+    let fd = open_cstr(c"/RENDIR/P1/MV/DEEP.TXT", O_WRONLY | O_CREAT | O_TRUNC);
+    check(
+        fd >= 0 && write(fd as u64, b"deep") == 4 && close(fd as u64) == 0,
+        47,
+    );
+    check(rename(c"/RENDIR/P1/MV", c"/RENDIR/P2/MVD", 0) == 0, 47);
+    check(stat(c"/RENDIR/P1/MV", &mut st) == ERR, 47);
+    let n = read_file(c"/RENDIR/P2/MVD/DEEP.TXT", buf);
+    check(n == 4 && &buf[..4] == b"deep", 47);
+
+    // 48. failures keep the source: a destination that exists (a directory
+    // or a file), and a move into itself.
+    check(rename(c"/RENDIR/S1B", c"/RENDIR/P2", 0) == ERR, 48);
+    let fd = open_cstr(c"/RENDIR/P2/EXISTS.TXT", O_WRONLY | O_CREAT | O_TRUNC);
+    check(
+        fd >= 0 && write(fd as u64, b"x") == 1 && close(fd as u64) == 0,
+        48,
+    );
+    check(
+        rename(c"/RENDIR/S1B", c"/RENDIR/P2/EXISTS.TXT", 0) == ERR,
+        48,
+    );
+    check(rename(c"/RENDIR/S1B", c"/RENDIR/S1B/IN2", 0) == ERR, 48);
+    check(
+        stat(c"/RENDIR/S1B", &mut st) == 0 && stat(c"/RENDIR/P2/MVD", &mut st) == 0,
+        48,
+    );
+    // Cleanup (every fixture the checks above created).
+    check(
+        unlink(c"/RENDIR/D2/MVD.TXT") == 0
+            && unlink(c"/RENDIR/S1B/IN.TXT") == 0
+            && unlink(c"/RENDIR/P2/MVD/DEEP.TXT") == 0
+            && unlink(c"/RENDIR/P2/EXISTS.TXT") == 0,
+        48,
+    );
+    check(
+        rmdir(c"/RENDIR/S1B") == 0
+            && rmdir(c"/RENDIR/P2/MVD") == 0
+            && rmdir(c"/RENDIR/D1") == 0
+            && rmdir(c"/RENDIR/D2") == 0
+            && rmdir(c"/RENDIR/P1") == 0
+            && rmdir(c"/RENDIR/P2") == 0
+            && rmdir(c"/RENDIR") == 0,
+        48,
+    );
     Line::new().str("rename: not journaled\n").flush();
     Line::new().str("sync: ok\n").flush();
 }

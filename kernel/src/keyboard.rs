@@ -528,21 +528,28 @@ pub const CTRL_C: u8 = 0x03;
 
 /// Ctrl-C from any source: SIGINT to the console foreground process group,
 /// or queue ETX for stdin when no process claims it (the shells treat ETX
-/// like a cancelled line).
+/// like a cancelled line). The queued byte is mirrored into the input-event
+/// ring as well (like every other translated byte), so the GUI compositor
+/// can forward it to the focused pty, whose own ISIG discipline turns it
+/// into SIGINT there. When the console ISIG path claims the key (a signal
+/// was posted), neither ring sees the byte: the signal must not be doubled.
 fn ctrl_c() {
     if !crate::process::console_isig() || !crate::process::on_ctrl_c() {
         RING.push(CTRL_C);
+        crate::input::key(CTRL_C as u32);
     }
 }
 
 /// Ctrl-Z from any source: SIGTSTP to the console foreground process group.
-/// With `ISIG` clear it is ordinary input (`0x1a`); without a claiming
-/// foreground process nothing is queued, as before.
+/// With `ISIG` clear it is ordinary input (`0x1a`, mirrored into the
+/// input-event ring like Ctrl-C); without a claiming foreground process
+/// nothing is queued, as before.
 fn ctrl_z() {
     if crate::process::console_isig() {
         crate::process::on_ctrl_z();
     } else {
         RING.push(0x1a);
+        crate::input::key(0x1a);
     }
 }
 

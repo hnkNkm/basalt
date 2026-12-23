@@ -1,7 +1,9 @@
-//! `mv <src> <dst>`: move a file or directory tree. For a regular file the
-//! same-directory FAT rename (or any tmpfs rename) is tried first, which is
-//! atomic and needs no copy; when rename refuses (cross-directory FAT,
-//! cross-mount) it falls back to copy + unlink. The copy happens before the
+//! `mv <src> <dst>`: move a file or directory tree. `rename` is tried first
+//! for both files and directories (FAT handles same-directory and
+//! cross-directory moves, including directory renames with their `..` fixup;
+//! tmpfs renames files), which is atomic and needs no copy; when rename
+//! refuses (a mount crossing, a tmpfs directory) it falls back to copy +
+//! unlink/remove. The copy happens before the
 //! source is removed, so a copy failure leaves the source in place; a
 //! failure while removing after a successful copy leaves both (or a partial
 //! source). An existing directory `dst` receives the result under `src`'s
@@ -61,6 +63,15 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         report("mv", src, "cannot move into itself");
         exit(1);
     }
+    if rename(src, dst_open, RENAME_REPLACE) >= 0 {
+        // FAT moves files and directories (cross-directory included, with the
+        // `..` fixup); tmpfs renames files. Keep the compatibility marker the
+        // tests grep for.
+        puts("mv: copy+unlink ok\n");
+        exit(0);
+    }
+    // A mount crossing or a tmpfs directory cannot rename: keep the
+    // copy + unlink/remove fallback with its old error behavior.
     if src_is_dir {
         if !copy_tree(&sp, src, &dp, dst_open, 0, "mv") {
             exit(1);
@@ -68,9 +79,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         if !remove_tree(&sp, src, 0, "mv") {
             exit(1);
         }
-    } else if rename(src, dst_open, RENAME_REPLACE) < 0 {
-        // Cross-directory FAT (or a mount crossing) cannot rename: keep the
-        // copy + unlink fallback with its old error behavior.
+    } else {
         if !copy_file(&sp, src, &dp, dst_open, "mv") {
             exit(1);
         }

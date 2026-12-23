@@ -32,10 +32,10 @@ use alloc::vec::Vec;
 use common::{
     BootInfo, PollFd, SigFrame, Termios, WaitSpec, Winsize, CONT_TAG, ISIG, MAX_WAIT_ANY,
     MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE, PHYSMAP_BASE, PROT_READ, PROT_WRITE,
-    SIGALRM, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGPIPE, SIGSTOP,
-    SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_DFL, SIG_HUP, SIG_IGN, SPAWN_PGID_INHERIT,
-    SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STOP_TAG, USER_TOP, WAIT_ANY_CHILD, WAIT_ANY_INPUT,
-    WAIT_ANY_PIPE, WAIT_ANY_SOCKET, WCONTINUED, WNOHANG, WUNTRACED,
+    SIGALRM, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGPIPE, SIGQUIT,
+    SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_DFL, SIG_HUP, SIG_IGN,
+    SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STOP_TAG, USER_TOP, WAIT_ANY_CHILD,
+    WAIT_ANY_INPUT, WAIT_ANY_PIPE, WAIT_ANY_SOCKET, WCONTINUED, WNOHANG, WUNTRACED,
 };
 use core::arch::asm;
 use core::cell::UnsafeCell;
@@ -314,6 +314,11 @@ struct Process {
     /// (`path::resolve_path`). Inherited by `spawn` and `fork`, kept by
     /// `exec`; a new `run` process starts at `/`.
     cwd: Cwd,
+    /// Environment (`kcore::env::EnvTable`): plain Copy, inherited by
+    /// `spawn` and `fork`, kept by `exec`, empty for a fresh `run` slot and
+    /// reset at teardown. The kernel never reads it; the `SYS_ENV_*` calls
+    /// are the only mutators, on the owning process.
+    env: kcore::env::EnvTable,
     /// Index of the CPU the slot is Running on (`NO_CPU` otherwise): a signal
     /// posted to it needs that CPU to enter the kernel (reschedule IPI).
     on_cpu: u8,
@@ -382,6 +387,7 @@ impl Process {
             notified_stop: false,
             notified_cont: false,
             cwd: Cwd::root(),
+            env: kcore::env::EnvTable::new(),
             on_cpu: NO_CPU,
         }
     }
@@ -445,6 +451,7 @@ fn sig_valid(sig: u64) -> bool {
         sig,
         SIG_HUP
             | SIGINT
+            | SIGQUIT
             | SIGKILL
             | SIGUSR1
             | SIGPIPE
@@ -462,6 +469,7 @@ fn sig_valid(sig: u64) -> bool {
 /// Bit mask of every supported signal.
 const SIG_MASK: u32 = (1 << SIG_HUP)
     | (1 << SIGINT)
+    | (1 << SIGQUIT)
     | (1 << SIGKILL)
     | (1 << SIGUSR1)
     | (1 << SIGPIPE)
@@ -1810,6 +1818,7 @@ pub fn run(paths: &[&str]) {
             0,
             None,
             Cwd::root(),
+            kcore::env::EnvTable::new(),
             pgid,
             LoadSession {
                 sid: 0,
@@ -1929,12 +1938,18 @@ struct LoadSession {
 /// the kernel tables the kernel-stack mapping extends. On failure nothing is
 /// published and only this one slot's partial state is released (the
 /// `inherit` references just drop: the parent still holds the objects).
+// The parameter list is the full construction context of a new slot (path,
+// argv, identity, std fds, inherited cwd/environment, group, session);
+// grouping them further would hide which fields `run`, `spawn` and `exec`
+// each pass differently.
+#[allow(clippy::too_many_arguments)]
 fn load(
     path: &str,
     argv: &[&[u8]],
     ppid: u64,
     inherit: Option<[Option<crate::fd::FileRef>; 3]>,
     cwd: Cwd,
+    env: kcore::env::EnvTable,
     pgid: PgidSpec,
     session: LoadSession,
 ) -> Result<Loaded, LoadErr> {
@@ -2013,6 +2028,7 @@ fn load(
     p.poll_deadline = 0;
     p.poll_armed = false;
     p.cwd = cwd;
+    p.env = env;
     // The table was emptied by `destroy_slot`; installing replaces nothing.
     p.fds = FdTable::new();
     p.fds
@@ -2087,7 +2103,7 @@ unsafe fn write_user_args(pml4: u64, argv: &[&[u8]]) -> Result<u64, &'static str
 /// (nothing is left allocated; the parent's other processes are untouched).
 /// The child is Runnable; the caller keeps running.
 pub fn spawn(path: &str, argv: &[&[u8]], pgid: u64) -> Option<u64> {
-    let (ppid, my_pgid, session, std, cwd) = {
+    let (ppid, my_pgid, session, std, cwd, env) = {
         let p = pcb();
         (
             p.pid,
@@ -2098,6 +2114,7 @@ pub fn spawn(path: &str, argv: &[&[u8]], pgid: u64) -> Option<u64> {
             },
             p.fds.clone_std(),
             p.cwd,
+            p.env,
         )
     };
     let spec = match pgid {
@@ -2106,7 +2123,7 @@ pub fn spawn(path: &str, argv: &[&[u8]], pgid: u64) -> Option<u64> {
         v if pgrp_exists(sched(), v) => PgidSpec::Join(v),
         _ => return None,
     };
-    let l = load(path, argv, ppid, Some(std), cwd, spec, session).ok()?;
+    let l = load(path, argv, ppid, Some(std), cwd, env, spec, session).ok()?;
     if pgid == SPAWN_PGID_NEW_FG {
         if let Some(kind) = session.ctty {
             let _ = tty_setpgrp_for(kind, l.pid, true);
@@ -2176,6 +2193,20 @@ pub fn cwd() -> Cwd {
 /// `SYS_CHDIR` back end: `cwd` is an already resolved, existing directory.
 pub fn set_cwd(cwd: Cwd) {
     pcb().cwd = cwd;
+}
+
+/// The running process's environment table (a shared reference into the
+/// slot; the `SYS_ENV_GET`/`SYS_ENV_DUMP` readers must not mutate it). A
+/// copy would put 4.6 KiB on the kernel stack (invariant 5).
+pub fn env_ref() -> &'static kcore::env::EnvTable {
+    &pcb().env
+}
+
+/// `SYS_ENV_SET` back end: mutate the running process's table in place.
+/// The bool is the table's own accept/refuse (bad name, over-long value,
+/// missing delete, full table).
+pub fn env_set(name: &[u8], value: &[u8]) -> bool {
+    pcb().env.set(name, value)
 }
 
 /// Write a fresh user-mode `iretq` frame at `frame`: every register zero
@@ -2392,7 +2423,7 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     let Some(slot) = sched().slots.iter().position(|p| p.state == State::Free) else {
         return FAIL;
     };
-    let (ppid, pgid, sid, ctty, parent_pml4, heap_base, brk, stack_low, vmas, cwd, comm) = {
+    let (ppid, pgid, sid, ctty, parent_pml4, heap_base, brk, stack_low, vmas, cwd, env, comm) = {
         let p = pcb();
         (
             p.pid,
@@ -2405,6 +2436,7 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
             p.stack_low,
             p.vmas,
             p.cwd,
+            p.env,
             p.comm,
         )
     };
@@ -2463,6 +2495,7 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     c.poll_deadline = 0;
     c.poll_armed = false;
     c.cwd = cwd;
+    c.env = env;
     c.fds = fds;
     c.state = State::Runnable;
     crate::shm::retain_handles(&shm);
@@ -2588,6 +2621,7 @@ unsafe fn destroy_slot(slot: usize) {
     p.stack_low = 0;
     p.vmas.clear();
     p.cwd = Cwd::root();
+    p.env = kcore::env::EnvTable::new();
     p.sig = SigState::new();
 }
 

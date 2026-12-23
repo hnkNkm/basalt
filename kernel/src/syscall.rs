@@ -18,16 +18,17 @@ use crate::tty::TtyKind;
 use alloc::string::String;
 use alloc::vec::Vec;
 use common::{
-    DirEnt, FsInfo, PollFd, SockAddr, Stat, Statx, Termios, WaitSpec, Winsize, CWD_MAX, F_GETFD,
-    F_SETFD, KIND_DIR, KIND_FILE, MAX_POLL_FDS, MAX_WAIT_ANY, MSG_DONTWAIT, O_APPEND, O_CLOEXEC,
-    O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, RENAME_REPLACE, SIGFRAME_STATUS, SOCK_DGRAM, SOCK_STREAM,
-    SPAWN_PGID_NEW_FG, STDIN_FILENO, SYS_ACCEPT, SYS_ALARM, SYS_BIND, SYS_BRK, SYS_CHDIR,
-    SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FB_INFO, SYS_FCNTL,
-    SYS_FORK, SYS_FS_INFO, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID,
-    SYS_GETSID, SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
-    SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG, SYS_NET_MAC, SYS_OPEN, SYS_PING, SYS_PIPE, SYS_POLL,
-    SYS_POWEROFF, SYS_PTY_OPEN, SYS_READ, SYS_RECVFROM, SYS_RENAME, SYS_RMDIR, SYS_SENDTO,
-    SYS_SETPGID, SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN, SYS_SIGACTION,
+    DirEnt, FsInfo, PollFd, SockAddr, Stat, Statx, Termios, WaitSpec, Winsize, CWD_MAX,
+    ENV_NAME_MAX, ENV_VALUE_MAX, F_GETFD, F_SETFD, KIND_DIR, KIND_FILE, MAX_POLL_FDS, MAX_WAIT_ANY,
+    MSG_DONTWAIT, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+    RENAME_REPLACE, SIGFRAME_STATUS, SOCK_DGRAM, SOCK_STREAM, SPAWN_PGID_NEW_FG, STDIN_FILENO,
+    SYS_ACCEPT, SYS_ALARM, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2,
+    SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET, SYS_EXEC, SYS_EXIT, SYS_FB_INFO, SYS_FCNTL, SYS_FORK,
+    SYS_FS_INFO, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID,
+    SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT,
+    SYS_MUNMAP, SYS_NET_CONFIG, SYS_NET_MAC, SYS_OPEN, SYS_PING, SYS_PIPE, SYS_POLL, SYS_POWEROFF,
+    SYS_PTY_OPEN, SYS_READ, SYS_RECVFROM, SYS_RENAME, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID,
+    SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN, SYS_SIGACTION,
     SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_STATX,
     SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_UTIME, SYS_WAIT,
     SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ,
@@ -362,6 +363,9 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
                 Err(_) => SYSCALL_ERR,
             }
         }
+        SYS_ENV_SET => regs.rax = sys_env_set(regs.rdi, regs.rsi),
+        SYS_ENV_GET => regs.rax = sys_env_get(regs.rdi, regs.rsi, regs.rdx),
+        SYS_ENV_DUMP => regs.rax = sys_env_dump(regs.rdi, regs.rsi, regs.rdx),
         n => {
             print!("syscall: unknown syscall {}\n", n);
             regs.rax = SYSCALL_ERR;
@@ -1110,29 +1114,35 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysIo {
 
 /// `open(path, flags)`: copy a NUL-terminated path (max 256 bytes) and open a
 /// read-only streaming FAT file or a directory snapshot for `getdents`
-/// (`O_RDONLY` alone), or a writable file (`O_WRONLY` plus any of `O_CREAT`,
-/// `O_TRUNC`, `O_APPEND`). Exactly one of `O_RDONLY`/`O_WRONLY` is required;
-/// every other bit pattern is rejected. `O_CLOEXEC` is accepted with either
-/// and sets the new descriptor's flag.
+/// (`O_RDONLY` alone), a writable file (`O_WRONLY` plus any of `O_CREAT`,
+/// `O_TRUNC`, `O_APPEND`) or a read-write one (`O_RDWR` with the same bits).
+/// Exactly one of the three access modes is required; every other bit pattern
+/// is rejected (`O_RDONLY` stays strict: no create/truncate/append bits).
+/// `O_CLOEXEC` is accepted with any of them and sets the new descriptor's
+/// flag.
 fn sys_open(ptr: u64, flags: u64) -> u64 {
     const WRITE_BITS: u64 = O_CREAT | O_TRUNC | O_APPEND;
     let cloexec = flags & O_CLOEXEC != 0;
     let flags = flags & !O_CLOEXEC;
-    let writable = match flags & (O_RDONLY | O_WRONLY) {
-        O_RDONLY if flags == O_RDONLY => false,
-        O_WRONLY if flags & !(O_WRONLY | WRITE_BITS) == 0 => true,
+    let mode = match flags & (O_RDONLY | O_WRONLY) {
+        O_RDONLY if flags == O_RDONLY => crate::vfs::OpenMode::Read,
+        O_WRONLY if flags & !(O_WRONLY | WRITE_BITS) == 0 => crate::vfs::OpenMode::Write {
+            create: flags & O_CREAT != 0,
+            trunc: flags & O_TRUNC != 0,
+            append: flags & O_APPEND != 0,
+        },
+        O_RDWR if flags & !(O_RDWR | WRITE_BITS) == 0 => crate::vfs::OpenMode::ReadWrite {
+            create: flags & O_CREAT != 0,
+            trunc: flags & O_TRUNC != 0,
+            append: flags & O_APPEND != 0,
+        },
         _ => return SYSCALL_ERR,
     };
     let Some(path) = user_path(ptr) else {
         return SYSCALL_ERR;
     };
     let path = path.as_str();
-    let r = if writable {
-        process::fds().open_write(path, flags, cloexec)
-    } else {
-        process::fds().open_path(path, cloexec)
-    };
-    match r {
+    match process::fds().open_file(path, mode, cloexec) {
         Ok(fd) => fd,
         Err(_) => SYSCALL_ERR,
     }
@@ -1676,6 +1686,88 @@ fn sys_fs_info(out_ptr: u64) -> u64 {
 fn sys_brk(addr: u64) -> u64 {
     match process::brk(addr) {
         Ok(brk) => brk,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `env_set(name, value)`: store or delete a `NAME=value` pair in the
+/// CALLING process's environment table. Both arguments are NUL-terminated
+/// user strings copied with the same limits the table enforces (a name under
+/// `ENV_NAME_MAX` with no `=`, a value under `ENV_VALUE_MAX`; an empty value
+/// deletes). Hostile pointers are refused before the table is touched.
+fn sys_env_set(name_ptr: u64, value_ptr: u64) -> u64 {
+    let Ok(name) = process::copy_cstr_from_user(name_ptr, ENV_NAME_MAX) else {
+        return SYSCALL_ERR;
+    };
+    let Ok(value) = process::copy_cstr_from_user(value_ptr, ENV_VALUE_MAX) else {
+        return SYSCALL_ERR;
+    };
+    if process::env_set(&name, &value) {
+        0
+    } else {
+        SYSCALL_ERR
+    }
+}
+
+/// `env_get(name, buf, len)`: copy the calling process's value for `name`
+/// plus its NUL into `buf`; returns the value length without the NUL. The
+/// destination is validated WRITABLE before the table is read; a missing
+/// name or a too-small `len` writes nothing and returns -1.
+fn sys_env_get(name_ptr: u64, buf: u64, len: u64) -> u64 {
+    // `len` is the caller's buffer size; the longest possible write is a
+    // full value plus its NUL, and the per-name check below enforces that.
+    if len == 0 {
+        return SYSCALL_ERR;
+    }
+    if process::validate_user_range(buf, len, true).is_err() {
+        return SYSCALL_ERR;
+    }
+    let Ok(name) = process::copy_cstr_from_user(name_ptr, ENV_NAME_MAX) else {
+        return SYSCALL_ERR;
+    };
+    let Some(value) = process::env_ref().get(&name) else {
+        return SYSCALL_ERR;
+    };
+    if (value.len() as u64) + 1 > len {
+        return SYSCALL_ERR;
+    }
+    let mut out = [0u8; ENV_VALUE_MAX + 1];
+    out[..value.len()].copy_from_slice(value);
+    match process::copy_to_user(buf, &out[..value.len() + 1]) {
+        Ok(()) => value.len() as u64,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `env_dump(idx, buf, len)`: copy the idx-th used entry of the calling
+/// process's environment as a `NAME=value` line plus NUL (entries in slot
+/// order). `idx` past the end returns 0 (the terminator); a bad pointer or a
+/// too-small `len` is -1 with nothing written.
+fn sys_env_dump(idx: u64, buf: u64, len: u64) -> u64 {
+    if idx > common::ENV_MAX as u64 {
+        return SYSCALL_ERR;
+    }
+    // `len` is the caller's buffer size; the longest possible write is
+    // name + '=' + value + NUL, enforced per entry below.
+    if len == 0 {
+        return SYSCALL_ERR;
+    }
+    if process::validate_user_range(buf, len, true).is_err() {
+        return SYSCALL_ERR;
+    }
+    let Some((name, value)) = process::env_ref().entry(idx as usize) else {
+        return 0; // past the last used entry: the terminator
+    };
+    let line_len = name.len() + 1 + value.len();
+    if line_len as u64 + 1 > len {
+        return SYSCALL_ERR;
+    }
+    let mut out = [0u8; ENV_NAME_MAX + ENV_VALUE_MAX + 1];
+    out[..name.len()].copy_from_slice(name);
+    out[name.len()] = b'=';
+    out[name.len() + 1..line_len].copy_from_slice(value);
+    match process::copy_to_user(buf, &out[..line_len + 1]) {
+        Ok(()) => line_len as u64,
         Err(_) => SYSCALL_ERR,
     }
 }

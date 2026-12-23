@@ -1,8 +1,8 @@
 //! `SYS_POLL` regression: argument validation, regular files/directories,
 //! invalid descriptors, pipe read/write readiness (empty, data, full, EOF,
 //! no reader), multi-entry partial results, blocking timeout and wake-up via
-//! few child writes, UDP/TCP loopback readiness, and console stdin where no
-//! input is queued.
+//! few child writes, UDP/TCP loopback readiness, console stdin where no
+//! input is queued, and an O_RDWR descriptor readable and writable at once.
 //!
 //! Prints `poll: ok` (exit 0), or `poll: FAIL <n>` (exit 1).
 
@@ -12,8 +12,8 @@
 use ulib::{
     accept, bind, close, connect, exit, fork, getpid, ip4, listen, open_cstr, pipe, poll,
     raw_syscall, read, recvfrom, sendto, sleep_ms, socket, socket_stream, unlink, uptime_ms, wait,
-    write, Line, PollFd, SockAddr, MAX_POLL_FDS, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, POLLERR,
-    POLLHUP, POLLIN, POLLNVAL, POLLOUT, STDIN_FILENO, SYS_POLL,
+    write, Line, PollFd, SockAddr, MAX_POLL_FDS, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+    POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, STDIN_FILENO, SYS_POLL,
 };
 
 const KERNEL_PTR: u64 = 0xffff_ffff_8010_0000;
@@ -246,6 +246,16 @@ pub extern "C" fn _start() -> ! {
     // 10: console stdin with nothing queued: no POLLIN and no POLLOUT.
     let mut sf = [fd(STDIN_FILENO as i32, POLLIN | POLLOUT)];
     check(poll(&mut sf, 0) == 0 && sf[0].revents == 0, 10);
+
+    // 11: an O_RDWR descriptor is readable and writable at once.
+    let f = open_cstr(c"/tmp/pollrw.tmp", O_RDWR | O_CREAT | O_TRUNC);
+    check(f >= 3, 11);
+    let mut rfds = [fd(f as i32, POLLIN | POLLOUT)];
+    check(
+        poll(&mut rfds, 0) == 1 && rfds[0].revents == POLLIN | POLLOUT,
+        11,
+    );
+    check(close(f as u64) == 0 && unlink(c"/tmp/pollrw.tmp") == 0, 11);
 
     Line::new().str("poll: ok\n").flush();
     exit(0)

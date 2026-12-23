@@ -29,15 +29,19 @@
 //! one usable in the new image (`exechelper` writes to it); a failed `exec`
 //! keeps the flagged descriptor open; and `spawn` does not install a flagged
 //! fd 1 (`newwrite` exits 0 only when `write(1)` fails).
+//!
+//! Checks 18-19 run in the DEFAULT mode after 13: `exec` KEEPS the
+//! environment and `spawn` copies the parent's (both verified by the
+//! `envkeep` helper mode reading FDT_A=keepme back).
 
 #![no_std]
 #![no_main]
 
 use core::ffi::{c_char, CStr};
 use ulib::{
-    arg, chdir, close, dup, dup2, exec, exit, fcntl_getfd, fork, getcwd, kill, mkdir, pipe, puts,
-    raw_syscall, read, rmdir, set_cloexec, sleep_ms, spawn, wait, write, Line, CWD_MAX, FD_CLOEXEC,
-    SIGKILL, STDOUT_FILENO, SYS_EXEC,
+    arg, chdir, close, dup, dup2, env_get, env_set, exec, exit, fcntl_getfd, fork, getcwd, kill,
+    mkdir, pipe, puts, raw_syscall, read, rmdir, set_cloexec, sleep_ms, spawn, wait, write, Line,
+    CWD_MAX, FD_CLOEXEC, SIGKILL, STDOUT_FILENO, SYS_EXEC,
 };
 
 const KERNEL_PTR: u64 = 0xffff_ffff_8010_0000;
@@ -210,6 +214,16 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         if mode == b"cloexec" {
             cloexec_mode();
         }
+        if mode == b"envkeep" {
+            // The exec'd/spawned image: the inherited environment must hold
+            // FDT_A=keepme (checks 18/19 in the parent).
+            let mut b = [0u8; 16];
+            exit(if env_get(c"FDT_A", &mut b) == 6 && &b[..6] == b"keepme" {
+                0
+            } else {
+                1
+            });
+        }
         if mode == b"exechelper" && argc >= 3 {
             // The exec'd child: report through the unflagged pipe write end
             // named by argv[2], then idle bounded (the parent kills it once it
@@ -299,6 +313,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     let pid = spawn(c"/exect.elf", &want);
     check(pid > 0 && status_of(pid) == 0, 6);
     let mut small = [0u8; 8];
+    let mut envbuf = [0u8; 16];
     check(getcwd(&mut small[..4]) == -1 && small == [0u8; 8], 7);
     check(getcwd(&mut small[..0]) == -1, 7);
     check(getcwd(&mut small[..5]) == 4 && small[..5] == *b"/exd\0", 7);
@@ -321,6 +336,24 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     check(chdir(c"exd/.//../exd/") == 0 && cwd_is(b"/exd"), 13);
     check(chdir(c"../../..") == 0 && cwd_is(b"/"), 13);
     check(rmdir(c"exd") == 0, 13);
+
+    // 18: exec KEEPS the environment: set FDT_A, fork+exec this binary in
+    // `envkeep` mode, and the new image reads the same value back.
+    check(env_set(c"FDT_A", c"keepme") == 0, 18);
+    check(
+        fork_exec(c"/exect.elf", &[c"exect.elf", c"envkeep"]) == 0,
+        18,
+    );
+
+    // 19: spawn copies the parent's table (the child of a spawn reads the
+    // same entry).
+    let pid = spawn(c"/exect.elf", &[c"exect.elf", c"envkeep"]);
+    check(pid > 0 && status_of(pid) == 0, 19);
+    check(
+        env_get(c"FDT_A", &mut envbuf) == 6 && &envbuf[..6] == b"keepme",
+        19,
+    );
+    check(env_set(c"FDT_A", c"") == 0, 19);
 
     puts("exec: ok\n");
     exit(0)
