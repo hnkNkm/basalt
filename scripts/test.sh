@@ -1957,6 +1957,7 @@ sh_tools_warmup() {
     sh_script tests/toolw.sh
     sh_script tests/tools5b.sh || return 1
     sh_script tests/sh5b.sh || return 1
+    sh_script tests/sh6.sh || return 1
 }
 
 # sh_tools_session: the measured tools session. It leaves only CPR (the
@@ -1966,6 +1967,7 @@ sh_tools_session() {
     sh_script tests/tools.sh || return 1
     sh_script tests/tools5b.sh || return 1
     sh_script tests/sh5b.sh || return 1
+    sh_script tests/sh6.sh || return 1
 }
 
 # sh_edit_warmup: load edit.elf and exercise raw-mode entry, insert, save and
@@ -6240,6 +6242,29 @@ if [ "$(grep -F -x -c -- 'sub-single-$(echo no)' "$LOG" || true)" -ne 2 ] \
 fi
 if [ "$(grep -c '^source-after-exit$' "$LOG")" -ne 0 ]; then
     echo "test: FAIL - sh: source file continued after exit"
+    status=1
+fi
+
+# --- Wave 6 shell environment (warm-up + measured fs sessions).
+if [ "$(grep -c '^sh6: ok$' "$LOG")" -ne 2 ]; then
+    echo "test: FAIL - sh: Wave 6 env script did not finish in warm-up and measured sessions"
+    status=1
+fi
+if ! awk '
+    BEGIN {
+        n = split("env-child-fromparent env-missing-[] env-reexport-later env-second-second env-unset-[] env-unset-missing-0 env-plain-keep env-bare-[] env-usage-2 env-badname-1 unset-badname-1 path-direct-0 path-child-ok path-fallback-ok path-unset-ok cd-home-0 cd-bad-1 cd-nohome-/0 pos-a-one-two-2 pos-b-/tmp/s6_pos.sh cmd-a-x-y cmd-b-myname cmd-c-2 cmd-usage-2 src-sarg1-sarg2-2 src-after-one-two-2 src-dotarg-1 dot-after-one-two-2 shift-in-a-b-4 shift-one-b-c-4 shift-two-d--4 shift-none-args-0 shift-empty-0 shift-none-2 shift-zero-1 shift-bad-1", req, " ")
+    }
+    { c[$0]++ }
+    END {
+        bad = 0
+        for (i = 1; i <= n; i++) if (c[req[i]] < 2) { print "missing Wave 6 marker: " req[i]; bad = 1 }
+        exit bad ? 1 : 0
+    }' "$LOG"; then
+    echo "test: FAIL - sh: Wave 6 env/positional markers missing from warm-up/measured"
+    status=1
+fi
+if [ "$(grep -c '^cd: /nonexistent-home: not found$' "$LOG")" -lt 2 ]; then
+    echo "test: FAIL - sh: cd HOME error marker missing in warm-up/measured"
     status=1
 fi
 if ! awk '/^\[[0-9]+\] done \(status [01]\)$/ { n++ } END { exit n >= 10 ? 0 : 1 }' "$LOG"; then

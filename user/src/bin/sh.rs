@@ -155,13 +155,14 @@
 use core::ffi::{c_char, CStr};
 use ulib::path::Path;
 use ulib::{
-    arg, chdir, close, dup, dup2, exec, exit, fork, getcwd, getdents, getpid, kill, kill_group,
-    open_cstr, pipe_flags, puts, read, set_cloexec, setpgid, sig_default, sig_ignore, sleep_ms,
-    spawn_flags, stat, tcgetpgrp, tcsetpgrp, tcsets, tiocgkana, tiocskana, utf8_unit_len,
-    wait_flags, wifcontinued, wifstopped, write_all, DirEnt, Line, Stat, Termios, CWD_MAX,
-    KIND_DIR, KIND_FILE, MAX_ARGC, MAX_FDS, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC,
-    O_WRONLY, SIGCONT, SIGINT, SIGKILL, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SPAWN_PGID_NEW,
-    SPAWN_PGID_NEW_FG, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, WCONTINUED, WNOHANG, WUNTRACED,
+    arg, chdir, close, dup, dup2, env_dump, env_set, exec, exit, fork, getcwd, getdents, getpid,
+    kill, kill_group, open_cstr, pipe_flags, puts, read, set_cloexec, setpgid, sig_default,
+    sig_ignore, sleep_ms, spawn_flags, stat, tcgetpgrp, tcsetpgrp, tcsets, tiocgkana, tiocskana,
+    utf8_unit_len, wait_flags, wifcontinued, wifstopped, write_all, DirEnt, Line, Stat, Termios,
+    CWD_MAX, ENV_MAX, ENV_NAME_MAX, ENV_VALUE_MAX, KIND_DIR, KIND_FILE, MAX_ARGC, MAX_FDS,
+    O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGCONT, SIGINT, SIGKILL, SIGTERM,
+    SIGTSTP, SIGTTIN, SIGTTOU, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDERR_FILENO, STDIN_FILENO,
+    STDOUT_FILENO, WCONTINUED, WNOHANG, WUNTRACED,
 };
 
 /// Longest input line. The kernel editor accepts 1024 bytes; sh keeps its own
@@ -220,10 +221,43 @@ const MAX_STAGES: usize = 4;
 const PATH_BUF: usize = MAX_LINE + 16;
 /// Directories searched for a command word without `/`, in order.
 const SEARCH_DIRS: [&[u8]; 2] = [b"/", b"/bin/"];
+/// Top-level positional parameters (`$1`.. of the script, `sh -c` or the
+/// interactive shell) and `$0` at depth 0. Function and source frames live
+/// on their own stacks; this one is the fallback `pos_value_to` reads.
+static mut BASE_POS: PosFrame = NO_POS;
 
-const HELP: &str = "builtins: exit [code], echo <args...>, clear, help, pid, cd [dir], pwd, exec <cmd> [args...], jobs, fg [N], bg [N], wait [PID...], history, source FILE, . FILE, eval [args...], kana [on|off|status], true, false, break [N], continue [N], return [N], test EXPR, [ EXPR ]\n\
+#[allow(clippy::deref_addrof)]
+fn base_pos() -> &'static mut PosFrame {
+    // SAFETY: single-threaded shell state.
+    unsafe { &mut *(&raw mut BASE_POS) }
+}
+
+/// Positional frames pushed by `source FILE ARGS...` (the current frame is
+/// saved and restored around the sourced text, like a function call).
+static mut SOURCE_POS: [PosFrame; SOURCE_MAX as usize] = [NO_POS; SOURCE_MAX as usize];
+
+#[allow(clippy::deref_addrof)]
+fn source_pos() -> &'static mut [PosFrame; SOURCE_MAX as usize] {
+    // SAFETY: single-threaded shell state.
+    unsafe { &mut *(&raw mut SOURCE_POS) }
+}
+
+/// The active positional frame: the innermost function frame, else the
+/// innermost source frame, else the top-level `BASE_POS`.
+fn cur_pos() -> &'static mut PosFrame {
+    let d = func_depth();
+    if d > 0 {
+        &mut pos_stack()[(d - 1) as usize]
+    } else if source_depth() > 0 {
+        &mut source_pos()[(source_depth() - 1) as usize]
+    } else {
+        base_pos()
+    }
+}
+
+const HELP: &str = "builtins: exit [code], echo <args...>, clear, help, pid, cd [dir], pwd, export NAME[=value], unset NAME, shift [N], exec <cmd> [args...], jobs, fg [N], bg [N], wait [PID...], history, source FILE [ARGS], . FILE, eval [args...], kana [on|off|status], true, false, break [N], continue [N], return [N], test EXPR, [ EXPR ]\n\
 quotes: '...' literal, \"...\" with $NAME/${NAME}/$?/$!$0..$9/$#, \\ escapes the next byte (inside double quotes for $, \" and \\)\n\
-vars: NAME=value (shell-only, not exported); $NAME/${NAME}/$?/$!$0..$9/$#; undefined is empty\n\
+vars: NAME=value; export NAME[=value] mirrors it to children (SYS_ENV_SET, empty value deletes); unset NAME; $NAME/${NAME}/$?/$!$0..$9/$#; undefined is empty\n\
 cmdsub: $(cmd) runs cmd in a forked child, captures stdout (stderr passes through), strips trailing newlines; 2048 B budget, 2 nested levels\n\
 arith: $((expr)) i64 wrapping + - * / % << >> < <= > >= == != & ^ | && || !; variables decimal, unset 0\n\
 lists: cmd1; cmd2, cmd1 && cmd2, cmd1 || cmd2; a trailing & backgrounds the preceding pipeline; $? is the last status\n\
@@ -293,11 +327,13 @@ fn restore_tty() {
     puts("\x1b[?25h");
 }
 
-/// One shell variable. Values are shell-only: `spawn`/`exec` have no
-/// environment block, so children never see them.
+/// One shell variable. A variable marked `exported` is mirrored into the
+/// process environment (`SYS_ENV_SET`), so `spawn`/`exec` children inherit
+/// it; a plain assignment stays shell-only.
 #[derive(Clone, Copy)]
 struct Var {
     used: bool,
+    exported: bool,
     name_len: u8,
     name: [u8; VAR_NAME_MAX],
     value_len: u16,
@@ -306,6 +342,7 @@ struct Var {
 
 const NO_VAR: Var = Var {
     used: false,
+    exported: false,
     name_len: 0,
     name: [0; VAR_NAME_MAX],
     value_len: 0,
@@ -544,6 +581,22 @@ fn valid_var_name(name: &[u8]) -> bool {
 }
 
 fn set_var(name: &[u8], value: &[u8]) -> bool {
+    if !set_var_local(name, value) {
+        return false;
+    }
+    // An exported variable mirrors every change into the environment table;
+    // the child already inherited the old value, so a failed re-export just
+    // leaves it stale (reported nowhere, like the historical silent path).
+    if let Some(i) = find_var_idx(name) {
+        if vars()[i].exported {
+            export_env(name, value);
+        }
+    }
+    true
+}
+
+/// The storage half of `set_var` (no environment mirroring).
+fn set_var_local(name: &[u8], value: &[u8]) -> bool {
     if name.is_empty() || name.len() > VAR_NAME_MAX || value.len() >= VAR_VALUE_MAX {
         return false;
     }
@@ -574,10 +627,112 @@ fn set_var(name: &[u8], value: &[u8]) -> bool {
     true
 }
 
+/// Index of `name` in the variable table, or `None`.
+fn find_var_idx(name: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < VAR_MAX {
+        let v = &vars()[i];
+        if v.used && &v.name[..v.name_len as usize] == name {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Mirror `name=value` into the process environment (NUL-terminated copies;
+/// an empty value deletes). Return value ignored by the callers.
+fn export_env(name: &[u8], value: &[u8]) {
+    if name.is_empty() || name.len() >= ENV_NAME_MAX || value.len() >= ENV_VALUE_MAX {
+        return;
+    }
+    let mut nbuf = [0u8; ENV_NAME_MAX + 1];
+    nbuf[..name.len()].copy_from_slice(name);
+    let mut vbuf = [0u8; ENV_VALUE_MAX + 1];
+    vbuf[..value.len()].copy_from_slice(value);
+    // SAFETY: both buffers are NUL-terminated by the zero fill.
+    let n = unsafe { CStr::from_bytes_with_nul_unchecked(&nbuf[..=name.len()]) };
+    let v = unsafe { CStr::from_bytes_with_nul_unchecked(&vbuf[..=value.len()]) };
+    let _ = env_set(n, v);
+}
+
+/// Mark `name` exported (creating it empty when missing) and push the value
+/// to the environment. False for a bad name.
+fn export_var(name: &[u8]) -> bool {
+    if !valid_var_name(name) || name.len() > VAR_NAME_MAX {
+        return false;
+    }
+    let i = match find_var_idx(name) {
+        Some(i) => i,
+        None => {
+            if !set_var_local(name, b"") {
+                return false;
+            }
+            find_var_idx(name).unwrap_or(VAR_MAX)
+        }
+    };
+    if i == VAR_MAX {
+        return false;
+    }
+    let exported_before = vars()[i].exported;
+    vars()[i].exported = true;
+    if !exported_before {
+        let mut value = [0u8; VAR_VALUE_MAX];
+        let n = var_value(name, &mut value);
+        export_env(name, &value[..n]);
+    }
+    true
+}
+
+/// `unset NAME...`: drop the shell variable (and its environment entry when
+/// exported; an empty `env_set` value deletes it). False for a bad name.
+fn unset_var(name: &[u8]) -> bool {
+    let Some(i) = find_var_idx(name) else {
+        return true; // unsetting an unset name is a no-op, like POSIX
+    };
+    let exported = vars()[i].exported;
+    vars()[i] = NO_VAR;
+    if exported {
+        export_env(name, b"");
+    }
+    true
+}
+
+/// Import the inherited process environment (`SYS_ENV_DUMP`, entry by entry
+/// in slot order) as exported shell variables at startup. A value that is
+/// too long for a shell variable (256 bytes, one more than the 255-byte
+/// limit) is skipped silently: the entry stays in the environment and
+/// children still inherit it, but `$NAME` in this shell stays unset.
+fn load_env() {
+    // 32-byte name + '=' + 255-byte value + NUL, with headroom.
+    let mut buf = [0u8; ENV_NAME_MAX + ENV_VALUE_MAX + 1];
+    let mut idx = 0u64;
+    while idx < ENV_MAX as u64 {
+        // SAFETY: `buf` is stack memory the syscall validated writable.
+        let n = env_dump(idx, &mut buf);
+        if n <= 0 {
+            break;
+        }
+        let line = &buf[..n as usize];
+        if let Some(eq) = line.iter().position(|&b| b == b'=') {
+            let name = &line[..eq];
+            let value = &line[eq + 1..];
+            if set_var_local(name, value) {
+                if let Some(i) = find_var_idx(name) {
+                    vars()[i].exported = true;
+                }
+            }
+        }
+        idx += 1;
+    }
+}
+
 /// Read the fixed root `CONFIG.TXT` at startup. The minimal format is one
 /// `NAME=value` per line; blank lines and lines starting with `#` are ignored,
 /// values are taken literally (no quotes/expansion), and invalid/oversized
-/// lines or a missing file are silently ignored. Variables are shell-only.
+/// lines or a missing file are silently ignored. `CONFIG.TXT` runs AFTER the
+/// environment import, so it wins on a name clash and re-exports an imported
+/// name (deterministic precedence, documented in the README).
 fn load_config() {
     let fd = open_cstr(c"/CONFIG.TXT", O_RDONLY);
     if fd < 0 {
@@ -1686,40 +1841,29 @@ fn push_i64(
 }
 
 fn pos_count() -> usize {
-    let d = func_depth();
-    if d == 0 {
-        0
-    } else {
-        pos_stack()[(d - 1) as usize].argc as usize
-    }
+    cur_pos().argc as usize
 }
 
-/// Copy `$0`/`$1`..`$9` into `out` for arithmetic numeric conversion.
+/// Copy `$0`/`$1`..`$9` into `out` for arithmetic numeric conversion. The
+/// frame is COPIED first: `cur_pos` borrows a static that this caller may
+/// itself be expanding out of.
 fn pos_value_to(idx: usize, out: &mut [u8; POS_ARG_MAX]) -> usize {
-    let d = func_depth();
+    let f = *cur_pos();
     if idx == 0 {
-        if d == 0 {
-            let b = b"sh";
-            out[..b.len()].copy_from_slice(b);
-            return b.len();
-        }
-        let f = &pos_stack()[(d - 1) as usize];
         let n = f.name_len as usize;
         out[..n].copy_from_slice(&f.name[..n]);
         return n;
     }
-    if d > 0 && idx <= POS_MAX {
-        let f = &pos_stack()[(d - 1) as usize];
-        if idx <= f.n as usize {
-            let len = f.lens[idx - 1] as usize;
-            out[..len].copy_from_slice(&f.vals[idx - 1][..len]);
-            return len;
-        }
+    if idx <= POS_MAX && idx <= f.n as usize {
+        let len = f.lens[idx - 1] as usize;
+        out[..len].copy_from_slice(&f.vals[idx - 1][..len]);
+        return len;
     }
     0
 }
 
-/// Push `$0` (function name or `sh`), `$#`, or `$1`..`$9` (empty if absent).
+/// Push `$0` (the script/`sh -c` name or function name), or `$1`..`$9`
+/// (empty when absent). Same copy-first rule as `pos_value_to`.
 fn push_positional(
     word: &mut [u8; WORD_BUF],
     mask: &mut [bool; WORD_BUF],
@@ -1727,28 +1871,18 @@ fn push_positional(
     idx: usize,
     quoted: bool,
 ) -> Result<(), &'static str> {
-    let d = func_depth();
+    let f = *cur_pos();
     if idx == 0 {
-        if d == 0 {
-            for &b in b"sh" {
-                word_push(word, mask, wlen, b, quoted)?;
-            }
-        } else {
-            let f = &pos_stack()[(d - 1) as usize];
-            let n = f.name_len as usize;
-            for k in 0..n {
-                word_push(word, mask, wlen, f.name[k], quoted)?;
-            }
+        let n = f.name_len as usize;
+        for k in 0..n {
+            word_push(word, mask, wlen, f.name[k], quoted)?;
         }
         return Ok(());
     }
-    if d > 0 && idx <= POS_MAX {
-        let f = &pos_stack()[(d - 1) as usize];
-        if idx <= f.n as usize {
-            let len = f.lens[idx - 1] as usize;
-            for k in 0..len {
-                word_push(word, mask, wlen, f.vals[idx - 1][k], quoted)?;
-            }
+    if idx <= POS_MAX && idx <= f.n as usize {
+        let len = f.lens[idx - 1] as usize;
+        for k in 0..len {
+            word_push(word, mask, wlen, f.vals[idx - 1][k], quoted)?;
         }
     }
     Ok(())
@@ -2598,9 +2732,10 @@ fn is_file(out: &[u8; PATH_BUF], n: usize) -> bool {
 /// Command lookup: build the program path for `word` in `out` (NUL at the
 /// returned length). A word with `/` is used as given, with `.elf` appended
 /// unless it already ends in `.elf` or exists as a file without it. Any other
-/// word is `<dir><word>[.elf]` for the first of `/`, `/bin/` where that file
-/// exists (`.elf` is appended unless the word already ends in it). `None`
-/// when nothing matches.
+/// word is searched in the exported `PATH` (':'-separated directories; empty
+/// entries are skipped, no `.` interpretation) when it is set and non-empty,
+/// otherwise in the historical `/`, `/bin/` order (`.elf` is appended unless
+/// the word already ends in it). `None` when nothing matches.
 fn find_cmd(word: &[u8], out: &mut [u8; PATH_BUF]) -> Option<usize> {
     let ext = word.len() >= 4 && word[word.len() - 4..] == *b".elf";
     let mut n = 0;
@@ -2613,6 +2748,11 @@ fn find_cmd(word: &[u8], out: &mut [u8; PATH_BUF]) -> Option<usize> {
         }
         return Some(n);
     }
+    if let Some(len) = path_search(word, ext, out) {
+        return Some(len);
+    }
+    // The default when `PATH` is unset or nothing matched: the historical
+    // `/`, `/bin/` order.
     let mut d = 0;
     while d < SEARCH_DIRS.len() {
         n = 0;
@@ -2626,6 +2766,50 @@ fn find_cmd(word: &[u8], out: &mut [u8; PATH_BUF]) -> Option<usize> {
             return Some(n);
         }
         d += 1;
+    }
+    None
+}
+
+/// Search the exported `PATH` for `word` (no `/`): each ':'-separated entry
+/// becomes `<dir>[/]word[.elf]`. Empty entries are skipped and an entry that
+/// cannot fit `PATH_BUF` is skipped. `Some(n)` when a file was found (the
+/// path in `out`, NUL at `out[n]`).
+fn path_search(word: &[u8], ext: bool, out: &mut [u8; PATH_BUF]) -> Option<usize> {
+    let mut pathval = [0u8; VAR_VALUE_MAX];
+    let plen = var_value(b"PATH", &mut pathval);
+    if plen == 0 {
+        return None;
+    }
+    let path = &pathval[..plen];
+    let mut seg = 0usize;
+    while seg <= path.len() {
+        let end = path[seg..]
+            .iter()
+            .position(|&b| b == b':')
+            .map(|i| seg + i)
+            .unwrap_or(path.len());
+        let dir = &path[seg..end];
+        seg = end + 1;
+        if dir.is_empty() {
+            continue;
+        }
+        let mut n = 0usize;
+        put(out, &mut n, dir);
+        if dir[dir.len() - 1] != b'/' && n < PATH_BUF {
+            out[n] = b'/';
+            n += 1;
+        }
+        if n + word.len() + 5 >= PATH_BUF {
+            continue;
+        }
+        put(out, &mut n, word);
+        if !ext {
+            put(out, &mut n, b".elf");
+        }
+        out[n] = 0;
+        if is_file(out, n) {
+            return Some(n);
+        }
     }
     None
 }
@@ -2997,11 +3181,123 @@ fn run_builtin(argv: &[&CStr]) -> u64 {
         if argc > 2 {
             report(b"cd", "too many arguments\n");
             ret = 1;
-        } else {
-            let dir = if argc == 2 { argv[1] } else { c"/" };
-            if chdir(dir) < 0 {
-                report_arg(b"cd", dir.to_bytes(), "not found\n");
+        } else if argc == 2 {
+            if chdir(argv[1]) < 0 {
+                report_arg(b"cd", argv[1].to_bytes(), "not found\n");
                 ret = 1;
+            }
+        } else {
+            // No argument: `$HOME` when set (a plain or exported variable),
+            // otherwise the historical `/`.
+            let mut home = [0u8; VAR_VALUE_MAX];
+            let n = var_value(b"HOME", &mut home);
+            if n == 0 {
+                if chdir(c"/") < 0 {
+                    ret = 1;
+                }
+            } else {
+                let mut dirbuf = [0u8; VAR_VALUE_MAX + 1];
+                dirbuf[..n].copy_from_slice(&home[..n]);
+                // SAFETY: `dirbuf` is NUL-terminated by the zero fill.
+                let dir = unsafe { CStr::from_bytes_with_nul_unchecked(&dirbuf[..=n]) };
+                if chdir(dir) < 0 {
+                    report_arg(b"cd", &home[..n], "not found\n");
+                    ret = 1;
+                }
+            }
+        }
+    } else if cmd == b"export" {
+        // `export NAME[=value] ...`: mark exported and push the value to the
+        // environment (an existing shell variable keeps its value; a bare
+        // name that does not exist becomes an empty exported variable).
+        if argc == 1 {
+            err_puts("usage: export NAME[=value]...\n");
+            ret = 2;
+        } else {
+            let mut i = 1;
+            while i < argc {
+                let a = argv[i].to_bytes();
+                let (name, value) = match assignment_parts(a) {
+                    Some((n, v)) => (n.to_vec(), v),
+                    None => (a.to_vec(), &b""[..]),
+                };
+                if !valid_var_name(&name) || name.len() > VAR_NAME_MAX {
+                    report_arg(cmd, a, "bad variable name\n");
+                    ret = 1;
+                    i += 1;
+                    continue;
+                }
+                let assigned = value.is_empty() || set_var(&name, value);
+                if !assigned || !export_var(&name) {
+                    report_arg(cmd, a, "cannot assign variable\n");
+                    ret = 1;
+                }
+                i += 1;
+            }
+        }
+    } else if cmd == b"shift" {
+        // `shift [N]`: drop the first N (default 1) positional parameters of
+        // the current frame (function, source or top level). N above `$#`
+        // (or no parameters at all) is an error.
+        let n = if argc == 1 {
+            1
+        } else if argc == 2 {
+            match parse_u64(argv[1].to_bytes()) {
+                Some(v) if v > 0 => v,
+                _ => {
+                    report(b"shift", "numeric argument required\n");
+                    ret = 1;
+                    0
+                }
+            }
+        } else {
+            report(b"shift", "too many arguments\n");
+            ret = 1;
+            0
+        };
+        if ret == 0 {
+            let f = cur_pos();
+            if n > f.argc as u64 {
+                report(b"shift", "too many arguments\n");
+                ret = 1;
+            } else if n > 0 {
+                let shift = (n as usize).min(POS_MAX);
+                let mut k = shift;
+                while k < POS_MAX {
+                    f.lens[k - shift] = f.lens[k];
+                    f.vals[k - shift] = f.vals[k];
+                    k += 1;
+                }
+                let mut k = POS_MAX - shift;
+                while k < POS_MAX {
+                    f.lens[k] = 0;
+                    f.vals[k] = [0; POS_ARG_MAX];
+                    k += 1;
+                }
+                let new_n = f.n.saturating_sub(shift as u8);
+                f.n = new_n;
+                f.argc = f.argc.saturating_sub(n as u8);
+            }
+        }
+    } else if cmd == b"unset" {
+        // `unset NAME...`: drop the shell variable and, when exported, its
+        // environment entry (an empty `env_set` value deletes it). Unsetting
+        // an unset name is a no-op.
+        if argc == 1 {
+            err_puts("usage: unset NAME...\n");
+            ret = 2;
+        } else {
+            let mut i = 1;
+            while i < argc {
+                let a = argv[i].to_bytes();
+                if !valid_var_name(a) || a.len() > VAR_NAME_MAX {
+                    report_arg(cmd, a, "bad variable name\n");
+                    ret = 1;
+                } else if !unset_var(a) {
+                    report_arg(cmd, a, "cannot unset variable\n");
+                    ret = 1;
+                }
+                i += 1;
             }
         }
     } else if cmd == b"exec" {
@@ -3211,6 +3507,9 @@ fn is_builtin(cmd: &[u8]) -> bool {
         || cmd == b"pid"
         || cmd == b"cd"
         || cmd == b"pwd"
+        || cmd == b"export"
+        || cmd == b"unset"
+        || cmd == b"shift"
         || cmd == b"exec"
         || cmd == b"jobs"
         || cmd == b"fg"
@@ -6160,10 +6459,10 @@ fn run_eval(argv: &[&CStr]) -> u64 {
 }
 
 fn run_source(cmd: &[u8], argv: &[&CStr]) -> u64 {
-    if argv.len() != 2 {
+    if argv.len() < 2 {
         err_write(b"sh: ");
         err_write(cmd);
-        err_puts(": usage: source FILE\n");
+        err_puts(": usage: source FILE [ARGS...]\n");
         return 1;
     }
     if source_depth() >= SOURCE_MAX {
@@ -6185,6 +6484,33 @@ fn run_source(cmd: &[u8], argv: &[&CStr]) -> u64 {
         report_arg(cmd, path.to_bytes(), "cannot open\n");
         return 1;
     }
+    // Positional frame: `source FILE ARGS...` runs the text with `$1`.. =
+    // ARGS (extra arguments beyond 9 are counted but not addressable) and
+    // `$0` = the sourced path. The caller's frame is restored afterwards.
+    let depth = source_depth() as usize;
+    let saved = *cur_pos();
+    let mut frame = NO_POS;
+    let pname = path.to_bytes();
+    let name_len = pname.len().min(FUNC_NAME_MAX);
+    frame.name_len = name_len as u8;
+    frame.name[..name_len].copy_from_slice(&pname[..name_len]);
+    let nargs = argv.len().saturating_sub(2);
+    frame.argc = nargs.min(255) as u8;
+    frame.n = nargs.min(POS_MAX) as u8;
+    let mut k = 0usize;
+    while k < frame.n as usize {
+        let b = argv[k + 2].to_bytes();
+        if b.len() > POS_ARG_MAX {
+            err_puts("sh: source argument too long\n");
+            *cur_pos() = saved;
+            let _ = close(fd as u64);
+            return 1;
+        }
+        frame.lens[k] = b.len() as u16;
+        frame.vals[k][..b.len()].copy_from_slice(b);
+        k += 1;
+    }
+    source_pos()[depth] = frame;
     source_push(func_depth());
     let mut src = LineSource::File {
         sc: ScriptReader {
@@ -6198,6 +6524,7 @@ fn run_source(cmd: &[u8], argv: &[&CStr]) -> u64 {
     };
     let res = run_text_source(&mut src, true, true);
     source_pop();
+    source_pos()[depth] = saved;
     let _ = close(fd as u64);
     res
 }
@@ -6296,11 +6623,20 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         background: false,
         next: Sep::End,
     }; MAX_LIST];
-    let script_path = if argc >= 2 {
+    let script_path = if argc >= 2 && unsafe { arg(argv, 1) }.to_bytes() != b"-c" {
         Some(unsafe { arg(argv, 1) })
     } else {
         None
     };
+    // `sh -c 'command' [name [arg...]]`: run the inline text through the
+    // script engine with `$0` = name (default `sh`) and `$1`.. = the rest,
+    // then exit with the last command's status. argc == 2 (`sh -c` with no
+    // text) is a usage error.
+    let cmd_mode = argc >= 2 && script_path.is_none();
+    if cmd_mode && argc < 3 {
+        err_puts("usage: sh -c command [name [arg...]]\n");
+        exit(2);
+    }
     let mut script = script_path.map(|path| {
         let fd = open_cstr(path, O_RDONLY | O_CLOEXEC);
         if fd < 0 {
@@ -6316,10 +6652,78 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             eof: false,
         }
     });
+    // Top-level positional parameters: `sh FILE arg...` sets `$0` = FILE and
+    // `$1`.. = arg...; `sh -c TEXT NAME ARG...` sets `$0` = NAME and `$1`.. =
+    // ARG...; the interactive shell keeps the empty frame (`$0` = `sh`).
+    if cmd_mode {
+        let mut frame = NO_POS;
+        let name = if argc >= 4 {
+            unsafe { arg(argv, 3) }.to_bytes()
+        } else {
+            b"sh"
+        };
+        let name_len = name.len().min(FUNC_NAME_MAX);
+        frame.name_len = name_len as u8;
+        frame.name[..name_len].copy_from_slice(&name[..name_len]);
+        let nargs = argc.saturating_sub(4);
+        frame.argc = nargs.min(255) as u8;
+        frame.n = nargs.min(POS_MAX) as u8;
+        let mut k = 0usize;
+        while k < frame.n as usize {
+            let b = unsafe { arg(argv, k + 4) }.to_bytes();
+            if b.len() > POS_ARG_MAX {
+                err_puts("sh: argument too long\n");
+                exit(1);
+            }
+            frame.lens[k] = b.len() as u16;
+            frame.vals[k][..b.len()].copy_from_slice(b);
+            k += 1;
+        }
+        *base_pos() = frame;
+    } else if script_path.is_some() {
+        let mut frame = NO_POS;
+        // `$0` stays `sh` in script mode (the historical contract the
+        // tests assert); the script path is not exposed through `$0`.
+        frame.name_len = 2;
+        frame.name[..2].copy_from_slice(b"sh");
+        let nargs = argc.saturating_sub(2);
+        frame.argc = nargs.min(255) as u8;
+        frame.n = nargs.min(POS_MAX) as u8;
+        let mut k = 0usize;
+        while k < frame.n as usize {
+            let b = unsafe { arg(argv, k + 2) }.to_bytes();
+            if b.len() > POS_ARG_MAX {
+                err_puts("sh: argument too long\n");
+                exit(1);
+            }
+            frame.lens[k] = b.len() as u16;
+            frame.vals[k][..b.len()].copy_from_slice(b);
+            k += 1;
+        }
+        *base_pos() = frame;
+    }
+    load_env();
     load_config();
-    if script.is_none() {
+    if script.is_none() && !cmd_mode {
         maybe_start_supervisor(true);
         puts("sh: type 'help' for commands, 'exit' for the kernel shell\n");
+    }
+    if cmd_mode {
+        // Inline text mode: the text is the second argument; run it with the
+        // fresh-context rules of a script (loop state, control cleared).
+        let text = unsafe { arg(argv, 2) }.to_bytes();
+        if text.len() > CMD_BUF {
+            err_puts("sh: command too long\n");
+            exit(1);
+        }
+        let mut body = [0u8; CMD_BUF];
+        body[..text.len()].copy_from_slice(text);
+        let mut src = LineSource::Mem {
+            data: &body,
+            pos: 0,
+        };
+        let st = run_text_source(&mut src, false, false);
+        sh_quit(st)
     }
     loop {
         reap_jobs();
