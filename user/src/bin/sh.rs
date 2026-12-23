@@ -255,6 +255,84 @@ fn cur_pos() -> &'static mut PosFrame {
     }
 }
 
+/// `local` saves: one slot per `local` declaration in the active function
+/// frame. `run_function` restores and clears the frame's slots on every exit
+/// path.
+const MAX_LOCALS_FRAME: usize = 4;
+
+#[derive(Clone, Copy)]
+struct LocalSave {
+    used: bool,
+    had: bool,
+    name_len: u8,
+    name: [u8; VAR_NAME_MAX],
+    value_len: u16,
+    value: [u8; VAR_VALUE_MAX],
+}
+
+const NO_LOCAL: LocalSave = LocalSave {
+    used: false,
+    had: false,
+    name_len: 0,
+    name: [0; VAR_NAME_MAX],
+    value_len: 0,
+    value: [0; VAR_VALUE_MAX],
+};
+
+static mut LOCALS: [[LocalSave; MAX_LOCALS_FRAME]; MAX_FUNC_DEPTH as usize] =
+    [[NO_LOCAL; MAX_LOCALS_FRAME]; MAX_FUNC_DEPTH as usize];
+
+#[allow(clippy::deref_addrof)]
+fn locals_frame(depth: u8) -> &'static mut [LocalSave; MAX_LOCALS_FRAME] {
+    // SAFETY: single-threaded shell state; `depth` is 1..MAX_FUNC_DEPTH
+    // (the caller `locals_clear`/`locals_restore`/`local` bound it).
+    unsafe {
+        &mut *(&raw mut LOCALS)
+            .cast::<[LocalSave; MAX_LOCALS_FRAME]>()
+            .add(depth as usize)
+    }
+}
+
+/// Clear a function frame's `local` saves (used on entry and every exit).
+fn locals_clear(depth: u8) {
+    if depth == 0 {
+        return;
+    }
+    let frame = locals_frame(depth - 1);
+    let mut k = 0;
+    while k < MAX_LOCALS_FRAME {
+        frame[k] = NO_LOCAL;
+        k += 1;
+    }
+}
+
+/// Restore a function frame's `local` saves into the variable table, then
+/// clear them. Called by `run_function` on every exit path.
+fn locals_restore(depth: u8) {
+    if depth == 0 {
+        return;
+    }
+    let frame = locals_frame(depth - 1);
+    let mut k = 0;
+    while k < MAX_LOCALS_FRAME {
+        let save = frame[k];
+        if save.used {
+            if save.had {
+                set_var_local(
+                    &save.name[..save.name_len as usize],
+                    &save.value[..save.value_len as usize],
+                );
+            } else {
+                if let Some(i) = find_var_idx(&save.name[..save.name_len as usize]) {
+                    vars()[i] = NO_VAR;
+                }
+            }
+        }
+        k += 1;
+    }
+    locals_clear(depth);
+}
+
 const HELP: &str = "builtins: exit [code], echo <args...>, clear, help, pid, cd [dir], pwd, export NAME[=value], unset NAME, shift [N], exec <cmd> [args...], jobs, fg [N], bg [N], wait [PID...], history, source FILE [ARGS], . FILE, eval [args...], kana [on|off|status], true, false, break [N], continue [N], return [N], test EXPR, [ EXPR ]\n\
 quotes: '...' literal, \"...\" with $NAME/${NAME}/$?/$!$0..$9/$#, \\ escapes the next byte (inside double quotes for $, \" and \\)\n\
 vars: NAME=value; export NAME[=value] mirrors it to children (SYS_ENV_SET, empty value deletes); unset NAME; $NAME/${NAME}/$?/$!$0..$9/$#; undefined is empty\n\
@@ -1585,6 +1663,57 @@ fn emit_word(
     Ok(())
 }
 
+/// True when `cmd[i..]` starts an UNQUOTED-context `$@`/`${@}` (the field-
+/// splitting form; `$*` always joins). `i` points at the `$`.
+fn is_split_at(cmd: &[u8], i: usize) -> bool {
+    if i + 1 >= cmd.len() || cmd[i] != b'$' {
+        return false;
+    }
+    match cmd[i + 1] {
+        b'@' => true,
+        b'{' => i + 2 < cmd.len() && cmd[i + 2] == b'@' && i + 3 < cmd.len() && cmd[i + 3] == b'}',
+        _ => false,
+    }
+}
+
+/// Emit the current word (if any) and push every positional parameter of the
+/// current frame as its own token (the field-splitting `$@`). Returns false
+/// when the frame is empty (the caller then treats it as an empty expansion:
+/// an empty `"$@"` contributes no token at all).
+// Clippy: the parameter shape mirrors `emit_word`/`tok_push` (the shell's
+// allocation-free token pipeline); restructuring it would duplicate buffers.
+#[allow(clippy::too_many_arguments)]
+fn emit_split_at(
+    word: &mut [u8; WORD_BUF],
+    mask: &mut [bool; WORD_BUF],
+    wlen: &mut usize,
+    started: &mut bool,
+    tok_buf: &mut [u8; TOK_BUF],
+    tok_len: &mut usize,
+    starts: &mut [usize; MAX_TOK],
+    ends: &mut [usize; MAX_TOK],
+    n: &mut usize,
+) -> Result<bool, &'static str> {
+    let f = *cur_pos();
+    if f.n == 0 {
+        // Empty frame: drop the partial word entirely (an empty `"$@"` is no
+        // field) and let the caller reset its started state.
+        *wlen = 0;
+        return Ok(false);
+    }
+    emit_word(
+        word, mask, *wlen, started, tok_buf, tok_len, starts, ends, n,
+    )?;
+    *wlen = 0;
+    let mut k = 0usize;
+    while k < f.n as usize {
+        let len = f.lens[k] as usize;
+        tok_push(tok_buf, tok_len, starts, ends, n, &f.vals[k][..len])?;
+        k += 1;
+    }
+    Ok(true)
+}
+
 fn tokenize(
     cmd: &[u8],
     tok_buf: &mut [u8; TOK_BUF],
@@ -1642,15 +1771,40 @@ fn tokenize(
                             i += 1;
                         }
                     } else if cmd[i] == b'$' {
-                        i = expand_dollar(
-                            cmd,
-                            i,
-                            &mut word,
-                            &mut mask,
-                            &mut wlen,
-                            true,
-                            &mut started,
-                        )?;
+                        // `"$@"` splits into one token per parameter; the
+                        // surrounding quote characters only quote each
+                        // parameter individually (an empty frame contributes
+                        // no token at all).
+                        if is_split_at(cmd, i) {
+                            if !emit_split_at(
+                                &mut word,
+                                &mut mask,
+                                &mut wlen,
+                                &mut started,
+                                tok_buf,
+                                &mut tok_len,
+                                starts,
+                                ends,
+                                &mut n,
+                            )? {
+                                // An empty frame dropped the partial word;
+                                // nothing else in this quoted span may turn
+                                // it back into an empty token (e.g. `""`
+                                // after it stays its own empty token).
+                                started = false;
+                            }
+                            i += if cmd[i + 1] == b'{' { 4 } else { 2 };
+                        } else {
+                            i = expand_dollar(
+                                cmd,
+                                i,
+                                &mut word,
+                                &mut mask,
+                                &mut wlen,
+                                true,
+                                &mut started,
+                            )?;
+                        }
                     } else {
                         word_push(&mut word, &mut mask, &mut wlen, cmd[i], true)?;
                         i += 1;
@@ -1670,7 +1824,35 @@ fn tokenize(
                 i += 2;
             }
             b'$' => {
-                i = expand_dollar(cmd, i, &mut word, &mut mask, &mut wlen, false, &mut started)?;
+                // Unquoted `$@` splits into one token per parameter (the
+                // design's simplified splitting: `a"$@"b` yields `a`, the
+                // parameters, `b`).
+                if is_split_at(cmd, i) {
+                    if !emit_split_at(
+                        &mut word,
+                        &mut mask,
+                        &mut wlen,
+                        &mut started,
+                        tok_buf,
+                        &mut tok_len,
+                        starts,
+                        ends,
+                        &mut n,
+                    )? {
+                        started = false;
+                    }
+                    i += if cmd[i + 1] == b'{' { 4 } else { 2 };
+                } else {
+                    i = expand_dollar(
+                        cmd,
+                        i,
+                        &mut word,
+                        &mut mask,
+                        &mut wlen,
+                        false,
+                        &mut started,
+                    )?;
+                }
             }
             b'|' => {
                 emit_word(
@@ -1860,6 +2042,34 @@ fn pos_value_to(idx: usize, out: &mut [u8; POS_ARG_MAX]) -> usize {
         return len;
     }
     0
+}
+
+/// Push every parameter of the current frame separated by `sep` (used by
+/// `$@`/`$*` outside field-splitting contexts). Returns the number of
+/// parameters pushed (0 for an empty frame).
+fn push_all_positional(
+    word: &mut [u8; WORD_BUF],
+    mask: &mut [bool; WORD_BUF],
+    wlen: &mut usize,
+    sep: u8,
+    quoted: bool,
+) -> Result<usize, &'static str> {
+    let f = *cur_pos();
+    let count = f.n as usize;
+    let mut k = 0usize;
+    while k < count {
+        if k > 0 {
+            word_push(word, mask, wlen, sep, quoted)?;
+        }
+        let len = f.lens[k] as usize;
+        let mut m = 0usize;
+        while m < len {
+            word_push(word, mask, wlen, f.vals[k][m], quoted)?;
+            m += 1;
+        }
+        k += 1;
+    }
+    Ok(count)
 }
 
 /// Push `$0` (the script/`sh -c` name or function name), or `$1`..`$9`
@@ -2362,6 +2572,17 @@ fn expand_dollar(
         push_positional(word, mask, wlen, idx, quoted)?;
         return Ok(j + 1);
     }
+    if j < cmd.len() && (cmd[j] == b'@' || cmd[j] == b'*') {
+        // `$@`/`$*` both join with a blank into ONE field here; the
+        // splitting form of `$@` (one field per parameter) is applied by
+        // `tokenize`, which calls `split_positional` instead.
+        *started = true;
+        let n = push_all_positional(word, mask, wlen, b' ', quoted)?;
+        if n == 0 {
+            *started = false;
+        }
+        return Ok(j + 1);
+    }
     if j + 1 < cmd.len() && cmd[j] == b'(' && cmd[j + 1] == b'(' {
         *started = true;
         let end = arith_end(cmd, i)?;
@@ -2410,6 +2631,14 @@ fn expand_dollar(
         if nlen == 1 && name[0].is_ascii_digit() {
             *started = true;
             push_positional(word, mask, wlen, (name[0] - b'0') as usize, quoted)?;
+            return Ok(j + 1);
+        }
+        if nlen == 1 && (name[0] == b'@' || name[0] == b'*') {
+            *started = true;
+            let n = push_all_positional(word, mask, wlen, b' ', quoted)?;
+            if n == 0 {
+                *started = false;
+            }
             return Ok(j + 1);
         }
         if !valid_var_name(&name[..nlen]) {
@@ -3235,6 +3464,214 @@ fn run_builtin(argv: &[&CStr]) -> u64 {
                 i += 1;
             }
         }
+    } else if cmd == b"read" {
+        // `read [-r] VAR...`: one line from fd 0 (cooked tty or a pipe;
+        // every caller except the last stage of a pipeline runs in the
+        // current shell). Without `-r`, a backslash escapes the next byte
+        // and a trailing `\` continues on the next physical line. The words
+        // split on blanks; the LAST variable takes the remainder. EOF with
+        // no bytes is status 1; a too-long line is an error (1).
+        let mut i = 1;
+        let mut raw = false;
+        while i < argc && argv[i].to_bytes() == b"-r" {
+            raw = true;
+            i += 1;
+        }
+        if i >= argc || argc - i > 8 {
+            err_puts("usage: read [-r] VAR...\n");
+            ret = 2;
+        } else {
+            let mut names: [&[u8]; 8] = [b""; 8];
+            let mut nvars = 0usize;
+            while i + nvars < argc {
+                names[nvars] = argv[i + nvars].to_bytes();
+                if !valid_var_name(names[nvars]) || names[nvars].len() > VAR_NAME_MAX {
+                    report_arg(cmd, names[nvars], "bad variable name\n");
+                    ret = 1;
+                    break;
+                }
+                nvars += 1;
+            }
+            if ret == 0 {
+                let mut line = [0u8; MAX_LINE];
+                let mut len = 0usize;
+                let mut eof = false;
+                let mut err = false;
+                'outer: loop {
+                    let mut one = [0u8; 1];
+                    let n = read(STDIN_FILENO, &mut one);
+                    if n <= 0 {
+                        eof = true;
+                        break;
+                    }
+                    match one[0] {
+                        b'\n' => break 'outer,
+                        b'\\' if !raw => {
+                            let mut nxt = [0u8; 1];
+                            let m = read(STDIN_FILENO, &mut nxt);
+                            if m <= 0 {
+                                eof = true;
+                                break 'outer;
+                            }
+                            if nxt[0] == b'\n' {
+                                continue 'outer; // line continuation
+                            }
+                            if len + 1 >= MAX_LINE {
+                                err = true;
+                                break 'outer;
+                            }
+                            line[len] = nxt[0];
+                            len += 1;
+                        }
+                        b => {
+                            if len + 1 >= MAX_LINE {
+                                err = true;
+                                break 'outer;
+                            }
+                            line[len] = b;
+                            len += 1;
+                        }
+                    }
+                }
+                if err {
+                    report(cmd, "line too long\n");
+                    ret = 1;
+                } else if eof && len == 0 {
+                    ret = 1;
+                } else {
+                    // Split on blanks; the last variable takes the rest.
+                    let mut k = 0usize;
+                    let mut pos = 0usize;
+                    while k < nvars {
+                        let is_last = k + 1 == nvars;
+                        let mut end = len;
+                        if !is_last {
+                            while pos < len && matches!(line[pos], b' ' | b'\t') {
+                                pos += 1;
+                            }
+                            end = pos;
+                            while end < len && !matches!(line[end], b' ' | b'\t') {
+                                end += 1;
+                            }
+                        }
+                        if !set_var(names[k], &line[pos..end]) {
+                            report_arg(cmd, names[k], "cannot assign variable\n");
+                            ret = 1;
+                            break;
+                        }
+                        pos = end;
+                        k += 1;
+                    }
+                }
+            }
+        }
+    } else if cmd == b"type" {
+        // `type NAME...`: builtin, function, PATH resolution or not found.
+        if argc == 1 {
+            err_puts("usage: type NAME...\n");
+            ret = 2;
+        } else {
+            let mut i = 1;
+            while i < argc {
+                let a = argv[i].to_bytes();
+                if a.is_empty() {
+                    report_arg(cmd, a, "not found\n");
+                    ret = 1;
+                } else if is_builtin(a) || is_special_builtin(a) {
+                    Line::new().bytes(a).str(" is a shell builtin\n").flush();
+                } else if find_func(a).is_some() {
+                    Line::new().bytes(a).str(" is a function\n").flush();
+                } else {
+                    let mut path = [0u8; PATH_BUF];
+                    match find_cmd(a, &mut path) {
+                        Some(n) => {
+                            Line::new().bytes(a).str(" is ").flush();
+                            write_all(STDOUT_FILENO, &path[..n]);
+                            write_all(STDOUT_FILENO, b"\n");
+                        }
+                        None => {
+                            report_arg(cmd, a, "not found\n");
+                            ret = 1;
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+    } else if cmd == b"local" {
+        // `local NAME[=value]...`: save the caller's variable and assign the
+        // local one; restored by `run_function` on every exit. Only valid
+        // inside a function.
+        if func_depth() == 0 {
+            report(cmd, "not in a function\n");
+            ret = 1;
+        } else if argc == 1 {
+            err_puts("usage: local NAME[=value]...\n");
+            ret = 2;
+        } else {
+            let frame = locals_frame(func_depth() - 1);
+            let mut i = 1;
+            while i < argc {
+                let a = argv[i].to_bytes();
+                let (name, value) = match assignment_parts(a) {
+                    Some((n, v)) => (n, v),
+                    None => (a, &b""[..]),
+                };
+                if !valid_var_name(name) || name.len() > VAR_NAME_MAX {
+                    report_arg(cmd, a, "bad variable name\n");
+                    ret = 1;
+                    i += 1;
+                    continue;
+                }
+                // Find a save slot for this name (the same `local` twice in
+                // one frame keeps the first save).
+                let mut slot = MAX_LOCALS_FRAME;
+                let mut k = 0usize;
+                while k < MAX_LOCALS_FRAME {
+                    let s = &frame[k];
+                    if s.used
+                        && name.len() == s.name_len as usize
+                        && &s.name[..s.name_len as usize] == name
+                    {
+                        slot = k;
+                        break;
+                    }
+                    if !s.used && slot == MAX_LOCALS_FRAME {
+                        slot = k;
+                    }
+                    k += 1;
+                }
+                if slot == MAX_LOCALS_FRAME {
+                    report(cmd, "too many local variables\n");
+                    ret = 1;
+                    i += 1;
+                    continue;
+                }
+                if !frame[slot].used {
+                    let existing = find_var_idx(name);
+                    let mut save = LocalSave {
+                        used: true,
+                        had: existing.is_some(),
+                        name_len: name.len() as u8,
+                        name: [0; VAR_NAME_MAX],
+                        value_len: 0,
+                        value: [0; VAR_VALUE_MAX],
+                    };
+                    save.name[..name.len()].copy_from_slice(name);
+                    if let Some(e) = existing {
+                        let v = &vars()[e];
+                        save.value_len = v.value_len;
+                        save.value = v.value;
+                    }
+                    frame[slot] = save;
+                }
+                if !set_var(name, value) {
+                    report_arg(cmd, a, "cannot assign variable\n");
+                    ret = 1;
+                }
+                i += 1;
+            }
+        }
     } else if cmd == b"shift" {
         // `shift [N]`: drop the first N (default 1) positional parameters of
         // the current frame (function, source or top level). N above `$#`
@@ -3510,6 +3947,9 @@ fn is_builtin(cmd: &[u8]) -> bool {
         || cmd == b"export"
         || cmd == b"unset"
         || cmd == b"shift"
+        || cmd == b"read"
+        || cmd == b"type"
+        || cmd == b"local"
         || cmd == b"exec"
         || cmd == b"jobs"
         || cmd == b"fg"
@@ -4981,12 +5421,16 @@ fn run_function(idx: usize, argv: &[&CStr]) -> u64 {
     }
     pos_stack()[depth as usize] = frame;
     set_func_depth(depth + 1);
+    locals_clear(depth + 1);
     let mut rtoks = [NO_RTOK; MAX_RTOK];
     let res = match raw_tokenize(&body[..blen], &mut rtoks) {
         Ok(ntoks) => run_list(&body[..blen], &rtoks[..ntoks], 0, ntoks, &[], 0, true),
         Err(msg) => Err(msg),
     };
     set_func_depth(depth);
+    // Restore the caller's variables saved by `local` on EVERY exit path
+    // (return, break/continue propagation, syntax error, plain completion).
+    locals_restore(depth + 1);
     match res {
         Err(msg) => {
             clear_control();
@@ -5063,6 +5507,7 @@ fn run_func_def(
 fn scan_depth(src: &[u8], toks: &[RawTok]) -> (i32, bool) {
     let mut kw_depth = 0i32;
     let mut brace_depth = 0i32;
+    let mut paren_depth = 0i32;
     let mut expect_brace = false;
     let mut saw = false;
     let mut cmd_pos = true;
@@ -5081,7 +5526,24 @@ fn scan_depth(src: &[u8], toks: &[RawTok]) -> (i32, bool) {
         }
         match tok.kind {
             RT_SEP | RT_AND | RT_OR | RT_BG | RT_PIPE | RT_DSEMI => cmd_pos = true,
-            RT_RPAREN => cmd_pos = true,
+            RT_RPAREN => {
+                // A closing subshell `)`; `case` clauses close on their own
+                // `)` (also RT_RPAREN), but `run_case` never passes them to
+                // scan_depth through this path (the case word/patterns are
+                // scanned with cmd_pos logic below).
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                }
+                cmd_pos = true;
+            }
+            RT_LPAREN if cmd_pos => {
+                // A subshell at command position opens a paren group. (A
+                // `case` pattern's leading `(` is NOT at command position:
+                // the `case` word set cmd_pos = false.)
+                paren_depth += 1;
+                saw = true;
+                cmd_pos = true;
+            }
             RT_REDIR | RT_LPAREN => {}
             RT_WORD if cmd_pos => match kw_at(src, tok) {
                 Some(Kw::If | Kw::For | Kw::While | Kw::Until | Kw::Case) => {
@@ -5116,6 +5578,13 @@ fn scan_depth(src: &[u8], toks: &[RawTok]) -> (i32, bool) {
                         saw = true;
                         expect_brace = true;
                         cmd_pos = false;
+                    } else if w == b"!" {
+                        // `!` at command position is the pipeline-negation
+                        // reserved word: force the compound path so
+                        // `run_list` handles it (the negated command itself
+                        // may be a simple pipeline).
+                        saw = true;
+                        cmd_pos = true;
                     } else {
                         cmd_pos = false;
                     }
@@ -5124,7 +5593,7 @@ fn scan_depth(src: &[u8], toks: &[RawTok]) -> (i32, bool) {
             _ => {}
         }
     }
-    (kw_depth + brace_depth, saw)
+    (kw_depth + brace_depth + paren_depth, saw)
 }
 
 fn has_tokens(toks: &[RawTok], start: usize, end: usize) -> bool {
@@ -5136,6 +5605,119 @@ fn has_tokens(toks: &[RawTok], start: usize, end: usize) -> bool {
         i += 1;
     }
     false
+}
+/// Find the `)` closing a subshell opened at `toks[open]` (`RT_LPAREN`).
+/// Nested `( ... )` groups and `case` clause `)`/`;;` bodies are handled by
+/// tracking the construct kind: a `case` keyword enters case mode where the
+/// pattern `)` and the `;;` belong to the clause, not to this group.
+fn find_subshell_close(
+    src: &[u8],
+    toks: &[RawTok],
+    open: usize,
+    end: usize,
+) -> Result<usize, &'static str> {
+    let mut depth = 1usize;
+    let mut i = open + 1;
+    // Inside a `case` clause pattern: the next `)` closes the PATTERN.
+    let mut in_case = 0usize;
+    while i < end {
+        match toks[i].kind {
+            RT_LPAREN => {
+                // A `(` at this position is a pattern-grouping or a nested
+                // subshell; a nested subshell only counts when the previous
+                // token is a separator/list operator (command position).
+                let prev_cmd_pos = i == 0
+                    || matches!(
+                        toks[i - 1].kind,
+                        RT_SEP | RT_AND | RT_OR | RT_BG | RT_DSEMI | RT_LPAREN
+                    )
+                    || toks[i - 1].kind == RT_RPAREN;
+                if in_case == 0 && prev_cmd_pos {
+                    depth += 1;
+                }
+            }
+            RT_RPAREN => {
+                if in_case > 0 {
+                    // Case-clause pattern close (or the one after `in`).
+                    // Both belong to the clause; the clause body follows and
+                    // runs until `;;`/`esac`.
+                    i += 1;
+                    continue;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i);
+                }
+            }
+            RT_WORD => {
+                // `case` starts clause scanning; `esac` ends it. This only
+                // approximates command position, which is enough because a
+                // `case` inside a subshell body always sits at command
+                // position relative to this scan (the body starts fresh).
+                let w = &src[toks[i].start as usize..toks[i].end as usize];
+                if w == b"case" && in_case == 0 {
+                    in_case += 1;
+                } else if w == b"esac" && in_case > 0 {
+                    in_case -= 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Err("syntax error\n")
+}
+
+/// Run a subshell body in a forked child and return its status. The child
+/// keeps the parent's fds, variables, functions and positional frames
+/// (CoW), runs the list, and exits with its status; a stop inside the child
+/// is not a job (the kernel's orphan rules apply, documented divergence).
+fn run_subshell(src: &[u8], toks: &[RawTok], body_start: usize, close: usize) -> u64 {
+    let child = fork();
+    if child < 0 {
+        err_puts("sh: cannot fork\n");
+        return 1;
+    }
+    if child == 0 {
+        set_pipeline_child();
+        set_loop_depth(0);
+        clear_control();
+        let res = run_list(src, toks, body_start, close, &[], 0, true);
+        let st = match res {
+            Ok(r) => {
+                if r.control {
+                    if control_kind() == CONTROL_RETURN {
+                        control_levels()
+                    } else {
+                        r.st
+                    }
+                } else {
+                    r.st
+                }
+            }
+            Err(msg) => {
+                err_write(b"sh: ");
+                err_puts(msg);
+                1
+            }
+        };
+        clear_control();
+        exit(st)
+    }
+    let mut st = 0u64;
+    let r = wait_flags(child as u64, Some(&mut st), WUNTRACED);
+    if r < 0 {
+        return 1;
+    }
+    if wifstopped(st) {
+        // The subshell child stopped (Ctrl-Z inside it): not a job. SIGKILL
+        // and reap so no slot or tty ownership leaks.
+        let _ = kill(child as u64, SIGKILL);
+        let _ = wait_flags(child as u64, Some(&mut st), 0);
+        err_puts("sh: subshell stopped, killed\n");
+        return 1;
+    }
+    st
 }
 
 #[derive(Clone, Copy)]
@@ -5166,9 +5748,22 @@ fn run_list(
 ) -> Result<ListRes, &'static str> {
     let mut st = if exec { status() } else { 0 };
     let mut run = true;
+    // Pipeline negation (`!`) applies to the next command in the current
+    // list item and clears at every list operator.
+    let mut negate_next = false;
     loop {
         while i < end && toks[i].kind == RT_SEP {
             i += 1;
+        }
+        if negate_next {
+            // A separator before the negated command (`! ; cmd`) or a stop
+            // keyword: the negation has nothing to apply to.
+            if i >= end
+                || matches!(toks[i].kind, RT_AND | RT_OR | RT_BG | RT_DSEMI | RT_RPAREN)
+                || kw_at(src, toks[i]).is_some()
+            {
+                return Err("syntax error\n");
+            }
         }
         if i >= end {
             return Ok(ListRes {
@@ -5189,8 +5784,64 @@ fn run_list(
             }
             return Err("syntax error\n");
         }
-        if toks[i].kind == RT_LPAREN || toks[i].kind == RT_RPAREN {
+        if toks[i].kind == RT_RPAREN {
             return Err("syntax error\n");
+        }
+        if toks[i].kind == RT_LPAREN {
+            // Subshell `( list )`: the body runs in a forked child, so
+            // variable and `cd` changes never reach the parent. The body
+            // itself may contain any compound construct (the matching `)`
+            // search below counts nested groups and skips `case` bodies).
+            if nest >= MAX_NESTING {
+                return Err("too deeply nested\n");
+            }
+            let close = find_subshell_close(src, toks, i, end)?;
+            let body_start = i + 1;
+            let _ = run_list(src, toks, body_start, close, &[], nest + 1, false)?;
+            let neg = negate_next;
+            negate_next = false;
+            if exec && run {
+                st = run_subshell(src, toks, body_start, close);
+                if neg {
+                    st = if st == 0 { 1 } else { 0 };
+                }
+                set_status(st);
+                if control_kind() != 0 && !pipeline_child() {
+                    // A `return`/`break` inside a subshell child never
+                    // propagates (the child's exit handled it); this is the
+                    // parent noticing a stale control state, which cannot
+                    // happen. Keep the historical behavior: continue.
+                    clear_control();
+                }
+            }
+            i = close + 1;
+            if i >= end {
+                return Ok(ListRes {
+                    st,
+                    next: i,
+                    stop: None,
+                    control: false,
+                });
+            }
+            let kind = toks[i].kind;
+            match kind {
+                RT_SEP => {
+                    i += 1;
+                    run = true;
+                }
+                RT_AND | RT_OR => {
+                    i += 1;
+                    if i >= end
+                        || toks[i].kind == RT_SEP
+                        || matches!(toks[i].kind, RT_AND | RT_OR | RT_BG | RT_DSEMI)
+                    {
+                        return Err("syntax error\n");
+                    }
+                    run = if kind == RT_AND { st == 0 } else { st != 0 };
+                }
+                _ => return Err("syntax error\n"),
+            }
+            continue;
         }
         if let Some(k) = kw_at(src, toks[i]) {
             if stops.contains(&k) {
@@ -5210,8 +5861,13 @@ fn run_list(
                 _ => return Err("syntax error\n"),
             };
             i = r.next;
+            let neg = negate_next;
+            negate_next = false;
             if exec && run {
                 st = r.st;
+                if neg {
+                    st = if st == 0 { 1 } else { 0 };
+                }
                 set_status(st);
                 if r.control {
                     return Ok(ListRes {
@@ -5329,8 +5985,83 @@ fn run_list(
                 }
                 continue;
             }
-            if w == b"{" || w == b"}" {
+            if w == b"{" {
+                // Brace group `{ list; }`: runs in the CURRENT shell (unlike
+                // a subshell), so assignments and `cd` persist. `}` must be
+                // a separate word after a separator.
+                if nest >= MAX_NESTING {
+                    return Err("too deeply nested\n");
+                }
+                let close = find_func_close(src, toks, i, end)?;
+                let body_start = i + 1;
+                let r = run_list(src, toks, body_start, close, &[], nest + 1, exec && run)?;
+                i = close + 1;
+                let neg = negate_next;
+                negate_next = false;
+                if exec && run {
+                    st = r.st;
+                    if neg {
+                        st = if st == 0 { 1 } else { 0 };
+                    }
+                    set_status(st);
+                    if r.control {
+                        return Ok(ListRes {
+                            st,
+                            next: i,
+                            stop: None,
+                            control: true,
+                        });
+                    }
+                }
+                if i >= end {
+                    return Ok(ListRes {
+                        st,
+                        next: i,
+                        stop: None,
+                        control: false,
+                    });
+                }
+                let kind = toks[i].kind;
+                match kind {
+                    RT_SEP => {
+                        i += 1;
+                        run = true;
+                    }
+                    RT_AND | RT_OR => {
+                        i += 1;
+                        if i >= end
+                            || toks[i].kind == RT_SEP
+                            || matches!(toks[i].kind, RT_AND | RT_OR | RT_BG | RT_DSEMI)
+                        {
+                            return Err("syntax error\n");
+                        }
+                        run = if kind == RT_AND { st == 0 } else { st != 0 };
+                    }
+                    _ => return Err("syntax error\n"),
+                }
+                continue;
+            }
+            if w == b"}" {
                 return Err("syntax error\n");
+            }
+            if w == b"!" {
+                // Pipeline negation at command position: `!` is a reserved
+                // word only here (`test ! -z x` and `!str` history keep the
+                // word as data). Count consecutive `!`s and set the pending
+                // negation (an even count cancels). The next command in this
+                // list item -- simple pipeline or compound construct -- runs
+                // with its status inverted; the flag clears at every list
+                // operator (`;`/`&`/`&&`/`||`), so `! a; b` negates only a.
+                let mut bangs = 0usize;
+                while i < end && toks[i].kind == RT_WORD && word_is(src, toks[i], b"!") {
+                    bangs += 1;
+                    i += 1;
+                }
+                if bangs % 2 == 1 {
+                    negate_next = !negate_next;
+                }
+                // `i` now points past the bang word(s); fall through to the
+                // command scan below with the pending negation armed.
             }
         }
         // Simple pipeline/command: everything up to the next list operator.
@@ -5349,6 +6080,9 @@ fn run_list(
             let bs = toks[start_i].start as usize;
             let be = toks[i - 1].end as usize;
             st = run_command(&src[bs..be], bg);
+            if negate_next {
+                st = if st == 0 { 1 } else { 0 };
+            }
             set_status(st);
             if control_kind() != 0 {
                 return Ok(ListRes {
@@ -5359,6 +6093,7 @@ fn run_list(
                 });
             }
         }
+        negate_next = false;
         if i >= end {
             return Ok(ListRes {
                 st,

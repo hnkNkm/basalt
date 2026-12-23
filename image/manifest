@@ -134,3 +134,4 @@ app       TR.ELF                      build/esp/tr.elf
 app       XARGS.ELF                   build/esp/xargs.elf
 app       SED.ELF                     build/esp/sed.elf
 data      TESTS/SH6.SH                scripts/t/sh6.sh
+data      TESTS/SH6B.SH               scripts/t/sh6b.sh
