@@ -22,9 +22,16 @@
 //! group), the console winsize (333-335: `TIOCGWINSZ` on fd 0 reports
 //! 160x50, a non-console/invalid fd and kernel/unmapped pointers are -1),
 //! the global kana-mode ioctl (341-343: default off, on/off round trip,
-//! non-tty fd, bad value and hostile pointers rejected), and the 64-slot fd
+//! non-tty fd, bad value and hostile pointers rejected), the 64-slot fd
 //! table (336-338: fill 0..63, the next open/dup fails,
 //! closing one slot frees it again; fd 99 stays invalid from 306).
+//! O_RDWR (347: one shared position across read/write/lseek, O_APPEND at
+//! the live end, and the strictness that stays), FAT rename across
+//! directories (348), and the environment ABI (349-352: set/get/replace/
+//! empty-delete round trip, the 16-entry table limit with 32-byte names and
+//! 256-byte values refused, '=' in a name, hostile pointers and read-only
+//! pages, dump in slot order with the 0 terminator, and `fork` copying the
+//! table).
 //! Leaves no file behind.
 //! Prints `fdtest: ok`, or `fdtest: FAIL <n>` naming the first failed check,
 //! then exits.
@@ -1488,4 +1495,9 @@ pub extern "C" fn _start() -> ! {
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)
+}
+
+/// `buf[..n]` as a NUL-terminated `&CStr` (the buffer has a zero tail).
+fn from_nul(buf: &[u8; 4], n: usize) -> &core::ffi::CStr {
+    core::ffi::CStr::from_bytes_until_nul(&buf[..n + 1]).unwrap()
 }

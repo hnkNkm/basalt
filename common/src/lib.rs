@@ -1650,6 +1650,35 @@ pub const SYS_ALARM: u64 = 67;
 /// connection; a blocked poll is interrupted by an unblocked signal (the
 /// handler runs and the poll restarts with its original deadline).
 pub const SYS_POLL: u64 = 68;
+/// `env_set(name, value)`: store `NAME=value` in the CALLING process's
+/// environment table (both NUL-terminated user cstrs). An EMPTY value deletes
+/// the name. Returns 0, or -1 for a kernel/unmapped pointer, a name that is
+/// empty, contains `=` or is [`ENV_NAME_MAX`] bytes or longer, a value that
+/// is [`ENV_VALUE_MAX`] bytes or longer, a delete of a missing name, or a new
+/// name while the table is full. `fork` copies the table, `spawn` gives the
+/// child the parent's copy, `exec` keeps it, and a fresh slot starts empty.
+/// The kernel itself never reads it (policy lives in user space); nothing is
+/// passed on the child's stack.
+pub const SYS_ENV_SET: u64 = 69;
+/// `env_get(name, buf, len)`: copy the calling process's value for `name`
+/// plus its NUL into `buf` and return the value length without the NUL. -1
+/// for a missing name, a bad pointer, or `len` smaller than the value plus
+/// its NUL (nothing is written then).
+pub const SYS_ENV_GET: u64 = 70;
+/// `env_dump(idx, buf, len)`: copy the idx-th used entry of the calling
+/// process's environment as `NAME=value` plus NUL into `buf` (entries are
+/// enumerated in slot order) and return the line length without the NUL.
+/// `idx` past the last entry returns 0 (the terminator); -1 for a bad
+/// pointer or a too-small `len`.
+pub const SYS_ENV_DUMP: u64 = 71;
+/// Environment table capacity per process. The table lives in the process
+/// slot (static `.data`, ~4.6 KiB per slot, ~72 KiB = 18 frames across the
+/// 16 slots).
+pub const ENV_MAX: usize = 16;
+/// Name buffer size per entry (31 bytes + NUL room).
+pub const ENV_NAME_MAX: usize = 32;
+/// Value buffer size per entry (255 bytes + NUL room).
+pub const ENV_VALUE_MAX: usize = 256;
 
 /// DHCP lease default (seconds) used when a server omits option 51.
 pub const DHCP_DEFAULT_LEASE_SECS: u32 = 86_400;

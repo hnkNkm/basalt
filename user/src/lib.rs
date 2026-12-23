@@ -832,8 +832,9 @@ pub fn rmdir(path: &CStr) -> i64 {
     unsafe { raw_syscall(SYS_RMDIR, path.as_ptr() as u64, 0, 0) as i64 }
 }
 
-/// `rename(src, dst, flags)`: same-directory FAT file rename. `flags` 0
-/// refuses an existing destination; [`RENAME_REPLACE`] replaces it.
+/// `rename(src, dst, flags)`: FAT file/directory rename or move (same or
+/// cross directory); tmpfs renames files. `flags` 0 refuses an existing
+/// destination; [`RENAME_REPLACE`] replaces it.
 pub fn rename(src: &CStr, dst: &CStr, flags: u64) -> i64 {
     unsafe { raw_syscall(SYS_RENAME, src.as_ptr() as u64, dst.as_ptr() as u64, flags) as i64 }
 }

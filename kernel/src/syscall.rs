@@ -362,6 +362,9 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
                 Err(_) => SYSCALL_ERR,
             }
         }
+        SYS_ENV_SET => regs.rax = sys_env_set(regs.rdi, regs.rsi),
+        SYS_ENV_GET => regs.rax = sys_env_get(regs.rdi, regs.rsi, regs.rdx),
+        SYS_ENV_DUMP => regs.rax = sys_env_dump(regs.rdi, regs.rsi, regs.rdx),
         n => {
             print!("syscall: unknown syscall {}\n", n);
             regs.rax = SYSCALL_ERR;
@@ -1682,6 +1685,88 @@ fn sys_fs_info(out_ptr: u64) -> u64 {
 fn sys_brk(addr: u64) -> u64 {
     match process::brk(addr) {
         Ok(brk) => brk,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `env_set(name, value)`: store or delete a `NAME=value` pair in the
+/// CALLING process's environment table. Both arguments are NUL-terminated
+/// user strings copied with the same limits the table enforces (a name under
+/// `ENV_NAME_MAX` with no `=`, a value under `ENV_VALUE_MAX`; an empty value
+/// deletes). Hostile pointers are refused before the table is touched.
+fn sys_env_set(name_ptr: u64, value_ptr: u64) -> u64 {
+    let Ok(name) = process::copy_cstr_from_user(name_ptr, ENV_NAME_MAX) else {
+        return SYSCALL_ERR;
+    };
+    let Ok(value) = process::copy_cstr_from_user(value_ptr, ENV_VALUE_MAX) else {
+        return SYSCALL_ERR;
+    };
+    if process::env_set(&name, &value) {
+        0
+    } else {
+        SYSCALL_ERR
+    }
+}
+
+/// `env_get(name, buf, len)`: copy the calling process's value for `name`
+/// plus its NUL into `buf`; returns the value length without the NUL. The
+/// destination is validated WRITABLE before the table is read; a missing
+/// name or a too-small `len` writes nothing and returns -1.
+fn sys_env_get(name_ptr: u64, buf: u64, len: u64) -> u64 {
+    // `len` is the caller's buffer size; the longest possible write is a
+    // full value plus its NUL, and the per-name check below enforces that.
+    if len == 0 {
+        return SYSCALL_ERR;
+    }
+    if process::validate_user_range(buf, len, true).is_err() {
+        return SYSCALL_ERR;
+    }
+    let Ok(name) = process::copy_cstr_from_user(name_ptr, ENV_NAME_MAX) else {
+        return SYSCALL_ERR;
+    };
+    let Some(value) = process::env_ref().get(&name) else {
+        return SYSCALL_ERR;
+    };
+    if (value.len() as u64) + 1 > len {
+        return SYSCALL_ERR;
+    }
+    let mut out = [0u8; ENV_VALUE_MAX + 1];
+    out[..value.len()].copy_from_slice(value);
+    match process::copy_to_user(buf, &out[..value.len() + 1]) {
+        Ok(()) => value.len() as u64,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `env_dump(idx, buf, len)`: copy the idx-th used entry of the calling
+/// process's environment as a `NAME=value` line plus NUL (entries in slot
+/// order). `idx` past the end returns 0 (the terminator); a bad pointer or a
+/// too-small `len` is -1 with nothing written.
+fn sys_env_dump(idx: u64, buf: u64, len: u64) -> u64 {
+    if idx > common::ENV_MAX as u64 {
+        return SYSCALL_ERR;
+    }
+    // `len` is the caller's buffer size; the longest possible write is
+    // name + '=' + value + NUL, enforced per entry below.
+    if len == 0 {
+        return SYSCALL_ERR;
+    }
+    if process::validate_user_range(buf, len, true).is_err() {
+        return SYSCALL_ERR;
+    }
+    let Some((name, value)) = process::env_ref().entry(idx as usize) else {
+        return 0; // past the last used entry: the terminator
+    };
+    let line_len = name.len() + 1 + value.len();
+    if line_len as u64 + 1 > len {
+        return SYSCALL_ERR;
+    }
+    let mut out = [0u8; ENV_NAME_MAX + ENV_VALUE_MAX + 1];
+    out[..name.len()].copy_from_slice(name);
+    out[name.len()] = b'=';
+    out[name.len() + 1..line_len].copy_from_slice(value);
+    match process::copy_to_user(buf, &out[..line_len + 1]) {
+        Ok(()) => line_len as u64,
         Err(_) => SYSCALL_ERR,
     }
 }
