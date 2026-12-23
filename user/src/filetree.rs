@@ -13,10 +13,11 @@
 //! path and are checked against the kernel's 255-byte input limit.
 
 use crate::alloc::vec::Vec;
+use crate::atomic::AtomicFile;
 use crate::path::{Path, SYSCALL_PATH_MAX};
 use crate::{
     close, getdents, mkdir, open_cstr, read, report, rmdir, stat, unlink, write_all, DirEnt, Stat,
-    KIND_DIR, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
+    KIND_DIR, O_RDONLY,
 };
 use core::ffi::CStr;
 
@@ -40,13 +41,18 @@ pub fn copy_file(src: &Path, src_open: &CStr, dst: &Path, dst_open: &CStr, prog:
         report(prog, src.as_cstr(), "cannot open");
         return false;
     }
-    let to = open_cstr(dst_open, O_WRONLY | O_CREAT | O_TRUNC);
-    if to < 0 {
-        report(prog, dst.as_cstr(), "cannot open");
-        close(from as u64);
-        return false;
-    }
-    let (from, to) = (from as u64, to as u64);
+    // Copy into a temp in the destination directory and commit with
+    // close/sync/rename/sync so a failed copy never destroys an existing dst.
+    let af = match AtomicFile::create(dst_open) {
+        Ok(af) => af,
+        Err(_) => {
+            report(prog, dst.as_cstr(), "cannot open");
+            close(from as u64);
+            return false;
+        }
+    };
+    let from = from as u64;
+    let to = af.fd();
     let mut buf = [0u8; 4096];
     let mut ok = true;
     loop {
@@ -66,11 +72,15 @@ pub fn copy_file(src: &Path, src_open: &CStr, dst: &Path, dst_open: &CStr, prog:
         }
     }
     close(from);
-    if close(to) < 0 && ok {
-        report(prog, dst.as_cstr(), "write error");
-        ok = false;
+    if !ok {
+        af.abort();
+        return false;
     }
-    ok
+    if af.commit(dst_open).is_err() {
+        report(prog, dst.as_cstr(), "write error");
+        return false;
+    }
+    true
 }
 
 fn snapshot(dir: &Path, open: &CStr, prog: &str) -> Option<Vec<DirEnt>> {

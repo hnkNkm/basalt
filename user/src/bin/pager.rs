@@ -3,29 +3,35 @@
 //! Source: `pager <file>` reads a file (missing -> `pager: <path>: not found`,
 //! directory -> `is a directory`; a non-tty stdin prints `not a tty` for the
 //! keys, after the file checks). `pager` with no argument or `pager -` reads
-//! stdin to EOF (piped/redirected input), keeping at most 128 KiB in the
+//! stdin to EOF (piped/redirected input), keeping at most 512 KiB in the
 //! buffer and counting the full length so truncation is still reported
 //! (`pager: truncated <shown>/<total>`); keys then come from `/dev/tty` (the
 //! controlling terminal, put in raw mode and restored on exit). A file is
-//! read into one buffer of at most 128 KiB; a larger file is shown truncated,
-//! not rejected. `stat` distinguishes missing paths and directories first.
+//! read into one buffer of at most 512 KiB (allocated on demand in this
+//! read-only process); a larger file is shown truncated, not rejected. `stat`
+//! distinguishes missing paths and directories first.
 //!
 //! Keys: `f`/space next page, `b` previous, `j`/`k` one line, `g`/`G`
-//! first/last, `h`/`l` horizontal scroll, `/pattern` search forward from the
-//! current top line (plain case-sensitive substring, read until Enter; Esc or
-//! Ctrl-C cancels, backspace edits, patterns up to 128 bytes), `n` repeat the
-//! last search from the next line after the current top, `q`/Ctrl-C/Esc
-//! quit. A failed search shows ` not found` appended to the status line.
-//! Search input is not echoed while typed and the tty stays in raw mode.
-//! No arrows, no regex, no backward search. The pager has no kana/kanji IME
-//! conversion: search text is raw UTF-8 byte input (invalid sequences become
-//! U+FFFD); reading and search are read-only.
+//! first/last, `h`/`l` horizontal scroll, ANSI arrows Left/Right (horizontal)
+//! and Up/Down (line), Home/End (`ESC[H`/`ESC[F`, `ESC[1~`/`ESC[4~`,
+//! `ESC[7~`/`ESC[8~`) first/last, PgUp/PgDn (`ESC[5~`/`ESC[6~`) page, Delete
+//! ignored, `/pattern` search forward from the current top line (plain
+//! case-sensitive substring, read until Enter; Esc or Ctrl-C cancels,
+//! backspace edits, patterns up to 128 bytes; CSI keys in the search prompt
+//! are ignored), `n` repeat the last search from the next line after the
+//! current top, `q`/Ctrl-C/Esc quit (a lone Esc quits; an `ESC [ ...` sequence
+//! is a key and does not quit). A failed search shows ` not found` appended to
+//! the status line. Search input is not echoed while typed and the tty stays
+//! in raw mode (ESC disambiguation polls for 100 ms with VMIN=0/VTIME=1,
+//! restoring VMIN=1/VTIME=0). No regex or backward search. The pager has no
+//! kana/kanji IME conversion: search text is raw UTF-8 byte input (invalid
+//! sequences become U+FFFD); reading and search are read-only.
 //!
 //! Lines are rendered as valid UTF-8 in visual columns: tabs are four spaces,
 //! wide glyphs occupy two columns, zero-width scalars are skipped, and
 //! controls/malformed bytes display as `?`. A wide glyph that does not fit in
 //! the last visible column is omitted (EL clears the tail); horizontal scroll
-//! (`h`/`l`) moves in visual columns. When the 128 KiB buffer cap cuts a valid
+//! (`h`/`l`/arrows) moves in visual columns. When the 512 KiB buffer cap cuts a valid
 //! UTF-8 scalar, the incomplete trailing bytes are trimmed so the shown buffer
 //! ends on a scalar boundary; the truncation marker reports the trimmed shown
 //! count over the true total size. A trailing newline adds no phantom line and
@@ -53,10 +59,21 @@ use ulib::{
     STDIN_FILENO, VMIN, VTIME,
 };
 
-/// Largest file buffer. Larger files are shown truncated.
-const MAX_BUF: usize = 128 * 1024;
+/// Largest file buffer (512 KiB, allocated on demand in this process).
+/// Larger files are shown truncated.
+const MAX_BUF: usize = 512 * 1024;
 const DEFAULT_COLS: usize = 80;
 const DEFAULT_ROWS: usize = 24;
+
+/// One decoded raw-mode key. ANSI CSI sequences (split across reads or not)
+/// are distinguished from a lone Esc so `ESC [ A` never quits the pager.
+#[derive(Clone, Copy)]
+enum Key {
+    Byte(u8),
+    Esc,
+    Seq(u8, u16),
+    Ignore,
+}
 
 struct Pager {
     buf: Vec<u8>,
@@ -71,8 +88,6 @@ struct Pager {
     lines: usize,
     truncated: bool,
     size: u64,
-    /// Tty fd for keys/termios (stdin for file mode, /dev/tty for stdin mode).
-    tty: u64,
     /// One-shot status message (e.g. `not found`), empty normally.
     msg: [u8; 32],
     msg_len: usize,
@@ -96,7 +111,6 @@ impl Pager {
         rows: usize,
         truncated: bool,
         size: u64,
-        tty: u64,
     ) -> Pager {
         let bytes = path.to_bytes();
         let mut p = [0u8; 256];
@@ -120,7 +134,6 @@ impl Pager {
             left: 0,
             truncated,
             size,
-            tty,
             msg: [0u8; 32],
             msg_len: 0,
             last: [0u8; 128],
@@ -292,10 +305,39 @@ impl Pager {
             .flush();
     }
 
-    /// Apply one key. Returns true to quit.
-    fn key(&mut self, b: u8) -> bool {
+    /// Apply one key. Returns true to quit. `keys` is needed by the search
+    /// prompt so split escape sequences inside search input are consumed as
+    /// keys instead of cancelling the prompt.
+    fn key(&mut self, key: Key, keys: &mut KeyReader) -> bool {
         self.msg_len = 0;
         let max_top = self.lines.saturating_sub(self.text_rows);
+        let b = match key {
+            Key::Byte(b) => b,
+            Key::Esc => return true,
+            Key::Ignore => return false,
+            Key::Seq(final_byte, param) => {
+                match final_byte {
+                    b'A' => self.top = self.top.saturating_sub(1),
+                    b'B' => self.top = (self.top + 1).min(max_top),
+                    b'C' => {
+                        let max_left = self.max_width.saturating_sub(self.cols);
+                        self.left = (self.left + 1).min(max_left);
+                    }
+                    b'D' => self.left = self.left.saturating_sub(1),
+                    b'H' => self.top = 0,
+                    b'F' => self.top = max_top,
+                    b'~' => match param {
+                        1 | 7 => self.top = 0,
+                        4 | 8 => self.top = max_top,
+                        5 => self.top = self.top.saturating_sub(self.text_rows),
+                        6 => self.top = (self.top + self.text_rows).min(max_top),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+                return false;
+            }
+        };
         match b {
             b'q' | 0x03 | 0x1b => return true,
             b'/' => {
@@ -303,14 +345,19 @@ impl Pager {
                 let mut plen = 0usize;
                 let mut acc = Utf8Accumulator::new();
                 loop {
-                    let Some(c) = read_key(self.tty) else {
+                    let Some(k) = keys.next_key() else {
                         return false;
+                    };
+                    let c = match k {
+                        Key::Byte(c) => c,
+                        Key::Esc => return false,
+                        Key::Ignore | Key::Seq(..) => continue,
                     };
                     if c == b'\r' || c == b'\n' {
                         acc.reset();
                         break;
                     }
-                    if c == 0x1b || c == 0x03 {
+                    if c == 0x03 {
                         return false;
                     }
                     if c == 0x7f || c == 0x08 {
@@ -498,12 +545,94 @@ fn load_file(path: &CStr, size: u64) -> Result<(Vec<u8>, bool), ()> {
     Ok((buf, capped))
 }
 
-fn read_key(fd: u64) -> Option<u8> {
-    let mut b = [0u8; 1];
-    if read(fd, &mut b) == 1 {
-        Some(b[0])
-    } else {
-        None
+/// Raw-mode key reader with a short poll window after ESC so a lone Esc is
+/// still the quit key while a split CSI sequence is decoded as one key.
+/// Blocking reads use VMIN=1/VTIME=0; only ESC disambiguation and CSI
+/// continuation polls switch to VMIN=0/VTIME=1 (100 ms) and restore.
+struct KeyReader {
+    fd: u64,
+    wait: Termios,
+    poll: Termios,
+    pushback: Option<u8>,
+}
+
+impl KeyReader {
+    fn new(fd: u64, wait: Termios, poll: Termios) -> Self {
+        KeyReader {
+            fd,
+            wait,
+            poll,
+            pushback: None,
+        }
+    }
+
+    fn read_blocking(&self) -> Option<u8> {
+        let mut b = [0u8; 1];
+        if read(self.fd, &mut b) == 1 {
+            Some(b[0])
+        } else {
+            None
+        }
+    }
+
+    fn read_poll(&self) -> Option<u8> {
+        if tcsets(self.fd, &self.poll) != 0 {
+            return None;
+        }
+        let mut b = [0u8; 1];
+        let n = read(self.fd, &mut b);
+        let _ = tcsets(self.fd, &self.wait);
+        if n == 1 {
+            Some(b[0])
+        } else {
+            None
+        }
+    }
+
+    fn next_key(&mut self) -> Option<Key> {
+        let b = match self.pushback.take() {
+            Some(b) => b,
+            None => self.read_blocking()?,
+        };
+        if b != 0x1b {
+            return Some(Key::Byte(b));
+        }
+        let Some(n) = self.read_poll() else {
+            return Some(Key::Esc);
+        };
+        if n != b'[' {
+            self.pushback = Some(n);
+            return Some(Key::Esc);
+        }
+        let mut num: u32 = 0;
+        let mut has = false;
+        let mut valid = true;
+        loop {
+            let Some(c) = self.read_poll() else {
+                return Some(Key::Ignore);
+            };
+            if c.is_ascii_digit() {
+                num = num.saturating_mul(10).saturating_add((c - b'0') as u32);
+                has = true;
+            } else if c == b';' || c == b'?' {
+                valid = false;
+            } else if c == 0x1b {
+                self.pushback = Some(0x1b);
+                return Some(Key::Ignore);
+            } else if (0x40..=0x7e).contains(&c) {
+                if !valid {
+                    return Some(Key::Ignore);
+                }
+                let param = if has {
+                    num.min(u16::MAX as u32) as u16
+                } else {
+                    0
+                };
+                return Some(Key::Seq(c, param));
+            } else if !(0x20..0x7f).contains(&c) {
+                return Some(Key::Ignore);
+            }
+        }
     }
 }
 
@@ -612,6 +741,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         report("pager", path, "not a tty");
         exit(1)
     }
+    let mut raw_poll = raw;
+    raw_poll.cc[VMIN] = 0;
+    raw_poll.cc[VTIME] = 1;
+    let mut keys = KeyReader::new(tty, raw, raw_poll);
 
     let mut ws = ulib::Winsize::default();
     let (cols, rows) =
@@ -621,15 +754,15 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             (DEFAULT_COLS, DEFAULT_ROWS)
         };
 
-    let mut pager = Pager::new(buf, path, cols, rows, truncated, size, tty);
+    let mut pager = Pager::new(buf, path, cols, rows, truncated, size);
     if truncated {
         pager.truncated_marker();
     }
     pager.ready_marker();
     pager.render();
 
-    while let Some(key) = read_key(tty) {
-        if pager.key(key) {
+    while let Some(key) = keys.next_key() {
+        if pager.key(key, &mut keys) {
             break;
         }
         pager.render();

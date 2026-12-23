@@ -18,17 +18,18 @@ use crate::tty::TtyKind;
 use alloc::string::String;
 use alloc::vec::Vec;
 use common::{
-    DirEnt, SockAddr, Stat, Termios, WaitSpec, Winsize, CWD_MAX, F_GETFD, F_SETFD, KIND_DIR,
-    KIND_FILE, MAX_WAIT_ANY, MSG_DONTWAIT, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC,
-    O_WRONLY, RENAME_REPLACE, SIGFRAME_STATUS, SOCK_DGRAM, SOCK_STREAM, SPAWN_PGID_NEW_FG,
-    STDIN_FILENO, SYS_ACCEPT, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_CONNECT, SYS_DUP,
-    SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FB_INFO, SYS_FCNTL, SYS_FORK, SYS_GETCPU, SYS_GETCWD,
-    SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN,
-    SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG, SYS_OPEN, SYS_PING,
-    SYS_PIPE, SYS_POWEROFF, SYS_PTY_OPEN, SYS_READ, SYS_RECVFROM, SYS_RENAME, SYS_RMDIR,
-    SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN,
-    SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT,
-    SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_WAIT,
+    DirEnt, FsInfo, PollFd, SockAddr, Stat, Statx, Termios, WaitSpec, Winsize, CWD_MAX, F_GETFD,
+    F_SETFD, KIND_DIR, KIND_FILE, MAX_POLL_FDS, MAX_WAIT_ANY, MSG_DONTWAIT, O_APPEND, O_CLOEXEC,
+    O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, RENAME_REPLACE, SIGFRAME_STATUS, SOCK_DGRAM, SOCK_STREAM,
+    SPAWN_PGID_NEW_FG, STDIN_FILENO, SYS_ACCEPT, SYS_ALARM, SYS_BIND, SYS_BRK, SYS_CHDIR,
+    SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FB_INFO, SYS_FCNTL,
+    SYS_FORK, SYS_FS_INFO, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID,
+    SYS_GETSID, SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
+    SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG, SYS_NET_MAC, SYS_OPEN, SYS_PING, SYS_PIPE, SYS_POLL,
+    SYS_POWEROFF, SYS_PTY_OPEN, SYS_READ, SYS_RECVFROM, SYS_RENAME, SYS_RMDIR, SYS_SENDTO,
+    SYS_SETPGID, SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN, SYS_SIGACTION,
+    SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_STATX,
+    SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_UTIME, SYS_WAIT,
     SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ,
     TIOCNOTTY, TIOCSCTTY, TIOCSKANA, TIOCSPGRP, UDP_MAX_PAYLOAD, WAIT_ANY_TIMEOUT,
 };
@@ -164,6 +165,9 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         },
         SYS_GETDENTS => regs.rax = sys_getdents(regs.rdi, regs.rsi, regs.rdx),
         SYS_STAT => regs.rax = sys_stat(regs.rdi, regs.rsi),
+        SYS_STATX => regs.rax = sys_statx(regs.rdi, regs.rsi),
+        SYS_UTIME => regs.rax = sys_utime(regs.rdi, regs.rsi),
+        SYS_FS_INFO => regs.rax = sys_fs_info(regs.rdi),
         SYS_YIELD => {
             regs.rax = 0;
             return Flow::Yield;
@@ -178,6 +182,16 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
                 // syscall after a readiness wake or the deadline.
                 unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
                 return Flow::Block(Wait::Any);
+            }
+        },
+        SYS_ALARM => regs.rax = process::alarm(regs.rdi),
+        SYS_POLL => match sys_poll(regs.rdi, regs.rsi, regs.rdx) {
+            PollSys::Done(v) => regs.rax = v,
+            PollSys::Block => {
+                // Restart semantics: readiness is recomputed on wake and the
+                // armed deadline survives the restart.
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Block(Wait::Poll);
             }
         },
         SYS_SHM_OPEN => regs.rax = sys_shm_open(regs.rdi, regs.rsi, regs.rdx),
@@ -265,6 +279,7 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
             }
         }
         SYS_NET_CONFIG => regs.rax = sys_net_config(regs.rdi, regs.rsi, regs.rdx),
+        SYS_NET_MAC => regs.rax = sys_net_mac(regs.rdi),
         SYS_SOCKET => regs.rax = sys_socket(regs.rdi),
         SYS_BIND => regs.rax = sys_bind(regs.rdi, regs.rsi),
         SYS_SENDTO => regs.rax = sys_sendto(regs.rdi, regs.rsi, regs.rdx, regs.r10),
@@ -886,6 +901,70 @@ fn le_u64(bytes: &[u8]) -> u64 {
     ])
 }
 
+/// Outcome of `SYS_POLL`.
+enum PollSys {
+    Done(u64),
+    Block,
+}
+
+/// Copy `entries`' `revents` back into the user `PollFd` array (`raw` holds
+/// the bytes read at entry; only the 2-byte `revents` field changes).
+fn poll_write_back(
+    ptr: u64,
+    raw: &mut [u8; MAX_POLL_FDS * 8],
+    entries: &[PollFd],
+) -> Result<(), &'static str> {
+    for (i, e) in entries.iter().enumerate() {
+        let o = i * 8 + 6;
+        raw[o..o + 2].copy_from_slice(&e.revents.to_le_bytes());
+    }
+    process::copy_to_user(ptr, &raw[..entries.len() * 8])
+}
+
+/// `poll(fds, nfds, timeout_ms)`: validate the whole `PollFd` array
+/// (read/write), copy it in, compute readiness or arm `Wait::Poll`, and write
+/// `revents` back on return (including all-zero revents on timeout).
+fn sys_poll(fds_ptr: u64, nfds: u64, timeout_ms: u64) -> PollSys {
+    if nfds > MAX_POLL_FDS as u64 {
+        process::poll_abort();
+        return PollSys::Done(SYSCALL_ERR);
+    }
+    let n = nfds as usize;
+    let bytes = n * core::mem::size_of::<PollFd>();
+    if n > 0 && process::validate_user_range(fds_ptr, bytes as u64, true).is_err() {
+        process::poll_abort();
+        return PollSys::Done(SYSCALL_ERR);
+    }
+    let mut raw = [0u8; MAX_POLL_FDS * 8];
+    if n > 0 && process::copy_from_user(&mut raw[..bytes], fds_ptr).is_err() {
+        process::poll_abort();
+        return PollSys::Done(SYSCALL_ERR);
+    }
+    let mut entries = [PollFd::default(); MAX_POLL_FDS];
+    for (i, e) in entries.iter_mut().take(n).enumerate() {
+        let o = i * 8;
+        e.fd = i32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+        e.events = i16::from_le_bytes([raw[o + 4], raw[o + 5]]);
+        e.revents = i16::from_le_bytes([raw[o + 6], raw[o + 7]]);
+    }
+    match process::poll(&mut entries[..n], timeout_ms) {
+        process::PollResult::Error => PollSys::Done(SYSCALL_ERR),
+        process::PollResult::Block => PollSys::Block,
+        process::PollResult::Ready(count) => {
+            if n > 0 && poll_write_back(fds_ptr, &mut raw, &entries[..n]).is_err() {
+                return PollSys::Done(SYSCALL_ERR);
+            }
+            PollSys::Done(count as u64)
+        }
+        process::PollResult::Timeout => {
+            if n > 0 && poll_write_back(fds_ptr, &mut raw, &entries[..n]).is_err() {
+                return PollSys::Done(SYSCALL_ERR);
+            }
+            PollSys::Done(0)
+        }
+    }
+}
+
 /// `shm_open(name, size, flags)`: copy the NUL-terminated UTF-8 name (1..=31
 /// bytes) into a fixed buffer with no heap allocation, then create/open the
 /// object in the caller's handle table.
@@ -1233,6 +1312,22 @@ fn sys_net_config(addr: u64, netmask: u64, gateway: u64) -> u64 {
     }
 }
 
+/// `net_mac(buf)`: copy the active NIC's 6-byte MAC into a writable user
+/// buffer. The pointer is validated before any copy; no NIC (`NET=0`) or a
+/// bad/read-only pointer is -1.
+fn sys_net_mac(ptr: u64) -> u64 {
+    if process::validate_user_range(ptr, 6, true).is_err() {
+        return SYSCALL_ERR;
+    }
+    let Some(mac) = crate::net::mac() else {
+        return SYSCALL_ERR;
+    };
+    match process::copy_to_user(ptr, &mac) {
+        Ok(()) => 0,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
 /// `socket(type)`: a new TCP (`SOCK_STREAM`) or UDP (`SOCK_DGRAM`) socket
 /// descriptor, optionally ORed with `O_CLOEXEC` (sets the new fd flag).
 fn sys_socket(kind: u64) -> u64 {
@@ -1514,6 +1609,62 @@ fn sys_stat(path_ptr: u64, out_ptr: u64) -> u64 {
     let mut out = [0u8; 16];
     out[..8].copy_from_slice(&size.to_le_bytes());
     out[8..].copy_from_slice(&(kind as u64).to_le_bytes());
+    match process::copy_to_user(out_ptr, &out) {
+        Ok(()) => 0,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `statx(path, out)`: extended metadata. The output pointer is validated
+/// before any filesystem work. Writes a 24-byte `Statx` (size, kind, UTC
+/// mtime) and returns 0, or -1.
+fn sys_statx(path_ptr: u64, out_ptr: u64) -> u64 {
+    if process::validate_user_range(out_ptr, core::mem::size_of::<Statx>() as u64, true).is_err() {
+        return SYSCALL_ERR;
+    }
+    let Some(path) = user_path(path_ptr) else {
+        return SYSCALL_ERR;
+    };
+    let path = path.as_str();
+    let Some((size, is_dir, mtime)) = crate::vfs::statx(path) else {
+        return SYSCALL_ERR;
+    };
+    let kind = if is_dir { KIND_DIR } else { KIND_FILE } as u64;
+    let mut out = [0u8; 24];
+    out[..8].copy_from_slice(&size.to_le_bytes());
+    out[8..16].copy_from_slice(&kind.to_le_bytes());
+    out[16..].copy_from_slice(&mtime.to_le_bytes());
+    match process::copy_to_user(out_ptr, &out) {
+        Ok(()) => 0,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `utime(path, unix_secs)`: set a regular file's modify time. The path is
+/// resolved and validated before touching the filesystem.
+fn sys_utime(path_ptr: u64, unix_secs: u64) -> u64 {
+    let Some(path) = user_path(path_ptr) else {
+        return SYSCALL_ERR;
+    };
+    match crate::vfs::utime(path.as_str(), unix_secs) {
+        Ok(()) => 0,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `fs_info(out)`: copy root-FAT capacity into a 24-byte `FsInfo`. The
+/// output pointer is validated before scanning the FAT.
+fn sys_fs_info(out_ptr: u64) -> u64 {
+    if process::validate_user_range(out_ptr, core::mem::size_of::<FsInfo>() as u64, true).is_err() {
+        return SYSCALL_ERR;
+    }
+    let Some((total, free, used)) = crate::vfs::fs_info() else {
+        return SYSCALL_ERR;
+    };
+    let mut out = [0u8; 24];
+    out[..8].copy_from_slice(&total.to_le_bytes());
+    out[8..16].copy_from_slice(&free.to_le_bytes());
+    out[16..].copy_from_slice(&used.to_le_bytes());
     match process::copy_to_user(out_ptr, &out) {
         Ok(()) => 0,
         Err(_) => SYSCALL_ERR,

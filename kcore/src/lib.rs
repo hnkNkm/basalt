@@ -14,6 +14,7 @@ extern crate alloc;
 
 pub mod elf;
 pub mod fat;
+pub mod gpt;
 pub mod ime;
 pub mod net;
 pub mod path;

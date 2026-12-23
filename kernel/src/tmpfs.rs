@@ -37,6 +37,8 @@ struct Node {
     name: [u8; NAME_MAX],
     name_len: u8,
     size: u64,
+    /// UTC Unix seconds; set on create/write/truncate and by `utime`.
+    mtime: u64,
     /// Physical frame of each populated page (0 = none; frames fit u32).
     pages: [u32; MAX_PAGES],
     opens: u16,
@@ -50,6 +52,7 @@ const EMPTY: Node = Node {
     name: [0; NAME_MAX],
     name_len: 0,
     size: 0,
+    mtime: 0,
     pages: [0u32; MAX_PAGES],
     opens: 0,
     unlinked: false,
@@ -172,14 +175,33 @@ fn resolve(path: &str) -> Option<usize> {
     find_child(dir, name.as_bytes())
 }
 
-pub fn lookup(path: &str) -> Option<(u64, bool)> {
+/// Size, kind and modify time of a path (the root directory has mtime 0).
+pub fn statx(path: &str) -> Option<(u64, bool, u64)> {
     let i = resolve(path)?;
     let n = &nodes()[i];
     Some(match n.kind {
-        Kind::Dir => (0, true),
-        Kind::File => (n.size, false),
+        Kind::Dir => (0, true, if i == ROOT { 0 } else { n.mtime }),
+        Kind::File => (n.size, false, n.mtime),
         Kind::Free => return None,
     })
+}
+
+/// Set a regular tmpfs file's modify time; directories and missing paths fail.
+pub fn utime(path: &str, unix_secs: u64) -> Result<(), VfsError> {
+    let i = resolve(path).ok_or(VfsError::NotFound)?;
+    let n = &mut nodes()[i];
+    match n.kind {
+        Kind::File => {
+            n.mtime = unix_secs;
+            Ok(())
+        }
+        Kind::Dir => Err(VfsError::IsDir),
+        Kind::Free => Err(VfsError::NotFound),
+    }
+}
+
+fn now_unix() -> u64 {
+    crate::rtc::unix_time()
 }
 
 pub fn list(path: &str) -> Option<Vec<(String, u32, bool)>> {
@@ -242,11 +264,13 @@ pub fn open(path: &str, create: bool, trunc: bool) -> Result<Handle, VfsError> {
         n.name[..name.len()].copy_from_slice(name.as_bytes());
         n.name_len = name.len() as u8;
         n.size = 0;
+        n.mtime = now_unix();
         n.opens = 0;
         n.unlinked = false;
     }
     if trunc {
         free_pages(idx);
+        nodes()[idx].mtime = now_unix();
     }
     nodes()[idx].opens = nodes()[idx].opens.saturating_add(1);
     Ok(Handle { ino: idx as u8 })
@@ -354,6 +378,7 @@ pub fn write(h: &Handle, off: u64, src: &[u8]) -> Result<usize, VfsError> {
     if off + take as u64 > n.size {
         n.size = off + take as u64;
     }
+    n.mtime = now_unix();
     set_total_pages(total);
     Ok(take)
 }

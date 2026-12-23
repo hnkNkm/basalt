@@ -30,6 +30,19 @@ cp target/x86_64-os/release/kernel build/kernel.debug.elf
 LC_ALL=C awk 'BEGIN { for (i = 0; i < 786432; i++) printf "%c%c%c%c", i % 127 + 1, int(i / 127) % 127 + 1, int(i / 16129) % 127 + 1, 85 }' > build/esp/big.bin
 [ "$(wc -c < build/esp/big.bin | tr -d ' ')" -eq 3145728 ] || { echo "build: big.bin has the wrong size" >&2; exit 1; }
 
+# Editor/pager 512 KiB and 4096-byte-line boundary fixtures. HALF.TXT is
+# exactly 128 lines x 4096 bytes (4095 'a' + LF) = 524288 bytes; HALF1.TXT is
+# one byte larger. L4095/L4096 hold one 4095/4096-byte line plus LF.
+LC_ALL=C awk 'BEGIN { for (j = 0; j < 128; j++) { for (i = 0; i < 4095; i++) printf "a"; printf "\n" } }' > build/esp/half.txt
+[ "$(wc -c < build/esp/half.txt | tr -d ' ')" -eq 524288 ] || { echo "build: half.txt has the wrong size" >&2; exit 1; }
+cp build/esp/half.txt build/esp/half1.txt
+printf 'x' >> build/esp/half1.txt
+[ "$(wc -c < build/esp/half1.txt | tr -d ' ')" -eq 524289 ] || { echo "build: half1.txt has the wrong size" >&2; exit 1; }
+LC_ALL=C awk 'BEGIN { for (i = 0; i < 4095; i++) printf "b"; printf "\n" }' > build/esp/l4095.txt
+[ "$(wc -c < build/esp/l4095.txt | tr -d ' ')" -eq 4096 ] || { echo "build: l4095.txt has the wrong size" >&2; exit 1; }
+LC_ALL=C awk 'BEGIN { for (i = 0; i < 4096; i++) printf "c"; printf "\n" }' > build/esp/l4096.txt
+[ "$(wc -c < build/esp/l4096.txt | tr -d ' ')" -eq 4097 ] || { echo "build: l4096.txt has the wrong size" >&2; exit 1; }
+
 # The base image contents, their order, and the host staging paths all come
 # from this one file. Each manifest line is `class in-image-name source`;
 # parents are created at the first entry that needs them. The source column

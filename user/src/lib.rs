@@ -10,6 +10,7 @@
 mod heap;
 mod mem;
 
+pub mod atomic;
 pub mod filetree;
 pub mod gui;
 pub mod path;
@@ -22,31 +23,34 @@ pub extern crate alloc;
 use core::arch::asm;
 
 pub use common::{
-    char_width, civil_from_days, civil_from_epoch, days_from_civil, display_unit_width,
-    epoch_from_civil, jdict_candidate, jdict_entry, jdict_find_match, jdict_find_suffix,
-    jdict_lookup, jdict_validate, jfont_narrow, jfont_wide, text_width, utf8_decode, utf8_encode,
-    utf8_trim_incomplete_len, utf8_unit_len, wifcontinued, wifstopped, wstopsig, DirEnt, FbInfo,
-    InputEvent, JdictEntry, SigFrame, SockAddr, Stat, Termios, Utf8Accumulator, Utf8Feed, WaitSpec,
-    Winsize, CONT_TAG, CWD_MAX, ECHO, ECHOE, FD_CLOEXEC, F_GETFD, F_SETFD, ICANON, INPUT_KEY,
+    char_width, civil_from_days, civil_from_epoch, days_from_civil, dhcp_lease_timers,
+    display_unit_width, epoch_from_civil, jdict_candidate, jdict_entry, jdict_find_match,
+    jdict_find_suffix, jdict_lookup, jdict_validate, jfont_narrow, jfont_wide, text_width,
+    utf8_decode, utf8_encode, utf8_trim_incomplete_len, utf8_unit_len, wifcontinued, wifstopped,
+    wstopsig, DirEnt, FbInfo, FsInfo, InputEvent, JdictEntry, PollFd, SigFrame, SockAddr, Stat,
+    Statx, Termios, Utf8Accumulator, Utf8Feed, WaitSpec, Winsize, CONT_TAG, CWD_MAX,
+    DHCP_DEFAULT_LEASE_SECS, ECHO, ECHOE, FD_CLOEXEC, F_GETFD, F_SETFD, ICANON, INPUT_KEY,
     INPUT_MOUSE, INPUT_MOUSE_BUTTON, INPUT_MOUSE_MOVE, INPUT_NONBLOCK, ISIG, JDICT_MAX_CANDIDATES,
-    JDICT_MAX_READING, JDICT_MAX_SUFFIX_BYTES, KIND_DIR, KIND_FILE, MAX_WAIT_ANY, MMAP_BASE,
-    MMAP_END, MMAP_MAX_BYTES, MSG_DONTWAIT, NSIG, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC,
-    O_WRONLY, PROT_EXEC, PROT_READ, PROT_WRITE, RENAME_REPLACE, SEEK_CUR, SEEK_END, SEEK_SET,
-    SHM_CREATE, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGSTOP,
-    SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_BLOCK, SIG_DFL, SIG_HUP, SIG_IGN, SIG_SETMASK,
+    JDICT_MAX_READING, JDICT_MAX_SUFFIX_BYTES, KIND_DIR, KIND_FILE, MAX_FDS, MAX_POLL_FDS,
+    MAX_WAIT_ANY, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, MSG_DONTWAIT, NSIG, O_APPEND, O_CLOEXEC,
+    O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PROT_EXEC,
+    PROT_READ, PROT_WRITE, RENAME_REPLACE, SEEK_CUR, SEEK_END, SEEK_SET, SHM_CREATE, SIGALRM,
+    SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGPIPE, SIGSTOP, SIGTERM,
+    SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_BLOCK, SIG_DFL, SIG_HUP, SIG_IGN, SIG_SETMASK,
     SIG_UNBLOCK, SOCK_DGRAM, SOCK_STREAM, SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG,
-    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, STOP_TAG, SYS_ACCEPT, SYS_BIND, SYS_BRK, SYS_CHDIR,
-    SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FB_INFO, SYS_FCNTL,
-    SYS_FORK, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_INPUT,
-    SYS_IOCTL, SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP,
-    SYS_NET_CONFIG, SYS_OPEN, SYS_PING, SYS_PIPE, SYS_POWEROFF, SYS_PTY_OPEN, SYS_READ,
-    SYS_RECVFROM, SYS_RENAME, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME,
-    SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN, SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN,
-    SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME,
-    SYS_UNLINK, SYS_UPTIME, SYS_WAIT, SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS, TCSETS,
-    TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSKANA, TIOCSPGRP, UDP_MAX_PAYLOAD,
-    UTF8_REPLACEMENT, VEOF, VERASE, VKILL, VMIN, VTIME, WAIT_ANY_CHILD, WAIT_ANY_INPUT,
-    WAIT_ANY_PIPE, WAIT_ANY_SOCKET, WAIT_ANY_TIMEOUT, WCONTINUED, WNOHANG, WUNTRACED,
+    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, STOP_TAG, SYS_ACCEPT, SYS_ALARM, SYS_BIND, SYS_BRK,
+    SYS_CHDIR, SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FB_INFO,
+    SYS_FCNTL, SYS_FORK, SYS_FS_INFO, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID,
+    SYS_GETPID, SYS_GETSID, SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MKDIR,
+    SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG, SYS_NET_MAC, SYS_OPEN, SYS_PING, SYS_PIPE,
+    SYS_POLL, SYS_POWEROFF, SYS_PTY_OPEN, SYS_READ, SYS_RECVFROM, SYS_RENAME, SYS_RMDIR,
+    SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN,
+    SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT,
+    SYS_STATX, SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_UTIME,
+    SYS_WAIT, SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ,
+    TIOCNOTTY, TIOCSCTTY, TIOCSKANA, TIOCSPGRP, UDP_MAX_PAYLOAD, UTF8_REPLACEMENT, VEOF, VERASE,
+    VKILL, VMIN, VTIME, WAIT_ANY_CHILD, WAIT_ANY_INPUT, WAIT_ANY_PIPE, WAIT_ANY_SOCKET,
+    WAIT_ANY_TIMEOUT, WCONTINUED, WNOHANG, WUNTRACED,
 };
 
 use core::ffi::{c_char, CStr};
@@ -289,6 +293,26 @@ pub fn wait_nohang(pid: u64, status: Option<&mut u64>) -> i64 {
         None => 0,
     };
     unsafe { raw_syscall(SYS_WAIT, pid, ptr, WNOHANG) as i64 }
+}
+
+/// `alarm(seconds)`: arm SIGALRM after `seconds` (0 cancels) and return the
+/// previous alarm's remaining seconds (rounded up; 0 if none).
+pub fn alarm(seconds: u64) -> u64 {
+    unsafe { raw_syscall(SYS_ALARM, seconds, 0, 0) }
+}
+
+/// `poll(fds, timeout_ms)`: wait for readiness on `fds` (`timeout_ms` -1
+/// waits forever, 0 polls, >0 rounds up to ticks). Returns the number of
+/// records with nonzero `revents`, 0 on timeout, or -1.
+pub fn poll(fds: &mut [PollFd], timeout_ms: i64) -> i64 {
+    unsafe {
+        raw_syscall(
+            SYS_POLL,
+            fds.as_mut_ptr() as u64,
+            fds.len() as u64,
+            timeout_ms as u64,
+        ) as i64
+    }
 }
 
 /// `wait_any(entries, timeout_ms)`: wait until one of `entries` is ready (its
@@ -546,6 +570,12 @@ pub fn net_config(addr: u32, netmask: u32, gateway: u32) -> i64 {
     unsafe { raw_syscall(SYS_NET_CONFIG, addr as u64, netmask as u64, gateway as u64) as i64 }
 }
 
+/// `net_mac(buf)`: copy the active NIC's 6-byte MAC address into `buf`. 0 on
+/// success, -1 when there is no NIC (`NET=0`) or the syscall is unavailable.
+pub fn net_mac(buf: &mut [u8; 6]) -> i64 {
+    unsafe { raw_syscall(SYS_NET_MAC, buf.as_mut_ptr() as u64, 0, 0) as i64 }
+}
+
 /// `socket(type)`: a new socket descriptor (`SOCK_STREAM`/`SOCK_DGRAM`,
 /// optionally ORed with `O_CLOEXEC`), or -1.
 pub fn socket_type(kind: u64) -> i64 {
@@ -766,6 +796,25 @@ pub fn stat(path: &CStr, out: &mut Stat) -> i64 {
     unsafe { raw_syscall(SYS_STAT, path.as_ptr() as u64, out as *mut Stat as u64, 0) as i64 }
 }
 
+/// `statx(path, out)`: extended metadata (size, kind, UTC mtime seconds).
+/// Returns 0, or -1 for a missing path or bad pointer.
+pub fn statx(path: &CStr, out: &mut Statx) -> i64 {
+    unsafe { raw_syscall(SYS_STATX, path.as_ptr() as u64, out as *mut Statx as u64, 0) as i64 }
+}
+
+/// `utime(path, unix_secs)`: set a regular file's modify time (2-second FAT
+/// granularity, clamped to 1980..2107; tmpfs stores it exactly). Returns 0,
+/// or -1 for directories/mounts/devfs/procfs/missing paths.
+pub fn utime(path: &CStr, unix_secs: u64) -> i64 {
+    unsafe { raw_syscall(SYS_UTIME, path.as_ptr() as u64, unix_secs, 0) as i64 }
+}
+
+/// `fs_info(out)`: root-FAT capacity in bytes. Returns 0, or -1 when no root
+/// FAT is mounted or the pointer is bad.
+pub fn fs_info(out: &mut FsInfo) -> i64 {
+    unsafe { raw_syscall(SYS_FS_INFO, out as *mut FsInfo as u64, 0, 0) as i64 }
+}
+
 /// `unlink(path)`: remove a file. Returns 0, or -1 (missing, a directory).
 pub fn unlink(path: &CStr) -> i64 {
     unsafe { raw_syscall(SYS_UNLINK, path.as_ptr() as u64, 0, 0) as i64 }
@@ -928,6 +977,24 @@ impl Line {
             n -= 1;
             self.buf[self.len] = digits[n];
             self.len += 1;
+        }
+        self
+    }
+
+    /// Append a UTC timestamp `YYYY-MM-DD HH:MM` (or `:SS` when `seconds`).
+    pub fn utc_datetime(&mut self, unix: u64, seconds: bool) -> &mut Line {
+        let (y, mo, d, h, mi, s) = civil_from_epoch(unix);
+        self.num_pad(y.max(0) as u64, 4)
+            .str("-")
+            .num_pad(mo as u64, 2)
+            .str("-")
+            .num_pad(d as u64, 2)
+            .str(" ")
+            .num_pad(h as u64, 2)
+            .str(":")
+            .num_pad(mi as u64, 2);
+        if seconds {
+            self.str(":").num_pad(s as u64, 2);
         }
         self
     }

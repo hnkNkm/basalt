@@ -23,7 +23,10 @@
 use crate::fd::Io;
 use crate::process::Wait;
 use crate::tty::Tty;
-use common::{Winsize, ECHO, ICANON, ISIG, SIGINT, SIGTSTP, VMIN, VTIME};
+use common::{
+    Winsize, ECHO, ICANON, ISIG, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, SIGINT, SIGTSTP,
+    VEOF, VMIN, VTIME,
+};
 use kcore::tty::Event;
 
 /// Number of pseudo-terminal pairs system-wide (P11: two terminals).
@@ -118,6 +121,24 @@ impl PtyState {
         for i in 0..self.in_len {
             let b = self.in_buf[(self.in_head + i) % IN_CAP];
             if b == b'\n' || (isig && b == 0x03) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Canonical readiness: queued input holds a line terminator (newline,
+    /// claimed ETX, or VEOF) or the ring is full.
+    fn canonical_ready(&self, isig: bool, veof: u8) -> bool {
+        if self.in_len == 0 {
+            return false;
+        }
+        if self.in_len == IN_CAP {
+            return true;
+        }
+        for i in 0..self.in_len {
+            let b = self.in_buf[(self.in_head + i) % IN_CAP];
+            if b == b'\n' || (isig && b == 0x03) || b == veof {
                 return true;
             }
         }
@@ -221,6 +242,70 @@ pub fn winsize(idx: u8) -> Winsize {
 // ---------------------------------------------------------------------------
 // Stream operations (called from `fd.rs`)
 // ---------------------------------------------------------------------------
+
+/// `SYS_POLL` readiness for a pty master end: readable when the slave output
+/// ring has bytes or the slave is closed (EOF), writable while the slave is
+/// open and the input ring has room; a closed slave reports error+hup.
+pub fn poll_master(idx: u8, events: i16) -> i16 {
+    let p = pty(idx);
+    if !p.allocated {
+        return POLLNVAL;
+    }
+    let mut rev = 0i16;
+    if events & POLLIN != 0 && (p.out_len > 0 || !p.slave_open) {
+        rev |= POLLIN;
+    }
+    if events & POLLOUT != 0 {
+        if p.slave_open && p.in_len < IN_CAP {
+            rev |= POLLOUT;
+        } else if !p.slave_open {
+            rev |= POLLERR;
+        }
+    }
+    if !p.slave_open {
+        rev |= POLLHUP;
+    }
+    rev
+}
+
+/// `SYS_POLL` readiness for a pty slave end: readable according to the pair's
+/// tty discipline (canonical editor/terminator or raw VMIN/VTIME) or EOF when
+/// the master is closed; writable while the master is open and the output
+/// ring has room.
+pub fn poll_slave(idx: u8, events: i16) -> i16 {
+    let p = pty(idx);
+    if !p.allocated {
+        return POLLNVAL;
+    }
+    let term = p.tty.termios();
+    let isig = term.lflag & ISIG != 0;
+    let readable = if term.lflag & ICANON != 0 {
+        p.tty.editor_ready() || p.canonical_ready(isig, term.cc[VEOF]) || !p.master_open
+    } else {
+        let vmin = term.cc[VMIN] as usize;
+        let vtime = term.cc[VTIME] as u64;
+        if vmin == 0 {
+            vtime == 0 || p.in_len > 0 || !p.master_open
+        } else {
+            p.queued_ready(vmin, isig) || !p.master_open
+        }
+    };
+    let mut rev = 0i16;
+    if events & POLLIN != 0 && readable {
+        rev |= POLLIN;
+    }
+    if events & POLLOUT != 0 {
+        if p.master_open && p.out_len < OUT_CAP {
+            rev |= POLLOUT;
+        } else if !p.master_open {
+            rev |= POLLERR;
+        }
+    }
+    if !p.master_open {
+        rev |= POLLHUP;
+    }
+    rev
+}
 
 /// Master read: drain the slave output; block when empty while the slave is
 /// open, EOF (0) once empty and the slave side is closed.

@@ -22,8 +22,7 @@
                                       elapses (ok after at least one answer);
                                       COUNT=N>1 answers N sequential queries.
   udp_host.py ntp PORT SECS UNIX_SECS [COUNT]
-                                      bind 127.0.0.1:PORT, print
-                                      "host: ntp listening", validate COUNT
+                                      bind 127.0.0.1:PORT, print "host: ntp listening", validate COUNT
                                       (default 1) 48-byte NTP client requests
                                       (VN 3/4, mode 3), reply with a 48-byte
                                       server packet (VN 3, mode 4, stratum 1,
@@ -31,6 +30,18 @@
                                       2208988800, originate copied), print
                                       "host: ntp request" per request and
                                       "host: ntp ok" after COUNT replies.
+  udp_host.py dhcp PORT SECS EXPECTED_MAC LEASE T1 T2 [COUNT [MODE]]
+                                      bind 127.0.0.1:PORT, print "host: dhcp
+                                      listening", answer COUNT (default 1)
+                                      DHCP DISCOVER/REQUEST messages (MODE
+                                      "ack" default, or "nak" replies NAK to
+                                      REQUEST) with our fixed 10.0.2.15 lease,
+                                      mask/router 255.255.255.0/10.0.2.2 and DNS
+                                      10.0.2.3, lease/t1/t2 from LEASE/T1/T2.
+                                      Every request must carry EXPECTED_MAC
+                                      in chaddr and option 61 = 01+MAC; prints
+                                      "host: dhcp request chaddr <mac>" and
+                                      "host: dhcp ok".
 
 Exit status 0 on success; a failure prints "host: FAIL ..." and exits 1.
 """
@@ -147,6 +158,128 @@ def dns(port, name, ip, secs, answer_ip=None, count=1):
     print("host: dns ok", flush=True)
 
 
+def dhcp_reply(data, mtype, lease, t1, t2, mode):
+    if len(data) < 240 or data[0] != 1 or data[236:240] != b"\x63\x82\x53\x63":
+        fail("bad DHCP request packet")
+    chaddr = data[28:34]
+    # option 53 must agree with the parsed message type.
+    opts = {}
+    i = 240
+    while i < len(data):
+        code = data[i]
+        i += 1
+        if code == 0:
+            continue
+        if code == 255:
+            break
+        if i >= len(data):
+            fail("truncated DHCP option")
+        ln = data[i]
+        i += 1
+        if i + ln > len(data):
+            fail("truncated DHCP option data")
+        opts[code] = data[i : i + ln]
+        i += ln
+    if opts.get(53, b"") != bytes([mtype]):
+        fail("DHCP option 53 mismatch")
+    if opts.get(61) != b"\x01" + chaddr:
+        fail("DHCP option 61 client-id mismatch: %r" % (opts.get(61),))
+    ciaddr = data[12:16]
+    if mtype == 1:  # DISCOVER -> OFFER
+        reply_type = 2
+        yiaddr = socket.inet_aton("10.0.2.15")
+    elif mtype == 3:  # REQUEST -> ACK (or NAK)
+        if mode == "nak":
+            reply_type = 6
+            yiaddr = b"\x00\x00\x00\x00"
+        else:
+            reply_type = 5
+            if ciaddr != b"\x00\x00\x00\x00":
+                if socket.inet_ntoa(ciaddr) != "10.0.2.15":
+                    fail("unexpected renew ciaddr %s" % socket.inet_ntoa(ciaddr))
+                yiaddr = ciaddr
+            else:
+                req = opts.get(50, b"")
+                if len(req) != 4:
+                    fail("DHCP REQUEST missing option 50")
+                if socket.inet_ntoa(req) != "10.0.2.15":
+                    fail("unexpected requested IP %s" % socket.inet_ntoa(req))
+                yiaddr = req
+    else:
+        fail("unexpected DHCP message type %d" % mtype)
+    pkt = bytearray(300)
+    pkt[0] = 2  # BOOTREPLY
+    pkt[1] = 1
+    pkt[2] = 6
+    pkt[4:8] = data[4:8]  # xid
+    pkt[12:16] = ciaddr if mtype == 3 else b"\x00\x00\x00\x00"
+    pkt[16:20] = yiaddr
+    pkt[28:34] = chaddr
+    pkt[236:240] = b"\x63\x82\x53\x63"
+    options = bytearray()
+    options += bytes([53, 1, reply_type])
+    options += bytes([54, 4]) + socket.inet_aton("10.0.2.2")
+    if reply_type != 6:
+        options += bytes([1, 4]) + socket.inet_aton("255.255.255.0")
+        options += bytes([3, 4]) + socket.inet_aton("10.0.2.2")
+        options += bytes([6, 4]) + socket.inet_aton("10.0.2.3")
+        options += bytes([51, 4]) + struct.pack("!I", lease)
+        options += bytes([58, 4]) + struct.pack("!I", t1)
+        options += bytes([59, 4]) + struct.pack("!I", t2)
+    options += b"\xff"
+    pkt[240 : 240 + len(options)] = options
+    return bytes(pkt), chaddr
+
+
+def dhcp(port, secs, expected_mac, lease, t1, t2, count=1, mode="ack"):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", port))
+    deadline = time.monotonic() + secs
+    print("host: dhcp listening", flush=True)
+    served = 0
+    while served < count:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        s.settimeout(left)
+        try:
+            data, addr = s.recvfrom(4096)
+        except socket.timeout:
+            break
+        if len(data) < 240:
+            fail("short DHCP packet")
+        opts = {}
+        i = 240
+        while i < len(data):
+            code = data[i]
+            i += 1
+            if code == 0:
+                continue
+            if code == 255:
+                break
+            if i >= len(data):
+                break
+            ln = data[i]
+            i += 1
+            if i + ln > len(data):
+                break
+            opts[code] = data[i : i + ln]
+            i += ln
+        mtype = opts.get(53, b"\x00")[0]
+        chaddr = data[28:34].hex(":")
+        if chaddr != expected_mac.lower():
+            fail("DHCP chaddr %s != expected %s" % (chaddr, expected_mac))
+        reply, _ch = dhcp_reply(data, mtype, lease, t1, t2, mode)
+        s.sendto(reply, addr)
+        print("host: dhcp request chaddr %s" % chaddr, flush=True)
+        served += 1
+    if served == 0:
+        fail("no DHCP request from the guest")
+    if served < count:
+        fail("got %d of %d DHCP requests" % (served, count))
+    print("host: dhcp ok", flush=True)
+
+
 def ntp(port, secs, unix_secs, count=1):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind(("127.0.0.1", port))
@@ -196,6 +329,10 @@ def main():
     elif 4 <= len(a) <= 5 and a[0] == "ntp":
         count = int(a[4]) if len(a) == 5 else 1
         ntp(int(a[1]), float(a[2]), int(a[3]), count)
+    elif 7 <= len(a) <= 9 and a[0] == "dhcp":
+        count = int(a[7]) if len(a) >= 8 else 1
+        mode = a[8] if len(a) == 9 else "ack"
+        dhcp(int(a[1]), float(a[2]), a[3], int(a[4]), int(a[5]), int(a[6]), count, mode)
     else:
         print(__doc__)
         sys.exit(2)

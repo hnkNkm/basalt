@@ -291,4 +291,85 @@ uniq /tmp/mnosuch
 uniq efi
 uniq a b
 rm /tmp/mu.txt
+
+# --- Wave 3: metadata (statx/utime), ls -l, stat, df, du and atomic writes.
+date -s 1709210096
+wr modmeta.txt abc
+stat modmeta.txt
+ls -l modmeta.txt
+date -s 1709210110
+touch modmeta.txt
+stat modmeta.txt
+cat modmeta.txt
+rm modmeta.txt
+stat /tmp
+stat /dev/null
+stat nosuch
+stat
+wr /tmp/meta abc
+stat /tmp/meta
+ls -l /tmp/meta
+ls -l /tmp
+touch /tmp/meta
+cat /tmp/meta
+rm /tmp/meta
+mkdir /tmp/du
+wr /tmp/du/a.txt a
+wr /tmp/du/b.txt b
+mkdir /tmp/du/sub
+wr /tmp/du/sub/c.txt c
+ls -l /tmp/du
+du /tmp/du
+du /tmp/du/a.txt
+du /tmp/mnosuch
+du a b
+rm -r /tmp/du
+mkdir dudir
+wr dudir/a.txt abc
+du dudir
+rm -r dudir
+df
+wr dfprobe.txt x
+df
+rm dfprobe.txt
+df
+cp demo.txt atomic.txt
+cmp demo.txt atomic.txt
+ls atomic.txt.tmp
+rm atomic.txt
+wr /tmp/keep.bin old
+cp big.bin /tmp/keep.bin
+cat /tmp/keep.bin
+ls /tmp/keep.bin.tmp
+rm /tmp/keep.bin
+wr mvdst.txt old
+wr mvsrc.txt new
+mv mvsrc.txt mvdst.txt
+cat mvdst.txt
+ls mvsrc.txt
+rm mvdst.txt
+cd /tmp
+mkdir mta
+wr mta/a.txt new
+tar -cf mta.tar mta
+mkdir mtx2
+mkdir mtx2/mta
+wr mtx2/mta/a.txt old
+cd mtx2
+tar -xf ../mta.tar
+cat mta/a.txt
+ls mta/a.txt.tmp
+cd /tmp
+rm -r mtx2 mta
+rm mta.tar
+cd /
+tar -cf halftar.tar half.txt
+cd /tmp
+wr /tmp/half.txt old
+tar -xf /halftar.tar
+cat /tmp/half.txt
+ls /tmp/half.txt.tmp
+cd /
+rm halftar.tar
+rm /tmp/half.txt
 cd /

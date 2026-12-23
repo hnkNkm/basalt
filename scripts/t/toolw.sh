@@ -72,3 +72,11 @@ wr -a /tmp/wu a
 uniq /tmp/wu
 cat /tmp/wu | uniq
 rm /tmp/wu
+touch /tmp/wmeta
+stat /tmp/wmeta
+ls -l /tmp/wmeta
+ls -l /tmp
+du /tmp/wmeta
+du /tmp
+df
+rm /tmp/wmeta

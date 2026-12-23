@@ -1,5 +1,5 @@
-//! `find [path...] [-name PATTERN]`: walk directories recursively and print
-//! matching paths.
+//! `find [path...] [-name PATTERN] [-type f|d] [-maxdepth N]`: walk
+//! directories recursively and print matching paths.
 //!
 //! Paths default to `.` when none are given. Each path is printed (prefixed
 //! by the argument as given, e.g. `./a`, `/tmp/a`), then its children in
@@ -22,8 +22,8 @@ use core::ffi::{c_char, CStr};
 use ulib::alloc::vec::Vec;
 use ulib::path::{Path, SYSCALL_PATH_MAX};
 use ulib::{
-    arg, close, exit, getdents, open_cstr, stat, utf8_unit_len, write_all, DirEnt, Stat, KIND_DIR,
-    O_RDONLY, STDERR_FILENO, STDOUT_FILENO,
+    arg, close, exit, getdents, open_cstr, parse_num, stat, utf8_unit_len, write_all, DirEnt, Stat,
+    KIND_DIR, KIND_FILE, O_RDONLY, STDERR_FILENO, STDOUT_FILENO,
 };
 
 const MAX_DEPTH: usize = 8;
@@ -106,14 +106,22 @@ fn join_display(parent: &[u8], name: &[u8], out: &mut [u8; 512]) -> Option<usize
     Some(need)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk(
     path: &Path,
     open: &CStr,
     display: &[u8],
     pattern: Option<&[u8]>,
+    type_filter: Option<u64>,
+    maxdepth: Option<u64>,
     depth: usize,
     status: &mut i32,
 ) {
+    if let Some(m) = maxdepth {
+        if depth as u64 > m {
+            return;
+        }
+    }
     if depth > MAX_DEPTH {
         error(display, b"too deep");
         *status = 1;
@@ -125,12 +133,17 @@ fn walk(
         *status = 1;
         return;
     }
-    if pattern.is_none_or(|pat| glob_match(pat, basename(display)))
+    let type_ok = type_filter.is_none_or(|t| st.kind == t);
+    if type_ok
+        && pattern.is_none_or(|pat| glob_match(pat, basename(display)))
         && (!write_all(STDOUT_FILENO, display) || !write_all(STDOUT_FILENO, b"\n"))
     {
         *status = 1;
     }
     if st.kind != KIND_DIR as u64 {
+        return;
+    }
+    if maxdepth == Some(depth as u64) {
         return;
     }
     let fd = open_cstr(open, O_RDONLY);
@@ -187,6 +200,8 @@ fn walk(
             child_path.as_cstr(),
             &disp[..dlen],
             pattern,
+            type_filter,
+            maxdepth,
             depth + 1,
             status,
         );
@@ -197,6 +212,8 @@ fn walk(
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     let mut pattern: Option<&CStr> = None;
+    let mut type_filter: Option<u64> = None;
+    let mut maxdepth: Option<u64> = None;
     let mut paths: [Option<&CStr>; 16] = [None; 16];
     let mut npaths = 0usize;
     let mut i = 1usize;
@@ -204,11 +221,55 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         let a = unsafe { arg(argv, i) };
         if a.to_bytes() == b"-name" {
             if i + 1 >= argc {
-                write_all(STDERR_FILENO, b"usage: find [path...] [-name PATTERN]\n");
+                write_all(
+                    STDERR_FILENO,
+                    b"usage: find [path...] [-name PATTERN] [-type f|d] [-maxdepth N]\n",
+                );
                 exit(2);
             }
             i += 1;
             pattern = Some(unsafe { arg(argv, i) });
+        } else if a.to_bytes() == b"-type" {
+            if i + 1 >= argc {
+                write_all(
+                    STDERR_FILENO,
+                    b"usage: find [path...] [-name PATTERN] [-type f|d] [-maxdepth N]\n",
+                );
+                exit(2);
+            }
+            i += 1;
+            let v = unsafe { arg(argv, i) }.to_bytes();
+            type_filter = match v {
+                b"f" => Some(KIND_FILE as u64),
+                b"d" => Some(KIND_DIR as u64),
+                _ => {
+                    write_all(
+                        STDERR_FILENO,
+                        b"usage: find [path...] [-name PATTERN] [-type f|d] [-maxdepth N]\n",
+                    );
+                    exit(2);
+                }
+            };
+        } else if a.to_bytes() == b"-maxdepth" {
+            if i + 1 >= argc {
+                write_all(
+                    STDERR_FILENO,
+                    b"usage: find [path...] [-name PATTERN] [-type f|d] [-maxdepth N]\n",
+                );
+                exit(2);
+            }
+            i += 1;
+            let v = unsafe { arg(argv, i) }.to_bytes();
+            match parse_num(v, u64::MAX) {
+                Some(n) => maxdepth = Some(n),
+                None => {
+                    write_all(
+                        STDERR_FILENO,
+                        b"usage: find [path...] [-name PATTERN] [-type f|d] [-maxdepth N]\n",
+                    );
+                    exit(2);
+                }
+            }
         } else if a.to_bytes() == b"--" {
             i += 1;
             while i < argc {
@@ -265,7 +326,16 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             k += 1;
             continue;
         };
-        walk(&path, argp, &disp[..dlen], pat, 0, &mut status);
+        walk(
+            &path,
+            argp,
+            &disp[..dlen],
+            pat,
+            type_filter,
+            maxdepth,
+            0,
+            &mut status,
+        );
         k += 1;
     }
     exit(if status != 0 { 1 } else { 0 })

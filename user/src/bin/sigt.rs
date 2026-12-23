@@ -35,10 +35,25 @@
 //! 23. a `spawn` child starts with an EMPTY mask even when the parent has a
 //!     signal blocked (the helper reports its mask from the new process);
 //! 24. SIGHUP's default action terminates with 129.
+//! 25. SIGPIPE: a pipe write with no reader runs the handler once and
+//!     returns -1; ignored SIGPIPE returns -1 without another handler run;
+//!     with the default disposition the writer dies with 141.
+//! 26. `alarm(seconds)` returns the previous remaining seconds, 0 cancels,
+//!     and `u32::MAX` bounds are clamped safely.
+//! 27. an armed 1 s alarm fires once (handler runs, a long sleep is cut
+//!     short), a canceled alarm never fires, and the handler is not entered
+//!     while SIGALRM is blocked (it runs on unblock); an ignored SIGALRM
+//!     leaves the process alive.
+//! 28. a read blocked on an empty pipe restarts after the SIGALRM handler
+//!     and sees the byte written afterwards.
+//! 29. a child with the default SIGALRM disposition dies with 142.
+//! 30. `fork` does not inherit the parent's alarm (the child's alarm(0) is 0
+//!     and the parent's is still armed).
 //!
 //! Prints `sigt: in handler` once and `sig: ok`, or `sig: FAIL <n>` (exit 1).
 //! The same binary is its own helper: `sigt.elf exit0`, `read`, `badrip`,
-//! `badcs`, `badsp`, `okjmp`, `blockall`, `blockterm`, `blockread` and
+//! `badcs`, `badsp`, `okjmp`, `blockall`, `blockterm`, `blockread`,
+//! `alarmread`, `alarmdefault`, `alarmignore`, `alarmblock` and
 //! `mask <mask>`, `mask0`. `sigt int` installs a SIGINT handler, prints
 //! `sigt: waiting`, sleeps, and on Ctrl-C prints `sigt: caught SIGINT` and
 //! exits 0 (the handler survives the default action 130).
@@ -50,10 +65,11 @@ use core::arch::asm;
 use core::ffi::{c_char, CStr};
 use core::sync::atomic::{AtomicU64, Ordering};
 use ulib::{
-    arg, close, dup, dup2, exec, exit, fork, getpid, kill, pipe, puts, read, sig_bit, sig_default,
-    sig_ignore, sigaction, sigaction_raw, sigprocmask, sleep_ms, spawn, uptime_ms, wait,
-    wait_nohang, write, Line, SigFrame, SIGCHLD, SIGINT, SIGKILL, SIGTERM, SIGUSR1, SIG_BLOCK,
-    SIG_HUP, SIG_SETMASK, SIG_UNBLOCK, STDIN_FILENO, STDOUT_FILENO, SYS_SIGRETURN,
+    alarm, arg, close, dup, dup2, exec, exit, fork, getpid, kill, pipe, puts, read, sig_bit,
+    sig_default, sig_ignore, sigaction, sigaction_raw, sigprocmask, sleep_ms, spawn, uptime_ms,
+    wait, wait_nohang, write, Line, SigFrame, SIGALRM, SIGCHLD, SIGINT, SIGKILL, SIGPIPE, SIGTERM,
+    SIGUSR1, SIG_BLOCK, SIG_HUP, SIG_SETMASK, SIG_UNBLOCK, STDIN_FILENO, STDOUT_FILENO,
+    SYS_SIGRETURN,
 };
 
 const KERNEL_PTR: u64 = 0xffff_ffff_8010_0000;
@@ -74,6 +90,9 @@ static EARLY: AtomicU64 = AtomicU64::new(0);
 /// Handler nesting depth and its high-water mark (check 22).
 static DEPTH: AtomicU64 = AtomicU64::new(0);
 static MAXD: AtomicU64 = AtomicU64::new(0);
+/// SIGPIPE handler count (check 25) and SIGALRM handler count (checks 27-28).
+static PIPE_RUNS: AtomicU64 = AtomicU64::new(0);
+static ALRM_RUNS: AtomicU64 = AtomicU64::new(0);
 
 const HANDLER_MSG: &[u8] = b"sigt: in handler\n";
 
@@ -113,6 +132,14 @@ extern "C" fn on_usr1_nested(_sig: u64) {
 
 extern "C" fn on_int(_sig: u64) {
     INT_RUNS.fetch_add(1, Ordering::SeqCst);
+}
+
+extern "C" fn on_pipe(_sig: u64) {
+    PIPE_RUNS.fetch_add(1, Ordering::SeqCst);
+}
+
+extern "C" fn on_alrm(_sig: u64) {
+    ALRM_RUNS.fetch_add(1, Ordering::SeqCst);
 }
 
 extern "C" fn on_chld(_sig: u64) {
@@ -291,6 +318,40 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                 // The pending SIGTERM is delivered at this syscall's exit.
                 check(sigprocmask(SIG_UNBLOCK, sig_bit(SIGTERM)) >= 0, 17);
                 exit(1); // not reached
+            }
+            b"alarmread" => {
+                check(sigaction(SIGALRM, on_alrm) == 0, 28);
+                check(alarm(1) == 0, 28);
+                check(write(STDOUT_FILENO, b"r") == 1, 28);
+                let mut b = [0u8; 1];
+                let n = read(STDIN_FILENO, &mut b);
+                let ok = n == 1 && b[0] == b'x' && ALRM_RUNS.load(Ordering::SeqCst) == 1;
+                exit(if ok { 0 } else { 1 });
+            }
+            b"alarmdefault" => {
+                check(alarm(1) == 0, 29);
+                sleep_ms(3000);
+                exit(0);
+            }
+            b"alarmignore" => {
+                check(sig_ignore(SIGALRM) == 0, 29);
+                check(alarm(1) == 0, 29);
+                sleep_ms(1100);
+                exit(if alarm(0) == 0 { 0 } else { 1 });
+            }
+            b"alarmblock" => {
+                check(sigaction(SIGALRM, on_alrm) == 0, 29);
+                check(sigprocmask(SIG_BLOCK, sig_bit(SIGALRM)) == 0, 29);
+                check(alarm(1) == 0, 29);
+                sleep_ms(1100);
+                check(ALRM_RUNS.load(Ordering::SeqCst) == 0, 29);
+                let prev = sigprocmask(SIG_UNBLOCK, sig_bit(SIGALRM));
+                check(prev == sig_bit(SIGALRM) as i64, 29);
+                exit(if ALRM_RUNS.load(Ordering::SeqCst) == 1 {
+                    0
+                } else {
+                    1
+                });
             }
             b"blockread" => {
                 check(sigaction(SIGUSR1, on_usr1_early) == 0, 18);
@@ -573,6 +634,91 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     }
     check(kill(kid as u64, SIG_HUP) == 0, 24);
     check(status_of(kid) == 129, 24);
+
+    // 25: SIGPIPE on a pipe write with no reader: the handler runs once and
+    // the write returns -1; ignored SIGPIPE returns -1 silently; the default
+    // disposition terminates a forked writer with 141.
+    check(sigaction(SIGPIPE, on_pipe) == 0, 25);
+    PIPE_RUNS.store(0, Ordering::SeqCst);
+    let Some((pr, pw)) = pipe() else { fail(25) };
+    check(close(pr) == 0, 25);
+    check(write(pw, b"x") == -1, 25);
+    check(PIPE_RUNS.load(Ordering::SeqCst) == 1, 25);
+    check(sig_ignore(SIGPIPE) == 0, 25);
+    check(write(pw, b"x") == -1, 25);
+    check(PIPE_RUNS.load(Ordering::SeqCst) == 1, 25);
+    let kid = fork();
+    check(kid >= 0, 25);
+    if kid == 0 {
+        check(sig_default(SIGPIPE) == 0, 25);
+        let n = write(pw, b"x");
+        exit(if n == -1 { 0 } else { 1 });
+    }
+    check(status_of(kid) == 141, 25);
+    check(close(pw) == 0, 25);
+    check(sig_default(SIGPIPE) == 0, 25);
+
+    // 26: alarm remaining seconds, replacement and 0-cancel.
+    check(alarm(0) == 0, 26);
+    check(alarm(5) == 0, 26);
+    check(alarm(0) == 5, 26);
+    check(alarm(0) == 0, 26);
+    check(alarm(5) == 0, 26);
+    sleep_ms(300);
+    let rem = alarm(0);
+    check((3..=5).contains(&rem), 26);
+
+    // 30: fork clears the child's alarm while the parent's stays armed.
+    check(alarm(5) == 0, 30);
+    let kid = fork();
+    check(kid >= 0, 30);
+    if kid == 0 {
+        exit(if alarm(0) == 0 { 0 } else { 1 });
+    }
+    let st = status_of(kid);
+    let prem = alarm(0);
+    check(st == 0, 30);
+    check((4..=5).contains(&prem), 30);
+
+    // 27-29: installer handler, helper processes, a real 1 s alarm and a
+    // long sleep interrupted by it. The helpers' 1 s alarms run concurrently
+    // so the whole block costs about one second.
+    check(sigaction(SIGALRM, on_alrm) == 0, 27);
+    // The child-exit SIGCHLD handler left installed above would interrupt the
+    // timed sleep before the alarm deadline (default SIGCHLD is ignored and
+    // wait() still reaps).
+    check(sig_default(SIGCHLD) == 0, 27);
+    ALRM_RUNS.store(0, Ordering::SeqCst);
+    let Some((rdr, rdw)) = pipe() else { fail(28) };
+    let Some((inr, inw)) = pipe() else { fail(28) };
+    let read_kid = helper_stdio(c"alarmread", rdw, inr);
+    check(close(rdw) == 0 && close(inr) == 0, 28);
+    check(read_kid > 0, 28);
+    let mut rb = [0u8; 1];
+    check(read(rdr, &mut rb) == 1 && rb[0] == b'r', 28);
+    let default_kid = helper(c"alarmdefault");
+    check(default_kid > 0, 29);
+    let ignore_kid = helper(c"alarmignore");
+    check(ignore_kid > 0, 29);
+    let block_kid = helper(c"alarmblock");
+    check(block_kid > 0, 29);
+    // Cancel an earlier 1 s alarm: the real alarm below is the only one.
+    check(alarm(1) == 0, 27);
+    check(alarm(0) == 1, 27);
+    check(alarm(1) == 0, 27);
+    let t0 = uptime_ms();
+    sleep_ms(100_000);
+    let t1 = uptime_ms();
+    let elapsed = t1.wrapping_sub(t0);
+    check(ALRM_RUNS.load(Ordering::SeqCst) == 1, 27);
+    check((900..=3000).contains(&elapsed), 27);
+    check(alarm(0) == 0, 27);
+    check(write(inw, b"x") == 1, 28);
+    check(status_of(read_kid) == 0, 28);
+    check(status_of(default_kid) == 142, 29);
+    check(status_of(ignore_kid) == 0, 29);
+    check(status_of(block_kid) == 0, 29);
+    check(close(inw) == 0 && close(rdr) == 0, 28);
 
     puts("sig: ok\n");
     exit(0)

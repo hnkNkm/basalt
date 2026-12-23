@@ -17,7 +17,10 @@
 //!         removed; `/tmp` is left empty and the frames are back;
 //!   35-40 FAT rename/sync: same-directory move, case-alias no-op, destination
 //!         refusal, replace, dirs/cross-directory/mount refusal, an open node
-//!         following its moved entry, and sync.
+//!         following its moved entry, and sync;
+//!   41-44 statx/utime/fs_info: devfs/procfs/root mtime 0 and utime refusal,
+//!         tmpfs exact mtime, FAT DOS time round trip/clamping/refusals and
+//!         root-FAT capacity accounting (free bytes track allocate/free).
 //!
 //! Prints `vfst: ok`, or `vfst: FAIL <n>` and exits 1.
 #![no_std]
@@ -25,9 +28,10 @@
 
 use core::ffi::CStr;
 use ulib::{
-    close, exit, getdents, getpgid, getpid, lseek, mkdir, open_cstr, read, rename, rmdir, sleep_ms,
-    spawn, stat, sync, unlink, wait, write, DirEnt, Line, Stat, KIND_DIR, KIND_FILE, O_APPEND,
-    O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, RENAME_REPLACE, SEEK_CUR, SEEK_END, SEEK_SET,
+    close, exit, fs_info, getdents, getpgid, getpid, lseek, mkdir, open_cstr, read, rename, rmdir,
+    sleep_ms, spawn, stat, statx, sync, unlink, utime, wait, write, DirEnt, FsInfo, Line, Stat,
+    Statx, KIND_DIR, KIND_FILE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, RENAME_REPLACE,
+    SEEK_CUR, SEEK_END, SEEK_SET,
 };
 
 const ERR: i64 = -1;
@@ -59,6 +63,12 @@ fn fill(buf: &mut [u8], start: u64) {
         buf[k] = pat(start + k as u64);
         k += 1;
     }
+}
+
+fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && needle.len() <= hay.len()
+        && hay.windows(needle.len()).any(|w| w == needle)
 }
 
 fn matches(buf: &[u8], start: u64) -> bool {
@@ -625,6 +635,7 @@ fn procfs(buf: &mut Buf) {
     check(dir_has(c"/proc", b"uptime"), 26);
     check(dir_has(c"/proc", b"ps"), 26);
     check(dir_has(c"/proc", b"dmesg"), 26);
+    check(dir_has(c"/proc", b"self"), 26);
     let mut digits = [0u8; 20];
     let mut n = 0;
     let mut v = me;
@@ -729,6 +740,7 @@ fn procfs(buf: &mut Buf) {
         if parse_after(line, 0, b"pid ") == Some(me) {
             check(parse_after(line, 0, b"pgid ") == Some(pgid), 29);
             check(parse_after(line, 0, b"state ").is_none(), 29); // state is a letter
+            check(has_bytes(line, b"name vfst.elf"), 29);
             found = true;
         }
         line_start = line_end + 1;
@@ -743,6 +755,17 @@ fn procfs(buf: &mut Buf) {
         parse_after(&buf[..n as usize], 0, b"pgid ") == Some(pgid),
         29,
     );
+    check(has_bytes(&buf[..n as usize], b"name vfst.elf"), 29);
+    // /proc/self resolves to the calling process and matches /proc/<pid>.
+    check(stat(c"/proc/self", &mut st) == 0 && st.size == 0, 29);
+    let n = read_file(c"/proc/self", buf);
+    check(n > 0, 29);
+    check(parse_after(&buf[..n as usize], 0, b"pid ") == Some(me), 29);
+    check(
+        parse_after(&buf[..n as usize], 0, b"pgid ") == Some(pgid),
+        29,
+    );
+    check(has_bytes(&buf[..n as usize], b"name vfst.elf"), 29);
 
     // 30. /proc is read-only; a missing pid is -1.
     check(open_cstr(c"/proc/meminfo", O_WRONLY) == ERR, 30);
@@ -787,6 +810,134 @@ fn exec_from_tmp(buf: &mut Buf) {
 
     // 34. /tmp is empty again and every frame is back.
     check(dir_count(c"/tmp") == 0, 34);
+}
+
+fn metadata(buf: &mut Buf) {
+    let mut sx = Statx::default();
+    // 41. devfs, procfs and the FAT root have no timestamp; utime refuses
+    // devices, procfs, directories and mount points.
+    check(
+        statx(c"/dev/null", &mut sx) == 0
+            && sx.size == 0
+            && sx.kind == KIND_FILE as u64
+            && sx.mtime == 0,
+        41,
+    );
+    check(utime(c"/dev/null", 100) == ERR, 41);
+    check(
+        statx(c"/proc/uptime", &mut sx) == 0
+            && sx.size == 0
+            && sx.kind == KIND_FILE as u64
+            && sx.mtime == 0,
+        41,
+    );
+    check(utime(c"/proc/uptime", 100) == ERR, 41);
+    check(
+        statx(c"/", &mut sx) == 0 && sx.size == 0 && sx.kind == KIND_DIR as u64 && sx.mtime == 0,
+        41,
+    );
+    check(utime(c"/", 100) == ERR && utime(c"/tmp", 100) == ERR, 41);
+    check(statx(c"/missing", &mut sx) == ERR, 41);
+
+    // 42. tmpfs stores mtime exactly (create/write > 0, utime round trip);
+    // directories and missing files are refused and the inode is cleaned up.
+    let fd = open_cstr(c"/tmp/meta", O_WRONLY | O_CREAT | O_TRUNC);
+    check(
+        fd >= 0 && write_n(fd as u64, b"xyz") == 3 && close(fd as u64) == 0,
+        42,
+    );
+    check(
+        statx(c"/tmp/meta", &mut sx) == 0
+            && sx.size == 3
+            && sx.kind == KIND_FILE as u64
+            && sx.mtime > 0,
+        42,
+    );
+    check(
+        utime(c"/tmp/meta", 1_234_567_890) == 0
+            && statx(c"/tmp/meta", &mut sx) == 0
+            && sx.mtime == 1_234_567_890,
+        42,
+    );
+    check(
+        utime(c"/tmp/meta", 1_234_567_891) == 0
+            && statx(c"/tmp/meta", &mut sx) == 0
+            && sx.mtime == 1_234_567_891,
+        42,
+    );
+    check(
+        statx(c"/tmp/missing", &mut sx) == ERR
+            && utime(c"/tmp/missing", 0) == ERR
+            && utime(c"/tmp", 0) == ERR
+            && mkdir(c"/tmp/md") == 0
+            && utime(c"/tmp/md", 0) == ERR
+            && rmdir(c"/tmp/md") == 0
+            && unlink(c"/tmp/meta") == 0,
+        42,
+    );
+
+    // 43. FAT: statx mtime, utime 2-second truncation, clamping at 1980 and
+    // 2107, and refusal of dirs/mounts/missing paths.
+    let fd = open_cstr(c"META.TXT", O_WRONLY | O_CREAT | O_TRUNC);
+    check(
+        fd >= 0 && write_n(fd as u64, b"abc") == 3 && close(fd as u64) == 0,
+        43,
+    );
+    check(
+        statx(c"META.TXT", &mut sx) == 0
+            && sx.size == 3
+            && sx.kind == KIND_FILE as u64
+            && sx.mtime > 0,
+        43,
+    );
+    check(
+        utime(c"META.TXT", 1_709_210_096) == 0
+            && statx(c"META.TXT", &mut sx) == 0
+            && sx.size == 3
+            && sx.mtime == 1_709_210_096,
+        43,
+    );
+    check(
+        utime(c"META.TXT", 1_709_210_097) == 0
+            && statx(c"META.TXT", &mut sx) == 0
+            && sx.mtime == 1_709_210_096,
+        43,
+    );
+    check(
+        utime(c"META.TXT", 0) == 0 && statx(c"META.TXT", &mut sx) == 0 && sx.mtime == 315_532_800,
+        43,
+    );
+    check(
+        utime(c"META.TXT", u64::MAX) == 0
+            && statx(c"META.TXT", &mut sx) == 0
+            && sx.mtime == 4_354_819_198,
+        43,
+    );
+    check(
+        utime(c"efi", 0) == ERR && utime(c"/", 0) == ERR && utime(c"no-such", 0) == ERR,
+        43,
+    );
+    check(unlink(c"META.TXT") == 0, 43);
+
+    // 44. fs_info: total/free/used add up; allocating and freeing a cluster
+    // moves free_bytes and restores it.
+    let mut fi = FsInfo::default();
+    check(
+        fs_info(&mut fi) == 0
+            && fi.total_bytes > 0
+            && fi.free_bytes <= fi.total_bytes
+            && fi.used_bytes == fi.total_bytes - fi.free_bytes,
+        44,
+    );
+    let free0 = fi.free_bytes;
+    let fd = open_cstr(c"FSCL.TXT", O_WRONLY | O_CREAT | O_TRUNC);
+    check(
+        fd >= 0 && write_n(fd as u64, &buf[..32]) == 32 && close(fd as u64) == 0,
+        44,
+    );
+    check(fs_info(&mut fi) == 0 && fi.free_bytes < free0, 44);
+    check(unlink(c"FSCL.TXT") == 0, 44);
+    check(fs_info(&mut fi) == 0 && fi.free_bytes == free0, 44);
 }
 
 fn fat_rename(buf: &mut Buf) {
@@ -884,6 +1035,7 @@ fn main() -> ! {
     procfs(&mut buf);
     exec_from_tmp(&mut buf);
     fat_rename(&mut buf);
+    metadata(&mut buf);
     Line::new().str("vfst: ok\n").flush();
     exit(0)
 }

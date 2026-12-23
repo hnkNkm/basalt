@@ -1,10 +1,10 @@
-//! `curl [options] URL`: minimal HTTP/1.1 client.
+//! `curl [options] URL`: minimal HTTP/1.1 + HTTPS (TLS 1.3) client.
 //!
-//! - URLs: `http://host[:port][/path[?query]]` (a bare `host[:port][/path]`
-//!   is treated as `http://`). A `#fragment` is stripped. `https://` (and any
-//!   other scheme) is rejected: there is no TLS.
+//! - URLs: `http://host[:port][/path[?query]]` and
+//!   `https://host[:port][/path[?query]]` (a bare `host[:port][/path]` is
+//!   treated as `http://`). A `#fragment` is stripped.
 //! - Options: `-o FILE`, `-i`, `-I`, `-L`, `-T FILE`, `-d DATA`, `-n SERVER`,
-//!   `-s`, `-h`/`--help`.
+//!   `--cacert FILE`, `-s`, `-h`/`--help`.
 //! - DNS: an IPv4 literal skips DNS; otherwise a real DNS A query over a UDP
 //!   socket goes to `-n`, else the `dns <ipv4> [port]` line of `/tmp/net.cfg`
 //!   (session copy), else `/NET.CFG` (persistent FAT copy), else QEMU slirp's
@@ -21,20 +21,29 @@
 //!   combined with `-I` or `-L` (redirects are followed for GET/HEAD only).
 //!   Request/response bodies are streamed with a 1 KiB buffer and never
 //!   loaded whole. `-L` follows 301/302/303/307/308 (max 5), absolute
-//!   `http://` and root-relative `/...` Location only.
+//!   `http(s)://` and root-relative `/...` Location.
+//! - HTTPS: TLS 1.3 (ChaCha20-Poly1305-SHA256, X25519), certificate chain
+//!   verification against the embedded root set or `--cacert FILE` (PEM or
+//!   DER), hostname/IP SAN verification. SystemRng uses CPUID-checked
+//!   RDRAND/RDSEED plus ChaCha20 DRBG and fails closed without hardware RNG.
 //!
 //! Every fd is closed on every path. Output/exit: 0 when a response was
-//! processed (including 404), 1 for DNS/TCP/HTTP/unsupported-scheme/redirect
-//! errors, 2 for usage errors. Errors print `curl: ...` on stderr unless `-s`.
+//! processed (including 404), 1 for DNS/TCP/TLS/HTTP/unsupported-scheme/
+//! redirect errors, 2 for usage errors. Errors print `curl: ...` on stderr
+//! unless `-s`.
 
 #![no_std]
 #![no_main]
 
 use core::ffi::{c_char, CStr};
+use tls::{TlsClient, Transport};
+use ulib::alloc::boxed::Box;
+use ulib::alloc::vec::Vec;
+use ulib::atomic::AtomicFile;
 use ulib::{
-    arg, close, connect, exit, lseek, open_cstr, parse_ip4, parse_num, read, recvfrom, sendto,
-    socket, socket_stream, wait_any, write_all, SockAddr, WaitSpec, MSG_DONTWAIT, O_CREAT,
-    O_RDONLY, O_TRUNC, O_WRONLY, SEEK_END, SEEK_SET, WAIT_ANY_SOCKET,
+    arg, close, connect, exit, getpid, lseek, open_cstr, parse_ip4, parse_num, read, recvfrom,
+    sendto, socket, socket_stream, time, uptime_ms, wait_any, write_all, SockAddr, WaitSpec,
+    MSG_DONTWAIT, O_RDONLY, SEEK_END, SEEK_SET, WAIT_ANY_SOCKET,
 };
 
 const MAX_HOST: usize = 255;
@@ -45,7 +54,9 @@ const MAX_HEADERS: usize = 64;
 const MAX_LOCATION: usize = 512;
 const MAX_REDIRECTS: u32 = 5;
 const HTTP_PORT: u16 = 80;
+const HTTPS_PORT: u16 = 443;
 const DNS_PORT: u16 = 53;
+const MAX_CACERT_BYTES: usize = 64 * 1024;
 // QEMU slirp's built-in resolver; matches the kernel default IP/gateway
 // (10.0.2.15/24, gw 10.0.2.2) so hostnames work right after boot.
 const DEFAULT_DNS: u32 = 0x0A00_0203; // 10.0.2.3
@@ -61,9 +72,10 @@ const USAGE: &str = "usage: curl [options] URL\n\
   -T FILE      PUT FILE as the body (Content-Type: application/octet-stream)\n\
   -d DATA      POST DATA as the body (Content-Type: application/x-www-form-urlencoded)\n\
   -n SERVER    DNS server ip[:port] (default: /tmp/net.cfg, /NET.CFG, else 10.0.2.3 (QEMU slirp))\n\
+  --cacert FILE  trust CA certificate(s) from FILE (PEM or DER) instead of embedded roots\n\
   -s           silent (no error diagnostics)\n\
   -h, --help   show this help\n\
-HTTP/1.1 only; https/TLS is not supported; -T and -d are mutually exclusive\n\
+HTTP/1.1 and HTTPS (TLS 1.3 only); -T and -d are mutually exclusive\n\
 and cannot be combined with -I or -L\n";
 
 fn append(buf: &mut [u8], len: &mut usize, s: &[u8]) -> Result<(), &'static str> {
@@ -126,6 +138,7 @@ struct Url {
     port: u16,
     path: [u8; MAX_PATH],
     path_len: usize,
+    https: bool,
 }
 
 impl Url {
@@ -136,6 +149,15 @@ impl Url {
             port: HTTP_PORT,
             path: [0; MAX_PATH],
             path_len: 0,
+            https: false,
+        }
+    }
+
+    fn default_port(&self) -> u16 {
+        if self.https {
+            HTTPS_PORT
+        } else {
+            HTTP_PORT
         }
     }
 
@@ -178,12 +200,14 @@ fn parse_url_into(input: &[u8], out: &mut Url) -> Result<(), &'static str> {
         return Err("invalid URL");
     }
     let mut rest = input;
+    let mut https = false;
     if let Some(colon) = scheme_end(input) {
         let scheme = &input[..colon];
         if eq_ci(scheme, b"http") {
             rest = &input[colon + 3..];
         } else if eq_ci(scheme, b"https") {
-            return Err("https not supported (no TLS)");
+            https = true;
+            rest = &input[colon + 3..];
         } else {
             return Err("unsupported scheme");
         }
@@ -211,7 +235,7 @@ fn parse_url_into(input: &[u8], out: &mut Url) -> Result<(), &'static str> {
         }
         (host, port as u16)
     } else {
-        (authority, HTTP_PORT)
+        (authority, if https { HTTPS_PORT } else { HTTP_PORT })
     };
     if host.is_empty() || host.len() > MAX_HOST {
         return Err("invalid URL");
@@ -239,6 +263,7 @@ fn parse_url_into(input: &[u8], out: &mut Url) -> Result<(), &'static str> {
     out.host[..host.len()].copy_from_slice(host);
     out.host_len = host.len();
     out.port = port;
+    out.https = https;
     if query_prefix {
         out.path[0] = b'/';
         out.path[1..need].copy_from_slice(path_part);
@@ -299,6 +324,7 @@ struct Opts<'a> {
     follow: bool,
     nameserver: Option<(u32, u16)>,
     body: RequestBody<'a>,
+    cacert: Option<&'a CStr>,
 }
 
 fn append_u64(buf: &mut [u8], len: &mut usize, mut v: u64) -> Result<(), &'static str> {
@@ -580,31 +606,117 @@ fn resolve_host(url: &Url, opts: &Opts) -> Result<u32, &'static str> {
     res.map_err(|()| "dns failed")
 }
 
-struct Conn {
+struct FdTransport {
     fd: u64,
+    open: bool,
+}
+
+impl FdTransport {
+    fn close_fd(&mut self) {
+        if self.open {
+            let _ = close(self.fd);
+            self.open = false;
+        }
+    }
+}
+
+impl Drop for FdTransport {
+    fn drop(&mut self) {
+        self.close_fd();
+    }
+}
+
+impl Transport for FdTransport {
+    fn read(&mut self, dst: &mut [u8]) -> Result<usize, ()> {
+        if !self.open {
+            return Err(());
+        }
+        let n = read(self.fd, dst);
+        if n < 0 {
+            Err(())
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    fn write_all(&mut self, src: &[u8]) -> Result<(), ()> {
+        if !self.open {
+            return Err(());
+        }
+        if ulib::write_all(self.fd, src) {
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn close(&mut self) {
+        self.close_fd();
+    }
+}
+
+enum ConnIo {
+    Plain(u64),
+    Tls(Box<TlsClient<FdTransport>>),
+}
+
+struct Conn {
+    io: ConnIo,
     open: bool,
     buf: [u8; BUF_CAP],
     start: usize,
     end: usize,
     eof: bool,
+    err: Option<&'static str>,
 }
 
 impl Conn {
-    fn new(fd: u64) -> Conn {
+    fn new_plain(fd: u64) -> Conn {
         Conn {
-            fd,
+            io: ConnIo::Plain(fd),
             open: true,
             buf: [0; BUF_CAP],
             start: 0,
             end: 0,
             eof: false,
+            err: None,
+        }
+    }
+
+    fn new_tls(client: Box<TlsClient<FdTransport>>) -> Conn {
+        Conn {
+            io: ConnIo::Tls(client),
+            open: true,
+            buf: [0; BUF_CAP],
+            start: 0,
+            end: 0,
+            eof: false,
+            err: None,
         }
     }
 
     fn close(&mut self) {
         if self.open {
-            let _ = close(self.fd);
+            match &mut self.io {
+                ConnIo::Plain(fd) => {
+                    let _ = close(*fd);
+                }
+                ConnIo::Tls(client) => client.close(),
+            }
             self.open = false;
+        }
+    }
+
+    fn write_data(&mut self, src: &[u8]) -> Result<(), &'static str> {
+        match &mut self.io {
+            ConnIo::Plain(fd) => {
+                if write_all(*fd, src) {
+                    Ok(())
+                } else {
+                    Err("send failed")
+                }
+            }
+            ConnIo::Tls(client) => client.write_all(src).map_err(|e| e.message()),
         }
     }
 
@@ -612,16 +724,34 @@ impl Conn {
         if self.eof {
             return false;
         }
-        let n = read(self.fd, &mut self.buf);
-        if n > 0 {
-            self.start = 0;
-            self.end = n as usize;
-            true
-        } else {
-            if n == 0 {
-                self.eof = true;
+        let res = {
+            let Conn { io, buf, .. } = self;
+            match io {
+                ConnIo::Plain(fd) => {
+                    let n = read(*fd, buf);
+                    if n < 0 {
+                        Err("read failed")
+                    } else {
+                        Ok(n as usize)
+                    }
+                }
+                ConnIo::Tls(client) => client.read(buf).map_err(|e| e.message()),
             }
-            false
+        };
+        match res {
+            Ok(n) if n > 0 => {
+                self.start = 0;
+                self.end = n;
+                true
+            }
+            Ok(_) => {
+                self.eof = true;
+                false
+            }
+            Err(e) => {
+                self.err = Some(e);
+                false
+            }
         }
     }
 
@@ -655,7 +785,7 @@ impl Conn {
     fn write_exact(&mut self, out_fd: u64, mut n: u64) -> Result<(), &'static str> {
         while n > 0 {
             if self.start >= self.end && !self.fill() {
-                return Err("unexpected end of response");
+                return Err(self.err.unwrap_or("unexpected end of response"));
             }
             let avail = (self.end - self.start) as u64;
             let take = avail.min(n) as usize;
@@ -680,16 +810,12 @@ impl Conn {
             if self.eof {
                 return Ok(());
             }
-            let n = read(self.fd, &mut self.buf);
-            if n == 0 {
-                self.eof = true;
+            if !self.fill() {
+                if let Some(e) = self.err {
+                    return Err(e);
+                }
                 return Ok(());
             }
-            if n < 0 {
-                return Err("read failed");
-            }
-            self.start = 0;
-            self.end = n as usize;
         }
     }
 }
@@ -700,17 +826,157 @@ impl Drop for Conn {
     }
 }
 
-fn tcp_connect(ip: u32, port: u16) -> Result<Conn, &'static str> {
+fn decode_base64(input: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut pad = 0usize;
+    let mut chars = 0usize;
+    for &c in input {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        let v = match c {
+            b'A'..=b'Z' => (c - b'A') as u32,
+            b'a'..=b'z' => (c - b'a') as u32 + 26,
+            b'0'..=b'9' => (c - b'0') as u32 + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                pad += 1;
+                chars += 1;
+                continue;
+            }
+            _ => return Err("--cacert invalid PEM"),
+        };
+        if pad > 0 {
+            return Err("--cacert invalid PEM");
+        }
+        chars += 1;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    if pad > 2 || !chars.is_multiple_of(4) {
+        return Err("--cacert invalid PEM");
+    }
+    if bits > 0 && (acc & ((1u32 << bits) - 1)) != 0 {
+        return Err("--cacert invalid PEM");
+    }
+    Ok(())
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    (0..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+}
+
+fn load_cacert(path: &CStr) -> Result<Vec<Vec<u8>>, &'static str> {
+    let fd = open_cstr(path, O_RDONLY);
+    if fd < 0 {
+        return Err("cannot open --cacert file");
+    }
+    let mut data: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 512];
+    loop {
+        let n = read(fd as u64, &mut tmp);
+        if n < 0 {
+            let _ = close(fd as u64);
+            return Err("cannot read --cacert file");
+        }
+        if n == 0 {
+            break;
+        }
+        if data.len() + n as usize > MAX_CACERT_BYTES {
+            let _ = close(fd as u64);
+            return Err("--cacert file too large");
+        }
+        data.extend_from_slice(&tmp[..n as usize]);
+    }
+    let _ = close(fd as u64);
+    if data.is_empty() {
+        return Err("--cacert file is empty");
+    }
+    let begin = b"-----BEGIN CERTIFICATE-----";
+    let end = b"-----END CERTIFICATE-----";
+    let mut certs: Vec<Vec<u8>> = Vec::new();
+    if find_bytes(&data, begin).is_some() {
+        let mut rest: &[u8] = &data;
+        while let Some(bpos) = find_bytes(rest, begin) {
+            let after = &rest[bpos + begin.len()..];
+            let epos = find_bytes(after, end).ok_or("--cacert invalid PEM")?;
+            let mut der: Vec<u8> = Vec::new();
+            decode_base64(&after[..epos], &mut der)?;
+            if der.is_empty() {
+                return Err("--cacert invalid PEM");
+            }
+            certs.push(der);
+            rest = &after[epos + end.len()..];
+        }
+    } else {
+        certs.push(data);
+    }
+    if certs.is_empty() {
+        return Err("--cacert has no certificate");
+    }
+    Ok(certs)
+}
+
+fn tcp_connect(url: &Url, ip: u32, opts: &Opts) -> Result<Conn, &'static str> {
+    let owned_certs = if url.https {
+        match opts.cacert {
+            Some(path) => Some(load_cacert(path)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let mut anchors_vec: Vec<&[u8]> = Vec::new();
+    let anchors: &[&[u8]] = if let Some(certs) = &owned_certs {
+        anchors_vec.reserve(certs.len());
+        for c in certs {
+            anchors_vec.push(c.as_slice());
+        }
+        &anchors_vec
+    } else {
+        tls::roots::ROOTS
+    };
+    let mut rng = if url.https {
+        match tls::rng::SystemRng::new_with_env(time(), uptime_ms(), getpid() as u64) {
+            Ok(r) => Some(r),
+            Err(_) => return Err("TLS randomness unavailable"),
+        }
+    } else {
+        None
+    };
     let fd = socket_stream();
     if fd < 0 {
         return Err("socket failed");
     }
-    let to = SockAddr { ip, port, flags: 0 };
+    let to = SockAddr {
+        ip,
+        port: url.port,
+        flags: 0,
+    };
     if connect(fd as u64, &to) != 0 {
         let _ = close(fd as u64);
         return Err("connect failed");
     }
-    Ok(Conn::new(fd as u64))
+    if !url.https {
+        return Ok(Conn::new_plain(fd as u64));
+    }
+    let transport = FdTransport {
+        fd: fd as u64,
+        open: true,
+    };
+    let rng = rng.as_mut().ok_or("TLS randomness unavailable")?;
+    let client = TlsClient::connect(url.host(), anchors, time() as i64, rng, transport)
+        .map_err(|e| e.message())?;
+    Ok(Conn::new_tls(Box::new(client)))
 }
 
 fn build_request(
@@ -725,7 +991,7 @@ fn build_request(
     append(buf, &mut len, url.path())?;
     append(buf, &mut len, b" HTTP/1.1\r\nHost: ")?;
     append(buf, &mut len, url.host())?;
-    if url.port != HTTP_PORT {
+    if url.port != url.default_port() {
         append(buf, &mut len, b":")?;
         let mut digits = [0u8; 5];
         let mut n = 0usize;
@@ -776,16 +1042,10 @@ fn build_request(
     Ok(len)
 }
 
-fn send_body(conn: &Conn, body: &PreparedBody) -> Result<(), &'static str> {
+fn send_body(conn: &mut Conn, body: &PreparedBody) -> Result<(), &'static str> {
     match body {
         PreparedBody::None => Ok(()),
-        PreparedBody::Data(d) => {
-            if write_all(conn.fd, d) {
-                Ok(())
-            } else {
-                Err("send failed")
-            }
-        }
+        PreparedBody::Data(d) => conn.write_data(d),
         PreparedBody::File { fd, size } => {
             let mut buf = [0u8; BUF_CAP];
             let mut remaining = *size;
@@ -795,9 +1055,7 @@ fn send_body(conn: &Conn, body: &PreparedBody) -> Result<(), &'static str> {
                 if n <= 0 {
                     return Err("read upload file failed");
                 }
-                if !write_all(conn.fd, &buf[..n as usize]) {
-                    return Err("send failed");
-                }
+                conn.write_data(&buf[..n as usize])?;
                 remaining -= n as u64;
             }
             Ok(())
@@ -890,7 +1148,7 @@ fn read_head(
         *head = RespHead::new();
         let n = conn
             .read_line(&mut line)
-            .map_err(|()| "bad HTTP response")?;
+            .map_err(|()| conn.err.unwrap_or("bad HTTP response"))?;
         let status = parse_status(&line[..n]).ok_or("bad HTTP status line")?;
         append_raw(raw, raw_len, &line[..n])?;
         append_raw(raw, raw_len, b"\r\n")?;
@@ -899,7 +1157,7 @@ fn read_head(
         loop {
             let m = conn
                 .read_line(&mut line)
-                .map_err(|()| "bad HTTP response")?;
+                .map_err(|()| conn.err.unwrap_or("bad HTTP response"))?;
             let hline = &line[..m];
             append_raw(raw, raw_len, hline)?;
             append_raw(raw, raw_len, b"\r\n")?;
@@ -971,14 +1229,14 @@ fn read_chunked(conn: &mut Conn, out_fd: u64) -> Result<(), &'static str> {
     loop {
         let n = conn
             .read_line(&mut line)
-            .map_err(|()| "bad chunked encoding")?;
+            .map_err(|()| conn.err.unwrap_or("bad chunked encoding"))?;
         let size = parse_chunk_size(&line[..n]).ok_or("bad chunk size")?;
         if size == 0 {
             let mut trailers = 0usize;
             loop {
                 let m = conn
                     .read_line(&mut line)
-                    .map_err(|()| "bad chunk trailer")?;
+                    .map_err(|()| conn.err.unwrap_or("bad chunk trailer"))?;
                 if m == 0 {
                     return Ok(());
                 }
@@ -989,7 +1247,9 @@ fn read_chunked(conn: &mut Conn, out_fd: u64) -> Result<(), &'static str> {
             }
         }
         conn.write_exact(out_fd, size)?;
-        let m = conn.read_line(&mut line).map_err(|()| "bad chunk ending")?;
+        let m = conn
+            .read_line(&mut line)
+            .map_err(|()| conn.err.unwrap_or("bad chunk ending"))?;
         if m != 0 {
             return Err("bad chunk ending");
         }
@@ -1026,13 +1286,11 @@ fn fetch_all(
     };
     loop {
         let ip = resolve_host(url, opts)?;
-        let mut conn = tcp_connect(ip, url.port)?;
+        let mut conn = tcp_connect(url, ip, opts)?;
         let mut req = [0u8; REQ_CAP];
         let req_len = build_request(url, method, body, &mut req)?;
-        if !write_all(conn.fd, &req[..req_len]) {
-            return Err("send failed");
-        }
-        send_body(&conn, body)?;
+        conn.write_data(&req[..req_len])?;
+        send_body(&mut conn, body)?;
         let mut raw = [0u8; MAX_HEADER_BLOCK];
         let mut raw_len = 0usize;
         let mut head = RespHead::new();
@@ -1090,22 +1348,32 @@ fn prepare_body<'a>(raw: RequestBody<'a>) -> Result<(PreparedBody<'a>, Option<u6
 
 fn run(url: &mut Url, opts: &Opts) -> Result<(), &'static str> {
     let (body, upload_fd) = prepare_body(opts.body)?;
+    let mut atomic: Option<(AtomicFile, &CStr)> = None;
     let out_fd = match opts.output {
-        Some(path) => {
-            let fd = open_cstr(path, O_WRONLY | O_CREAT | O_TRUNC);
-            if fd < 0 {
+        Some(path) => match AtomicFile::create(path) {
+            Ok(af) => {
+                let fd = af.fd();
+                atomic = Some((af, path));
+                fd
+            }
+            Err(_) => {
                 if let Some(upload) = upload_fd {
                     let _ = close(upload);
                 }
                 return Err("cannot open output file");
             }
-            fd as u64
-        }
+        },
         None => 1,
     };
     let mut res = fetch_all(url, opts, &body, out_fd);
-    if out_fd != 1 && close(out_fd) != 0 && res.is_ok() {
-        res = Err("cannot close output file");
+    if let Some((af, path)) = atomic {
+        if res.is_ok() {
+            if af.commit(path).is_err() {
+                res = Err("cannot close output file");
+            }
+        } else {
+            af.abort();
+        }
     }
     if let Some(upload) = upload_fd {
         if close(upload) != 0 && res.is_ok() {
@@ -1124,6 +1392,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     let mut follow = false;
     let mut silent = false;
     let mut nameserver = None;
+    let mut cacert = None;
     let mut body = RequestBody::None;
     let mut url_arg: Option<&CStr> = None;
     let mut allow_opts = true;
@@ -1163,6 +1432,13 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                         Some(v) => nameserver = Some(v),
                         None => usage_error(),
                     }
+                }
+                b"--cacert" => {
+                    i += 1;
+                    if i >= argc {
+                        usage_error();
+                    }
+                    cacert = Some(unsafe { arg(argv, i) });
                 }
                 b"-T" => {
                     i += 1;
@@ -1208,6 +1484,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         follow,
         nameserver,
         body,
+        cacert,
     };
     match run(&mut url, &opts) {
         Ok(()) => exit(0),

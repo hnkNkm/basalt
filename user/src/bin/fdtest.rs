@@ -33,17 +33,18 @@
 
 use core::arch::asm;
 use ulib::{
-    chdir, close, dup, dup2, exit, fcntl_getfd, fcntl_setfd, fork, getdents, getpgid, getpid,
-    getsid, kill, lseek, mkdir, mmap, munmap, open_cstr, pipe, pipe_flags, raw_syscall, read,
-    rmdir, setpgid, setsid, sig_ignore, sigaction_raw, stat, tcgetpgrp, tcgets, tcsets, tiocgkana,
-    tiocgpgrp, tiocgwinsz, tiocskana, tiocspgrp, unlink, wait, wait_nohang, write, yield_now,
-    DirEnt, Stat, Termios, Winsize, ECHO, ECHOE, FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR,
-    KIND_FILE, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE,
-    SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGTTOU, SIGUSR1, SOCK_DGRAM, STDIN_FILENO,
-    STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_FCNTL, SYS_GETCWD, SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR,
-    SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RENAME, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT,
-    SYS_SYNC, SYS_UNLINK, SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ,
-    TIOCSKANA, TIOCSPGRP, VEOF, VERASE, VKILL, VMIN, VTIME,
+    chdir, close, dup, dup2, exit, fcntl_getfd, fcntl_setfd, fork, fs_info, getdents, getpgid,
+    getpid, getsid, kill, lseek, mkdir, mmap, munmap, open_cstr, pipe, pipe_flags, raw_syscall,
+    read, rmdir, setpgid, setsid, sig_default, sig_ignore, sigaction_raw, stat, statx, tcgetpgrp,
+    tcgets, tcsets, tiocgkana, tiocgpgrp, tiocgwinsz, tiocskana, tiocspgrp, unlink, utime, wait,
+    wait_nohang, write, yield_now, DirEnt, FsInfo, Stat, Statx, Termios, Winsize, ECHO, ECHOE,
+    FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY,
+    O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGPIPE,
+    SIGTTOU, SIGUSR1, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_EXEC, SYS_FCNTL,
+    SYS_FS_INFO, SYS_GETCWD, SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ,
+    SYS_RENAME, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_STATX, SYS_SYNC, SYS_UNLINK,
+    SYS_UTIME, SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCSKANA,
+    TIOCSPGRP, VEOF, VERASE, VKILL, VMIN, VTIME,
 };
 
 /// A kernel-text pointer and an address no user mapping covers.
@@ -577,10 +578,14 @@ pub extern "C" fn _start() -> ! {
     check(read(pr, &mut pbuf) == 1 && pbuf[0] == b'z', 171);
     check(read(pr, &mut pbuf) == 0, 172); // EOF: no writer left
     check(close(pr) == 0, 173);
-    // No reader left: write fails instead of blocking.
+    // No reader left: write fails instead of blocking. A pipe write with no
+    // reader raises SIGPIPE; with SIGPIPE ignored it reports -1 (the default
+    // terminates with 141, covered by sigt).
     let Some((pr2, pw3)) = pipe() else { fail(174) };
     check(close(pr2) == 0, 175);
+    check(sig_ignore(SIGPIPE) == 0, 176);
     check(write(pw3, b"x") == -1, 176);
+    check(sig_default(SIGPIPE) == 0, 176);
     check(close(pw3) == 0, 177);
 
     // dup2 onto an open descriptor closes it first: a file descriptor
@@ -1293,6 +1298,95 @@ pub extern "C" fn _start() -> ! {
                 ) == ERR
         },
         340,
+    );
+
+    // 344. statx: size/kind/mtime of a FAT file and the root, missing path,
+    // and hostile/read-only pointers rejected before filesystem work.
+    let mut sx = Statx::default();
+    check(
+        statx(c"demo.txt", &mut sx) == 0
+            && sx.size == 73
+            && sx.kind == KIND_FILE as u64
+            && sx.mtime > 0,
+        344,
+    );
+    check(
+        statx(c"/", &mut sx) == 0 && sx.size == 0 && sx.kind == KIND_DIR as u64 && sx.mtime == 0,
+        344,
+    );
+    check(statx(c"no-such-file", &mut sx) == -1, 344);
+    check(
+        unsafe {
+            raw_syscall(SYS_STATX, KERNEL_PTR, &mut sx as *mut Statx as u64, 0) == ERR
+                && raw_syscall(SYS_STATX, UNMAPPED_PTR, &mut sx as *mut Statx as u64, 0) == ERR
+                && raw_syscall(SYS_STATX, c"demo.txt".as_ptr() as u64, KERNEL_PTR, 0) == ERR
+                && raw_syscall(SYS_STATX, c"demo.txt".as_ptr() as u64, UNMAPPED_PTR, 0) == ERR
+                && raw_syscall(SYS_STATX, c"demo.txt".as_ptr() as u64, text, 0) == ERR
+        },
+        344,
+    );
+
+    // 345. utime: FAT 2-second granularity, clamping, rejection of dirs and
+    // mounts, hostile path pointers, and an existing file updated in place.
+    let fd = open_cstr(c"fdt.ut", O_WRONLY | O_CREAT | O_TRUNC);
+    check(
+        fd >= 0 && write(fd as u64, b"z") == 1 && close(fd as u64) == 0,
+        345,
+    );
+    check(utime(c"fdt.ut", 1_709_210_096) == 0, 345);
+    check(
+        statx(c"fdt.ut", &mut sx) == 0 && sx.size == 1 && sx.mtime == 1_709_210_096,
+        345,
+    );
+    check(
+        utime(c"fdt.ut", 1_709_210_097) == 0
+            && statx(c"fdt.ut", &mut sx) == 0
+            && sx.mtime == 1_709_210_096,
+        345,
+    );
+    check(
+        utime(c"fdt.ut", 0) == 0 && statx(c"fdt.ut", &mut sx) == 0 && sx.mtime == 315_532_800,
+        345,
+    );
+    check(
+        utime(c"fdt.ut", u64::MAX) == 0
+            && statx(c"fdt.ut", &mut sx) == 0
+            && sx.mtime == 4_354_819_198,
+        345,
+    );
+    check(
+        utime(c"no-such-file", 0) == -1
+            && utime(c"efi", 0) == -1
+            && utime(c"/", 0) == -1
+            && utime(c"/tmp", 0) == -1,
+        345,
+    );
+    check(
+        unsafe {
+            raw_syscall(SYS_UTIME, KERNEL_PTR, 0, 0) == ERR
+                && raw_syscall(SYS_UTIME, UNMAPPED_PTR, 0, 0) == ERR
+        },
+        345,
+    );
+    check(unlink(c"fdt.ut") == 0, 345);
+
+    // 346. fs_info: capacity adds up and hostile/read-only output pointers
+    // are rejected.
+    let mut fi = FsInfo::default();
+    check(
+        fs_info(&mut fi) == 0
+            && fi.total_bytes > 0
+            && fi.free_bytes <= fi.total_bytes
+            && fi.used_bytes == fi.total_bytes - fi.free_bytes,
+        346,
+    );
+    check(
+        unsafe {
+            raw_syscall(SYS_FS_INFO, KERNEL_PTR, 0, 0) == ERR
+                && raw_syscall(SYS_FS_INFO, UNMAPPED_PTR, 0, 0) == ERR
+                && raw_syscall(SYS_FS_INFO, text, 0, 0) == ERR
+        },
+        346,
     );
 
     write(STDOUT_FILENO, b"fdtest: ok\n");

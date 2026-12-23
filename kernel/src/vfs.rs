@@ -228,21 +228,55 @@ pub enum VfsError {
 /// size for FAT, not an open file's live size). A mount point is an empty
 /// directory; a synthesized mount parent is an empty directory.
 pub fn lookup(path: &str) -> Option<(u64, bool)> {
+    statx(path).map(|(size, is_dir, _)| (size, is_dir))
+}
+
+/// `statx`: `(size, is_dir, mtime)` with the backend's ENTRY size and modify
+/// time in UTC Unix seconds (0 when the backend has no timestamp). Mount
+/// points and synthesized mount parents are empty directories with mtime 0.
+pub fn statx(path: &str) -> Option<(u64, bool, u64)> {
     if mount_at(path).is_some() {
-        return Some((0, true));
+        return Some((0, true, 0));
     }
     let mut ib = [0u8; RESOLVED_MAX];
     let mut ob = [0u8; RESOLVED_MAX];
     let abs = abs_path(path, &mut ib)?;
     let Some((fs, rel, _)) = resolve(abs, &mut ob) else {
-        return virtual_dir(abs).then_some((0, true));
+        return virtual_dir(abs).then_some((0, true, 0));
     };
     match fs {
-        Fs::Fat => fat::stat(rel).map(|(size, is_dir)| (size as u64, is_dir)),
-        Fs::Dev => devfs::lookup(leaf(rel)).map(|_| (0, false)),
-        Fs::Tmp => tmpfs::lookup(rel),
-        Fs::Proc => procfs::lookup(leaf(rel)),
+        Fs::Fat => fat::statx(rel).map(|(size, is_dir, mtime)| (size as u64, is_dir, mtime)),
+        Fs::Dev => devfs::lookup(leaf(rel)).map(|_| (0, false, 0)),
+        Fs::Tmp => tmpfs::statx(rel),
+        Fs::Proc => procfs::lookup(leaf(rel)).map(|(size, is_dir)| (size, is_dir, 0)),
     }
+}
+
+/// Set a regular file's modify time (UTC Unix seconds). FAT and tmpfs files
+/// are supported; directories, mount points, devfs/procfs and missing paths
+/// fail.
+pub fn utime(path: &str, unix_secs: u64) -> Result<(), VfsError> {
+    if mount_at(path).is_some() {
+        return Err(VfsError::MountPoint);
+    }
+    let mut ib = [0u8; RESOLVED_MAX];
+    let mut ob = [0u8; RESOLVED_MAX];
+    let abs = abs_path(path, &mut ib).ok_or(VfsError::NotFound)?;
+    let (fs, rel, _) = resolve(abs, &mut ob).ok_or(VfsError::NotFound)?;
+    match fs {
+        Fs::Fat => fat::utime(rel, unix_secs).map_err(|_| VfsError::Io),
+        Fs::Tmp => tmpfs::utime(rel, unix_secs),
+        Fs::Dev | Fs::Proc => Err(VfsError::Io),
+    }
+}
+
+/// Root-FAT capacity `(total_bytes, free_bytes, used_bytes)`, or None when
+/// no FAT filesystem is mounted at `/`.
+pub fn fs_info() -> Option<(u64, u64, u64)> {
+    if !matches!(mount_at("/"), Some(Fs::Fat)) {
+        return None;
+    }
+    fat::fs_info()
 }
 
 /// Directory listing: the backend's entries plus direct child mount points
@@ -393,6 +427,18 @@ pub fn open(path: &str, mode: OpenMode) -> Result<VfsFile, VfsError> {
 }
 
 impl VfsFile {
+    /// Whether this descriptor was opened for reading (regular files, procfs,
+    /// devices and `/dev/tty` read handles; poll readiness).
+    pub fn is_readable(&self) -> bool {
+        self.readable
+    }
+
+    /// Whether this descriptor was opened for writing (regular files and
+    /// writable devices; poll readiness).
+    pub fn is_writable(&self) -> bool {
+        self.writable
+    }
+
     /// True for a readable `/dev/tty` handle: the console input behind the
     /// same foreground gate as fd 0 (the fd layer checks readiness/wakes).
     pub fn console_input(&self) -> bool {

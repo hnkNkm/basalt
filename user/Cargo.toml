@@ -12,6 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 common = { path = "../common" }
+tls = { path = "../tls" }
 
 [[bin]]
 name = "hello"
@@ -242,6 +243,10 @@ name = "netd"
 path = "src/bin/netd.rs"
 
 [[bin]]
+name = "supervisor"
+path = "src/bin/supervisor.rs"
+
+[[bin]]
 name = "tcpt"
 path = "src/bin/tcpt.rs"
 
@@ -256,6 +261,10 @@ path = "src/bin/sockt.rs"
 [[bin]]
 name = "waitt"
 path = "src/bin/waitt.rs"
+
+[[bin]]
+name = "pollt"
+path = "src/bin/pollt.rs"
 
 [[bin]]
 name = "shmt"
@@ -314,6 +323,18 @@ name = "uniq"
 path = "src/bin/uniq.rs"
 
 [[bin]]
+name = "stat"
+path = "src/bin/stat.rs"
+
+[[bin]]
+name = "df"
+path = "src/bin/df.rs"
+
+[[bin]]
+name = "du"
+path = "src/bin/du.rs"
+
+[[bin]]
 name = "ntp"
 path = "src/bin/ntp.rs"
 
@@ -324,3 +345,19 @@ path = "src/bin/dmesg.rs"
 [[bin]]
 name = "ping"
 path = "src/bin/ping.rs"
+
+[[bin]]
+name = "cut"
+path = "src/bin/cut.rs"
+
+[[bin]]
+name = "tr"
+path = "src/bin/tr.rs"
+
+[[bin]]
+name = "xargs"
+path = "src/bin/xargs.rs"
+
+[[bin]]
+name = "sed"
+path = "src/bin/sed.rs"

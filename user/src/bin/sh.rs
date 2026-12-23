@@ -155,13 +155,13 @@
 use core::ffi::{c_char, CStr};
 use ulib::path::Path;
 use ulib::{
-    arg, chdir, close, dup, dup2, exec, exit, getcwd, getdents, getpid, kill_group, open_cstr,
-    pipe_flags, puts, read, set_cloexec, setpgid, sig_default, sig_ignore, spawn_flags, stat,
-    tcgetpgrp, tcsetpgrp, tcsets, tiocgkana, tiocskana, utf8_unit_len, wait_flags, wifcontinued,
-    wifstopped, write, write_all, DirEnt, Line, Stat, Termios, CWD_MAX, KIND_DIR, KIND_FILE,
-    MAX_ARGC, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGCONT, SIGINT, SIGKILL,
-    SIGTSTP, SIGTTIN, SIGTTOU, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDIN_FILENO, STDOUT_FILENO,
-    WCONTINUED, WNOHANG, WUNTRACED,
+    arg, chdir, close, dup, dup2, exec, exit, fork, getcwd, getdents, getpid, kill, kill_group,
+    open_cstr, pipe_flags, puts, read, set_cloexec, setpgid, sig_default, sig_ignore, sleep_ms,
+    spawn_flags, stat, tcgetpgrp, tcsetpgrp, tcsets, tiocgkana, tiocskana, utf8_unit_len,
+    wait_flags, wifcontinued, wifstopped, write_all, DirEnt, Line, Stat, Termios, CWD_MAX,
+    KIND_DIR, KIND_FILE, MAX_ARGC, MAX_FDS, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC,
+    O_WRONLY, SIGCONT, SIGINT, SIGKILL, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SPAWN_PGID_NEW,
+    SPAWN_PGID_NEW_FG, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, WCONTINUED, WNOHANG, WUNTRACED,
 };
 
 /// Longest input line. The kernel editor accepts 1024 bytes; sh keeps its own
@@ -184,10 +184,18 @@ const HIST_BUF: usize = 1024;
 const MAX_TOK: usize = 64;
 /// NUL-terminated token storage for one command.
 const TOK_BUF: usize = 4096;
-/// Longest expanded word.
-const WORD_BUF: usize = 256;
+/// Longest expanded word (also the command-substitution output budget).
+const WORD_BUF: usize = 2048;
+/// Command-substitution output budget in bytes.
+const SUBST_MAX: usize = WORD_BUF;
+/// Maximum nested command substitutions (including the outermost).
+const MAX_SUBST_DEPTH: u8 = 2;
 /// Most list items (`;`/`&&`/`||`/`&`) on a line.
 const MAX_LIST: usize = 16;
+/// Maximum ordered redirection operators in one parsed command line.
+const MAX_REDIRS: usize = 16;
+/// Maximum nested `source`/`.` files.
+const SOURCE_MAX: u8 = 4;
 /// Shell functions and their fixed-size static storage.
 const MAX_FUNCS: usize = 8;
 const FUNC_NAME_MAX: usize = 32;
@@ -213,13 +221,14 @@ const PATH_BUF: usize = MAX_LINE + 16;
 /// Directories searched for a command word without `/`, in order.
 const SEARCH_DIRS: [&[u8]; 2] = [b"/", b"/bin/"];
 
-const HELP: &str = "builtins: exit [code], echo <args...>, clear, help, pid, cd [dir], pwd, exec <cmd> [args...], jobs, fg [N], bg [N], history, kana [on|off|status], true, false, break [N], continue [N], return [N], test EXPR, [ EXPR ]\n\
-quotes: '...' literal, \"...\" with $NAME/${NAME}/$?/$0..$9/$#, \\ escapes the next byte (inside double quotes for $, \" and \\)\n\
-vars: NAME=value (shell-only, not exported); $NAME/${NAME}/$?/$0..$9/$#; undefined is empty\n\
+const HELP: &str = "builtins: exit [code], echo <args...>, clear, help, pid, cd [dir], pwd, exec <cmd> [args...], jobs, fg [N], bg [N], wait [PID...], history, source FILE, . FILE, eval [args...], kana [on|off|status], true, false, break [N], continue [N], return [N], test EXPR, [ EXPR ]\n\
+quotes: '...' literal, \"...\" with $NAME/${NAME}/$?/$!$0..$9/$#, \\ escapes the next byte (inside double quotes for $, \" and \\)\n\
+vars: NAME=value (shell-only, not exported); $NAME/${NAME}/$?/$!$0..$9/$#; undefined is empty\n\
+cmdsub: $(cmd) runs cmd in a forked child, captures stdout (stderr passes through), strips trailing newlines; 2048 B budget, 2 nested levels\n\
 arith: $((expr)) i64 wrapping + - * / % << >> < <= > >= == != & ^ | && || !; variables decimal, unset 0\n\
 lists: cmd1; cmd2, cmd1 && cmd2, cmd1 || cmd2; a trailing & backgrounds the preceding pipeline; $? is the last status\n\
-pipeline/redir: cmd1 | cmd2, <, >, >>; builtins/functions cannot be pipeline stages; glob * and ? (one UTF-8 unit) use the mount-aware case rule\n\
-control: if ... then ... [elif ... then ...] [else ...] fi; for NAME in ...; do ... done; while/until ...; do ... done; break [N]; continue [N]; return [N]\n\
+pipeline/redir: cmd1 | cmd2, <, >, >>, 2>, 2>>, 2>&1, 1>&2, >&N; builtins/functions run in forked pipeline stages (kana is interactive-only); glob * and ? (one UTF-8 unit) use the mount-aware case rule\n\
+control: if ... then ... [elif ... then ...] [else ...] fi; for NAME in ...; do ... done; while/until ...; do ... done; case WORD in [ ( ]PAT[|PAT]...) cmds ;; ... esac; break [N]; continue [N]; return [N]\n\
 test: -z -n = != -eq -ne -lt -le -gt -ge -e -f -d -s ! -a -o ( ) (precedence ! > -a > -o)\n\
 functions: name() { cmds; } (up to 8 functions, 512 B body, recursion 8, $0..$9/$#); functions override regular builtins/external, not special builtins\n\
 comments: # starts a comment at the start of an unquoted word; multi-line blocks use >> continuation in interactive mode\n\
@@ -277,6 +286,9 @@ fn read_line(buf: &mut [u8; LINE_BUF]) -> Input {
 /// hide the hardware cursor; show it again so a `kill -9` cannot leave it
 /// hidden for the shell.
 fn restore_tty() {
+    if pipeline_child() {
+        return;
+    }
     let _ = tcsets(STDIN_FILENO, &Termios::new());
     puts("\x1b[?25h");
 }
@@ -302,6 +314,99 @@ const NO_VAR: Var = Var {
 
 static mut VARS: [Var; VAR_MAX] = [NO_VAR; VAR_MAX];
 static mut LAST_STATUS: u64 = 0;
+/// `$!`: pid of the last background pipeline stage launched.
+static mut LAST_BG_PID: u64 = 0;
+/// Recorded status of the most recent `$(...)` in the current simple command
+/// and whether one ran; assignment-only lines adopt it as their `$?`.
+static mut SUBST_STATUS: u64 = 0;
+static mut SUBST_SEEN: bool = false;
+/// Current command-substitution nesting depth (forked children only).
+static mut SUBST_DEPTH: u8 = 0;
+/// Active `source`/`.` depth and the function depth at each source entry.
+static mut SOURCE_DEPTH: u8 = 0;
+static mut SOURCE_FUNCS: [u8; SOURCE_MAX as usize] = [0; SOURCE_MAX as usize];
+/// True in a forked child running a builtin/function as a pipeline stage:
+/// `exit` there must only terminate that child, never clean up the parent's
+/// job table.
+static mut PIPELINE_CHILD: bool = false;
+/// True inside a command-substitution child: shell diagnostics go to stderr
+/// so they are not captured as substitution output (normal shell diagnostics
+/// keep their historical stdout destination for compatibility).
+static mut DIAG_STDERR: bool = false;
+
+fn pipeline_child() -> bool {
+    unsafe { core::ptr::read(&raw const PIPELINE_CHILD) }
+}
+
+fn set_pipeline_child() {
+    unsafe { core::ptr::write(&raw mut PIPELINE_CHILD, true) };
+}
+fn diag_stderr() -> bool {
+    unsafe { core::ptr::read(&raw const DIAG_STDERR) }
+}
+fn set_diag_stderr() {
+    unsafe { core::ptr::write(&raw mut DIAG_STDERR, true) };
+}
+fn last_bg_pid() -> u64 {
+    unsafe { core::ptr::read(&raw const LAST_BG_PID) }
+}
+fn set_last_bg_pid(pid: u64) {
+    unsafe { core::ptr::write(&raw mut LAST_BG_PID, pid) }
+}
+fn subst_status() -> u64 {
+    unsafe { core::ptr::read(&raw const SUBST_STATUS) }
+}
+fn subst_seen() -> bool {
+    unsafe { core::ptr::read(&raw const SUBST_SEEN) }
+}
+fn set_subst_status(st: u64) {
+    unsafe {
+        core::ptr::write(&raw mut SUBST_STATUS, st);
+        core::ptr::write(&raw mut SUBST_SEEN, true);
+    }
+}
+fn clear_subst_status() {
+    unsafe {
+        core::ptr::write(&raw mut SUBST_STATUS, 0);
+        core::ptr::write(&raw mut SUBST_SEEN, false);
+    }
+}
+fn subst_depth() -> u8 {
+    unsafe { core::ptr::read(&raw const SUBST_DEPTH) }
+}
+fn set_subst_depth(d: u8) {
+    unsafe { core::ptr::write(&raw mut SUBST_DEPTH, d) };
+}
+fn source_depth() -> u8 {
+    unsafe { core::ptr::read(&raw const SOURCE_DEPTH) }
+}
+fn set_source_depth(d: u8) {
+    unsafe { core::ptr::write(&raw mut SOURCE_DEPTH, d) };
+}
+fn source_top_func_depth() -> u8 {
+    let d = source_depth() as usize;
+    if d == 0 {
+        0
+    } else {
+        unsafe { core::ptr::read(&raw const SOURCE_FUNCS)[d - 1] }
+    }
+}
+/// Enter a sourced file (caller checked `source_depth() < SOURCE_MAX`).
+#[allow(clippy::deref_addrof)]
+fn source_push(func_depth_now: u8) {
+    let d = source_depth() as usize;
+    unsafe {
+        let arr = &mut *(&raw mut SOURCE_FUNCS);
+        arr[d] = func_depth_now;
+    }
+    set_source_depth(d as u8 + 1);
+}
+fn source_pop() {
+    let d = source_depth();
+    if d > 0 {
+        set_source_depth(d - 1);
+    }
+}
 /// Active loop nesting for `break`/`continue` validation.
 static mut LOOP_DEPTH: u64 = 0;
 /// Pending loop control (0 none, 1 break, 2 continue) and remaining levels.
@@ -506,6 +611,58 @@ fn load_config() {
             }
         }
         start = end + 1;
+    }
+}
+
+/// Optional boot service supervisor autostart (`/CONFIG.TXT` `SUPERVISOR=1`).
+/// Default boot/tests leave it off, so the init shell behaves exactly as
+/// before; when enabled, the interactive shell spawns `SUPERVISOR.ELF` in its
+/// own background process group and terminates it on shell exit.
+static mut AUTO_SUPERVISOR: u64 = 0;
+
+#[allow(clippy::deref_addrof)]
+fn auto_supervisor() -> &'static mut u64 {
+    // SAFETY: single-threaded shell state.
+    unsafe { &mut *(&raw mut AUTO_SUPERVISOR) }
+}
+
+fn maybe_start_supervisor(interactive: bool) {
+    if !interactive {
+        return;
+    }
+    let mut value = [0u8; VAR_VALUE_MAX];
+    let n = var_value(b"SUPERVISOR", &mut value);
+    if n != 1 || value[0] != b'1' {
+        return;
+    }
+    let pid = spawn_flags(c"/SUPERVISOR.ELF", &[c"/SUPERVISOR.ELF"], SPAWN_PGID_NEW);
+    if pid > 0 {
+        *auto_supervisor() = pid as u64;
+    } else {
+        err_puts("sh: supervisor: cannot start\n");
+    }
+}
+
+fn stop_auto_supervisor() {
+    let pid = *auto_supervisor();
+    if pid == 0 {
+        return;
+    }
+    *auto_supervisor() = 0;
+    let _ = kill(pid, SIGTERM);
+    let mut tries = 0;
+    loop {
+        let r = wait_flags(pid, None, WNOHANG);
+        if r == pid as i64 || r < 0 {
+            break;
+        }
+        if tries >= 20 {
+            let _ = kill(pid, SIGKILL);
+            let _ = wait_flags(pid, None, 0);
+            break;
+        }
+        let _ = sleep_ms(100);
+        tries += 1;
     }
 }
 
@@ -791,6 +948,14 @@ fn split_list(line: &[u8], out: &mut [ListItem; MAX_LIST]) -> Result<usize, &'st
                 i += 2;
                 continue;
             }
+            if b == b'$' && i + 1 < line.len() && line[i + 1] == b'(' {
+                if i + 2 < line.len() && line[i + 2] == b'(' {
+                    i = arith_end(line, i)?;
+                } else {
+                    i = subst_end(line, i)?;
+                }
+                continue;
+            }
             if b == b'"' {
                 double = false;
             }
@@ -811,8 +976,16 @@ fn split_list(line: &[u8], out: &mut [ListItem; MAX_LIST]) -> Result<usize, &'st
             i += 2;
             continue;
         }
-        if b == b'$' && i + 2 < line.len() && line[i + 1] == b'(' && line[i + 2] == b'(' {
-            i = arith_end(line, i)?;
+        if b == b'$' && i + 1 < line.len() && line[i + 1] == b'(' {
+            if i + 2 < line.len() && line[i + 2] == b'(' {
+                i = arith_end(line, i)?;
+            } else {
+                i = subst_end(line, i)?;
+            }
+            continue;
+        }
+        if b == b'&' && i > 0 && line[i - 1] == b'>' {
+            i += 1;
             continue;
         }
         let mut sep_len = 1usize;
@@ -1376,6 +1549,24 @@ fn tokenize(
                 tok_push(tok_buf, &mut tok_len, starts, ends, &mut n, b"<")?;
                 i += 1;
             }
+            b'2' if !started && i + 1 < cmd.len() && cmd[i + 1] == b'>' => {
+                wlen = 0;
+                if i + 2 < cmd.len() && cmd[i + 2] == b'&' {
+                    tok_push(tok_buf, &mut tok_len, starts, ends, &mut n, b"2>&")?;
+                    i += 3;
+                } else if i + 2 < cmd.len() && cmd[i + 2] == b'>' {
+                    tok_push(tok_buf, &mut tok_len, starts, ends, &mut n, b"2>>")?;
+                    i += 3;
+                } else {
+                    tok_push(tok_buf, &mut tok_len, starts, ends, &mut n, b"2>")?;
+                    i += 2;
+                }
+            }
+            b'1' if !started && i + 2 < cmd.len() && cmd[i + 1] == b'>' && cmd[i + 2] == b'&' => {
+                wlen = 0;
+                tok_push(tok_buf, &mut tok_len, starts, ends, &mut n, b"1>&")?;
+                i += 3;
+            }
             b'>' => {
                 emit_word(
                     &word,
@@ -1391,6 +1582,9 @@ fn tokenize(
                 wlen = 0;
                 if i + 1 < cmd.len() && cmd[i + 1] == b'>' {
                     tok_push(tok_buf, &mut tok_len, starts, ends, &mut n, b">>")?;
+                    i += 2;
+                } else if i + 1 < cmd.len() && cmd[i + 1] == b'&' {
+                    tok_push(tok_buf, &mut tok_len, starts, ends, &mut n, b">&")?;
                     i += 2;
                 } else {
                     tok_push(tok_buf, &mut tok_len, starts, ends, &mut n, b">")?;
@@ -1929,7 +2123,65 @@ fn eval_arith(expr: &[u8]) -> Result<i64, &'static str> {
     Arith { s: expr, i: 0 }.parse()
 }
 
-/// Expand `$?`, `$NAME`, `${NAME}` at `cmd[i] == b'$'`; returns the new index.
+/// Find the end of `$(...)` starting at `start` (the `$`); respects single
+/// and double quotes, backslash escapes and nested parentheses. Returns the
+/// index one past the closing `)`.
+fn subst_end(cmd: &[u8], start: usize) -> Result<usize, &'static str> {
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    let mut single = false;
+    let mut double = false;
+    while i < cmd.len() {
+        let b = cmd[i];
+        if single {
+            if b == b'\'' {
+                single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if double {
+            if b == b'\\' && i + 1 < cmd.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                single = true;
+                i += 1;
+            }
+            b'"' => {
+                double = true;
+                i += 1;
+            }
+            b'\\' => {
+                i += if i + 1 < cmd.len() { 2 } else { 1 };
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Ok(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Err("syntax error: missing ')'\n")
+}
+
+/// Expand `$?`, `$!`, `$NAME`, `${NAME}`, `$((...))` and `$(...)` at
+/// `cmd[i] == b'$'`; returns the new index.
 fn expand_dollar(
     cmd: &[u8],
     i: usize,
@@ -1959,6 +2211,11 @@ fn expand_dollar(
         }
         return Ok(j + 1);
     }
+    if j < cmd.len() && cmd[j] == b'!' {
+        *started = true;
+        push_i64(word, mask, wlen, last_bg_pid() as i64, quoted)?;
+        return Ok(j + 1);
+    }
     if j < cmd.len() && cmd[j] == b'#' {
         *started = true;
         let count = pos_count() as i64;
@@ -1976,6 +2233,23 @@ fn expand_dollar(
         let end = arith_end(cmd, i)?;
         let v = eval_arith(&cmd[j + 2..end - 2])?;
         push_i64(word, mask, wlen, v, quoted)?;
+        return Ok(end);
+    }
+    if j < cmd.len() && cmd[j] == b'(' {
+        if subst_depth() >= MAX_SUBST_DEPTH {
+            return Err("command substitution: too deeply nested\n");
+        }
+        let end = subst_end(cmd, i)?;
+        let inner = &cmd[j + 1..end - 1];
+        let mut out = [0u8; SUBST_MAX];
+        let (n, st) = capture_command_subst(inner, &mut out)?;
+        set_subst_status(st);
+        *started = true;
+        let mut k = 0;
+        while k < n {
+            word_push(word, mask, wlen, out[k], quoted)?;
+            k += 1;
+        }
         return Ok(end);
     }
     let mut name = [0u8; VAR_NAME_MAX];
@@ -2040,23 +2314,57 @@ fn expand_dollar(
     Ok(j)
 }
 
+/// Shell diagnostics: stdout in the normal shell (historical behavior) and
+/// stderr inside `$(...)` children (so stdout capture only sees command
+/// output and stderr passes through).
+fn err_write(bytes: &[u8]) {
+    if diag_stderr() {
+        write_all(STDERR_FILENO, bytes);
+    } else {
+        write_all(STDOUT_FILENO, bytes);
+    }
+}
+
+fn err_puts(s: &str) {
+    err_write(s.as_bytes());
+}
+
+fn err_write_status(status: u64) {
+    if status == STATUS_UNKNOWN {
+        err_write(b"?");
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut v = status;
+    let mut k = digits.len();
+    loop {
+        k -= 1;
+        digits[k] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    err_write(&digits[k..]);
+}
+
 /// `sh: <word>: <msg>` in one go (the word can be up to `MAX_LINE` bytes, more
 /// than a `Line` holds, so it is written in pieces).
 fn report(word: &[u8], msg: &str) {
-    write(STDOUT_FILENO, b"sh: ");
-    write(STDOUT_FILENO, word);
-    write(STDOUT_FILENO, b": ");
-    puts(msg);
+    err_write(b"sh: ");
+    err_write(word);
+    err_write(b": ");
+    err_puts(msg);
 }
 
 /// `sh: <cmd>: <arg>: <msg>` in pieces (see `report`).
 fn report_arg(cmd: &[u8], arg: &[u8], msg: &str) {
-    write(STDOUT_FILENO, b"sh: ");
-    write(STDOUT_FILENO, cmd);
-    write(STDOUT_FILENO, b": ");
-    write(STDOUT_FILENO, arg);
-    write(STDOUT_FILENO, b": ");
-    puts(msg);
+    err_write(b"sh: ");
+    err_write(cmd);
+    err_write(b": ");
+    err_write(arg);
+    err_write(b": ");
+    err_puts(msg);
 }
 
 /// Parse a decimal exit code.
@@ -2079,6 +2387,31 @@ fn parse_u64(s: &[u8]) -> Option<u64> {
 
 /// A parsed command line: token indices of the words of each stage and the
 /// redirection targets.
+const RD_IN: u8 = 1;
+const RD_OUT: u8 = 2;
+const RD_ERR: u8 = 3;
+const RD_DUP: u8 = 4;
+
+#[derive(Clone, Copy)]
+struct RedirOp {
+    kind: u8,
+    stage: u8,
+    tok: u16,
+    append: bool,
+    /// For RD_DUP: target descriptor and source descriptor (0/1/2).
+    dst: u8,
+    src: u8,
+}
+
+const NO_REDIR: RedirOp = RedirOp {
+    kind: 0,
+    stage: 0,
+    tok: 0,
+    append: false,
+    dst: 0,
+    src: 0,
+};
+
 struct Pipeline {
     stages: usize,
     /// Token indices of all words, stage after stage.
@@ -2086,13 +2419,22 @@ struct Pipeline {
     /// First entry and length of each stage in `words`.
     first: [usize; MAX_STAGES],
     len: [usize; MAX_STAGES],
-    infile: Option<usize>,
-    outfile: Option<usize>,
-    append: bool,
+    /// Redirections in source order, so `2>&1 >file` and `>file 2>&1`
+    /// behave differently as in a POSIX shell.
+    nred: usize,
+    red: [RedirOp; MAX_REDIRS],
 }
 
 fn is_op(t: &[u8]) -> bool {
-    t == b"|" || t == b"<" || t == b">" || t == b">>"
+    t == b"|"
+        || t == b"<"
+        || t == b">"
+        || t == b">>"
+        || t == b"2>"
+        || t == b"2>>"
+        || t == b">&"
+        || t == b"1>&"
+        || t == b"2>&"
 }
 
 /// Parse tokens into stages and redirections. `Err` carries the message after
@@ -2109,12 +2451,14 @@ fn parse(
         words: [0; MAX_TOK],
         first: [0; MAX_STAGES],
         len: [0; MAX_STAGES],
-        infile: None,
-        outfile: None,
-        append: false,
+        nred: 0,
+        red: [NO_REDIR; MAX_REDIRS],
     };
     let mut nwords = 0;
-    let mut out_stage = 0;
+    let mut in_seen = false;
+    let mut out_seen = false;
+    let mut out_stage = 0usize;
+    let mut err_seen = [false; MAX_STAGES];
     let mut i = 0;
     while i < ntok {
         let t = tok(i);
@@ -2127,26 +2471,94 @@ fn parse(
             }
             p.first[p.stages] = nwords;
             p.stages += 1;
-        } else if t == b"<" || t == b">" || t == b">>" {
+        } else if t == b"<"
+            || t == b">"
+            || t == b">>"
+            || t == b"2>"
+            || t == b"2>>"
+            || t == b">&"
+            || t == b"1>&"
+            || t == b"2>&"
+        {
             if i + 1 >= ntok || is_op(tok(i + 1)) {
+                if t == b">&" || t == b"1>&" || t == b"2>&" {
+                    return Err("syntax error: missing redirection target\n");
+                }
                 return Err("syntax error\n");
+            }
+            if p.nred == MAX_REDIRS {
+                return Err("too many redirections\n");
+            }
+            if t == b">&" || t == b"1>&" || t == b"2>&" {
+                i += 1;
+                let target = tok(i);
+                let src = match target {
+                    b"0" => 0u8,
+                    b"1" => 1u8,
+                    b"2" => 2u8,
+                    _ => return Err("syntax error: bad file descriptor\n"),
+                };
+                let dst = if t == b"2>&" { 2u8 } else { 1u8 };
+                p.red[p.nred] = RedirOp {
+                    kind: RD_DUP,
+                    stage: (p.stages - 1) as u8,
+                    tok: 0,
+                    append: false,
+                    dst,
+                    src,
+                };
+                p.nred += 1;
+                i += 1;
+                continue;
             }
             i += 1;
             if ends[i] == starts[i] {
                 return Err("empty redirection target\n");
             }
             if t == b"<" {
-                if p.stages != 1 || p.infile.is_some() {
+                if p.stages != 1 || in_seen {
                     return Err("syntax error\n");
                 }
-                p.infile = Some(i);
-            } else {
-                if p.outfile.is_some() {
+                in_seen = true;
+                p.red[p.nred] = RedirOp {
+                    kind: RD_IN,
+                    stage: 0,
+                    tok: i as u16,
+                    append: false,
+                    dst: 0,
+                    src: 0,
+                };
+                p.nred += 1;
+            } else if t == b">" || t == b">>" {
+                if out_seen {
                     return Err("syntax error\n");
                 }
-                p.outfile = Some(i);
-                p.append = t == b">>";
+                out_seen = true;
                 out_stage = p.stages;
+                p.red[p.nred] = RedirOp {
+                    kind: RD_OUT,
+                    stage: (p.stages - 1) as u8,
+                    tok: i as u16,
+                    append: t == b">>",
+                    dst: 1,
+                    src: 0,
+                };
+                p.nred += 1;
+            } else {
+                let stage = p.stages - 1;
+                if err_seen[stage] {
+                    return Err("syntax error\n");
+                }
+                err_seen[stage] = true;
+                p.red[p.nred] = RedirOp {
+                    kind: RD_ERR,
+                    stage: stage as u8,
+                    tok: i as u16,
+                    append: t == b"2>>",
+                    dst: 2,
+                    src: 0,
+                };
+                p.nred += 1;
             }
         } else {
             p.words[nwords] = i;
@@ -2159,7 +2571,7 @@ fn parse(
         return Err("syntax error\n");
     }
     // `>` belongs to the last stage only.
-    if p.outfile.is_some() && out_stage != p.stages {
+    if out_seen && out_stage != p.stages {
         return Err("syntax error\n");
     }
     Ok(p)
@@ -2238,36 +2650,116 @@ fn close_opt(fd: i64) {
     }
 }
 
+/// Open redirection files (one fd per file op, in source order) before
+/// anything is spawned. Every opened fd is marked FD_CLOEXEC.
+struct Redirs {
+    fd: [i64; MAX_REDIRS],
+}
+
+fn close_redirs(r: &mut Redirs) {
+    let mut k = 0;
+    while k < MAX_REDIRS {
+        close_opt(r.fd[k]);
+        r.fd[k] = -1;
+        k += 1;
+    }
+}
+
 /// Open the redirection files of `p` (before anything is spawned). Prints
-/// `sh: <file>: cannot open` and returns `None` on failure; otherwise the fds
-/// (-1 = none).
+/// `sh: <file>: cannot open` and returns `None` on failure (closing any fd
+/// already opened); otherwise the opened fds (-1 = none/dup op).
 fn open_redirs(
     buf: &[u8; TOK_BUF],
     starts: &[usize; MAX_TOK],
     ends: &[usize; MAX_TOK],
     p: &Pipeline,
-) -> Option<(i64, i64)> {
+) -> Option<Redirs> {
     // SAFETY (both): tokenization wrote a NUL at `ends[i]` and words hold no NUL.
     let name = |i: usize| unsafe { CStr::from_bytes_with_nul_unchecked(&buf[starts[i]..=ends[i]]) };
-    let mut infd = -1;
-    if let Some(t) = p.infile {
-        infd = open_cstr(name(t), O_RDONLY | O_CLOEXEC);
-        if infd < 0 {
+    let mut r = Redirs {
+        fd: [-1; MAX_REDIRS],
+    };
+    let mut k = 0;
+    while k < p.nred {
+        let op = p.red[k];
+        let flags = match op.kind {
+            RD_IN => O_RDONLY | O_CLOEXEC,
+            RD_OUT | RD_ERR => {
+                let mode = if op.append { O_APPEND } else { O_TRUNC };
+                O_WRONLY | O_CREAT | mode | O_CLOEXEC
+            }
+            _ => {
+                k += 1;
+                continue;
+            }
+        };
+        let t = op.tok as usize;
+        let fd = open_cstr(name(t), flags);
+        if fd < 0 {
+            close_redirs(&mut r);
             report(name(t).to_bytes(), "cannot open\n");
             return None;
         }
+        r.fd[k] = fd;
+        k += 1;
     }
-    let mut outfd = -1;
-    if let Some(t) = p.outfile {
-        let mode = if p.append { O_APPEND } else { O_TRUNC };
-        outfd = open_cstr(name(t), O_WRONLY | O_CREAT | mode | O_CLOEXEC);
-        if outfd < 0 {
-            close_opt(infd);
-            report(name(t).to_bytes(), "cannot open\n");
-            return None;
+    Some(r)
+}
+
+/// Save `fd` with FD_CLOEXEC; -1 on failure.
+fn save_fd(fd: u64) -> i64 {
+    let saved = dup(fd);
+    if saved >= 0 {
+        set_cloexec(saved as u64, true);
+    }
+    saved
+}
+
+fn restore_redir(saved: i64, dst: u64) {
+    if saved >= 0 {
+        dup2(saved as u64, dst);
+        close(saved as u64);
+    }
+}
+
+/// Apply the base pipe descriptors then this stage's redirections in source
+/// order. Duplication ops copy the *current* descriptor, so `2>&1 >file` and
+/// `>file 2>&1` differ as in a POSIX shell.
+fn apply_stage_redirs(p: &Pipeline, red: &Redirs, stage: usize, in_src: i64, out_src: i64) {
+    if in_src >= 0 {
+        dup2(in_src as u64, STDIN_FILENO);
+    }
+    if out_src >= 0 {
+        dup2(out_src as u64, STDOUT_FILENO);
+    }
+    let mut k = 0;
+    while k < p.nred {
+        let op = p.red[k];
+        if op.stage as usize == stage {
+            match op.kind {
+                RD_IN => {
+                    if red.fd[k] >= 0 {
+                        dup2(red.fd[k] as u64, STDIN_FILENO);
+                    }
+                }
+                RD_OUT => {
+                    if red.fd[k] >= 0 {
+                        dup2(red.fd[k] as u64, STDOUT_FILENO);
+                    }
+                }
+                RD_ERR => {
+                    if red.fd[k] >= 0 {
+                        dup2(red.fd[k] as u64, STDERR_FILENO);
+                    }
+                }
+                RD_DUP => {
+                    let _ = dup2(op.src as u64, op.dst as u64);
+                }
+                _ => {}
+            }
         }
+        k += 1;
     }
-    Some((infd, outfd))
 }
 
 fn test_is_binop(op: &[u8]) -> bool {
@@ -2417,8 +2909,8 @@ impl<'a> TestParser<'a> {
 fn run_test(argv: &[&CStr], bracket: bool) -> u64 {
     let args: &[&CStr] = if bracket {
         if argv.len() < 2 || argv[argv.len() - 1].to_bytes() != b"]" {
-            write_all(STDOUT_FILENO, b"sh: test: ");
-            puts("missing ']'\n");
+            err_write(b"sh: test: ");
+            err_puts("missing ']'\n");
             return 2;
         }
         &argv[1..argv.len() - 1]
@@ -2445,13 +2937,13 @@ fn run_test(argv: &[&CStr], bracket: bool) -> u64 {
             }
         }
         Ok(_) => {
-            write_all(STDOUT_FILENO, b"sh: test: ");
-            puts("syntax error\n");
+            err_write(b"sh: test: ");
+            err_puts("syntax error\n");
             2
         }
         Err(msg) => {
-            write_all(STDOUT_FILENO, b"sh: test: ");
-            puts(msg);
+            err_write(b"sh: test: ");
+            err_puts(msg);
             2
         }
     }
@@ -2470,7 +2962,7 @@ fn run_builtin(argv: &[&CStr]) -> u64 {
         match parse_u64(argv[1].to_bytes()) {
             Some(code) if argc == 2 => sh_quit(code),
             _ => {
-                puts("sh: exit: numeric argument required\n");
+                err_puts("sh: exit: numeric argument required\n");
                 ret = 1;
             }
         }
@@ -2514,7 +3006,7 @@ fn run_builtin(argv: &[&CStr]) -> u64 {
         }
     } else if cmd == b"exec" {
         if argc < 2 {
-            puts("usage: exec <cmd> [args...]\n");
+            err_puts("usage: exec <cmd> [args...]\n");
             ret = 1;
         } else {
             let mut path = [0u8; PATH_BUF];
@@ -2561,6 +3053,12 @@ fn run_builtin(argv: &[&CStr]) -> u64 {
         run_fg(argv);
     } else if cmd == b"bg" {
         run_bg(argv);
+    } else if cmd == b"wait" {
+        ret = run_wait(argv);
+    } else if cmd == b"source" || cmd == b"." {
+        ret = run_source(cmd, argv);
+    } else if cmd == b"eval" {
+        ret = run_eval(argv);
     } else if cmd == b"history" {
         if argc > 1 {
             report(b"history", "too many arguments\n");
@@ -2630,7 +3128,8 @@ fn run_builtin(argv: &[&CStr]) -> u64 {
     } else if cmd == b"test" || cmd == b"[" {
         ret = run_test(argv, cmd == b"[");
     } else if cmd == b"return" {
-        if func_depth() == 0 {
+        let in_source = source_depth() > 0 && func_depth() == source_top_func_depth();
+        if func_depth() == 0 && !in_source {
             report(b"return", "not in a function\n");
             ret = 1;
         } else if argc > 2 {
@@ -2716,6 +3215,10 @@ fn is_builtin(cmd: &[u8]) -> bool {
         || cmd == b"jobs"
         || cmd == b"fg"
         || cmd == b"bg"
+        || cmd == b"wait"
+        || cmd == b"source"
+        || cmd == b"."
+        || cmd == b"eval"
         || cmd == b"history"
         || cmd == b"kana"
         || cmd == b"true"
@@ -3008,11 +3511,11 @@ fn print_stopped(idx: usize) {
 fn print_job_exit(idx: usize) {
     let (status, name_len) = (jobs()[idx].status, jobs()[idx].name_len);
     if status != 0 {
-        write(STDOUT_FILENO, b"sh: ");
-        write(STDOUT_FILENO, &jobs()[idx].name[..name_len]);
-        add_status(Line::new().str(": exited with status "), status)
-            .str("\n")
-            .flush();
+        err_write(b"sh: ");
+        err_write(&jobs()[idx].name[..name_len]);
+        err_write(b": exited with status ");
+        err_write_status(status);
+        err_write(b"\n");
     }
 }
 
@@ -3090,10 +3593,184 @@ fn run_bg(argv: &[&CStr]) {
     jobs()[idx].stopped = false;
 }
 
+/// `[N] done (status S)` for job `idx` (the same line the prompt reaper
+/// prints), used by `wait` before removing the job slot.
+fn print_job_done(idx: usize) {
+    let number = idx as u64 + 1;
+    let status = jobs()[idx].status;
+    add_status(
+        Line::new().str("[").num(number).str("] done (status "),
+        status,
+    )
+    .str(")\n")
+    .flush();
+}
+
+fn wait_finish_job(idx: usize) -> u64 {
+    let st = jobs()[idx].status;
+    print_job_done(idx);
+    jobs()[idx] = NO_JOB;
+    st
+}
+
+fn find_job_pid(pid: u64) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i < MAX_JOBS {
+        let j = &jobs()[i];
+        if j.used {
+            let mut k = 0;
+            while k < j.n {
+                if j.pids[k] == pid {
+                    return Some((i, k));
+                }
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Wait for every remaining stage of job `idx`, then report and clear it.
+/// A job that is currently stopped is left alone (the caller handles it).
+fn wait_job_all(idx: usize) -> u64 {
+    if !jobs()[idx].used {
+        return 127;
+    }
+    if jobs()[idx].stopped && !job_finished(&jobs()[idx]) {
+        return 0;
+    }
+    let n = jobs()[idx].n;
+    let mut k = 0;
+    while k < n {
+        if !jobs()[idx].done[k] {
+            let pid = jobs()[idx].pids[k];
+            let mut st = 0u64;
+            let r = wait_flags(pid, Some(&mut st), 0);
+            if r == pid as i64 {
+                if wifstopped(st) {
+                    job_note_stop(pid);
+                } else if !wifcontinued(st) {
+                    job_note(pid, st);
+                }
+            } else {
+                jobs()[idx].done[k] = true;
+                if k == jobs()[idx].n - 1 {
+                    jobs()[idx].status = STATUS_UNKNOWN;
+                }
+            }
+        }
+        k += 1;
+    }
+    if jobs()[idx].used && job_finished(&jobs()[idx]) {
+        wait_finish_job(idx)
+    } else {
+        jobs()[idx].status
+    }
+}
+
+/// `wait [PID|%N ...]`: no arguments waits for all running background jobs
+/// (stopped jobs are left in the table) and returns 0; with arguments each is
+/// a pid or job number and the last status is returned. Unknown jobs/pids
+/// print `sh: wait: <arg>: no such ...` and return 127; a malformed argument
+/// returns 1. A completed job prints the usual `[N] done (status S)` line
+/// and is removed from the table.
+fn run_wait(argv: &[&CStr]) -> u64 {
+    if argv.len() == 1 {
+        let mut i = 0;
+        while i < MAX_JOBS {
+            if jobs()[i].used && !jobs()[i].stopped {
+                if job_finished(&jobs()[i]) {
+                    let _ = wait_finish_job(i);
+                } else {
+                    let _ = wait_job_all(i);
+                }
+            }
+            i += 1;
+        }
+        return 0;
+    }
+    let mut last = 0u64;
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = argv[i].to_bytes();
+        if a.first() == Some(&b'%') {
+            let ok = parse_u64(&a[1..]);
+            match ok {
+                Some(v) if v >= 1 && (v as usize) <= MAX_JOBS && jobs()[v as usize - 1].used => {
+                    let idx = v as usize - 1;
+                    if job_finished(&jobs()[idx]) {
+                        last = wait_finish_job(idx);
+                    } else if jobs()[idx].stopped {
+                        last = 0;
+                    } else {
+                        last = wait_job_all(idx);
+                    }
+                }
+                _ => {
+                    report_arg(b"wait", a, "no such job\n");
+                    return 127;
+                }
+            }
+        } else {
+            let Some(pid) = parse_u64(a) else {
+                report_arg(b"wait", a, "numeric argument required\n");
+                return 1;
+            };
+            let Some((ji, ki)) = find_job_pid(pid) else {
+                report_arg(b"wait", a, "no such child\n");
+                return 127;
+            };
+            if jobs()[ji].done[ki] {
+                if job_finished(&jobs()[ji]) {
+                    last = wait_finish_job(ji);
+                } else {
+                    last = 0;
+                }
+            } else if jobs()[ji].stopped && !job_finished(&jobs()[ji]) {
+                last = 0;
+            } else {
+                let mut st = 0u64;
+                let r = wait_flags(pid, Some(&mut st), 0);
+                if r == pid as i64 {
+                    if wifstopped(st) {
+                        job_note_stop(pid);
+                        last = 0;
+                    } else if wifcontinued(st) {
+                        last = 0;
+                    } else {
+                        job_note(pid, st);
+                        if job_finished(&jobs()[ji]) {
+                            last = wait_finish_job(ji);
+                        } else {
+                            last = st;
+                        }
+                    }
+                } else {
+                    jobs()[ji].done[ki] = true;
+                    if ki == jobs()[ji].n - 1 {
+                        jobs()[ji].status = STATUS_UNKNOWN;
+                    }
+                    if job_finished(&jobs()[ji]) {
+                        last = wait_finish_job(ji);
+                    } else {
+                        last = 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    last
+}
+
 /// Exit the shell: print and SIGKILL every stopped job (the kernel also kills
 /// a stopped group orphaned by the exit; this makes it visible), leave running
 /// background jobs alone, then exit.
 fn sh_quit(code: u64) -> ! {
+    if pipeline_child() {
+        exit(code)
+    }
     let mut i = 0;
     while i < MAX_JOBS {
         if jobs()[i].used && jobs()[i].stopped {
@@ -3108,6 +3785,7 @@ fn sh_quit(code: u64) -> ! {
         }
         i += 1;
     }
+    stop_auto_supervisor();
     exit(code)
 }
 
@@ -3163,7 +3841,7 @@ fn run_line(
     let mut s = 0;
     while s < p.stages {
         if p.len[s] > MAX_ARGC {
-            puts("sh: too many arguments (max 16)\n");
+            err_puts("sh: too many arguments (max 16)\n");
             return 1;
         }
         let mut k = 0;
@@ -3174,74 +3852,75 @@ fn run_line(
             k += 1;
         }
         if argv[s][0].to_bytes().is_empty() {
-            puts("sh: empty command\n");
+            err_puts("sh: empty command\n");
             return 1;
         }
         s += 1;
     }
 
-    let first = argv[0][0].to_bytes();
-    let special = is_special_builtin(first);
-    let fidx = if special { None } else { find_func(first) };
-    let builtin = is_builtin(first);
-    let shell_cmd = fidx.is_some() || builtin;
-    // Builtins and functions: single stage only, stdout redirection around
-    // the call. Special builtins are never overridden by functions.
+    // Resolve each stage: a shell function (unless it is a special builtin)
+    // takes precedence over regular builtins; everything else is external.
+    let mut shell_stage = [false; MAX_STAGES];
+    let mut func_idx = [None; MAX_STAGES];
     s = 0;
     while s < p.stages {
         let c = argv[s][0].to_bytes();
-        if p.stages > 1 {
-            if !is_special_builtin(c) && find_func(c).is_some() {
-                report(c, "function cannot be used in a pipeline\n");
-                return 1;
-            }
-            if is_builtin(c) {
+        let fi = if is_special_builtin(c) {
+            None
+        } else {
+            find_func(c)
+        };
+        if fi.is_some() {
+            shell_stage[s] = true;
+            func_idx[s] = fi;
+        } else if is_builtin(c) {
+            // `kana` is interactive-tty-only and keeps its historical
+            // pipeline rejection; other builtins run in a forked child.
+            if p.stages > 1 && c == b"kana" {
                 report(c, "builtin cannot be used in a pipeline\n");
                 return 1;
             }
+            shell_stage[s] = true;
         }
         s += 1;
     }
+    let shell_cmd = p.stages == 1 && shell_stage[0];
     // A background pipeline needs a free job slot before anything starts.
     if background && !shell_cmd && jobs().iter().all(|j| j.used) {
-        puts("sh: too many jobs\n");
+        err_puts("sh: too many jobs\n");
         return 1;
     }
-    let Some((infd, outfd)) = open_redirs(buf, starts, ends, p) else {
+    let Some(mut red) = open_redirs(buf, starts, ends, p) else {
         return 1;
     };
     if shell_cmd {
-        let mut saved = -1;
-        if outfd >= 0 {
-            saved = dup(STDOUT_FILENO);
-            if saved >= 0 {
-                set_cloexec(saved as u64, true);
-            }
-            dup2(outfd as u64, STDOUT_FILENO);
+        // Single-stage builtin/function: apply fd 0/1/2 redirections around
+        // the call and restore them afterwards (`exec`/`exit` win or leave
+        // the saved descriptors CLOEXEC).
+        let fi = func_idx[0];
+        let (mut saved_in, mut saved_out, mut saved_err) = (-1i64, -1i64, -1i64);
+        if p.nred > 0 {
+            saved_in = save_fd(STDIN_FILENO);
+            saved_out = save_fd(STDOUT_FILENO);
+            saved_err = save_fd(STDERR_FILENO);
+            apply_stage_redirs(p, &red, 0, -1, -1);
         }
-        close_opt(outfd);
-        close_opt(infd);
-        let st = if let Some(fi) = fidx {
+        close_redirs(&mut red);
+        let st = if let Some(fi) = fi {
             run_function(fi, &argv[0][..p.len[0]])
         } else {
             run_builtin(&argv[0][..p.len[0]])
         };
-        if saved >= 0 {
-            dup2(saved as u64, STDOUT_FILENO); // drops the file: flushed here
-            close(saved as u64);
-        }
+        restore_redir(saved_err, STDERR_FILENO);
+        restore_redir(saved_out, STDOUT_FILENO);
+        restore_redir(saved_in, STDIN_FILENO);
         return st;
     }
 
-    // Pipeline. `saved_in`/`saved_out` are the shell's own 0 and 1.
-    let saved_in = dup(STDIN_FILENO);
-    if saved_in >= 0 {
-        set_cloexec(saved_in as u64, true);
-    }
-    let saved_out = dup(STDOUT_FILENO);
-    if saved_out >= 0 {
-        set_cloexec(saved_out as u64, true);
-    }
+    // Pipeline. `saved_in`/`saved_out`/`saved_err` are the shell's own 0/1/2.
+    let saved_in = save_fd(STDIN_FILENO);
+    let saved_out = save_fd(STDOUT_FILENO);
+    let saved_err = save_fd(STDERR_FILENO);
     let mut pids = [0u64; MAX_STAGES];
     let mut spawned = 0;
     let mut prev_rd: i64 = -1;
@@ -3251,21 +3930,91 @@ fn run_line(
         let (mut rd_next, mut wr) = (-1i64, -1i64);
         if s + 1 < p.stages {
             let Some((r, w)) = pipe_flags(O_CLOEXEC) else {
-                puts("sh: cannot create a pipe\n");
+                err_puts("sh: cannot create a pipe\n");
                 failed = true;
                 break;
             };
             rd_next = r as i64;
             wr = w as i64;
         }
-        let in_src = if s == 0 { infd } else { prev_rd };
-        let out_src = if s + 1 < p.stages { wr } else { outfd };
-        if in_src >= 0 {
-            dup2(in_src as u64, STDIN_FILENO);
+        let in_src = if s == 0 { -1 } else { prev_rd };
+        let out_src = if s + 1 < p.stages { wr } else { -1 };
+
+        if shell_stage[s] {
+            // Forked child running a builtin/function. A sync pipe keeps the
+            // child idle until the parent has created its process group and
+            // (for a foreground stage 0) made it the tty foreground group;
+            // the parent does the fd redirection after the fork so its own
+            // fd 0 stays on the tty for tcsetpgrp.
+            let Some((sync_r, sync_w)) = pipe_flags(O_CLOEXEC) else {
+                err_puts("sh: cannot create a pipe\n");
+                close_opt(wr);
+                close_opt(rd_next);
+                failed = true;
+                break;
+            };
+            let child = fork();
+            if child == 0 {
+                close(sync_w);
+                let mut go = [0u8; 1];
+                let n = read(sync_r, &mut go);
+                close(sync_r);
+                if n != 1 {
+                    exit(1)
+                }
+                apply_stage_redirs(p, &red, s, in_src, out_src);
+                let mut fd = 3u64;
+                while fd < MAX_FDS as u64 {
+                    let _ = close(fd);
+                    fd += 1;
+                }
+                let _ = sig_default(SIGINT);
+                let _ = sig_default(SIGTSTP);
+                let _ = sig_default(SIGTTIN);
+                let _ = sig_default(SIGTTOU);
+                set_pipeline_child();
+                let st = if let Some(fi) = func_idx[s] {
+                    run_function(fi, &argv[s][..p.len[s]])
+                } else {
+                    run_builtin(&argv[s][..p.len[s]])
+                };
+                exit(st)
+            }
+            close(sync_r);
+            if child < 0 {
+                close(sync_w);
+                close_opt(wr);
+                close_opt(prev_rd);
+                close_opt(rd_next);
+                prev_rd = -1;
+                report(argv[s][0].to_bytes(), "cannot fork\n");
+                failed = true;
+                break;
+            }
+            let cpid = child as u64;
+            if s == 0 {
+                let _ = setpgid(cpid, cpid);
+                if !background {
+                    let _ = tcsetpgrp(STDIN_FILENO, cpid);
+                }
+            } else {
+                let _ = setpgid(cpid, pids[0]);
+            }
+            let _ = write_all(sync_w, &[1u8]);
+            close(sync_w);
+            // Parent drops its pipe copies: the child holds its ends on
+            // fds 0/1/2 (and closes everything >= 3 before running).
+            close_opt(wr);
+            close_opt(prev_rd);
+            prev_rd = rd_next;
+            pids[spawned] = cpid;
+            spawned += 1;
+            s += 1;
+            continue;
         }
-        if out_src >= 0 {
-            dup2(out_src as u64, STDOUT_FILENO);
-        }
+
+        // External stage: redirect the shell's 0/1/2 around `spawn`.
+        apply_stage_redirs(p, &red, s, in_src, out_src);
         // Stage 0 starts the job's process group (and makes it foreground
         // atomically for a foreground line); later stages join that group.
         let pgid = if s == 0 {
@@ -3280,8 +4029,15 @@ fn run_line(
         let pid = spawn_word(argv[s][0], &argv[s][..p.len[s]], pgid);
         // Restore the shell's fds and drop this stage's pipe ends: the child
         // now holds the only references.
-        dup2(saved_in as u64, STDIN_FILENO);
-        dup2(saved_out as u64, STDOUT_FILENO);
+        if saved_in >= 0 {
+            dup2(saved_in as u64, STDIN_FILENO);
+        }
+        if saved_out >= 0 {
+            dup2(saved_out as u64, STDOUT_FILENO);
+        }
+        if saved_err >= 0 {
+            dup2(saved_err as u64, STDERR_FILENO);
+        }
         close_opt(wr);
         close_opt(prev_rd);
         prev_rd = rd_next;
@@ -3295,10 +4051,10 @@ fn run_line(
         s += 1;
     }
     close_opt(prev_rd);
-    close_opt(infd);
-    close_opt(outfd);
+    close_redirs(&mut red);
     close_opt(saved_in);
     close_opt(saved_out);
+    close_opt(saved_err);
 
     if failed {
         // Abort: kill what already runs (the whole job group), reap it.
@@ -3317,6 +4073,7 @@ fn run_line(
     if background {
         // Its own group, not waited for; the prompt reaper reports events.
         if let Some(i) = add_job(&pids[..spawned], pids[0], argv[0][0].to_bytes()) {
+            set_last_bg_pid(pids[spawned - 1]);
             Line::new()
                 .str("[")
                 .num(i as u64 + 1)
@@ -3343,7 +4100,7 @@ fn run_line(
         } else {
             // No table slot: never leave a stopped job unreachable. Kill the
             // group and reap it; A1 terminates the stopped stages themselves.
-            puts("sh: too many jobs, killing stopped job\n");
+            err_puts("sh: too many jobs, killing stopped job\n");
             kill_group(pids[0], SIGKILL);
             wait_line(&pids[..spawned], spawned, &mut done, &mut status);
             return 1;
@@ -3354,13 +4111,11 @@ fn run_line(
     restore_tty();
     if status != 0 {
         let w = argv[p.stages - 1][0].to_bytes();
-        write(STDOUT_FILENO, b"sh: ");
-        write(STDOUT_FILENO, w);
-        Line::new()
-            .str(": exited with status ")
-            .num(status)
-            .str("\n")
-            .flush();
+        err_write(b"sh: ");
+        err_write(w);
+        err_write(b": exited with status ");
+        err_write_status(status);
+        err_write(b"\n");
     }
     status
 }
@@ -3431,9 +4186,9 @@ impl<'a> ScriptReader<'a> {
     }
 
     fn line_too_long(&self) {
-        write_all(STDOUT_FILENO, b"sh: ");
-        write_all(STDOUT_FILENO, self.path.to_bytes());
-        write_all(STDOUT_FILENO, b": line too long\n");
+        err_write(b"sh: ");
+        err_write(self.path.to_bytes());
+        err_write(b": line too long\n");
     }
 
     /// Next line to execute: blank lines and `#` comments are skipped without
@@ -3487,10 +4242,27 @@ fn comment_len(line: &[u8]) -> usize {
                 i += 2;
                 continue;
             }
+            if b == b'$' && i + 1 < line.len() && line[i + 1] == b'(' {
+                if i + 2 < line.len() && line[i + 2] == b'(' {
+                    i = arith_end(line, i).unwrap_or(line.len());
+                } else {
+                    i = subst_end(line, i).unwrap_or(line.len());
+                }
+                continue;
+            }
             if b == b'"' {
                 double = false;
             }
             i += 1;
+            continue;
+        }
+        if b == b'$' && i + 1 < line.len() && line[i + 1] == b'(' {
+            if i + 2 < line.len() && line[i + 2] == b'(' {
+                i = arith_end(line, i).unwrap_or(line.len());
+            } else {
+                i = subst_end(line, i).unwrap_or(line.len());
+            }
+            in_word = true;
             continue;
         }
         match b {
@@ -3534,6 +4306,9 @@ const RT_OR: u8 = 3;
 const RT_BG: u8 = 4;
 const RT_PIPE: u8 = 5;
 const RT_REDIR: u8 = 6;
+const RT_LPAREN: u8 = 7;
+const RT_RPAREN: u8 = 8;
+const RT_DSEMI: u8 = 9;
 
 #[derive(Clone, Copy)]
 struct RawTok {
@@ -3560,6 +4335,9 @@ enum Kw {
     Done,
     While,
     Until,
+    Case,
+    Esac,
+    Dsemi,
 }
 
 /// Raw lexer for compound commands. It keeps quote/backslash bytes in the
@@ -3575,7 +4353,16 @@ fn raw_tokenize(src: &[u8], out: &mut [RawTok; MAX_RTOK]) -> Result<usize, &'sta
             continue;
         }
         let (kind, len) = match b {
-            b'\n' | b';' => (RT_SEP, 1usize),
+            b'\n' => (RT_SEP, 1usize),
+            b';' => {
+                if i + 1 < src.len() && src[i + 1] == b';' {
+                    (RT_DSEMI, 2usize)
+                } else {
+                    (RT_SEP, 1usize)
+                }
+            }
+            b'(' => (RT_LPAREN, 1),
+            b')' => (RT_RPAREN, 1),
             b'&' => {
                 if i + 1 < src.len() && src[i + 1] == b'&' {
                     (RT_AND, 2)
@@ -3592,7 +4379,7 @@ fn raw_tokenize(src: &[u8], out: &mut [RawTok; MAX_RTOK]) -> Result<usize, &'sta
             }
             b'<' => (RT_REDIR, 1),
             b'>' => {
-                if i + 1 < src.len() && src[i + 1] == b'>' {
+                if i + 1 < src.len() && (src[i + 1] == b'>' || src[i + 1] == b'&') {
                     (RT_REDIR, 2)
                 } else {
                     (RT_REDIR, 1)
@@ -3616,6 +4403,14 @@ fn raw_tokenize(src: &[u8], out: &mut [RawTok; MAX_RTOK]) -> Result<usize, &'sta
                             i += 2;
                             continue;
                         }
+                        if c == b'$' && i + 1 < src.len() && src[i + 1] == b'(' {
+                            if i + 2 < src.len() && src[i + 2] == b'(' {
+                                i = arith_end(src, i)?;
+                            } else {
+                                i = subst_end(src, i)?;
+                            }
+                            continue;
+                        }
                         if c == b'"' {
                             double = false;
                         }
@@ -3636,14 +4431,23 @@ fn raw_tokenize(src: &[u8], out: &mut [RawTok; MAX_RTOK]) -> Result<usize, &'sta
                         i += 2;
                         continue;
                     }
-                    if c == b'$' && i + 2 < src.len() && src[i + 1] == b'(' && src[i + 2] == b'(' {
-                        i = arith_end(src, i)?;
+                    if c == b'$' && i + 1 < src.len() && src[i + 1] == b'(' {
+                        if i + 2 < src.len() && src[i + 2] == b'(' {
+                            i = arith_end(src, i)?;
+                        } else {
+                            i = subst_end(src, i)?;
+                        }
+                        continue;
+                    }
+                    if c == b'(' && i + 1 < src.len() && src[i + 1] == b')' && i > start {
+                        i += 2;
                         continue;
                     }
                     if c == b'{' && i > start && src[i - 1] == b')' {
                         break;
                     }
-                    if c == b' '
+                    if c == b')'
+                        || c == b' '
                         || c == b'\t'
                         || c == b'\n'
                         || c == b';'
@@ -3706,6 +4510,8 @@ fn kw_at(src: &[u8], tok: RawTok) -> Option<Kw> {
         b"done" => Some(Kw::Done),
         b"while" => Some(Kw::While),
         b"until" => Some(Kw::Until),
+        b"case" => Some(Kw::Case),
+        b"esac" => Some(Kw::Esac),
         _ => None,
     }
 }
@@ -3715,7 +4521,7 @@ fn word_is(src: &[u8], tok: RawTok, want: &[u8]) -> bool {
 }
 
 fn is_list_op(kind: u8) -> bool {
-    matches!(kind, RT_SEP | RT_AND | RT_OR | RT_BG)
+    matches!(kind, RT_SEP | RT_AND | RT_OR | RT_BG | RT_DSEMI)
 }
 
 fn func_header_bool(w: &[u8]) -> bool {
@@ -3805,8 +4611,9 @@ fn find_func_close(
             return Err("syntax error\n");
         }
         match tok.kind {
-            RT_SEP | RT_AND | RT_OR | RT_BG | RT_PIPE => cmd_pos = true,
-            RT_REDIR => {}
+            RT_SEP | RT_AND | RT_OR | RT_BG | RT_PIPE | RT_DSEMI => cmd_pos = true,
+            RT_RPAREN => cmd_pos = true,
+            RT_REDIR | RT_LPAREN => {}
             RT_WORD if cmd_pos => {
                 let w = &src[tok.start as usize..tok.end as usize];
                 if w == b"}" {
@@ -3819,7 +4626,7 @@ fn find_func_close(
                     return Err("syntax error\n");
                 } else if let Some(k) = kw_at(src, tok) {
                     match k {
-                        Kw::Then | Kw::Elif | Kw::Else | Kw::Do => cmd_pos = true,
+                        Kw::Then | Kw::Elif | Kw::Else | Kw::Do | Kw::Case => cmd_pos = true,
                         _ => cmd_pos = false,
                     }
                 } else if func_header_bool(w) {
@@ -3840,7 +4647,7 @@ fn find_func_close(
 fn run_function(idx: usize, argv: &[&CStr]) -> u64 {
     let depth = func_depth();
     if depth >= MAX_FUNC_DEPTH {
-        puts("sh: too deeply nested\n");
+        err_puts("sh: too deeply nested\n");
         return 1;
     }
     let (fname, flen, body, blen) = {
@@ -3866,7 +4673,7 @@ fn run_function(idx: usize, argv: &[&CStr]) -> u64 {
     while k < frame.n as usize {
         let b = argv[k + 1].to_bytes();
         if b.len() > POS_ARG_MAX {
-            puts("sh: function argument too long\n");
+            err_puts("sh: function argument too long\n");
             return 1;
         }
         frame.lens[k] = b.len() as u16;
@@ -3884,14 +4691,14 @@ fn run_function(idx: usize, argv: &[&CStr]) -> u64 {
     match res {
         Err(msg) => {
             clear_control();
-            puts("sh: ");
-            puts(msg);
+            err_write(b"sh: ");
+            err_puts(msg);
             1
         }
         Ok(r) => {
             if r.stop.is_some() {
                 clear_control();
-                puts("sh: syntax error\n");
+                err_puts("sh: syntax error\n");
                 1
             } else if r.control {
                 let kind = control_kind();
@@ -3974,10 +4781,11 @@ fn scan_depth(src: &[u8], toks: &[RawTok]) -> (i32, bool) {
             cmd_pos = true;
         }
         match tok.kind {
-            RT_SEP | RT_AND | RT_OR | RT_BG | RT_PIPE => cmd_pos = true,
-            RT_REDIR => {}
+            RT_SEP | RT_AND | RT_OR | RT_BG | RT_PIPE | RT_DSEMI => cmd_pos = true,
+            RT_RPAREN => cmd_pos = true,
+            RT_REDIR | RT_LPAREN => {}
             RT_WORD if cmd_pos => match kw_at(src, tok) {
-                Some(Kw::If | Kw::For | Kw::While | Kw::Until) => {
+                Some(Kw::If | Kw::For | Kw::While | Kw::Until | Kw::Case) => {
                     kw_depth += 1;
                     saw = true;
                     cmd_pos = true;
@@ -3986,10 +4794,13 @@ fn scan_depth(src: &[u8], toks: &[RawTok]) -> (i32, bool) {
                     saw = true;
                     cmd_pos = true;
                 }
-                Some(Kw::Fi | Kw::Done) => {
+                Some(Kw::Fi | Kw::Done | Kw::Esac) => {
                     saw = true;
                     kw_depth -= 1;
                     cmd_pos = false;
+                }
+                Some(Kw::Dsemi) => {
+                    cmd_pos = true;
                 }
                 None => {
                     let w = &src[tok.start as usize..tok.end as usize];
@@ -4068,6 +4879,20 @@ fn run_list(
                 control: false,
             });
         }
+        if toks[i].kind == RT_DSEMI {
+            if stops.contains(&Kw::Dsemi) {
+                return Ok(ListRes {
+                    st,
+                    next: i,
+                    stop: Some(Kw::Dsemi),
+                    control: false,
+                });
+            }
+            return Err("syntax error\n");
+        }
+        if toks[i].kind == RT_LPAREN || toks[i].kind == RT_RPAREN {
+            return Err("syntax error\n");
+        }
         if let Some(k) = kw_at(src, toks[i]) {
             if stops.contains(&k) {
                 return Ok(ListRes {
@@ -4082,6 +4907,7 @@ fn run_list(
                 Kw::For => run_for(src, toks, i, end, nest, exec && run)?,
                 Kw::While => run_while(src, toks, i, false, end, nest, exec && run)?,
                 Kw::Until => run_while(src, toks, i, true, end, nest, exec && run)?,
+                Kw::Case => run_case(src, toks, i, end, nest, exec && run)?,
                 _ => return Err("syntax error\n"),
             };
             i = r.next;
@@ -4107,6 +4933,17 @@ fn run_list(
                     control: false,
                 });
             }
+            if toks[i].kind == RT_DSEMI {
+                if stops.contains(&Kw::Dsemi) {
+                    return Ok(ListRes {
+                        st,
+                        next: i,
+                        stop: Some(Kw::Dsemi),
+                        control: false,
+                    });
+                }
+                return Err("syntax error\n");
+            }
             let kind = toks[i].kind;
             match kind {
                 RT_SEP => {
@@ -4117,12 +4954,12 @@ fn run_list(
                     i += 1;
                     if i >= end
                         || toks[i].kind == RT_SEP
-                        || matches!(toks[i].kind, RT_AND | RT_OR | RT_BG)
+                        || matches!(toks[i].kind, RT_AND | RT_OR | RT_BG | RT_DSEMI)
                     {
                         return Err("syntax error\n");
                     }
                     if let Some(k2) = kw_at(src, toks[i]) {
-                        if !matches!(k2, Kw::If | Kw::For | Kw::While | Kw::Until) {
+                        if !matches!(k2, Kw::If | Kw::For | Kw::While | Kw::Until | Kw::Case) {
                             return Err("syntax error\n");
                         }
                     }
@@ -4157,6 +4994,17 @@ fn run_list(
                         control: false,
                     });
                 }
+                if toks[i].kind == RT_DSEMI {
+                    if stops.contains(&Kw::Dsemi) {
+                        return Ok(ListRes {
+                            st,
+                            next: i,
+                            stop: Some(Kw::Dsemi),
+                            control: false,
+                        });
+                    }
+                    return Err("syntax error\n");
+                }
                 let kind = toks[i].kind;
                 match kind {
                     RT_SEP => {
@@ -4167,12 +5015,12 @@ fn run_list(
                         i += 1;
                         if i >= end
                             || toks[i].kind == RT_SEP
-                            || matches!(toks[i].kind, RT_AND | RT_OR | RT_BG)
+                            || matches!(toks[i].kind, RT_AND | RT_OR | RT_BG | RT_DSEMI)
                         {
                             return Err("syntax error\n");
                         }
                         if let Some(k2) = kw_at(src, toks[i]) {
-                            if !matches!(k2, Kw::If | Kw::For | Kw::While | Kw::Until) {
+                            if !matches!(k2, Kw::If | Kw::For | Kw::While | Kw::Until | Kw::Case) {
                                 return Err("syntax error\n");
                             }
                         }
@@ -4220,6 +5068,17 @@ fn run_list(
                 control: false,
             });
         }
+        if toks[i].kind == RT_DSEMI {
+            if stops.contains(&Kw::Dsemi) {
+                return Ok(ListRes {
+                    st,
+                    next: i,
+                    stop: Some(Kw::Dsemi),
+                    control: false,
+                });
+            }
+            return Err("syntax error\n");
+        }
         let kind = toks[i].kind;
         match kind {
             RT_SEP => {
@@ -4237,18 +5096,345 @@ fn run_list(
                 i += 1;
                 if i >= end
                     || toks[i].kind == RT_SEP
-                    || matches!(toks[i].kind, RT_AND | RT_OR | RT_BG)
+                    || matches!(toks[i].kind, RT_AND | RT_OR | RT_BG | RT_DSEMI)
                 {
                     return Err("syntax error\n");
                 }
                 if let Some(k2) = kw_at(src, toks[i]) {
-                    if !matches!(k2, Kw::If | Kw::For | Kw::While | Kw::Until) {
+                    if !matches!(k2, Kw::If | Kw::For | Kw::While | Kw::Until | Kw::Case) {
                         return Err("syntax error\n");
                     }
                 }
                 run = if kind == RT_AND { st == 0 } else { st != 0 };
             }
             _ => return Err("syntax error\n"),
+        }
+    }
+}
+
+/// Expand one raw word (already isolated by the raw lexer) with the same
+/// quote/backslash/`$` rules as the simple-command tokenizer, producing bytes
+/// and a quoted-character mask. No pathname expansion and no field splitting.
+fn expand_word_masked(
+    raw: &[u8],
+    word: &mut [u8; WORD_BUF],
+    mask: &mut [bool; WORD_BUF],
+    wlen: &mut usize,
+) -> Result<(), &'static str> {
+    let mut i = 0usize;
+    let mut started = false;
+    while i < raw.len() {
+        match raw[i] {
+            b'\'' => {
+                started = true;
+                i += 1;
+                while i < raw.len() && raw[i] != b'\'' {
+                    word_push(word, mask, wlen, raw[i], true)?;
+                    i += 1;
+                }
+                if i == raw.len() {
+                    return Err("syntax error\n");
+                }
+                i += 1;
+            }
+            b'"' => {
+                started = true;
+                i += 1;
+                while i < raw.len() && raw[i] != b'"' {
+                    if raw[i] == b'\\' && i + 1 < raw.len() {
+                        let nx = raw[i + 1];
+                        if nx == b'$' || nx == b'"' || nx == b'\\' {
+                            word_push(word, mask, wlen, nx, true)?;
+                            i += 2;
+                        } else {
+                            word_push(word, mask, wlen, b'\\', true)?;
+                            i += 1;
+                        }
+                    } else if raw[i] == b'$' {
+                        i = expand_dollar(raw, i, word, mask, wlen, true, &mut started)?;
+                    } else {
+                        word_push(word, mask, wlen, raw[i], true)?;
+                        i += 1;
+                    }
+                }
+                if i == raw.len() {
+                    return Err("syntax error\n");
+                }
+                i += 1;
+            }
+            b'\\' => {
+                if i + 1 >= raw.len() {
+                    return Err("syntax error\n");
+                }
+                word_push(word, mask, wlen, raw[i + 1], true)?;
+                started = true;
+                i += 2;
+            }
+            b'$' => {
+                i = expand_dollar(raw, i, word, mask, wlen, false, &mut started)?;
+            }
+            b => {
+                word_push(word, mask, wlen, b, false)?;
+                started = true;
+                i += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Codepoint of one UTF-8 unit (malformed lead bytes use their byte value).
+fn unit_cp(unit: &[u8]) -> u32 {
+    match ulib::utf8_decode(unit) {
+        Some((cp, n)) if n == unit.len() => cp,
+        _ => unit.first().copied().unwrap_or(0) as u32,
+    }
+}
+
+/// Match one `[...]` bracket expression at `pat[start]` against one unit.
+/// Returns `(matched, index_after_close)` or `None` when there is no closing
+/// `]` (the caller treats `[` as a literal).
+fn class_match(pat: &[u8], pmask: &[bool], start: usize, unit: &[u8]) -> Option<(bool, usize)> {
+    let mut i = start + 1;
+    let mut neg = false;
+    if i < pat.len() && !pmask[i] && (pat[i] == b'!' || pat[i] == b'^') {
+        neg = true;
+        i += 1;
+    }
+    let cp = unit_cp(unit);
+    let mut matched = false;
+    let mut first = true;
+    while i < pat.len() {
+        let b = pat[i];
+        let quoted = pmask[i];
+        if b == b']' && !quoted && !first {
+            return Some((matched != neg, i + 1));
+        }
+        first = false;
+        // Parse one element (literal or range).
+        let alen = if quoted && b < 0x80 {
+            1
+        } else {
+            utf8_unit_len(&pat[i..])
+        };
+        let acp = unit_cp(&pat[i..i + alen]);
+        i += alen;
+        let mut is_range_end = false;
+        let mut bcp = 0u32;
+        if i < pat.len() && !pmask[i] && pat[i] == b'-' && i + 1 < pat.len() {
+            let nxt = i + 1;
+            if !(pat[nxt] == b']' && !pmask[nxt]) {
+                let blen = if pmask[nxt] && pat[nxt] < 0x80 {
+                    1
+                } else {
+                    utf8_unit_len(&pat[nxt..])
+                };
+                bcp = unit_cp(&pat[nxt..nxt + blen]);
+                i = nxt + blen;
+                is_range_end = true;
+            }
+        }
+        if is_range_end {
+            if cp >= acp && cp <= bcp {
+                matched = true;
+            }
+        } else if cp == acp {
+            matched = true;
+        }
+    }
+    None
+}
+
+/// Case-pattern match: `*`, `?` (one UTF-8 unit), bracket expressions, and
+/// quoted characters literal. Case-sensitive; bounded backtracking.
+fn case_match(pat: &[u8], pmask: &[bool], text: &[u8]) -> bool {
+    let mut p = 0usize;
+    let mut n = 0usize;
+    let mut star_p: Option<usize> = None;
+    let mut star_n = 0usize;
+    while n < text.len() {
+        if p < pat.len() {
+            let c = pat[p];
+            if c == b'*' && !pmask[p] {
+                while p < pat.len() && pat[p] == b'*' && !pmask[p] {
+                    p += 1;
+                }
+                star_p = Some(p);
+                star_n = n;
+                continue;
+            } else if c == b'?' && !pmask[p] {
+                p += 1;
+                n += utf8_unit_len(&text[n..]);
+                continue;
+            } else if c == b'[' && !pmask[p] {
+                let ulen = utf8_unit_len(&text[n..]);
+                if let Some((m, next)) = class_match(pat, pmask, p, &text[n..n + ulen]) {
+                    if m {
+                        p = next;
+                        n += ulen;
+                        continue;
+                    }
+                } else if pat[p] == text[n] {
+                    p += 1;
+                    n += 1;
+                    continue;
+                }
+            } else if pat[p] == text[n] {
+                p += 1;
+                n += 1;
+                continue;
+            }
+        }
+        if let Some(sp) = star_p {
+            if star_n >= text.len() {
+                return false;
+            }
+            star_n += utf8_unit_len(&text[star_n..]);
+            if star_n > text.len() {
+                return false;
+            }
+            n = star_n;
+            p = sp;
+            continue;
+        }
+        return false;
+    }
+    while p < pat.len() && pat[p] == b'*' && !pmask[p] {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+/// `case WORD in [(] PAT[|PAT]...) CMDS ;; ... esac`. No fallthrough
+/// (`;&`/`;;&` are rejected as syntax errors); clauses run in the current
+/// shell, so assignments/cd/functions persist.
+fn run_case(
+    src: &[u8],
+    toks: &[RawTok],
+    case_i: usize,
+    end: usize,
+    nest: u8,
+    exec: bool,
+) -> Result<BranchRes, &'static str> {
+    if nest >= MAX_NESTING {
+        return Err("too deeply nested\n");
+    }
+    let mut i = case_i + 1;
+    if i >= end || toks[i].kind != RT_WORD {
+        return Err("syntax error\n");
+    }
+    let word_tok = i;
+    i += 1;
+    while i < end && toks[i].kind == RT_SEP {
+        i += 1;
+    }
+    if i >= end || !word_is(src, toks[i], b"in") {
+        return Err("syntax error\n");
+    }
+    i += 1;
+    let mut case_word = [0u8; WORD_BUF];
+    let mut case_mask = [false; WORD_BUF];
+    let mut case_len = 0usize;
+    let mut word_ready = false;
+    let mut matched = false;
+    let mut result_st = 0u64;
+    loop {
+        while i < end && toks[i].kind == RT_SEP {
+            i += 1;
+        }
+        if i >= end {
+            return Err("syntax error\n");
+        }
+        if word_is(src, toks[i], b"esac") {
+            return Ok(BranchRes {
+                next: i + 1,
+                st: if exec { result_st } else { 0 },
+                control: false,
+            });
+        }
+        if toks[i].kind == RT_LPAREN {
+            i += 1;
+        }
+        let pat_start = i;
+        if i >= end || toks[i].kind != RT_WORD {
+            return Err("syntax error\n");
+        }
+        i += 1;
+        while i < end && toks[i].kind == RT_PIPE {
+            i += 1;
+            if i >= end || toks[i].kind != RT_WORD {
+                return Err("syntax error\n");
+            }
+            i += 1;
+        }
+        if i >= end || toks[i].kind != RT_RPAREN {
+            return Err("syntax error\n");
+        }
+        let rparen = i;
+        i += 1;
+        let body_start = i;
+        let sb = run_list(
+            src,
+            toks,
+            body_start,
+            end,
+            &[Kw::Dsemi, Kw::Esac],
+            nest + 1,
+            false,
+        )?;
+        let Some(stop_kw) = sb.stop else {
+            return Err("syntax error\n");
+        };
+        let body_end = sb.next;
+        if exec && !matched {
+            if !word_ready {
+                let wraw = &src[toks[word_tok].start as usize..toks[word_tok].end as usize];
+                let mut wlen = 0usize;
+                expand_word_masked(wraw, &mut case_word, &mut case_mask, &mut wlen)?;
+                case_len = wlen;
+                word_ready = true;
+            }
+            let mut j = pat_start;
+            let mut hit = false;
+            while j < rparen {
+                if toks[j].kind == RT_WORD {
+                    let praw = &src[toks[j].start as usize..toks[j].end as usize];
+                    let mut pw = [0u8; WORD_BUF];
+                    let mut pm = [false; WORD_BUF];
+                    let mut plen = 0usize;
+                    expand_word_masked(praw, &mut pw, &mut pm, &mut plen)?;
+                    if case_match(&pw[..plen], &pm, &case_word[..case_len]) {
+                        hit = true;
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if hit {
+                matched = true;
+                let r = run_list(src, toks, body_start, body_end, &[], nest + 1, true)?;
+                result_st = r.st;
+                set_status(result_st);
+                if r.control {
+                    return Ok(BranchRes {
+                        next: body_end + 1,
+                        st: result_st,
+                        control: true,
+                    });
+                }
+            }
+        }
+        if stop_kw == Kw::Dsemi {
+            i = body_end + 1;
+            continue;
+        } else if stop_kw == Kw::Esac {
+            return Ok(BranchRes {
+                next: body_end + 1,
+                st: if exec { result_st } else { 0 },
+                control: false,
+            });
+        } else {
+            return Err("syntax error\n");
         }
     }
 }
@@ -4459,7 +5645,7 @@ fn run_for(
     while k < nwords {
         let w = &word_buf[wstarts[k]..wends[k]];
         if !set_var(name, w) {
-            puts("sh: cannot assign variable\n");
+            err_puts("sh: cannot assign variable\n");
             st = 1;
             break;
         }
@@ -4609,6 +5795,413 @@ fn run_while(
     })
 }
 
+/// A source of physical shell lines: in-memory text (eval/command
+/// substitution) or a file read through a 1 KiB ScriptReader.
+#[allow(clippy::large_enum_variant)]
+enum LineSource<'a> {
+    Mem { data: &'a [u8], pos: usize },
+    File { sc: ScriptReader<'a> },
+}
+
+impl<'a> LineSource<'a> {
+    /// Next raw line (without LF; CR kept for Mem, stripped by ScriptReader)
+    /// into `out`; the bool is true when a file line was too long.
+    fn next_line(&mut self, out: &mut [u8; CMD_BUF]) -> Option<(usize, bool)> {
+        match self {
+            LineSource::Mem { data, pos } => {
+                if *pos >= data.len() {
+                    return None;
+                }
+                let start = *pos;
+                let mut end = start;
+                while end < data.len() && data[end] != b'\n' {
+                    end += 1;
+                }
+                let mut n = end - start;
+                let mut too = false;
+                if n > CMD_BUF {
+                    n = CMD_BUF;
+                    too = true;
+                }
+                out[..n].copy_from_slice(&data[start..start + n]);
+                *pos = if end < data.len() { end + 1 } else { end };
+                Some((n, too))
+            }
+            LineSource::File { sc } => {
+                let mut tmp = [0u8; LINE_BUF];
+                let (n, too) = sc.line(&mut tmp)?;
+                out[..n].copy_from_slice(&tmp[..n]);
+                Some((n, too))
+            }
+        }
+    }
+
+    fn too_long(&self) {
+        match self {
+            LineSource::Mem { .. } => err_puts("sh: eval: line too long\n"),
+            LineSource::File { sc } => {
+                err_write(b"sh: ");
+                err_write(sc.path.to_bytes());
+                err_puts(": line too long\n");
+            }
+        }
+    }
+}
+
+/// Execute one complete logical line (comment stripped, non-blank) that may
+/// be a simple list or a single-line compound command.
+fn exec_line_from_tokens(line: &[u8], rtoks: &[RawTok], ntoks: usize, preserve: bool) -> u64 {
+    let (depth, saw) = scan_depth(line, &rtoks[..ntoks]);
+    if !saw && depth <= 0 {
+        let mut list = [ListItem {
+            start: 0,
+            end: 0,
+            background: false,
+            next: Sep::End,
+        }; MAX_LIST];
+        let nlist = match split_list(line, &mut list) {
+            Ok(n) => n,
+            Err(msg) => {
+                err_write(b"sh: ");
+                err_puts(msg);
+                return 1;
+            }
+        };
+        if nlist == 0 {
+            return status();
+        }
+        let mut st = status();
+        let mut j = 0;
+        while j < nlist {
+            let item = &list[j];
+            let run = j == 0
+                || match list[j - 1].next {
+                    Sep::Semi => true,
+                    Sep::And => st == 0,
+                    Sep::Or => st != 0,
+                    Sep::End => false,
+                };
+            if run {
+                st = run_command(&line[item.start..item.end], item.background);
+                set_status(st);
+                if control_kind() != 0 {
+                    break;
+                }
+            }
+            j += 1;
+        }
+        st
+    } else {
+        run_compound_ctx(line, &rtoks[..ntoks], preserve)
+    }
+}
+
+/// `run_compound` for eval/source/substitution: `preserve` keeps the caller's
+/// loop depth and pending control state (so `eval break` or a sourced
+/// script's `break` reaches the enclosing loop); false is a subshell-like
+/// fresh context.
+fn run_compound_ctx(src: &[u8], toks: &[RawTok], preserve: bool) -> u64 {
+    let saved_depth = loop_depth();
+    if !preserve {
+        clear_control();
+        set_loop_depth(0);
+    }
+    let res = run_list(src, toks, 0, toks.len(), &[], 0, true);
+    if !preserve {
+        set_loop_depth(saved_depth);
+    }
+    match res {
+        Ok(r) => {
+            if r.stop.is_some() {
+                err_puts("sh: syntax error\n");
+                1
+            } else {
+                r.st
+            }
+        }
+        Err(msg) => {
+            err_write(b"sh: ");
+            err_puts(msg);
+            1
+        }
+    }
+}
+
+/// Execute all lines from `src` (eval/source/command substitution body),
+/// reusing the main loop's comment stripping and compound accumulation.
+fn run_text_source(src: &mut LineSource, preserve: bool, consume_return: bool) -> u64 {
+    let mut st = 0u64;
+    let mut line_buf = [0u8; CMD_BUF];
+    let mut cmd_buf = [0u8; CMD_BUF];
+    let mut rtoks = [NO_RTOK; MAX_RTOK];
+    loop {
+        let len;
+        loop {
+            match src.next_line(&mut line_buf) {
+                None => return st,
+                Some((n, too)) => {
+                    if too {
+                        src.too_long();
+                        continue;
+                    }
+                    let clen = comment_len(&line_buf[..n]);
+                    if is_blank(&line_buf[..clen]) {
+                        continue;
+                    }
+                    len = clen;
+                    break;
+                }
+            }
+        }
+        let ntoks = match raw_tokenize(&line_buf[..len], &mut rtoks) {
+            Ok(n) => n,
+            Err(msg) => {
+                err_write(b"sh: ");
+                err_puts(msg);
+                set_status(1);
+                st = 1;
+                continue;
+            }
+        };
+        let (depth, saw) = scan_depth(&line_buf[..len], &rtoks[..ntoks]);
+        if !saw && depth <= 0 {
+            st = exec_line_from_tokens(&line_buf[..len], &rtoks, ntoks, preserve);
+            set_status(st);
+        } else {
+            if len + 1 > MAX_CMD {
+                err_puts("sh: command too long\n");
+                set_status(1);
+                st = 1;
+                continue;
+            }
+            cmd_buf[..len].copy_from_slice(&line_buf[..len]);
+            cmd_buf[len] = b'\n';
+            let mut cmd_len = len + 1;
+            let mut last_ntoks = ntoks;
+            let mut aborted = false;
+            loop {
+                last_ntoks = match raw_tokenize(&cmd_buf[..cmd_len], &mut rtoks) {
+                    Ok(n) => n,
+                    Err(msg) => {
+                        err_write(b"sh: ");
+                        err_puts(msg);
+                        set_status(1);
+                        st = 1;
+                        aborted = true;
+                        break;
+                    }
+                };
+                let (d, _) = scan_depth(&cmd_buf[..cmd_len], &rtoks[..last_ntoks]);
+                if d <= 0 {
+                    break;
+                }
+                match src.next_line(&mut line_buf) {
+                    None => {
+                        err_puts("sh: syntax error\n");
+                        set_status(1);
+                        st = 1;
+                        aborted = true;
+                        break;
+                    }
+                    Some((n, too)) => {
+                        if too {
+                            src.too_long();
+                            continue;
+                        }
+                        let clen = comment_len(&line_buf[..n]);
+                        if is_blank(&line_buf[..clen]) {
+                            continue;
+                        }
+                        if cmd_len + clen + 1 > MAX_CMD {
+                            err_puts("sh: command too long\n");
+                            set_status(1);
+                            st = 1;
+                            aborted = true;
+                            break;
+                        }
+                        cmd_buf[cmd_len..cmd_len + clen].copy_from_slice(&line_buf[..clen]);
+                        cmd_len += clen;
+                        cmd_buf[cmd_len] = b'\n';
+                        cmd_len += 1;
+                    }
+                }
+            }
+            if aborted {
+                continue;
+            }
+            st = run_compound_ctx(&cmd_buf[..cmd_len], &rtoks[..last_ntoks], preserve);
+            set_status(st);
+        }
+        if control_kind() != 0 {
+            if control_kind() == CONTROL_RETURN && consume_return {
+                let v = control_levels();
+                clear_control();
+                set_status(v);
+                return v;
+            }
+            return st;
+        }
+    }
+}
+
+/// Run `$(...)` in a forked child, capture stdout (stderr passes through),
+/// strip trailing newlines and return (length, child status).
+fn capture_command_subst(
+    inner: &[u8],
+    out: &mut [u8; SUBST_MAX],
+) -> Result<(usize, u64), &'static str> {
+    let Some((rd, wr)) = pipe_flags(O_CLOEXEC) else {
+        return Err("cannot create a pipe\n");
+    };
+    let child = fork();
+    if child < 0 {
+        close(rd);
+        close(wr);
+        return Err("cannot fork\n");
+    }
+    if child == 0 {
+        close(rd);
+        dup2(wr, STDOUT_FILENO);
+        close(wr);
+        set_pipeline_child();
+        set_diag_stderr();
+        set_subst_depth(subst_depth() + 1);
+        set_loop_depth(0);
+        clear_control();
+        let mut src = LineSource::Mem {
+            data: inner,
+            pos: 0,
+        };
+        let mut st = run_text_source(&mut src, false, false);
+        if control_kind() == CONTROL_RETURN {
+            st = control_levels();
+        }
+        clear_control();
+        exit(st)
+    }
+    close(wr);
+    let mut stored = 0usize;
+    let mut overflow = false;
+    let mut nul = false;
+    let mut read_err = false;
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = read(rd, &mut buf);
+        if n < 0 {
+            read_err = true;
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        let mut k = 0;
+        while k < n as usize {
+            let b = buf[k];
+            if b == 0 {
+                nul = true;
+            } else if stored < SUBST_MAX {
+                out[stored] = b;
+                stored += 1;
+            } else if b != b'\n' {
+                overflow = true;
+            }
+            k += 1;
+        }
+    }
+    close(rd);
+    let mut stbuf = 0u64;
+    let r = wait_flags(child as u64, Some(&mut stbuf), 0);
+    let status = if r == child as i64 { stbuf } else { 1 };
+    if read_err {
+        return Err("command substitution: read error\n");
+    }
+    if overflow {
+        return Err("command substitution too long\n");
+    }
+    if nul {
+        return Err("command substitution: NUL byte\n");
+    }
+    while stored > 0 && out[stored - 1] == b'\n' {
+        stored -= 1;
+    }
+    Ok((stored, status))
+}
+
+fn run_eval(argv: &[&CStr]) -> u64 {
+    if argv.len() == 1 {
+        return 0;
+    }
+    let mut buf = [0u8; CMD_BUF];
+    let mut len = 0usize;
+    let mut i = 1usize;
+    while i < argv.len() {
+        if i > 1 {
+            if len >= MAX_CMD {
+                err_puts("sh: eval: command too long\n");
+                return 1;
+            }
+            buf[len] = b' ';
+            len += 1;
+        }
+        let a = argv[i].to_bytes();
+        if len + a.len() > MAX_CMD {
+            err_puts("sh: eval: command too long\n");
+            return 1;
+        }
+        buf[len..len + a.len()].copy_from_slice(a);
+        len += a.len();
+        i += 1;
+    }
+    let mut src = LineSource::Mem {
+        data: &buf[..len],
+        pos: 0,
+    };
+    run_text_source(&mut src, true, false)
+}
+
+fn run_source(cmd: &[u8], argv: &[&CStr]) -> u64 {
+    if argv.len() != 2 {
+        err_write(b"sh: ");
+        err_write(cmd);
+        err_puts(": usage: source FILE\n");
+        return 1;
+    }
+    if source_depth() >= SOURCE_MAX {
+        report(cmd, "too deeply nested\n");
+        return 1;
+    }
+    let path = argv[1];
+    let mut st = Stat { size: 0, kind: 0 };
+    if stat(path, &mut st) < 0 {
+        report_arg(cmd, path.to_bytes(), "not found\n");
+        return 1;
+    }
+    if st.kind == KIND_DIR as u64 {
+        report_arg(cmd, path.to_bytes(), "is a directory\n");
+        return 1;
+    }
+    let fd = open_cstr(path, O_RDONLY | O_CLOEXEC);
+    if fd < 0 {
+        report_arg(cmd, path.to_bytes(), "cannot open\n");
+        return 1;
+    }
+    source_push(func_depth());
+    let mut src = LineSource::File {
+        sc: ScriptReader {
+            fd: fd as u64,
+            path,
+            buf: [0; SCRIPT_CHUNK],
+            pos: 0,
+            len: 0,
+            eof: false,
+        },
+    };
+    let res = run_text_source(&mut src, true, true);
+    source_pop();
+    let _ = close(fd as u64);
+    res
+}
+
 fn run_compound(src: &[u8], toks: &[RawTok]) -> u64 {
     clear_control();
     let saved_depth = loop_depth();
@@ -4619,15 +6212,15 @@ fn run_compound(src: &[u8], toks: &[RawTok]) -> u64 {
     match res {
         Ok(r) => {
             if r.stop.is_some() {
-                puts("sh: syntax error\n");
+                err_puts("sh: syntax error\n");
                 1
             } else {
                 r.st
             }
         }
         Err(msg) => {
-            puts("sh: ");
-            puts(msg);
+            err_write(b"sh: ");
+            err_puts(msg);
             1
         }
     }
@@ -4638,11 +6231,12 @@ fn run_command(raw: &[u8], background: bool) -> u64 {
     let mut tok_buf = [0u8; TOK_BUF];
     let mut starts = [0usize; MAX_TOK];
     let mut ends = [0usize; MAX_TOK];
+    clear_subst_status();
     let mut ntok = match tokenize(raw, &mut tok_buf, &mut starts, &mut ends) {
         Ok(n) => n,
         Err(msg) => {
-            puts("sh: ");
-            puts(msg);
+            err_write(b"sh: ");
+            err_puts(msg);
             return 1;
         }
     };
@@ -4650,18 +6244,25 @@ fn run_command(raw: &[u8], background: bool) -> u64 {
         return 0;
     }
     match apply_assignments(&tok_buf, &mut starts, &mut ends, &mut ntok) {
-        Some(true) => return status(),
+        Some(true) => {
+            if subst_seen() {
+                let s = subst_status();
+                set_status(s);
+                return s;
+            }
+            return status();
+        }
         Some(false) => {}
         None => {
-            puts("sh: cannot assign variable\n");
+            err_puts("sh: cannot assign variable\n");
             return 1;
         }
     }
     match parse(&tok_buf, &starts, &ends, ntok) {
         Ok(p) => run_line(&tok_buf, &starts, &ends, &p, background),
         Err(msg) => {
-            puts("sh: ");
-            puts(msg);
+            err_write(b"sh: ");
+            err_puts(msg);
             1
         }
     }
@@ -4717,6 +6318,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     });
     load_config();
     if script.is_none() {
+        maybe_start_supervisor(true);
         puts("sh: type 'help' for commands, 'exit' for the kernel shell\n");
     }
     loop {
@@ -4725,11 +6327,13 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             Some(sc) => match sc.next_visible_line(&mut buf) {
                 Some(n) => n,
                 None => {
-                    // EOF ends the script with status 0. `exit` is a builtin
-                    // and terminates before this point, so it prints no done
-                    // marker.
+                    // EOF ends the script with the last executed command's
+                    // status (0 when none ran / all succeeded). `exit` is a
+                    // builtin that terminates before this point, so it wins
+                    // and prints no done marker.
+                    let st = status();
                     script_done(sc.path);
-                    sh_quit(0)
+                    sh_quit(st)
                 }
             },
             None => {
@@ -4748,8 +6352,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         let elen = match history_expand(&buf[..clen], &mut expanded) {
             Ok(n) => n,
             Err(msg) => {
-                puts("sh: ");
-                puts(msg);
+                err_write(b"sh: ");
+                err_puts(msg);
                 set_status(1);
                 continue;
             }
@@ -4760,8 +6364,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         let mut ntoks = match raw_tokenize(&expanded[..elen], &mut rtoks) {
             Ok(n) => n,
             Err(msg) => {
-                puts("sh: ");
-                puts(msg);
+                err_write(b"sh: ");
+                err_puts(msg);
                 set_status(1);
                 continue;
             }
@@ -4773,8 +6377,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             let nlist = match split_list(&expanded[..elen], &mut list) {
                 Ok(n) => n,
                 Err(msg) => {
-                    puts("sh: ");
-                    puts(msg);
+                    err_write(b"sh: ");
+                    err_puts(msg);
                     set_status(1);
                     continue;
                 }
@@ -4803,7 +6407,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         }
         // Compound command (possibly continued over more physical lines).
         if elen + 1 > MAX_CMD {
-            puts("sh: command too long\n");
+            err_puts("sh: command too long\n");
             set_status(1);
             continue;
         }
@@ -4815,8 +6419,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             ntoks = match raw_tokenize(&cmd_buf[..cmd_len], &mut rtoks) {
                 Ok(n) => n,
                 Err(msg) => {
-                    puts("sh: ");
-                    puts(msg);
+                    err_write(b"sh: ");
+                    err_puts(msg);
                     set_status(1);
                     aborted = true;
                     break;
@@ -4830,7 +6434,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                 Some(sc) => match sc.next_visible_line(&mut buf) {
                     Some(n) => n,
                     None => {
-                        puts("sh: syntax error\n");
+                        err_puts("sh: syntax error\n");
                         set_status(1);
                         script_done(sc.path);
                         sh_quit(1);
@@ -4845,7 +6449,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                             break;
                         }
                         Input::Eof => {
-                            puts("sh: syntax error\n");
+                            err_puts("sh: syntax error\n");
                             set_status(1);
                             sh_quit(1);
                         }
@@ -4859,8 +6463,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             let cel = match history_expand(&buf[..cclen], &mut expanded) {
                 Ok(n) => n,
                 Err(msg) => {
-                    puts("sh: ");
-                    puts(msg);
+                    err_write(b"sh: ");
+                    err_puts(msg);
                     set_status(1);
                     aborted = true;
                     break;
@@ -4870,7 +6474,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                 hist_add(&expanded[..cel]);
             }
             if cmd_len + cel + 1 > MAX_CMD {
-                puts("sh: command too long\n");
+                err_puts("sh: command too long\n");
                 set_status(1);
                 aborted = true;
                 break;

@@ -17,7 +17,7 @@ use crate::paging::{self, NX, PCD, PRESENT, WRITABLE};
 use crate::pci::{read as pci_read, write as pci_write};
 use crate::print;
 use common::PHYSMAP_BASE;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Fixed kernel virtual window for the 4 KiB AHCI ABAR (above the heap).
 const ABAR_VIRT: u64 = 0xffff_ffff_c000_0000;
@@ -30,6 +30,8 @@ const MAX_SECTORS: usize = 256;
 const SPIN_LIMIT: u64 = 50_000_000;
 
 static READY: AtomicBool = AtomicBool::new(false);
+/// Device sector count from IDENTIFY (0 until a successful IDENTIFY).
+static TOTAL_SECTORS: AtomicU64 = AtomicU64::new(0);
 /// Completion by MSI + hlt (true) or by polling (false).
 static IRQ_MODE: AtomicBool = AtomicBool::new(false);
 /// PxIS bits collected by `on_irq` since the last `issue` started.
@@ -107,6 +109,11 @@ fn alias(phys: u64) -> *mut u8 {
 /// Public readiness for shell error messages.
 pub fn present() -> bool {
     READY.load(Ordering::Relaxed)
+}
+
+/// Total disk sectors reported by IDENTIFY DEVICE (0 when unknown).
+pub fn sectors() -> u64 {
+    TOTAL_SECTORS.load(Ordering::Relaxed)
 }
 
 /// Enumerate, map the ABAR, bring up port 0, run IDENTIFY once.
@@ -216,6 +223,7 @@ pub fn init() {
         READY.store(true, Ordering::Relaxed);
         let words = unsafe { core::slice::from_raw_parts(alias(id) as *const u16, 256) };
         let sectors = words[61] as u32 * 65536 + words[60] as u32;
+        TOTAL_SECTORS.store(sectors as u64, Ordering::Relaxed);
         let mut model = alloc::string::String::new();
         for w in &words[27..47] {
             for b in w.to_be_bytes() {

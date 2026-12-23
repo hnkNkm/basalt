@@ -8,14 +8,15 @@
 //! 16384 bytes). Reads copy from the snapshot and never regenerate. Listings
 //! add the live pids to the four fixed names.
 
-use crate::process::{proc_info, proc_snapshot, ProcInfo, MAX_PROCS};
+use crate::process::{proc_info, proc_snapshot, try_current_pid, ProcInfo, MAX_PROCS};
 use crate::vfs::VfsError;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
+use kcore::path::{comm_str, COMM_MAX};
 
-/// Enough for 16 `ps` lines (~50 B each) or one status line plus slack.
-pub const BUF_CAP: usize = 1024;
+/// Enough for 16 `ps` lines with 15-byte process names plus slack.
+pub const BUF_CAP: usize = 1536;
 
 pub struct Snapshot {
     buf: Vec<u8>,
@@ -76,58 +77,66 @@ fn ps(out: &mut Out) {
         pid: 0,
         ppid: 0,
         pgid: 0,
+        comm: [0; COMM_MAX],
         state: 0,
         cpu: 0xff,
     }; MAX_PROCS];
     let n = proc_snapshot(&mut infos);
     for info in &infos[..n] {
+        let name = comm_str(&info.comm);
         let _ = match cpu_num(info.cpu) {
             Some(cpu) => writeln!(
                 out,
-                "pid {} ppid {} pgid {} state {} cpu {} name ?",
+                "pid {} ppid {} pgid {} state {} cpu {} name {}",
                 info.pid,
                 info.ppid,
                 info.pgid,
                 state_name(info.state),
-                cpu
+                cpu,
+                name
             ),
             None => writeln!(
                 out,
-                "pid {} ppid {} pgid {} state {} cpu - name ?",
+                "pid {} ppid {} pgid {} state {} cpu - name {}",
                 info.pid,
                 info.ppid,
                 info.pgid,
-                state_name(info.state)
+                state_name(info.state),
+                name
             ),
         };
     }
 }
 
 fn status(out: &mut Out, info: &ProcInfo) {
+    let name = comm_str(&info.comm);
     let _ = match cpu_num(info.cpu) {
         Some(cpu) => writeln!(
             out,
-            "pid {} ppid {} pgid {} state {} cpu {}",
+            "pid {} ppid {} pgid {} state {} cpu {} name {}",
             info.pid,
             info.ppid,
             info.pgid,
             state_name(info.state),
-            cpu
+            cpu,
+            name
         ),
         None => writeln!(
             out,
-            "pid {} ppid {} pgid {} state {} cpu -",
+            "pid {} ppid {} pgid {} state {} cpu - name {}",
             info.pid,
             info.ppid,
             info.pgid,
-            state_name(info.state)
+            state_name(info.state),
+            name
         ),
     };
 }
 
-/// The four fixed names followed by live pids in ascending order.
+/// The fixed names (including `self`) followed by live pids in ascending
+/// order.
 pub fn list() -> Vec<(String, u32, bool)> {
-    let mut out: Vec<(String, u32, bool)> = ["meminfo", "uptime", "ps", "dmesg"]
+    let mut out: Vec<(String, u32, bool)> = ["meminfo", "uptime", "ps", "dmesg", "self"]
         .iter()
         .map(|name| (String::from(*name), 0, false))
         .collect();
@@ -135,6 +144,7 @@ pub fn list() -> Vec<(String, u32, bool)> {
         pid: 0,
         ppid: 0,
         pgid: 0,
+        comm: [0; COMM_MAX],
         state: 0,
         cpu: 0xff,
     }; MAX_PROCS];
@@ -174,6 +184,11 @@ pub fn list() -> Vec<(String, u32, bool)> {
 pub fn lookup(name: &str) -> Option<(u64, bool)> {
     match name {
         "meminfo" | "uptime" | "ps" | "dmesg" => Some((0, false)),
+        "self" => {
+            let pid = try_current_pid()?;
+            proc_info(pid)?;
+            Some((0, false))
+        }
         _ => {
             let pid = name.parse::<u64>().ok()?;
             proc_info(pid)?;
@@ -209,6 +224,11 @@ pub fn open(name: &str) -> Result<Snapshot, VfsError> {
             let _ = writeln!(out, "up {}.{:02} s", s, cs);
         }
         "ps" => ps(&mut out),
+        "self" => {
+            let pid = try_current_pid().ok_or(VfsError::NotFound)?;
+            let info = proc_info(pid).ok_or(VfsError::NotFound)?;
+            status(&mut out, &info);
+        }
         _ => {
             let pid = name.parse::<u64>().map_err(|_| VfsError::NotFound)?;
             let info = proc_info(pid).ok_or(VfsError::NotFound)?;

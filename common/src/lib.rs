@@ -229,7 +229,7 @@ pub const SYS_GETCWD: u64 = 30;
 pub const CWD_MAX: usize = 255;
 
 /// `sigaction(sig, handler, restorer)`: set the disposition of `sig`
-/// (`SIG_HUP`, `SIGINT`, `SIGUSR1`, `SIGTERM`, `SIGCHLD`, `SIGCONT`,
+/// (`SIG_HUP`, `SIGINT`, `SIGPIPE`, `SIGALRM`, `SIGUSR1`, `SIGTERM`, `SIGCHLD`, `SIGCONT`,
 /// `SIGTSTP`, `SIGTTIN`, `SIGTTOU`; `SIGKILL`, `SIGSTOP` and unknown numbers are -1). `handler` is `SIG_DFL` (0), `SIG_IGN` (1) or the user address of
 /// `extern "C" fn(signo)`; for a real handler `restorer` is the user address
 /// of the trampoline that executes `SYS_SIGRETURN` (the handler's return
@@ -407,6 +407,12 @@ pub const SIG_HUP: u64 = 1;
 pub const SIGINT: u64 = 2;
 pub const SIGKILL: u64 = 9;
 pub const SIGUSR1: u64 = 10;
+/// Broken pipe / socket peer gone; default terminates (141). Generated on a
+/// pipe write with no reader; with a handler or `SIG_IGN` the write returns
+/// -1.
+pub const SIGPIPE: u64 = 13;
+/// Alarm timer expired (`SYS_ALARM`); default terminates (142).
+pub const SIGALRM: u64 = 14;
 pub const SIGTERM: u64 = 15;
 pub const SIGCHLD: u64 = 17;
 /// Continue a stopped process (default: continue, otherwise discard).
@@ -565,6 +571,39 @@ pub struct Stat {
 }
 
 const _: () = assert!(core::mem::size_of::<Stat>() == 16);
+
+/// Result of `SYS_STATX`: 24 bytes, `repr(C)`, no padding. `mtime` is UTC
+/// Unix epoch seconds; FAT timestamps have 2-second granularity and assume
+/// UTC. A filesystem without timestamps (devfs/procfs, the FAT root, or a
+/// malformed DOS date) reports 0.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Statx {
+    /// File size in bytes (0 for directories).
+    pub size: u64,
+    /// `KIND_FILE` or `KIND_DIR` (widened).
+    pub kind: u64,
+    /// Modification time in UTC Unix seconds (0 = no timestamp).
+    pub mtime: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<Statx>() == 24);
+const _: () = assert!(core::mem::align_of::<Statx>() == 8);
+
+/// Result of `SYS_FS_INFO`: 24 bytes, `repr(C)`, no padding. Root FAT
+/// capacity in bytes, computed from the BPB cluster count and the in-memory
+/// FAT (a cluster is free when its entry is 0); `used_bytes` is total minus
+/// free, so reserved/bad clusters count as used.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FsInfo {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub used_bytes: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<FsInfo>() == 24);
+const _: () = assert!(core::mem::align_of::<FsInfo>() == 8);
 
 /// `ioctl` requests for the console tty (Linux x86_64 values).
 /// `TCGETS`/`TCSETS` copy one [`Termios`] through the user pointer `arg`.
@@ -1552,6 +1591,84 @@ pub const SYS_POWEROFF: u64 = 61;
 /// timeout expires; returns 0 on reply, -1 on timeout/error (any process;
 /// single-user no permission model).
 pub const SYS_PING: u64 = 62;
+/// `net_mac(buf)`: copy the active NIC's 6-byte MAC address into the
+/// writable 6-byte user buffer `rdi` and return 0. Returns -1 when the
+/// pointer is not writable user memory, the interface is unconfigured/
+/// unsupported, or there is no NIC (`NET=0`). MAC addresses are not exposed
+/// through `SYS_NET_CONFIG`.
+pub const SYS_NET_MAC: u64 = 63;
+/// `statx(path, out)`: extended stat. `rdi` = NUL-terminated path, `rsi` =
+/// writable user pointer to a [`Statx`] (24 bytes). The output pointer is
+/// validated before any filesystem work. Returns 0 or `u64::MAX` (missing
+/// path, bad pointer). FAT reports the entry's modify timestamp as UTC Unix
+/// seconds (2-second DOS granularity; invalid/zero DOS dates report 0).
+/// Tmpfs reports its inode mtime (set on create/write/truncate and by
+/// `SYS_UTIME`); procfs, devfs, the FAT root and mount points report 0.
+pub const SYS_STATX: u64 = 64;
+/// `utime(path, unix_secs)`: set the modify time of a regular file to UTC
+/// Unix seconds. FAT stores the modify date/time (2-second granularity,
+/// clamped to 1980-01-01..2107-12-31 23:59:58) and the modify/access date,
+/// flushes it through the FAT transaction and `FLUSH CACHE`; tmpfs updates
+/// the inode mtime. Directories, mount points, devices, procfs, the FAT root
+/// and missing paths return `u64::MAX` (tmpfs directories too). Returns 0 on
+/// success. An open writable FAT node's later close/commit stamps the time
+/// of that commit.
+pub const SYS_UTIME: u64 = 65;
+/// `fs_info(out)`: copy root-FAT capacity into a [`FsInfo`] (24 bytes) at
+/// the writable user pointer `rdi`. The free count is computed by scanning
+/// the in-memory FAT under the BKL (O(clusters), acceptable for `df`); a
+/// missing root FAT or bad pointer returns `u64::MAX`. Returns 0 on success.
+pub const SYS_FS_INFO: u64 = 66;
+/// `alarm(seconds)`: arm the per-process alarm timer for `seconds` seconds
+/// (0 cancels; values above `u32::MAX` are clamped). On expiry `SIGALRM` is
+/// posted once. Returns the remaining seconds of the previous alarm (0 when
+/// none was armed), rounded up. The alarm is cleared in a `fork` child and is
+/// preserved across `exec`.
+pub const SYS_ALARM: u64 = 67;
+/// `poll(fds, nfds, timeout_ms)`: POSIX-style readiness poll over up to
+/// [`MAX_POLL_FDS`] [`PollFd`] records (`nfds` 0..=16). `timeout_ms` is a
+/// signed value in `rdx`: -1 waits forever, 0 returns at once, >0 rounds up
+/// to timer ticks, and any other negative value is -1. The whole array is
+/// validated read/write before any work; `revents` is written back for every
+/// entry. Returns the number of entries with a nonzero `revents`, 0 on
+/// timeout, or -1 on bad arguments. Readiness never consumes data or a
+/// connection; a blocked poll is interrupted by an unblocked signal (the
+/// handler runs and the poll restarts with its original deadline).
+pub const SYS_POLL: u64 = 68;
+
+/// DHCP lease default (seconds) used when a server omits option 51.
+pub const DHCP_DEFAULT_LEASE_SECS: u32 = 86_400;
+
+/// Effective DHCP renewal timers in seconds: `(T1, T2)` from the lease time
+/// and options 58 (T1) / 59 (T2), with 0 meaning "option absent". Defaults are
+/// T1 = lease / 2 and T2 = 7/8 lease; T2 is clamped to the lease and T1 to T2
+/// (T1 is at least 1 s for a positive lease). A zero lease yields `(0, 0)`.
+pub const fn dhcp_lease_timers(lease: u32, t1_opt: u32, t2_opt: u32) -> (u32, u32) {
+    if lease == 0 {
+        return (0, 0);
+    }
+    let mut t2 = if t2_opt != 0 {
+        t2_opt
+    } else {
+        // floor(lease * 7 / 8) without overflowing u32 at large leases
+        let eighth = lease / 8 + if lease & 7 != 0 { 1 } else { 0 };
+        lease - eighth
+    };
+    if t2 > lease {
+        t2 = lease;
+    }
+    if t2 == 0 {
+        t2 = 1;
+    }
+    let mut t1 = if t1_opt != 0 { t1_opt } else { lease / 2 };
+    if t1 == 0 {
+        t1 = 1;
+    }
+    if t1 > t2 {
+        t1 = t2;
+    }
+    (t1, t2)
+}
 
 /// `SOCK_STREAM`: TCP stream socket type (`SYS_SOCKET`, P13).
 pub const SOCK_STREAM: u64 = 1;
@@ -1617,3 +1734,30 @@ pub struct WaitSpec {
     pub id: u64,
 }
 const _: () = assert!(core::mem::size_of::<WaitSpec>() == 16);
+
+/// One `SYS_POLL` record (Linux-compatible layout, 8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PollFd {
+    /// Descriptor (negative values are ignored and get `revents = 0`).
+    pub fd: i32,
+    /// Requested events (`POLLIN`/`POLLOUT`).
+    pub events: i16,
+    /// Returned readiness (`POLLIN`, `POLLOUT`, `POLLERR`, `POLLHUP`,
+    /// `POLLNVAL`).
+    pub revents: i16,
+}
+const _: () = assert!(core::mem::size_of::<PollFd>() == 8);
+const _: () = assert!(core::mem::align_of::<PollFd>() == 4);
+/// Maximum number of descriptors one `SYS_POLL` call accepts.
+pub const MAX_POLL_FDS: usize = 16;
+/// `poll` readiness bit: data (or EOF/error) may be read.
+pub const POLLIN: i16 = 1;
+/// `poll` readiness bit: writing will not block.
+pub const POLLOUT: i16 = 4;
+/// `poll` error condition (broken pipe/peer closed for writing).
+pub const POLLERR: i16 = 8;
+/// `poll` hangup (read EOF / peer closed).
+pub const POLLHUP: i16 = 0x10;
+/// `poll` invalid descriptor.
+pub const POLLNVAL: i16 = 0x20;

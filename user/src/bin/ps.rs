@@ -1,12 +1,12 @@
 //! `ps`: list live processes from `/proc/ps`.
 //!
-//! Reads `/proc/ps` (format `pid N ppid N pgid N state S cpu C|- name ?`)
+//! Reads `/proc/ps` (format `pid N ppid N pgid N state S cpu C|- name NAME`)
 //! and prints a table with the header
 //! `PID PPID PGID STATE CPU NAME` (PID, PPID, PGID right-aligned in 5/5/5
-//! columns, STATE left in 5, CPU right in 3, then NAME). The key/value pairs
-//! are parsed from each line; any missing field (including NAME, which procfs
-//! currently always reports as `?`) prints as `?`. Lines are bounded by a
-//! 4 KiB read buffer. A failed open/read of `/proc/ps` prints
+//! columns, STATE left in 5, CPU right in 3, then NAME = the executable
+//! basename from the process's `comm`). The key/value pairs are parsed from
+//! each line; a missing field prints as `?`. Lines are bounded by a 4 KiB
+//! read buffer. A failed open/read of `/proc/ps` prints
 //! `ps: /proc/ps: cannot read` on stderr and exits 1; success exits 0.
 
 #![no_std]

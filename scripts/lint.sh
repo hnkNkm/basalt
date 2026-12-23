@@ -14,3 +14,5 @@ cargo clippy --release -p kernel --target x86_64-os -- -D warnings
 cargo clippy --release -p user --target x86_64-user -- -D warnings
 cargo clippy -Zbuild-std= --target "$HOST" -p common -- -D warnings
 cargo clippy -Zbuild-std= --target "$HOST" -p kcore --tests -- -D warnings
+cargo clippy -Zbuild-std= --target "$HOST" -p tls --tests -- -D warnings
+cargo clippy --release -p tls --target x86_64-user -- -D warnings

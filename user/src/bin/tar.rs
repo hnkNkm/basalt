@@ -34,6 +34,7 @@
 
 use core::ffi::{c_char, CStr};
 use ulib::alloc::vec::Vec;
+use ulib::atomic::AtomicFile;
 use ulib::path::{Path, SYSCALL_PATH_MAX};
 use ulib::{
     arg, close, exit, getdents, mkdir, open_cstr, read, stat, write_all, DirEnt, Stat, KIND_DIR,
@@ -572,44 +573,48 @@ fn extract_archive(fd: u64, arc: &[u8]) -> ! {
                 Ok(p) => p,
                 Err(_) => arc_err(arc, b"invalid name"),
             };
-            let outfd = open_cstr(path, O_WRONLY | O_CREAT | O_TRUNC);
-            if outfd < 0 {
-                path_err(name, b"cannot create");
-                ok = false;
-                if !skip_bytes(fd, span(size, pad, arc)) {
-                    arc_err(arc, b"truncated archive");
-                }
-            } else {
-                let outfd = outfd as u64;
-                let mut remaining = size;
-                let mut buf = [0u8; 4096];
-                let mut wok = true;
-                while remaining > 0 {
-                    let want = if remaining > buf.len() as u64 {
-                        buf.len()
-                    } else {
-                        remaining as usize
-                    };
-                    let r = read(fd, &mut buf[..want]);
-                    if r <= 0 {
-                        close(outfd);
+            let af = match AtomicFile::create(path) {
+                Ok(af) => af,
+                Err(_) => {
+                    path_err(name, b"cannot create");
+                    ok = false;
+                    if !skip_bytes(fd, span(size, pad, arc)) {
                         arc_err(arc, b"truncated archive");
                     }
-                    if wok && !write_all(outfd, &buf[..r as usize]) {
-                        path_err(name, b"write error");
-                        ok = false;
-                        wok = false;
-                    }
-                    remaining -= r as u64;
+                    continue;
                 }
-                if pad > 0 && !skip_bytes(fd, pad) {
-                    close(outfd);
+            };
+            let outfd = af.fd();
+            let mut remaining = size;
+            let mut buf = [0u8; 4096];
+            let mut wok = true;
+            while remaining > 0 {
+                let want = if remaining > buf.len() as u64 {
+                    buf.len()
+                } else {
+                    remaining as usize
+                };
+                let r = read(fd, &mut buf[..want]);
+                if r <= 0 {
+                    af.abort();
                     arc_err(arc, b"truncated archive");
                 }
-                if close(outfd) < 0 && wok {
+                if wok && !write_all(outfd, &buf[..r as usize]) {
                     path_err(name, b"write error");
                     ok = false;
+                    wok = false;
                 }
+                remaining -= r as u64;
+            }
+            if pad > 0 && !skip_bytes(fd, pad) {
+                af.abort();
+                arc_err(arc, b"truncated archive");
+            }
+            if !wok {
+                af.abort();
+            } else if af.commit(path).is_err() {
+                path_err(name, b"write error");
+                ok = false;
             }
         } else {
             arc_err(arc, b"unsupported entry type");

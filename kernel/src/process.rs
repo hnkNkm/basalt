@@ -30,18 +30,18 @@ use crate::paging::{NX, PCD, PRESENT, WRITABLE};
 use crate::tty::TtyKind;
 use alloc::vec::Vec;
 use common::{
-    BootInfo, SigFrame, Termios, WaitSpec, Winsize, CONT_TAG, ISIG, MAX_WAIT_ANY, MMAP_BASE,
-    MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE, PHYSMAP_BASE, PROT_READ, PROT_WRITE, SIGCHLD,
-    SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN,
-    SIGTTOU, SIGUSR1, SIG_DFL, SIG_HUP, SIG_IGN, SPAWN_PGID_INHERIT, SPAWN_PGID_NEW,
-    SPAWN_PGID_NEW_FG, STOP_TAG, USER_TOP, WAIT_ANY_CHILD, WAIT_ANY_INPUT, WAIT_ANY_PIPE,
-    WAIT_ANY_SOCKET, WCONTINUED, WNOHANG, WUNTRACED,
+    BootInfo, PollFd, SigFrame, Termios, WaitSpec, Winsize, CONT_TAG, ISIG, MAX_WAIT_ANY,
+    MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE, PHYSMAP_BASE, PROT_READ, PROT_WRITE,
+    SIGALRM, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGPIPE, SIGSTOP,
+    SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_DFL, SIG_HUP, SIG_IGN, SPAWN_PGID_INHERIT,
+    SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STOP_TAG, USER_TOP, WAIT_ANY_CHILD, WAIT_ANY_INPUT,
+    WAIT_ANY_PIPE, WAIT_ANY_SOCKET, WCONTINUED, WNOHANG, WUNTRACED,
 };
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use kcore::elf::Image;
-use kcore::path::Cwd;
+use kcore::path::{comm_from_path, Cwd, COMM_MAX};
 use kcore::vma::VmaTable;
 
 const USER: u64 = 1 << 2;
@@ -187,6 +187,10 @@ pub enum Wait {
     /// woken when a watched object becomes ready or the deadline expires. The
     /// syscall is re-executed on wake.
     Any,
+    /// `poll`: armed deadline lives in `Process::poll_*`; woken when any
+    /// descriptor readiness may have changed (every wake hook wakes poll
+    /// waiters) or the deadline expires. The syscall is re-executed.
+    Poll,
     /// `read` on the pty master with an empty output ring; woken when the
     /// slave writes/echoes or closes. The syscall is re-executed.
     PtyMasterRead,
@@ -240,6 +244,9 @@ struct Process {
     /// Process id: monotonic from 1, never reused within a boot (0 = no
     /// process; cleared when the slot is freed).
     pid: u64,
+    /// Process name derived from the executable basename (sanitized ASCII,
+    /// NUL-padded; set at load/exec, copied by fork, cleared at teardown).
+    comm: [u8; COMM_MAX],
     /// Parent's pid, 0 when started by the kernel shell's `run` or after the
     /// parent exited (orphan). Pids are never reused, so a stale `ppid` can
     /// never name a different process.
@@ -281,6 +288,11 @@ struct Process {
     /// Armed `wait_any` request (entries, count, deadline; `deadline = 0`
     /// means infinite). Used by wake scans under the BKL, no allocation.
     wait_any: WaitAny,
+    /// Absolute tick deadline of the process's `alarm(2)` timer (0 = none).
+    alarm_deadline: u64,
+    /// Armed `poll` deadline (0 = infinite while `poll_armed`).
+    poll_deadline: u64,
+    poll_armed: bool,
     /// Physical frames of the slot's kernel stack.
     kstack: [u64; KERNEL_STACK_PAGES as usize],
     kstack_mapped: bool,
@@ -345,6 +357,7 @@ impl Process {
         Process {
             state: State::Free,
             pid: 0,
+            comm: [0; COMM_MAX],
             ppid: 0,
             pgid: 0,
             sid: 0,
@@ -358,6 +371,9 @@ impl Process {
             vmas: VmaTable::new(),
             shm: [0; crate::shm::MAX_SHM_HANDLES],
             wait_any: WaitAny::new(),
+            alarm_deadline: 0,
+            poll_deadline: 0,
+            poll_armed: false,
             kstack: [0; KERNEL_STACK_PAGES as usize],
             kstack_mapped: false,
             frame_rsp: 0,
@@ -431,6 +447,8 @@ fn sig_valid(sig: u64) -> bool {
             | SIGINT
             | SIGKILL
             | SIGUSR1
+            | SIGPIPE
+            | SIGALRM
             | SIGTERM
             | SIGCHLD
             | SIGCONT
@@ -446,6 +464,8 @@ const SIG_MASK: u32 = (1 << SIG_HUP)
     | (1 << SIGINT)
     | (1 << SIGKILL)
     | (1 << SIGUSR1)
+    | (1 << SIGPIPE)
+    | (1 << SIGALRM)
     | (1 << SIGTERM)
     | (1 << SIGCHLD)
     | (1 << SIGCONT)
@@ -1966,6 +1986,7 @@ fn load(
     };
     let p = &mut sched().slots[slot];
     p.pid = pid;
+    p.comm = comm_from_path(path);
     p.ppid = ppid;
     p.pgid = match pgid {
         PgidSpec::New => pid,
@@ -1988,6 +2009,9 @@ fn load(
     p.vmas.clear();
     p.shm = [0; crate::shm::MAX_SHM_HANDLES];
     p.wait_any = WaitAny::new();
+    p.alarm_deadline = 0;
+    p.poll_deadline = 0;
+    p.poll_armed = false;
     p.cwd = cwd;
     // The table was emptied by `destroy_slot`; installing replaces nothing.
     p.fds = FdTable::new();
@@ -2098,6 +2122,7 @@ pub struct ProcInfo {
     pub pid: u64,
     pub ppid: u64,
     pub pgid: u64,
+    pub comm: [u8; COMM_MAX],
     pub state: u8,
     pub cpu: u8,
 }
@@ -2107,6 +2132,7 @@ fn proc_info_of(p: &Process) -> ProcInfo {
         pid: p.pid,
         ppid: p.ppid,
         pgid: p.pgid,
+        comm: p.comm,
         state: match p.state {
             State::Runnable | State::Running => 0,
             State::Blocked(_) => 1,
@@ -2240,11 +2266,16 @@ pub fn exec(frame: *mut InterruptFrame, path: &str, argv: &[&[u8]]) -> bool {
         let p = pcb();
         let old = p.pml4;
         p.pml4 = new_pml4;
+        p.comm = comm_from_path(path);
         p.heap_base = USER_HEAP_BASE;
         p.brk = USER_HEAP_BASE;
         p.stack_low = USER_STACK_INITIAL_LOW;
         p.vmas.clear();
         p.wait_any = WaitAny::new();
+        // The alarm is preserved across exec (POSIX/Linux); a blocked poll
+        // belongs to the old image and is cancelled.
+        p.poll_deadline = 0;
+        p.poll_armed = false;
         p.sig.on_exec();
         old
     };
@@ -2361,7 +2392,7 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     let Some(slot) = sched().slots.iter().position(|p| p.state == State::Free) else {
         return FAIL;
     };
-    let (ppid, pgid, sid, ctty, parent_pml4, heap_base, brk, stack_low, vmas, cwd) = {
+    let (ppid, pgid, sid, ctty, parent_pml4, heap_base, brk, stack_low, vmas, cwd, comm) = {
         let p = pcb();
         (
             p.pid,
@@ -2374,6 +2405,7 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
             p.stack_low,
             p.vmas,
             p.cwd,
+            p.comm,
         )
     };
     let child_pml4 = match unsafe { fork_tables(parent_pml4) } {
@@ -2407,6 +2439,7 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     };
     let c = &mut sched().slots[slot];
     c.pid = pid;
+    c.comm = comm;
     c.ppid = ppid;
     c.pgid = pgid;
     c.sid = sid;
@@ -2426,6 +2459,9 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     c.vmas = vmas;
     c.shm = shm;
     c.wait_any = WaitAny::new();
+    c.alarm_deadline = 0; // alarms are not inherited by fork
+    c.poll_deadline = 0;
+    c.poll_armed = false;
     c.cwd = cwd;
     c.fds = fds;
     c.state = State::Runnable;
@@ -2442,6 +2478,17 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
 /// `SYS_GETPID`.
 pub fn current_pid() -> u64 {
     pcb().pid
+}
+
+/// The running process's pid, or `None` in kernel/shell context (procfs
+/// `/proc/self` lookup and listing must not panic there).
+pub fn try_current_pid() -> Option<u64> {
+    let s = sched();
+    if s.current < MAX_PROCS && s.slots[s.current].pid != 0 {
+        Some(s.slots[s.current].pid)
+    } else {
+        None
+    }
 }
 
 /// Whether process `pid` is still alive (not reaped/Dead/Free). Used by the
@@ -2524,11 +2571,15 @@ unsafe fn destroy_slot(slot: usize) {
     p.kstack_mapped = false;
     p.frame_rsp = 0;
     p.pid = 0;
+    p.comm = [0; COMM_MAX];
     p.ppid = 0;
     p.pgid = 0;
     p.sid = 0;
     p.ctty = Some(TtyKind::Console);
     p.wait_any = WaitAny::new();
+    p.alarm_deadline = 0;
+    p.poll_deadline = 0;
+    p.poll_armed = false;
     p.stop_sig = 0;
     p.notified_stop = false;
     p.notified_cont = false;
@@ -2885,6 +2936,139 @@ fn post_signal(s: &mut Sched, i: usize, sig: u64) -> bool {
     true
 }
 
+/// A `write` to a pipe with no reader: post `SIGPIPE` to the calling process.
+/// Called from syscall context with no scheduler borrow live; the syscall
+/// still returns -1, and the tail `deliver_signals` runs the disposition
+/// (default terminates 141, a handler runs, ignored/blocked leaves -1).
+pub fn post_sigpipe() {
+    let s = sched();
+    let cur = s.current;
+    if cur < MAX_PROCS && s.slots[cur].state.is_alive() {
+        post_signal(s, cur, SIGPIPE);
+    }
+}
+
+/// `SYS_ALARM`: arm the caller's alarm for `seconds` (0 cancels; clamped to
+/// `u32::MAX` so `seconds * HZ` cannot overflow) and return the previous
+/// alarm's remaining seconds rounded up (0 when none).
+pub fn alarm(seconds: u64) -> u64 {
+    let s = sched();
+    let cur = s.current;
+    if cur >= MAX_PROCS {
+        return 0;
+    }
+    let now = crate::timer::ticks();
+    let p = &mut s.slots[cur];
+    let prev = p.alarm_deadline;
+    let remaining = if prev > now {
+        (prev - now).div_ceil(crate::timer::HZ)
+    } else {
+        0
+    };
+    if seconds == 0 {
+        p.alarm_deadline = 0;
+    } else {
+        let secs = seconds.min(u32::MAX as u64);
+        p.alarm_deadline = now.saturating_add(secs.saturating_mul(crate::timer::HZ));
+    }
+    remaining
+}
+
+fn clear_poll(p: &mut Process) {
+    p.poll_armed = false;
+    p.poll_deadline = 0;
+}
+
+/// Outcome of `SYS_POLL`'s core.
+pub enum PollResult {
+    /// `n` descriptors have a nonzero `revents`.
+    Ready(usize),
+    /// No descriptor is ready and the timeout (0 or expired) passed.
+    Timeout,
+    /// Block as `Wait::Poll` with the deadline stored in the slot.
+    Block,
+    /// Bad timeout value.
+    Error,
+}
+
+/// `SYS_POLL` core: fill `revents` for every entry, returning at once when
+/// anything is ready/expired or arming `Wait::Poll`. Readiness is computed
+/// without consuming data and without allocation; the stored deadline makes
+/// a syscall restart after a signal/wake keep the original timeout.
+pub fn poll(fds: &mut [PollFd], timeout_ms: u64) -> PollResult {
+    let s = sched();
+    let cur = s.current;
+    if cur >= MAX_PROCS {
+        return PollResult::Error;
+    }
+    let timeout = timeout_ms as i64;
+    if timeout < -1 {
+        clear_poll(&mut s.slots[cur]);
+        return PollResult::Error;
+    }
+    let fg = s.tty.fg_pgrp();
+    let allowed = {
+        let p = &s.slots[cur];
+        fg != 0 && p.pgid == fg
+    };
+    let mut count = 0usize;
+    for f in fds.iter_mut() {
+        f.revents = 0;
+        if f.fd < 0 {
+            continue;
+        }
+        let fd = f.fd as u64;
+        let rev = {
+            let p = &s.slots[cur];
+            match p.fds.peek(fd) {
+                Some(file) => file.poll_revents(f.events, &s.tty, allowed),
+                None => common::POLLNVAL,
+            }
+        };
+        f.revents = rev;
+        if rev != 0 {
+            count += 1;
+        }
+    }
+    if count > 0 {
+        clear_poll(&mut s.slots[cur]);
+        return PollResult::Ready(count);
+    }
+    let now = crate::timer::ticks();
+    let p = &mut s.slots[cur];
+    if timeout == 0 {
+        clear_poll(p);
+        return PollResult::Timeout;
+    }
+    let deadline = if p.poll_armed {
+        p.poll_deadline
+    } else if timeout == -1 {
+        0
+    } else {
+        let ticks = (timeout as u64)
+            .saturating_mul(crate::timer::HZ)
+            .div_ceil(1000);
+        now.saturating_add(ticks)
+    };
+    if timeout != -1 && deadline != 0 && now >= deadline {
+        clear_poll(p);
+        return PollResult::Timeout;
+    }
+    p.poll_deadline = deadline;
+    p.poll_armed = true;
+    PollResult::Block
+}
+
+/// Cancel any armed poll state of the calling process (syscall argument
+/// validation failure, exec).
+pub fn poll_abort() {
+    let s = sched();
+    let cur = s.current;
+    if cur < MAX_PROCS {
+        clear_poll(&mut s.slots[cur]);
+    }
+}
+
 /// The live parent slot of `i` (by pid), if any.
 fn parent_slot(s: &Sched, i: usize) -> Option<usize> {
     let ppid = s.slots[i].ppid;
@@ -2955,11 +3139,11 @@ fn wake_stdin_group(s: &mut Sched, kind: TtyKind, pgid: u64) {
         let wake = match kind {
             TtyKind::Console => matches!(
                 p.state,
-                State::Blocked(Wait::Stdin | Wait::TtyTimeout { .. })
+                State::Blocked(Wait::Stdin | Wait::TtyTimeout { .. } | Wait::Poll)
             ),
             TtyKind::Pty(_) => matches!(
                 p.state,
-                State::Blocked(Wait::PtySlaveRead | Wait::PtySlaveTimeout { .. })
+                State::Blocked(Wait::PtySlaveRead | Wait::PtySlaveTimeout { .. } | Wait::Poll)
             ),
         };
         if wake {
@@ -4163,6 +4347,7 @@ pub fn wake_pipe(id: u64, writers: bool) {
         let wake = {
             let p = &s.slots[i];
             p.state == State::Blocked(target)
+                || p.state == State::Blocked(Wait::Poll)
                 || (matches!(p.state, State::Blocked(Wait::Any))
                     && wait_any_has_kind(p, WAIT_ANY_PIPE))
         };
@@ -4183,6 +4368,7 @@ pub fn wake_input() {
         let wake = {
             let p = &s.slots[i];
             p.state == State::Blocked(Wait::Input)
+                || p.state == State::Blocked(Wait::Poll)
                 || (matches!(p.state, State::Blocked(Wait::Any))
                     && wait_any_has_kind(p, WAIT_ANY_INPUT))
         };
@@ -4204,6 +4390,7 @@ pub fn wake_udp(sock: usize) {
         let wake = {
             let p = &s.slots[i];
             p.state == State::Blocked(Wait::Udp(sock as u64))
+                || p.state == State::Blocked(Wait::Poll)
                 || (matches!(p.state, State::Blocked(Wait::Any))
                     && wait_any_has_kind(p, WAIT_ANY_SOCKET))
         };
@@ -4243,7 +4430,11 @@ pub fn wake_tcp() {
             matches!(
                 p.state,
                 State::Blocked(
-                    Wait::TcpConnect(_) | Wait::TcpAccept(_) | Wait::TcpRead(_) | Wait::TcpWrite(_)
+                    Wait::TcpConnect(_)
+                        | Wait::TcpAccept(_)
+                        | Wait::TcpRead(_)
+                        | Wait::TcpWrite(_)
+                        | Wait::Poll
                 )
             ) || (matches!(p.state, State::Blocked(Wait::Any))
                 && wait_any_has_kind(p, WAIT_ANY_SOCKET))
@@ -4263,7 +4454,7 @@ pub fn wake_pty_master_read() {
         return;
     }
     for p in s.slots.iter_mut() {
-        if p.state == State::Blocked(Wait::PtyMasterRead) {
+        if matches!(p.state, State::Blocked(Wait::PtyMasterRead | Wait::Poll)) {
             p.state = State::Runnable;
         }
     }
@@ -4277,7 +4468,7 @@ pub fn wake_pty_master_write() {
         return;
     }
     for p in s.slots.iter_mut() {
-        if p.state == State::Blocked(Wait::PtyMasterWrite) {
+        if matches!(p.state, State::Blocked(Wait::PtyMasterWrite | Wait::Poll)) {
             p.state = State::Runnable;
         }
     }
@@ -4293,7 +4484,7 @@ pub fn wake_pty_slave_read() {
     for p in s.slots.iter_mut() {
         if matches!(
             p.state,
-            State::Blocked(Wait::PtySlaveRead | Wait::PtySlaveTimeout { .. })
+            State::Blocked(Wait::PtySlaveRead | Wait::PtySlaveTimeout { .. } | Wait::Poll)
         ) {
             p.state = State::Runnable;
         }
@@ -4308,7 +4499,7 @@ pub fn wake_pty_slave_write() {
         return;
     }
     for p in s.slots.iter_mut() {
-        if p.state == State::Blocked(Wait::PtySlaveWrite) {
+        if matches!(p.state, State::Blocked(Wait::PtySlaveWrite | Wait::Poll)) {
             p.state = State::Runnable;
         }
     }
@@ -4336,7 +4527,25 @@ pub fn wake_sleepers() {
             State::Blocked(Wait::Any) if p.wait_any.deadline != 0 && p.wait_any.deadline <= now => {
                 p.state = State::Runnable;
             }
+            State::Blocked(Wait::Poll)
+                if p.poll_armed && p.poll_deadline != 0 && p.poll_deadline <= now =>
+            {
+                p.state = State::Runnable;
+            }
             _ => {}
+        }
+    }
+    // Alarm timers: fire once, clearing the deadline before posting so a
+    // restart/race cannot deliver SIGALRM twice. Triggering before the next
+    // tick is impossible because this runs on every boot-CPU tick under BKL.
+    for i in 0..MAX_PROCS {
+        let due = {
+            let p = &s.slots[i];
+            p.alarm_deadline != 0 && p.alarm_deadline <= now
+        };
+        if due {
+            s.slots[i].alarm_deadline = 0;
+            post_signal(s, i, SIGALRM);
         }
     }
 }

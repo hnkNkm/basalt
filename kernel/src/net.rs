@@ -276,6 +276,17 @@ pub(crate) fn is_local_ip(n: &Net, ip: u32) -> bool {
     ip != 0 && (ip == n.ip || ip >> 24 == 127)
 }
 
+/// The active NIC's MAC address, or `None` when no NIC came up (`NET=0`).
+/// Runs under the BKL like every net path; no heap.
+pub fn mac() -> Option<[u8; 6]> {
+    let n = net();
+    if n.up {
+        Some(n.mac)
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
@@ -935,6 +946,23 @@ pub fn sendto(sock: usize, ip: u32, port: u16, data: &[u8]) -> bool {
 pub fn recv_ready(sock: usize) -> bool {
     let n = net();
     sock < MAX_SOCKETS && n.sockets[sock].used && n.sockets[sock].count > 0
+}
+
+/// `SYS_POLL` readiness for UDP socket `sock`: readable when a datagram is
+/// queued, writable whenever the socket exists (sendto never blocks).
+pub fn poll_socket(sock: usize, events: i16) -> i16 {
+    let n = net();
+    if sock >= MAX_SOCKETS || !n.sockets[sock].used {
+        return common::POLLNVAL;
+    }
+    let mut rev = 0i16;
+    if events & common::POLLIN != 0 && n.sockets[sock].count > 0 {
+        rev |= common::POLLIN;
+    }
+    if events & common::POLLOUT != 0 {
+        rev |= common::POLLOUT;
+    }
+    rev
 }
 
 /// Whether an active `connect` to `ip:port` is allowed: the interface must be

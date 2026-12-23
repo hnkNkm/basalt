@@ -5,15 +5,21 @@
 //! Subset: MSS option only (advertised 1460, peer MSS parsed), no window
 //! scale/timestamps/SACK, in-order delivery only (out-of-order/duplicates are
 //! dropped and ACKed with rcv_nxt), stop-and-wait data transmission limited
-//! to min(peer MSS, peer window, 1460) with a 300 ms RTO and exponential
-//! backoff (initial + 3 retransmissions, ~4.5 s bounded), deterministic ISN
-//! counter, TIME_WAIT 750 ms, and a small static local loopback queue (4 x
-//! 1480 B) for connections to our own IP or 127.x (works with no NIC).
+//! to min(peer MSS, peer window, 1460), deterministic ISN counter, TIME_WAIT
+//! 750 ms, and a small static local loopback queue (4 x 1480 B) for
+//! connections to our own IP or 127.x (works with no NIC).
+//!
+//! Retransmission uses a per-connection RFC 6298-style SRTT/RTTVAR estimator
+//! (`kcore::net::RttState`, 1/8-tick fixed point, initial RTO 300 ms, clamped
+//! to 100 ms..4 s). Samples come from SYN/SYN-ACK/data/FIN acknowledgements;
+//! retransmitted segments clear the sample (Karn), and retransmission timeouts
+//! double per attempt up to the 4 s cap with 3 retransmissions total. No new
+//! heap, lock or ABI.
 
 use crate::fd::Io;
 use crate::net::Net;
 use crate::process::Wait;
-use kcore::net::{be16, be32, put16, put32, tcp_sum};
+use kcore::net::{be16, be32, put16, put32, tcp_backoff_ticks, tcp_sum, RttState};
 
 pub const MAX_TCP_CONNS: usize = 16;
 pub const MAX_TCP_LISTENERS: usize = 4;
@@ -25,7 +31,6 @@ const TCP_SEG_MAX: usize = 1480;
 const LB_SLOTS: usize = 4;
 const TCP_DEFAULT_PEER_MSS: u16 = 536;
 const TCP_MAX_BACKLOG: u8 = 8;
-const RTO_TICKS: u64 = 30; // 300 ms at 100 Hz
 const MAX_RETRIES: u8 = 3; // initial + 3 retransmissions
 const TIME_WAIT_TICKS: u64 = 75; // 750 ms
 const FIN_WAIT2_TICKS: u64 = 1000; // 10 s safety cap for a lone FIN_WAIT_2
@@ -87,6 +92,9 @@ struct Tcb {
     retries: u8,
     rto_deadline: u64,
     expire_deadline: u64,
+    rtt: RttState,
+    rtt_active: bool,
+    rtt_start: u64,
     tx_buf: [u8; TCP_TX_CAP],
     rx_buf: [u8; TCP_RX_CAP],
 }
@@ -115,6 +123,9 @@ const EMPTY_TCB: Tcb = Tcb {
     retries: 0,
     rto_deadline: 0,
     expire_deadline: 0,
+    rtt: RttState::new(),
+    rtt_active: false,
+    rtt_start: 0,
     tx_buf: [0; TCP_TX_CAP],
     rx_buf: [0; TCP_RX_CAP],
 };
@@ -527,6 +538,9 @@ fn init_tcb_common(c: &mut Tcb, local_port: u16, remote_ip: u32, remote_port: u1
     c.remote_ip = remote_ip;
     c.remote_port = remote_port;
     c.listener = LISTENER_NONE;
+    c.rtt = RttState::new();
+    c.rtt_active = false;
+    c.rtt_start = 0;
 }
 
 /// Start (or re-check after a syscall restart) an active open.
@@ -594,7 +608,10 @@ pub fn connect(conn: u8, ip: u32, port: u16) -> ConnectOutcome {
     c.peer_fin = false;
     c.retries = 0;
     let now = crate::timer::ticks();
-    c.rto_deadline = now + RTO_TICKS;
+    c.rtt = RttState::new();
+    c.rtt_active = true;
+    c.rtt_start = now;
+    c.rto_deadline = now + c.rtt.rto_ticks as u64;
     c.expire_deadline = 0;
     let seq = isn;
     let local = crate::net::is_local_ip(n, ip);
@@ -677,6 +694,49 @@ pub fn read_ready(conn: u8) -> bool {
     }
     let c = &t.conns[idx];
     c.rx_len > 0 || c.peer_fin || c.error
+}
+
+/// `SYS_POLL` readiness for a TCP listener: readable while the accept queue
+/// holds a connection; an invalid/closed listener reports error+hup.
+pub fn poll_listener(listener: u8, events: i16) -> i16 {
+    let t = table();
+    let li = listener as usize;
+    if li >= MAX_TCP_LISTENERS || !t.listeners[li].used {
+        return common::POLLERR | common::POLLHUP;
+    }
+    let mut rev = 0i16;
+    if events & common::POLLIN != 0 && t.listeners[li].count > 0 {
+        rev |= common::POLLIN;
+    }
+    rev
+}
+
+/// `SYS_POLL` readiness for a connected TCP endpoint: readable with queued
+/// data or peer EOF, writable while the TX ring has room, and error+hup after
+/// a reset/close. Connecting endpoints report nothing yet.
+pub fn poll_conn(conn: u8, events: i16) -> i16 {
+    let t = table();
+    let idx = conn as usize;
+    if idx >= MAX_TCP_CONNS || !t.conns[idx].used || !t.conns[idx].has_fd {
+        return common::POLLERR | common::POLLHUP;
+    }
+    let c = &t.conns[idx];
+    if c.error || c.state == TcpState::Closed {
+        return common::POLLERR | common::POLLHUP;
+    }
+    match c.state {
+        TcpState::Established | TcpState::CloseWait => {
+            let mut rev = 0i16;
+            if events & common::POLLIN != 0 && (c.rx_len > 0 || c.peer_fin) {
+                rev |= common::POLLIN;
+            }
+            if events & common::POLLOUT != 0 && (c.tx_len as usize) < TCP_TX_CAP {
+                rev |= common::POLLOUT;
+            }
+            rev
+        }
+        _ => 0,
+    }
 }
 
 fn send_rst_conn(n: &mut Net, c: &Tcb) -> bool {
@@ -777,6 +837,7 @@ fn abort_conn(n: &mut Net, t: &mut TcpStateTable, idx: usize) {
         c.connect_result = CONNECT_ERR;
         c.rto_deadline = 0;
         c.retries = 0;
+        c.rtt_active = false;
         c.tx_sent = 0;
         c.fin_sent = false;
         crate::process::wake_tcp();
@@ -795,6 +856,7 @@ fn abort_conn(n: &mut Net, t: &mut TcpStateTable, idx: usize) {
     }
     c.rto_deadline = 0;
     c.retries = 0;
+    c.rtt_active = false;
     c.tx_sent = 0;
     c.fin_sent = false;
     crate::process::wake_tcp();
@@ -835,7 +897,9 @@ fn try_send(n: &mut Net, t: &mut TcpStateTable, idx: usize) {
             }
             c.tx_sent = chunk as u16;
             c.retries = 0;
-            c.rto_deadline = now + RTO_TICKS;
+            c.rtt_active = true;
+            c.rtt_start = now;
+            c.rto_deadline = now + c.rtt.rto_ticks as u64;
             (
                 chunk,
                 false,
@@ -849,7 +913,9 @@ fn try_send(n: &mut Net, t: &mut TcpStateTable, idx: usize) {
         } else if matches!(c.state, TcpState::FinWait1 | TcpState::LastAck) {
             c.fin_sent = true;
             c.retries = 0;
-            c.rto_deadline = now + RTO_TICKS;
+            c.rtt_active = true;
+            c.rtt_start = now;
+            c.rto_deadline = now + c.rtt.rto_ticks as u64;
             (
                 0,
                 true,
@@ -989,8 +1055,8 @@ pub fn tick(n: &mut Net, now: u64) {
                     abort = true;
                 } else {
                     c.retries += 1;
-                    let shift = c.retries.min(3) as u32;
-                    c.rto_deadline = now + (RTO_TICKS << shift);
+                    c.rtt_active = false; // Karn: retransmitted, discard sample
+                    c.rto_deadline = now + tcp_backoff_ticks(c.rtt.rto_ticks, c.retries) as u64;
                     retransmit = true;
                 }
             }
@@ -1021,6 +1087,7 @@ fn handle_rst(t: &mut TcpStateTable, idx: usize) {
         c.connect_result = CONNECT_ERR;
         c.rto_deadline = 0;
         c.retries = 0;
+        c.rtt_active = false;
         c.tx_sent = 0;
         c.fin_sent = false;
         crate::process::wake_tcp();
@@ -1039,6 +1106,7 @@ fn handle_rst(t: &mut TcpStateTable, idx: usize) {
     }
     c.rto_deadline = 0;
     c.retries = 0;
+    c.rtt_active = false;
     c.tx_sent = 0;
     c.fin_sent = false;
     crate::process::wake_tcp();
@@ -1080,7 +1148,11 @@ fn handle_syn(
         c.snd_wnd = window;
         c.peer_mss = peer_mss;
         c.retries = 0;
-        c.rto_deadline = crate::timer::ticks() + RTO_TICKS;
+        let now = crate::timer::ticks();
+        c.rtt = RttState::new();
+        c.rtt_active = true;
+        c.rtt_start = now;
+        c.rto_deadline = now + c.rtt.rto_ticks as u64;
     }
     let c = &t.conns[ci];
     let _ = send_segment(
@@ -1116,6 +1188,12 @@ fn handle_syn_sent(
     let peer_mss = parse_mss(opts);
     {
         let c = &mut t.conns[idx];
+        if c.rtt_active {
+            let now = crate::timer::ticks();
+            let sample = now.saturating_sub(c.rtt_start).min(u32::MAX as u64) as u32;
+            c.rtt.update(sample);
+        }
+        c.rtt_active = false;
         c.rcv_nxt = seq.wrapping_add(1);
         c.snd_una = ack;
         c.snd_wnd = window;
@@ -1153,7 +1231,8 @@ fn handle_syn_rcvd(
     if flags & FLAG_SYN != 0 && flags & FLAG_ACK == 0 {
         let c = &mut t.conns[idx];
         if seq.wrapping_add(1) == rcv_nxt {
-            c.rto_deadline = crate::timer::ticks() + RTO_TICKS;
+            c.rtt_active = false;
+            c.rto_deadline = crate::timer::ticks() + c.rtt.rto_ticks as u64;
             let c = &*c;
             let _ = send_segment(
                 n,
@@ -1175,6 +1254,12 @@ fn handle_syn_rcvd(
     }
     {
         let c = &mut t.conns[idx];
+        if c.rtt_active {
+            let now = crate::timer::ticks();
+            let sample = now.saturating_sub(c.rtt_start).min(u32::MAX as u64) as u32;
+            c.rtt.update(sample);
+        }
+        c.rtt_active = false;
         c.snd_una = ack;
         c.snd_wnd = window;
         c.state = TcpState::Established;
@@ -1196,6 +1281,11 @@ fn process_ack(n: &mut Net, t: &mut TcpStateTable, idx: usize, ack: u32, now: u6
         let c = &mut t.conns[idx];
         let mut adv = ack.wrapping_sub(c.snd_una);
         if c.tx_sent > 0 && adv > 0 {
+            if c.rtt_active {
+                let sample = now.saturating_sub(c.rtt_start).min(u32::MAX as u64) as u32;
+                c.rtt.update(sample);
+            }
+            c.rtt_active = false;
             let acked = adv.min(c.tx_sent as u32) as usize;
             c.tx_head = ((c.tx_head as usize + acked) % TCP_TX_CAP) as u16;
             c.tx_len -= acked as u16;
@@ -1207,6 +1297,11 @@ fn process_ack(n: &mut Net, t: &mut TcpStateTable, idx: usize, ack: u32, now: u6
             crate::process::wake_tcp();
         }
         if adv > 0 && c.fin_sent && c.tx_len == 0 && c.tx_sent == 0 && adv == 1 {
+            if c.rtt_active {
+                let sample = now.saturating_sub(c.rtt_start).min(u32::MAX as u64) as u32;
+                c.rtt.update(sample);
+            }
+            c.rtt_active = false;
             c.snd_una = c.snd_una.wrapping_add(1);
             c.fin_sent = false;
             c.rto_deadline = 0;
@@ -1382,6 +1477,7 @@ fn process_conn(
                     c.state = TcpState::TimeWait;
                     c.expire_deadline = now + TIME_WAIT_TICKS;
                     c.rto_deadline = 0;
+                    c.rtt_active = false;
                 }
                 TcpState::TimeWait => {
                     c.expire_deadline = now + TIME_WAIT_TICKS;

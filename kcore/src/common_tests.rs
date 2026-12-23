@@ -1,11 +1,24 @@
 //! Host-side checks for the pure helpers in `common`.
 
 use common::{
-    char_width, civil_from_days, civil_from_epoch, days_from_civil, epoch_from_civil,
-    jdict_candidate, jdict_entry, jdict_find_match, jdict_find_suffix, jdict_lookup,
-    jdict_validate, text_width, utf8_decode, utf8_encode, utf8_trim_incomplete_len, utf8_unit_len,
-    Utf8Accumulator, Utf8Feed,
+    char_width, civil_from_days, civil_from_epoch, days_from_civil, dhcp_lease_timers,
+    epoch_from_civil, jdict_candidate, jdict_entry, jdict_find_match, jdict_find_suffix,
+    jdict_lookup, jdict_validate, text_width, utf8_decode, utf8_encode, utf8_trim_incomplete_len,
+    utf8_unit_len, Utf8Accumulator, Utf8Feed, DHCP_DEFAULT_LEASE_SECS,
 };
+
+#[test]
+fn dhcp_lease_timer_fallbacks_and_clamps() {
+    assert_eq!(DHCP_DEFAULT_LEASE_SECS, 86_400);
+    assert_eq!(dhcp_lease_timers(86_400, 0, 0), (43_200, 75_600));
+    assert_eq!(dhcp_lease_timers(4, 2, 3), (2, 3));
+    assert_eq!(dhcp_lease_timers(60, 10, 0), (10, 52));
+    assert_eq!(dhcp_lease_timers(60, 0, 30), (30, 30));
+    assert_eq!(dhcp_lease_timers(10, 9, 4), (4, 4)); // T1 clamped to T2
+    assert_eq!(dhcp_lease_timers(10, 0, 99), (5, 10)); // T2 clamped to lease
+    assert_eq!(dhcp_lease_timers(1, 0, 0), (1, 1)); // tiny lease never yields 0
+    assert_eq!(dhcp_lease_timers(0, 10, 20), (0, 0)); // no lease, no timers
+}
 
 #[test]
 fn epoch_zero_and_known_dates() {

@@ -261,6 +261,63 @@ fn build_lfn(name: &str, short: &[u8; 11]) -> Vec<RawEntry> {
     out
 }
 
+/// Days in `month` (1..=12) of the proleptic Gregorian `year`.
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Earliest DOS-representable instant (1980-01-01 00:00:00 UTC).
+pub const DOS_MIN_UNIX: u64 = 315_532_800;
+/// Latest DOS-representable instant (2107-12-31 23:59:58 UTC).
+pub const DOS_MAX_UNIX: u64 = 4_354_819_198;
+
+/// Convert DOS (time, date) words from a directory entry to UTC Unix
+/// seconds, or 0 when the date/time is zero or out of range (month 0/13+,
+/// day 0/past the month, hour 24+, minute 60+, odd-second field 30/31).
+pub fn dos_to_unix(time: u16, date: u16) -> u64 {
+    let year = 1980 + i64::from((date >> 9) & 0x7f);
+    let month = u32::from((date >> 5) & 0x0f);
+    let day = u32::from(date & 0x1f);
+    let hour = u32::from((time >> 11) & 0x1f);
+    let minute = u32::from((time >> 5) & 0x3f);
+    let sec_pair = u32::from(time & 0x1f);
+    if date == 0
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || sec_pair > 29
+    {
+        return 0;
+    }
+    common::epoch_from_civil(year, month, day, hour, minute, sec_pair * 2)
+}
+
+/// Convert UTC Unix seconds to DOS (time, date) words, clamping to the
+/// representable range 1980-01-01 00:00:00..2107-12-31 23:59:58 and
+/// truncating odd seconds to 2-second granularity.
+pub fn unix_to_dos(unix: u64) -> (u16, u16) {
+    let t = unix.clamp(DOS_MIN_UNIX, DOS_MAX_UNIX);
+    let (y, mo, d, h, mi, s) = common::civil_from_epoch(t);
+    let yy = (y - 1980).clamp(0, 127) as u16;
+    let date = (yy << 9) | ((mo as u16 & 0x0f) << 5) | (d as u16 & 0x1f);
+    let time = ((h as u16 & 0x1f) << 11) | ((mi as u16 & 0x3f) << 5) | ((s as u16 / 2) & 0x1f);
+    (time, date)
+}
+
 /// The on-disk names for a new entry called `name` in a directory with
 /// `slots`: (short name, LFN entries). A name that is a valid 8.3 name when
 /// case is ignored is stored upper-cased with no LFN; any other valid name
@@ -516,6 +573,48 @@ mod tests {
 
         assert!(plan_name("bad/name", &[]).is_err());
         assert!(plan_name("", &[]).is_err());
+    }
+
+    #[test]
+    fn dos_timestamp_round_trip_and_invalid() {
+        // 1980-01-01 00:00:00 is the DOS epoch; 2000-01-01 00:00:00 is the
+        // Y2K leap-rule anchor; 2024-02-29 12:34:56 is a leap day.
+        let cases = [
+            (DOS_MIN_UNIX, 0, 0x0021), // date = 1980-01-01: yy 0, mo 1, d 1
+            (946_684_800, 0, ((20u16) << 9) | (1 << 5) | 1),
+            (
+                1_709_210_096,
+                ((12u16 << 11) | (34 << 5) | 28),
+                (44 << 9) | (2 << 5) | 29,
+            ),
+            (
+                DOS_MAX_UNIX,
+                ((23u16 << 11) | (59 << 5) | 29),
+                (127 << 9) | (12 << 5) | 31,
+            ),
+        ];
+        for (unix, want_time, want_date) in cases {
+            let (t, d) = unix_to_dos(unix);
+            assert_eq!((t, d), (want_time, want_date), "unix {unix}");
+            assert_eq!(dos_to_unix(t, d), unix, "unix {unix}");
+        }
+        // Odd seconds truncate to 2-second DOS granularity.
+        let (t, d) = unix_to_dos(1_709_210_097);
+        assert_eq!(dos_to_unix(t, d), 1_709_210_096);
+        // Out-of-range input clamps to the representable endpoints.
+        assert_eq!(unix_to_dos(0), unix_to_dos(DOS_MIN_UNIX));
+        assert_eq!(unix_to_dos(u64::MAX), unix_to_dos(DOS_MAX_UNIX));
+        // Zero/malformed DOS stamps are unknown (0), not epoch 1980.
+        assert_eq!(dos_to_unix(0, 0), 0);
+        assert_eq!(dos_to_unix(0, 0x0021), DOS_MIN_UNIX);
+        assert_eq!(dos_to_unix(0, 1), 0); // month 0
+        assert_eq!(dos_to_unix(0, (13 << 5) | 1), 0); // month 13
+        assert_eq!(dos_to_unix(0, (2 << 5) | 30), 0); // Feb 30
+        assert_eq!(dos_to_unix(0, (2 << 9) | (2 << 5) | 29), 0); // 1982-02-29
+        assert_eq!(dos_to_unix(23 << 11, 0x0021), DOS_MIN_UNIX + 23 * 3600);
+        assert_eq!(dos_to_unix(24 << 11, 0x0021), 0);
+        assert_eq!(dos_to_unix(60 << 5, 0x0021), 0);
+        assert_eq!(dos_to_unix(30, 0x0021), 0);
     }
 
     fn fat16_bpb() -> [u8; 512] {

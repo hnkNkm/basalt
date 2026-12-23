@@ -6,50 +6,66 @@
 //! (repeat the last search), and `/pattern` (search forward from the cursor
 //! for a plain, case-sensitive UTF-8 byte substring; Enter runs it,
 //! Esc/Ctrl-C cancels, backspace deletes one scalar, up to 63 bytes). A
-//! failed search shows `not found` on the message line.
+//! failed search shows `not found` on the message line. ANSI CSI arrow keys
+//! also work: Up/Down = `k`/`j`, Left/Right = `h`/`l`, Home/End (`ESC[H`/
+//! `ESC[F`, `ESC[1~`/`ESC[4~`, `ESC[7~`/`ESC[8~`) = `0`/`$`, PgUp/PgDn move
+//! by one text page, and Delete (`ESC[3~`) deletes at the cursor.
 //! Insert mode: printable ASCII, UTF-8 scalars (accumulated across bytes;
 //! invalid bytes become U+FFFD; C1 controls are ignored), Enter, Backspace
-//! (0x08/0x7f; deletes one full scalar/tail) and Esc. With kana mode on
+//! (0x08/0x7f; deletes one full scalar/tail) and Esc. CSI Left/Right move by
+//! UTF-8 scalar (crossing line boundaries), Up/Down move vertically, Home/End
+//! go to the line start/end, PgUp/PgDn move by a page, and Delete deletes at
+//! the cursor (joining a newline when it fits MAX_LINE). With kana mode on
 //! (`TIOCGKANA` on fd 0), Tab converts the longest JDIC dictionary reading in
 //! the trailing hiragana/ー run before the cursor (bounded to 8 scalars / 24
 //! bytes); Tab cycles candidates, Enter commits and stays in Insert mode
 //! without inserting a newline, Backspace cancels and restores the reading,
 //! Esc commits then exits Insert, and any other input commits first and then
-//! processes normally. Kana off or no match inserts a literal tab. The 48 KiB
-//! JDIC asset is embedded only in this binary; conversion state is fixed
-//! offsets/arrays and adds no heap allocation (line/64 KiB limits still
-//! apply).
+//! processes normally. CSI keys while a candidate is active are ignored (they
+//! never cancel/commit the candidate or leave Insert). Kana off or no match
+//! inserts a literal tab. The 48 KiB JDIC asset is embedded only in this
+//! binary; conversion state is fixed offsets/arrays and adds no heap
+//! allocation (the 512 KiB / 4096-byte line limits below apply).
 //! Command mode: `:w`, `:q`, `:wq`, `:q!`, and `:N` (go to 1-based line N,
 //! clamped to 1..line count; `:0` also goes to line 1).
 //!
 //! Undo is one level: a full-buffer snapshot (a second `Vec<u8>` of at most
-//! 64 KiB, allocated on the first modifying command) is taken before `x`,
-//! before entering insert mode (`i`/`a`/`o`/`O`, so one `u` undoes the whole
-//! insert session), before `dd`, and before a successful `p`. `u` restores the
-//! buffer, cursor and dirty flag once and then clears the snapshot (no redo).
+//! 512 KiB, allocated lazily on the first modifying command) is taken before
+//! `x`/Delete, before entering insert mode (`i`/`a`/`o`/`O`, so one `u`
+//! undoes the whole insert session), before `dd`, and before a successful
+//! `p`. `u` restores the buffer, cursor and dirty flag once and then clears
+//! the snapshot (no redo). The buffer grows geometrically on demand up to
+//! 512 KiB, so opening a small file stays small; the worst-case transient
+//! heap is ~1 MiB (buffer + snapshot).
 //!
 //! Yank/paste is single-line: `yy` stores the current line's bytes without
 //! its newline; `p` inserts a new line with those bytes after the current
 //! line (creating a newline separator when the current line is the last
 //! unterminated line) and puts the cursor at its start. `dd` yanks the line
-//! and deletes it. Paste refuses a result over 64 KiB (or a yanked line over
-//! 1024 bytes, which cannot occur because edits enforce the line limit).
-//! No arrow-key parsing (the console emits no decoded arrows and ESC is the
-//! mode key); search is a plain byte substring over UTF-8 text (matches start
-//! on scalar boundaries), no regex or backward search.
+//! and deletes it. Paste refuses a result over 512 KiB (or a yanked line over
+//! 4096 bytes, which cannot occur because edits enforce the line limit).
+//! Raw-mode input parses ANSI CSI sequences across reads: a lone Esc (not
+//! followed by `[`) is still the mode key, while `ESC [ ...` is a key sequence
+//! and never switches mode; Esc in Insert mode commits an active kana
+//! candidate and exits Insert as before. Search is a plain byte substring over
+//! UTF-8 text (matches start on scalar boundaries), no regex or backward
+//! search.
 //!
 //! All movement, insertion, delete, backspace, search and display use UTF-8
 //! scalar units (valid scalars or malformed byte units) and visual columns
 //! (`char_width`: wide=2, combining/zero-width=0, TAB=4, controls/invalid
 //! render as `?` width 1). A wide glyph that does not fit in the last visible
 //! column is omitted (never split; EL clears the rest of the row). Horizontal
-//! scroll is in visual columns. The 64 KiB buffer and 1024-byte line limit
-//! remain byte limits.
+//! scroll is in visual columns. The 512 KiB buffer and 4096-byte line limit
+//! remain byte limits. The line limit applies to inserts, joins, pastes and
+//! kana conversion (a line could previously be loaded longer than 4096 bytes,
+//! but cannot be grown).
 //!
 //! The editor puts the console tty in raw mode itself, draws with the P8.0
 //! VT subset (`ESC[2J`, CUP, EL, SGR reverse, DECTCEM), and restores the
 //! original `Termios` for every path after raw mode starts. Files are limited
-//! to 64 KiB and lines to 1024 bytes. A save writes the target's 8.3 alias
+//! to 512 KiB (exactly 512 KiB is accepted; 512 KiB + 1 prints `too large`
+//! before raw mode) and lines to 4096 bytes. A save writes the target's 8.3 alias
 //! `FILE.TMP`, closes/commits it, and `sync`s; if `FILE` exists it moves
 //! `FILE` to `FILE.BAK`, moves `FILE.TMP` to `FILE`, then unlinks `FILE.BAK`
 //! (P9). The startup recovery sweep resolves TMP/BAK after a crash. A
@@ -80,10 +96,13 @@ use ulib::{
     STDIN_FILENO, VMIN, VTIME,
 };
 
-/// Largest file the editor accepts, and the capacity reserved for it.
-const MAX_BUF: usize = 64 * 1024;
-/// Longest line accepted from an insert or a join.
-const MAX_LINE: usize = 1024;
+/// Largest file the editor accepts (512 KiB). The buffer grows on demand up
+/// to this cap; the one-level undo snapshot is allocated lazily on the first
+/// modifying command (transient max ~1 MiB for a full buffer + snapshot).
+const MAX_BUF: usize = 512 * 1024;
+/// Longest line accepted from an insert, join, paste, or kana conversion
+/// (4096 bytes). Pre-existing longer lines still load but cannot be grown.
+const MAX_LINE: usize = 4096;
 /// `winsize` fallback when the console cannot report a size.
 const DEFAULT_COLS: usize = 80;
 const DEFAULT_ROWS: usize = 24;
@@ -210,6 +229,16 @@ enum Mode {
     Insert,
     Command,
     Search,
+}
+
+/// One decoded raw-mode key. ANSI CSI sequences (split across reads or not)
+/// are distinguished from a lone Esc so `ESC [ A` never switches mode.
+#[derive(Clone, Copy)]
+enum Key {
+    Byte(u8),
+    Esc,
+    Seq(u8, u16),
+    Ignore,
 }
 
 #[derive(Clone, Copy)]
@@ -502,6 +531,29 @@ impl Editor {
         self.rows.saturating_sub(2).max(1)
     }
 
+    /// Grow the buffer geometrically on demand, never past `MAX_BUF`.
+    fn ensure_cap(&mut self, need: usize) {
+        if need > MAX_BUF || self.buf.capacity() >= need {
+            return;
+        }
+        let cap = self.buf.capacity();
+        let mut target = if cap == 0 {
+            4096
+        } else {
+            cap.saturating_mul(2)
+        };
+        if target < need {
+            target = need;
+        }
+        if target > MAX_BUF {
+            target = MAX_BUF;
+        }
+        if target > self.buf.capacity() {
+            let extra = target - self.buf.len();
+            self.buf.reserve_exact(extra);
+        }
+    }
+
     fn cpath(&self) -> &CStr {
         CStr::from_bytes_with_nul(&self.path[..=self.path_len]).unwrap()
     }
@@ -644,6 +696,7 @@ impl Editor {
         if end - start + bytes.len() > MAX_LINE || self.buf.len() + bytes.len() > MAX_BUF {
             return;
         }
+        self.ensure_cap(self.buf.len() + bytes.len());
         let mut i = 0usize;
         while i < bytes.len() {
             self.buf.insert(self.pos, bytes[i]);
@@ -680,8 +733,10 @@ impl Editor {
             if self.buf.len() + 2 > MAX_BUF {
                 return;
             }
+            self.ensure_cap(self.buf.len() + 2);
             self.buf.extend_from_slice(b"\n\n");
         } else {
+            self.ensure_cap(self.buf.len() + 1);
             self.buf.insert(end, b'\n');
         }
         self.pos = end + 1;
@@ -693,7 +748,11 @@ impl Editor {
 
     /// Save the full buffer/cursor/dirty state for the one-level undo.
     fn snapshot(&mut self) {
+        let len = self.buf.len();
         self.undo_buf.clear();
+        if self.undo_buf.capacity() < len {
+            self.undo_buf.reserve_exact(len);
+        }
         self.undo_buf.extend_from_slice(&self.buf);
         self.undo_pos = self.pos;
         self.undo_dirty = self.dirty;
@@ -707,6 +766,8 @@ impl Editor {
         }
         self.conv.active = false;
         self.raw_utf8.reset();
+        let undo_len = self.undo_buf.len();
+        self.ensure_cap(undo_len);
         self.buf.clear();
         self.buf.extend_from_slice(&self.undo_buf);
         self.pos = self.undo_pos.min(self.buf.len());
@@ -772,6 +833,7 @@ impl Editor {
         if len + ylen + 1 > MAX_BUF {
             return;
         }
+        self.ensure_cap(len + ylen + 1);
         let terminated = end < len;
         self.snapshot();
         let at = if terminated {
@@ -1155,6 +1217,118 @@ impl Editor {
         }
     }
 
+    fn handle_key(&mut self, key: Key) -> Option<Outcome> {
+        match key {
+            Key::Byte(b) => self.handle(b),
+            Key::Esc => self.handle(0x1b),
+            Key::Seq(final_byte, param) => self.handle_seq(final_byte, param),
+            Key::Ignore => None,
+        }
+    }
+
+    fn handle_seq(&mut self, final_byte: u8, param: u16) -> Option<Outcome> {
+        match self.mode {
+            Mode::Normal => {
+                self.normal_seq(final_byte, param);
+                None
+            }
+            Mode::Insert => {
+                self.insert_seq(final_byte, param);
+                None
+            }
+            // Command/Search text input ignores CSI keys (in particular
+            // `ESC [ ...` must not cancel the command/search prompt).
+            Mode::Command | Mode::Search => None,
+        }
+    }
+
+    fn normal_seq(&mut self, final_byte: u8, param: u16) {
+        self.msg.clear();
+        if self.pending_g || self.pending_y || self.pending_d {
+            self.pending_g = false;
+            self.pending_y = false;
+            self.pending_d = false;
+            return;
+        }
+        match final_byte {
+            b'D' => {
+                let start = self.line_start(self.pos);
+                if self.pos > start {
+                    self.pos = prev_unit_start(&self.buf, self.pos, start);
+                }
+                self.want_col = self.display_col(self.pos);
+            }
+            b'C' => {
+                let start = self.line_start(self.pos);
+                let end = self.line_end(start);
+                let next = next_unit_start(&self.buf, self.pos, end);
+                if next < end {
+                    self.pos = next;
+                }
+                self.want_col = self.display_col(self.pos);
+            }
+            b'B' => self.move_vertical(true),
+            b'A' => self.move_vertical(false),
+            b'H' => {
+                self.pos = self.line_start(self.pos);
+                self.want_col = 0;
+            }
+            b'F' => {
+                let start = self.line_start(self.pos);
+                let end = self.line_end(start);
+                self.pos = if end > start {
+                    prev_unit_start(&self.buf, end, start)
+                } else {
+                    start
+                };
+                self.want_col = self.display_col(self.pos);
+            }
+            b'~' => match param {
+                1 | 7 => {
+                    self.pos = self.line_start(self.pos);
+                    self.want_col = 0;
+                }
+                4 | 8 => {
+                    let start = self.line_start(self.pos);
+                    let end = self.line_end(start);
+                    self.pos = if end > start {
+                        prev_unit_start(&self.buf, end, start)
+                    } else {
+                        start
+                    };
+                    self.want_col = self.display_col(self.pos);
+                }
+                3 => {
+                    let end = self.line_end(self.pos);
+                    if self.pos < end {
+                        self.snapshot();
+                        self.delete_char();
+                    }
+                }
+                5 => self.move_page(false),
+                6 => self.move_page(true),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn move_page(&mut self, down: bool) {
+        let page = self.page();
+        let row = self.row_of(self.pos);
+        let lines = self.line_count();
+        let target = if down {
+            (row + page).min(lines - 1)
+        } else {
+            row.saturating_sub(page)
+        };
+        if target == row {
+            return;
+        }
+        let start = self.row_start(target);
+        self.pos = self.pos_for_display_col(start, self.want_col);
+    }
+
     fn normal_key(&mut self, key: u8) -> Option<Outcome> {
         self.msg.clear();
         if self.pending_g {
@@ -1249,6 +1423,7 @@ impl Editor {
                     self.snapshot();
                     self.raw_utf8.reset();
                     let start = self.line_start(self.pos);
+                    self.ensure_cap(self.buf.len() + 1);
                     self.buf.insert(start, b'\n');
                     self.pos = start;
                     self.dirty = true;
@@ -1288,6 +1463,8 @@ impl Editor {
     }
 
     fn replace_segment(&mut self, start: usize, end: usize, cand: &[u8], tail: &[u8]) {
+        let new_len = self.buf.len() - (end - start) + cand.len() + tail.len();
+        self.ensure_cap(new_len);
         let _ = self.buf.drain(start..end);
         let mut i = 0usize;
         let mut k = 0usize;
@@ -1485,6 +1662,7 @@ impl Editor {
                 if self.pos == self.buf.len() && self.buf.ends_with(b"\n") {
                     // After a trailing newline: insert the separator for the
                     // new line and keep the cursor at its start (old len).
+                    self.ensure_cap(self.buf.len() + 1);
                     self.buf.insert(self.pos, b'\n');
                 } else if self.pos == self.buf.len() {
                     // End of a line with no trailing newline: the first
@@ -1492,9 +1670,11 @@ impl Editor {
                     if self.buf.len() + 2 > MAX_BUF {
                         return None;
                     }
+                    self.ensure_cap(self.buf.len() + 2);
                     self.buf.extend_from_slice(b"\n\n");
                     self.pos += 1;
                 } else {
+                    self.ensure_cap(self.buf.len() + 1);
                     self.buf.insert(self.pos, b'\n');
                     self.pos += 1;
                 }
@@ -1539,6 +1719,98 @@ impl Editor {
             _ => {}
         }
         None
+    }
+
+    fn insert_delete(&mut self) {
+        if self.pos >= self.buf.len() {
+            return;
+        }
+        if self.buf[self.pos] == b'\n' {
+            let prev_start = self.line_start(self.pos);
+            let prev_len = self.pos - prev_start;
+            let next_end = self.line_end(self.pos + 1);
+            let next_len = next_end - (self.pos + 1);
+            if prev_len + next_len <= MAX_LINE {
+                self.buf.remove(self.pos);
+                self.dirty = true;
+                self.want_col = self.display_col(self.pos);
+            }
+        } else {
+            let end = self.line_end(self.pos);
+            let n = utf8_unit_len(&self.buf[self.pos..end])
+                .max(1)
+                .min(end - self.pos);
+            let _ = self.buf.drain(self.pos..self.pos + n);
+            self.dirty = true;
+            self.want_col = self.display_col(self.pos);
+        }
+    }
+
+    fn insert_seq(&mut self, final_byte: u8, param: u16) {
+        self.msg.clear();
+        if self.conv.active {
+            // ANSI CSI keys never cancel/commit an active candidate or leave
+            // Insert mode; they are inert until the candidate is committed.
+            return;
+        }
+        if self.raw_utf8.pending() {
+            self.raw_utf8.reset();
+            self.insert_bytes(&FFFD_BYTES);
+        }
+        match final_byte {
+            b'D' => {
+                if self.pos > 0 {
+                    let start = self.line_start(self.pos);
+                    if self.pos == start {
+                        self.pos -= 1;
+                    } else {
+                        self.pos = prev_unit_start(&self.buf, self.pos, start);
+                    }
+                    self.want_col = self.display_col(self.pos);
+                }
+            }
+            b'C' => {
+                if self.pos < self.buf.len() {
+                    if self.buf[self.pos] == b'\n' {
+                        self.pos += 1;
+                    } else {
+                        let end = self.line_end(self.pos);
+                        let next = next_unit_start(&self.buf, self.pos, end);
+                        if next > self.pos {
+                            self.pos = next;
+                        }
+                    }
+                    self.want_col = self.display_col(self.pos);
+                }
+            }
+            b'A' => self.move_vertical(false),
+            b'B' => self.move_vertical(true),
+            b'H' => {
+                self.pos = self.line_start(self.pos);
+                self.want_col = 0;
+            }
+            b'F' => {
+                let start = self.line_start(self.pos);
+                self.pos = self.line_end(start);
+                self.want_col = self.display_col(self.pos);
+            }
+            b'~' => match param {
+                1 | 7 => {
+                    self.pos = self.line_start(self.pos);
+                    self.want_col = 0;
+                }
+                4 | 8 => {
+                    let start = self.line_start(self.pos);
+                    self.pos = self.line_end(start);
+                    self.want_col = self.display_col(self.pos);
+                }
+                3 => self.insert_delete(),
+                5 => self.move_page(false),
+                6 => self.move_page(true),
+                _ => {}
+            },
+            _ => {}
+        }
     }
 
     fn command_key(&mut self, key: u8) -> Option<Outcome> {
@@ -1718,17 +1990,17 @@ fn push_num(out: &mut Vec<u8>, mut v: usize) {
     }
 }
 
-fn load(path: &CStr, exists: bool) -> Result<Vec<u8>, LoadError> {
+fn load(path: &CStr, exists: bool, size_hint: usize) -> Result<Vec<u8>, LoadError> {
     let fd = open_cstr(path, O_RDONLY);
     if fd < 0 {
         if exists {
             return Err(LoadError::CannotOpen);
         }
         // A path that does not exist starts as an empty buffer.
-        return Ok(Vec::with_capacity(MAX_BUF));
+        return Ok(Vec::new());
     }
     let fd = fd as u64;
-    let mut buf = Vec::with_capacity(MAX_BUF);
+    let mut buf = Vec::with_capacity(size_hint.min(MAX_BUF));
     let mut chunk = [0u8; 4096];
     loop {
         let n = read(fd, &mut chunk);
@@ -1750,12 +2022,94 @@ fn load(path: &CStr, exists: bool) -> Result<Vec<u8>, LoadError> {
     Ok(buf)
 }
 
-fn read_key() -> Option<u8> {
-    let mut b = [0u8; 1];
-    if read(STDIN_FILENO, &mut b) == 1 {
-        Some(b[0])
-    } else {
-        None
+/// Raw-mode key reader with a short poll window after ESC so a lone Esc is
+/// still a mode key while a split CSI sequence is decoded as one key.
+/// Blocking reads use VMIN=1/VTIME=0; only ESC disambiguation and CSI
+/// continuation polls switch to VMIN=0/VTIME=1 (100 ms) and restore.
+struct KeyReader {
+    fd: u64,
+    wait: Termios,
+    poll: Termios,
+    pushback: Option<u8>,
+}
+
+impl KeyReader {
+    fn new(fd: u64, wait: Termios, poll: Termios) -> Self {
+        KeyReader {
+            fd,
+            wait,
+            poll,
+            pushback: None,
+        }
+    }
+
+    fn read_blocking(&self) -> Option<u8> {
+        let mut b = [0u8; 1];
+        if read(self.fd, &mut b) == 1 {
+            Some(b[0])
+        } else {
+            None
+        }
+    }
+
+    fn read_poll(&self) -> Option<u8> {
+        if tcsets(self.fd, &self.poll) != 0 {
+            return None;
+        }
+        let mut b = [0u8; 1];
+        let n = read(self.fd, &mut b);
+        let _ = tcsets(self.fd, &self.wait);
+        if n == 1 {
+            Some(b[0])
+        } else {
+            None
+        }
+    }
+
+    fn next_key(&mut self) -> Option<Key> {
+        let b = match self.pushback.take() {
+            Some(b) => b,
+            None => self.read_blocking()?,
+        };
+        if b != 0x1b {
+            return Some(Key::Byte(b));
+        }
+        let Some(n) = self.read_poll() else {
+            return Some(Key::Esc);
+        };
+        if n != b'[' {
+            self.pushback = Some(n);
+            return Some(Key::Esc);
+        }
+        let mut num: u32 = 0;
+        let mut has = false;
+        let mut valid = true;
+        loop {
+            let Some(c) = self.read_poll() else {
+                return Some(Key::Ignore);
+            };
+            if c.is_ascii_digit() {
+                num = num.saturating_mul(10).saturating_add((c - b'0') as u32);
+                has = true;
+            } else if c == b';' || c == b'?' {
+                valid = false;
+            } else if c == 0x1b {
+                self.pushback = Some(0x1b);
+                return Some(Key::Ignore);
+            } else if (0x40..=0x7e).contains(&c) {
+                if !valid {
+                    return Some(Key::Ignore);
+                }
+                let param = if has {
+                    num.min(u16::MAX as u32) as u16
+                } else {
+                    0
+                };
+                return Some(Key::Seq(c, param));
+            } else if !(0x20..0x7f).contains(&c) {
+                return Some(Key::Ignore);
+            }
+        }
     }
 }
 
@@ -1793,7 +2147,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         exit(1)
     }
     let exists = stat(path, &mut st) == 0;
-    let buf = match load(path, exists) {
+    let size_hint = if exists { st.size as usize } else { 0 };
+    let buf = match load(path, exists, size_hint) {
         Ok(b) => b,
         Err(LoadError::TooLarge) => {
             report("edit", path, "too large");
@@ -1813,6 +2168,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         report("edit", path, "not a tty");
         exit(1)
     }
+    let mut raw_poll = raw;
+    raw_poll.cc[VMIN] = 0;
+    raw_poll.cc[VTIME] = 1;
+    let mut keys = KeyReader::new(STDIN_FILENO, raw, raw_poll);
 
     let mut ws = ulib::Winsize::default();
     let (cols, rows) = if tiocgwinsz(STDIN_FILENO, &mut ws) == 0
@@ -1830,10 +2189,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     ed.ready_marker();
     ed.render();
     let outcome = loop {
-        let Some(key) = read_key() else {
+        let Some(key) = keys.next_key() else {
             break Outcome::Quit;
         };
-        if let Some(outcome) = ed.handle(key) {
+        if let Some(outcome) = ed.handle_key(key) {
             break outcome;
         }
         ed.render();

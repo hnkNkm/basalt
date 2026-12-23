@@ -66,6 +66,26 @@ impl Ring {
         })
     }
 
+    /// Canonical-mode readiness: true when the queued bytes contain a line
+    /// terminator (newline, claimed ETX when `isig`, or VEOF `veof`), or the
+    /// ring is full (a full ring is consumed line by line).
+    fn canonical_ready(&self, isig: bool, veof: u8) -> bool {
+        let t = self.tail.load(Ordering::Relaxed);
+        let h = self.head.load(Ordering::Acquire);
+        let count = h.wrapping_sub(t) & RING_MASK;
+        if count == 0 {
+            return false;
+        }
+        if count == RING_MASK {
+            return true;
+        }
+        let buf = unsafe { &*self.buf.get() };
+        (0..count).any(|i| {
+            let b = buf[(t + i) & RING_MASK];
+            b == b'\n' || (isig && b == CTRL_C) || b == veof
+        })
+    }
+
     fn flush(&self) {
         let h = self.head.load(Ordering::Acquire);
         self.tail.store(h, Ordering::Relaxed);
@@ -628,11 +648,29 @@ pub fn on_irq() {
         return;
     }
     if EXTENDED.swap(false, Ordering::Relaxed) {
-        // Only right Ctrl (E0 1D / E0 9D) matters; other extended keys
-        // (arrows etc.) are ignored for now.
+        // Right Ctrl is E0 1D / E0 9D. Extended navigation keys emit the
+        // standard ANSI/CSI byte sequences as ordinary data bytes into the
+        // console ring and the INPUT_KEY event stream (so raw-mode apps and
+        // the GUI terminals see the same bytes). Break codes (bit 7 set) and
+        // unknown extended makes are consumed silently. Both the PS/2
+        // set-1 translated codes QEMU/8042 delivers and the raw set-2
+        // extended codes are accepted where they do not collide.
         match sc {
             0x1d => CTRL_R.store(true, Ordering::Relaxed),
             0x9d => CTRL_R.store(false, Ordering::Relaxed),
+            // Up, Down, Right, Left.
+            0x48 | 0x75 => emit_bytes(b"\x1b[A"),
+            0x50 | 0x72 => emit_bytes(b"\x1b[B"),
+            0x4d | 0x6d => emit_bytes(b"\x1b[C"),
+            0x4b | 0x6b => emit_bytes(b"\x1b[D"),
+            // Home, End.
+            0x47 | 0x6c => emit_bytes(b"\x1b[H"),
+            0x4f | 0x69 => emit_bytes(b"\x1b[F"),
+            // Page Up, Page Down, Delete, Insert.
+            0x49 => emit_bytes(b"\x1b[5~"),
+            0x51 => emit_bytes(b"\x1b[6~"),
+            0x53 => emit_bytes(b"\x1b[3~"),
+            0x52 => emit_bytes(b"\x1b[2~"),
             _ => {}
         }
         return;
@@ -703,6 +741,12 @@ pub fn on_irq() {
 /// Consumer side only (IF=0 syscall context).
 pub fn input_ready(len: usize, isig: bool) -> bool {
     RING.input_ready(len, isig)
+}
+
+/// Non-consuming canonical-readiness query for `poll`: the ring holds a
+/// complete line terminator (newline, ETX with `isig`, or `veof`) or is full.
+pub fn canonical_ready(isig: bool, veof: u8) -> bool {
+    RING.canonical_ready(isig, veof)
 }
 
 /// Poll for the next translated character (shell side).

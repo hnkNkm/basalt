@@ -21,6 +21,42 @@ use common::CWD_MAX;
 /// `CWD_MAX` (`Cwd::new`).
 pub const RESOLVED_MAX: usize = CWD_MAX + 1 + 255;
 
+/// Capacity of a process name (`Process::comm`): 15 printable ASCII bytes and
+/// a terminating NUL (Linux's 16-byte `comm`).
+pub const COMM_MAX: usize = 16;
+
+/// Derive a process name from the executable path: the component after the
+/// last `/`, truncated to at most 15 bytes and sanitized to printable ASCII
+/// without whitespace (bytes outside `0x21..=0x7e` become `_`), NUL-padded.
+/// An empty basename becomes `?`.
+pub fn comm_from_path(path: &str) -> [u8; COMM_MAX] {
+    let mut out = [0u8; COMM_MAX];
+    let base = path.rsplit('/').next().unwrap_or("");
+    let mut n = 0usize;
+    for &b in base.as_bytes() {
+        if n == COMM_MAX - 1 {
+            break;
+        }
+        out[n] = if (0x21..=0x7e).contains(&b) { b } else { b'_' };
+        n += 1;
+    }
+    if n == 0 {
+        out[0] = b'?';
+    }
+    out
+}
+
+/// The name stored by [`comm_from_path`] as a string (empty trailing bytes
+/// after the NUL are ignored). Never fails: the kernel only stores the
+/// sanitized ASCII form (an all-zero array yields `?`).
+pub fn comm_str(comm: &[u8; COMM_MAX]) -> &str {
+    let len = comm.iter().position(|&b| b == 0).unwrap_or(comm.len());
+    if len == 0 {
+        return "?";
+    }
+    core::str::from_utf8(&comm[..len]).unwrap_or("?")
+}
+
 /// A process's current directory: an absolute normalized path of at most
 /// `CWD_MAX` bytes. Plain `Copy` data, so `fork`/`spawn` copy it by value and
 /// nothing is allocated.
@@ -122,6 +158,21 @@ mod tests {
         assert!(Cwd::new(&too_long).is_none());
         assert!(Cwd::new("relative").is_none());
         assert!(Cwd::new("").is_none());
+    }
+
+    #[test]
+    fn comm_is_basename_sanitized_and_truncated() {
+        assert_eq!(comm_str(&comm_from_path("/bin/sh")), "sh");
+        assert_eq!(comm_str(&comm_from_path("dir/prog.elf")), "prog.elf");
+        assert_eq!(comm_str(&comm_from_path("/a/b/")), "?");
+        assert_eq!(
+            comm_str(&comm_from_path("bad name\t\x7f.elf")),
+            "bad_name__.elf"
+        );
+        let long = comm_from_path("/very-long-program-name.elf");
+        assert_eq!(comm_str(&long), "very-long-progr");
+        assert_eq!(long[15], 0);
+        assert_eq!(comm_str(&[0u8; COMM_MAX]), "?");
     }
 
     #[test]

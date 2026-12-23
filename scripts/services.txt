@@ -1,0 +1,4 @@
+# basalt /SERVICES.TXT: one NAME=CMD [ARGS...] per line (max 4 services).
+# The supervisor starts these at startup and restarts failed services with
+# bounded backoff. Optional boot autostart: put SUPERVISOR=1 in /CONFIG.TXT.
+NETD=/netd.elf daemon

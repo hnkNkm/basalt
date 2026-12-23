@@ -1,9 +1,12 @@
-//! `mv <src> <dst>`: move a file or directory tree. The copy happens before
-//! the source is removed, so a copy failure leaves the source in place; a
+//! `mv <src> <dst>`: move a file or directory tree. For a regular file the
+//! same-directory FAT rename (or any tmpfs rename) is tried first, which is
+//! atomic and needs no copy; when rename refuses (cross-directory FAT,
+//! cross-mount) it falls back to copy + unlink. The copy happens before the
+//! source is removed, so a copy failure leaves the source in place; a
 //! failure while removing after a successful copy leaves both (or a partial
-//! source). Across mounts this is copy + unlink. An existing directory `dst`
-//! receives the result under `src`'s basename. Success prints
-//! `mv: copy+unlink ok`.
+//! source). An existing directory `dst` receives the result under `src`'s
+//! basename. Success prints `mv: copy+unlink ok` (compatibility marker, also
+//! used for the rename fast path).
 
 #![no_std]
 #![no_main]
@@ -11,7 +14,7 @@
 use core::ffi::{c_char, CStr};
 use ulib::filetree::{copy_file, copy_tree, remove_tree};
 use ulib::path::{join_user_arg, Path, SYSCALL_PATH_MAX};
-use ulib::{arg, exit, puts, report, stat, unlink, Stat, KIND_DIR};
+use ulib::{arg, exit, puts, rename, report, stat, unlink, Stat, KIND_DIR, RENAME_REPLACE};
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
@@ -65,7 +68,9 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         if !remove_tree(&sp, src, 0, "mv") {
             exit(1);
         }
-    } else {
+    } else if rename(src, dst_open, RENAME_REPLACE) < 0 {
+        // Cross-directory FAT (or a mount crossing) cannot rename: keep the
+        // copy + unlink fallback with its old error behavior.
         if !copy_file(&sp, src, &dp, dst_open, "mv") {
             exit(1);
         }

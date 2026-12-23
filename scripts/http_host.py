@@ -65,7 +65,10 @@ def reply_headers(status, headers):
     return ("\r\n".join(lines) + "\r\n\r\n").encode()
 
 
-def send_response(conn, method, target, path, host, port, deadline, upload_bytes=None):
+def send_response(
+    conn, method, target, path, host, port, deadline, upload_bytes=None,
+    proto="http", https_port=None
+):
     head_only = method == "HEAD"
     conn.settimeout(max(0.001, deadline - time.monotonic()))
     if path == "/hello":
@@ -125,7 +128,7 @@ def send_response(conn, method, target, path, host, port, deadline, upload_bytes
         )
         conn.sendall(hdr + body)
         if upload_bytes is not None:
-            print("host: http upload %s %d" % (method, upload_bytes), flush=True)
+            print("host: %s upload %s %d" % (proto, method, upload_bytes), flush=True)
     elif path == "/redirect":
         status = 302
         conn.sendall(reply_headers("302 Found", ["Location: /hello", "Content-Length: 0"]))
@@ -134,7 +137,7 @@ def send_response(conn, method, target, path, host, port, deadline, upload_bytes
         conn.sendall(
             reply_headers(
                 "302 Found",
-                ["Location: http://%s:%d/hello" % (host, port), "Content-Length: 0"],
+                ["Location: %s://%s:%d/hello" % (proto, host, port), "Content-Length: 0"],
             )
         )
     elif path == "/redir-loop":
@@ -145,7 +148,13 @@ def send_response(conn, method, target, path, host, port, deadline, upload_bytes
         conn.sendall(
             reply_headers(
                 "302 Found",
-                ["Location: https://example.test/hello", "Content-Length: 0"],
+                [
+                    "Location: https://%s:%d/hello"
+                    % (host, https_port)
+                    if https_port is not None
+                    else "Location: https://example.test/hello",
+                    "Content-Length: 0",
+                ],
             )
         )
     else:
@@ -155,7 +164,7 @@ def send_response(conn, method, target, path, host, port, deadline, upload_bytes
             ["Content-Type: text/plain", "Content-Length: %d" % len(NOTFOUND_BODY)],
         )
         conn.sendall(hdr if head_only else hdr + NOTFOUND_BODY)
-    print("host: http %s %s %d" % (method, target, status), flush=True)
+    print("host: %s %s %s %d" % (proto, method, target, status), flush=True)
 
 
 def read_request(conn, deadline):
@@ -256,7 +265,62 @@ def consume_body(conn, rest, headers, deadline):
     read_body_exact(conn, rest, clen, deadline)
 
 
-def serve(port, expect_requests, secs, host, upload_path):
+def handle_request(
+    conn, method, target, headers, rest, deadline, host, port, upload_path,
+    proto="http", https_port=None
+):
+    path = target.split("?", 1)[0]
+    if path == "/upload":
+        clen, chunked, bad = body_framing(headers)
+        err = None
+        if method not in ("PUT", "POST"):
+            err = (405, "Method Not Allowed")
+        elif bad is not None:
+            err = (400, "Bad Request")
+        elif chunked or clen is None:
+            err = (411, "Length Required")
+        elif clen > MAX_UPLOAD:
+            err = (413, "Payload Too Large")
+        if err is not None:
+            status, text = err
+            body = (text.lower().replace(" ", "-") + "\n").encode()
+            hdr = reply_headers(
+                "%d %s" % (status, text),
+                [
+                    "Content-Type: text/plain",
+                    "Content-Length: %d" % len(body),
+                ],
+            )
+            conn.sendall(hdr + body)
+            print("host: %s %s %s %d" % (proto, method, target, status), flush=True)
+        else:
+            data = read_body_exact(conn, rest, clen, deadline)
+            try:
+                with open(upload_path, "wb") as f:
+                    f.write(data)
+            except OSError as e:
+                fail("cannot write upload file: %s" % (e,))
+            send_response(
+                conn,
+                method,
+                target,
+                path,
+                host,
+                port,
+                deadline,
+                upload_bytes=len(data),
+                proto=proto,
+                https_port=https_port,
+            )
+    else:
+        consume_body(conn, rest, headers, deadline)
+        send_response(
+            conn, method, target, path, host, port, deadline,
+            proto=proto, https_port=https_port
+        )
+
+
+def serve(port, expect_requests, secs, host, upload_path, https_port=None):
     deadline = time.monotonic() + secs
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -277,50 +341,10 @@ def serve(port, expect_requests, secs, host, upload_path):
             try:
                 conn.settimeout(max(0.001, deadline - time.monotonic()))
                 method, target, headers, rest = read_request(conn, deadline)
-                path = target.split("?", 1)[0]
-                if path == "/upload":
-                    clen, chunked, bad = body_framing(headers)
-                    err = None
-                    if method not in ("PUT", "POST"):
-                        err = (405, "Method Not Allowed")
-                    elif bad is not None:
-                        err = (400, "Bad Request")
-                    elif chunked or clen is None:
-                        err = (411, "Length Required")
-                    elif clen > MAX_UPLOAD:
-                        err = (413, "Payload Too Large")
-                    if err is not None:
-                        status, text = err
-                        body = (text.lower().replace(" ", "-") + "\n").encode()
-                        hdr = reply_headers(
-                            "%d %s" % (status, text),
-                            [
-                                "Content-Type: text/plain",
-                                "Content-Length: %d" % len(body),
-                            ],
-                        )
-                        conn.sendall(hdr + body)
-                        print("host: http %s %s %d" % (method, target, status), flush=True)
-                    else:
-                        data = read_body_exact(conn, rest, clen, deadline)
-                        try:
-                            with open(upload_path, "wb") as f:
-                                f.write(data)
-                        except OSError as e:
-                            fail("cannot write upload file: %s" % (e,))
-                        send_response(
-                            conn,
-                            method,
-                            target,
-                            path,
-                            host,
-                            port,
-                            deadline,
-                            upload_bytes=len(data),
-                        )
-                else:
-                    consume_body(conn, rest, headers, deadline)
-                    send_response(conn, method, target, path, host, port, deadline)
+                handle_request(
+                    conn, method, target, headers, rest, deadline,
+                    host, port, upload_path, https_port=https_port
+                )
                 served += 1
                 if served < expect_requests and time.monotonic() >= deadline:
                     fail("timeout after %d of %d requests" % (served, expect_requests))
@@ -335,13 +359,15 @@ def serve(port, expect_requests, secs, host, upload_path):
 
 def main():
     a = sys.argv[1:]
-    if len(a) in (4, 5, 6) and a[0] == "serve":
+    if len(a) in (4, 5, 6, 7) and a[0] == "serve":
         host = a[4] if len(a) >= 5 else "10.0.2.2"
-        upload_path = a[5] if len(a) == 6 else "build/http_upload.bin"
-        serve(int(a[1]), int(a[2]), float(a[3]), host, upload_path)
+        upload_path = a[5] if len(a) >= 6 else "build/http_upload.bin"
+        https_port = int(a[6]) if len(a) == 7 else None
+        serve(int(a[1]), int(a[2]), float(a[3]), host, upload_path, https_port)
     else:
         print(__doc__)
         sys.exit(2)
 
 
-main()
+if __name__ == "__main__":
+    main()

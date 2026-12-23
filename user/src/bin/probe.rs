@@ -9,9 +9,9 @@ use ulib::{
     bind, close, dup, dup2, exit, fcntl_getfd, ip4, lseek, puts, raw_syscall, read, recvfrom,
     sendto, write, SockAddr, FD_CLOEXEC, MMAP_BASE, MMAP_END, MSG_DONTWAIT, O_CLOEXEC, PROT_READ,
     PROT_WRITE, SIGUSR1, SOCK_DGRAM, SOCK_STREAM, STDOUT_FILENO, SYS_ACCEPT, SYS_CHDIR,
-    SYS_CONNECT, SYS_EXEC, SYS_GETCWD, SYS_IOCTL, SYS_LISTEN, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP,
-    SYS_NET_CONFIG, SYS_READ, SYS_SIGACTION, SYS_SOCKET, SYS_WRITE, TCGETS, TCSETS, TIOCGKANA,
-    TIOCGPGRP, TIOCGWINSZ, TIOCSKANA, TIOCSPGRP,
+    SYS_CONNECT, SYS_EXEC, SYS_FS_INFO, SYS_GETCWD, SYS_IOCTL, SYS_LISTEN, SYS_MMAP, SYS_MPROTECT,
+    SYS_MUNMAP, SYS_NET_CONFIG, SYS_NET_MAC, SYS_READ, SYS_SIGACTION, SYS_SOCKET, SYS_STATX,
+    SYS_UTIME, SYS_WRITE, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCSKANA, TIOCSPGRP,
 };
 
 static PROBE_OK: &str = "probe: no leak\n";
@@ -111,6 +111,88 @@ pub extern "C" fn _start() -> ! {
     netcfg_bad |= unsafe { raw_syscall(SYS_NET_CONFIG, ip as u64, mask as u64, gw as u64) } != 0;
     if netcfg_bad {
         puts("probe: netcfg FAIL\n");
+        exit(1);
+    }
+    // MAC ABI: bad pointers are always rejected; a valid buffer returns 0
+    // with a unicast nonzero MAC when a NIC exists (NET=1) and -1 without a
+    // NIC (NET=0), never anything else. Read-only user memory is rejected.
+    let mut mac_bad = false;
+    for &ptr in &bad {
+        mac_bad |= unsafe { raw_syscall(SYS_NET_MAC, ptr, 0, 0) } != u64::MAX;
+    }
+    let mut mac = [0u8; 6];
+    match unsafe { raw_syscall(SYS_NET_MAC, mac.as_mut_ptr() as u64, 0, 0) } {
+        0 => {
+            if mac == [0u8; 6] || mac == [0xffu8; 6] || mac[0] & 1 != 0 {
+                mac_bad = true;
+            }
+        }
+        u64::MAX => {}
+        _ => mac_bad = true,
+    }
+    let ro = unsafe { raw_syscall(SYS_MMAP, 0, 4096, PROT_READ) };
+    if ro == u64::MAX || ro == 0 {
+        mac_bad = true;
+    } else {
+        mac_bad |= unsafe { raw_syscall(SYS_NET_MAC, ro, 0, 0) } != u64::MAX;
+        mac_bad |= unsafe { raw_syscall(SYS_MUNMAP, ro, 4096, 0) } != 0;
+    }
+    if mac_bad {
+        puts("probe: netmac FAIL\n");
+        exit(1);
+    }
+    // Metadata ABI 64-66: hostile path/output pointers are rejected before
+    // any filesystem work; a read-only output page is rejected; valid calls
+    // agree with demo.txt (73 bytes, KIND_FILE) and add up.
+    let mut meta_bad = false;
+    let mut meta = [0u8; 24];
+    for &ptr in &bad {
+        meta_bad |= unsafe { raw_syscall(SYS_STATX, ptr, meta.as_mut_ptr() as u64, 0) } != u64::MAX;
+        meta_bad |=
+            unsafe { raw_syscall(SYS_STATX, c"demo.txt".as_ptr() as u64, ptr, 0) } != u64::MAX;
+        meta_bad |= unsafe { raw_syscall(SYS_UTIME, ptr, 0, 0) } != u64::MAX;
+        meta_bad |= unsafe { raw_syscall(SYS_FS_INFO, ptr, 0, 0) } != u64::MAX;
+    }
+    let ro = unsafe { raw_syscall(SYS_MMAP, 0, 4096, PROT_READ) };
+    if ro == u64::MAX || ro == 0 {
+        meta_bad = true;
+    } else {
+        meta_bad |=
+            unsafe { raw_syscall(SYS_STATX, c"demo.txt".as_ptr() as u64, ro, 0) } != u64::MAX;
+        meta_bad |= unsafe { raw_syscall(SYS_FS_INFO, ro, 0, 0) } != u64::MAX;
+        meta_bad |= unsafe { raw_syscall(SYS_MUNMAP, ro, 4096, 0) } != 0;
+    }
+    if unsafe {
+        raw_syscall(
+            SYS_STATX,
+            c"demo.txt".as_ptr() as u64,
+            meta.as_mut_ptr() as u64,
+            0,
+        )
+    } != 0
+    {
+        meta_bad = true;
+    } else {
+        let size = u64::from_le_bytes(meta[0..8].try_into().unwrap());
+        let kind = u64::from_le_bytes(meta[8..16].try_into().unwrap());
+        if size != 73 || kind != 1 {
+            meta_bad = true;
+        }
+    }
+    if unsafe { raw_syscall(SYS_FS_INFO, meta.as_mut_ptr() as u64, 0, 0) } != 0 {
+        meta_bad = true;
+    } else {
+        let total = u64::from_le_bytes(meta[0..8].try_into().unwrap());
+        let free = u64::from_le_bytes(meta[8..16].try_into().unwrap());
+        let used = u64::from_le_bytes(meta[16..24].try_into().unwrap());
+        if total == 0 || free > total || used != total - free {
+            meta_bad = true;
+        }
+    }
+    meta_bad |= unsafe { raw_syscall(SYS_UTIME, c"/efi".as_ptr() as u64, 0, 0) } != u64::MAX;
+    meta_bad |= unsafe { raw_syscall(SYS_UTIME, c"/tmp".as_ptr() as u64, 0, 0) } != u64::MAX;
+    if meta_bad {
+        puts("probe: meta FAIL\n");
         exit(1);
     }
     // P13 stream socket ABI: pointer validation, backlog rules, stream vs

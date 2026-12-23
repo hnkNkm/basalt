@@ -86,7 +86,8 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 use common::{
     DirEnt, DIRENT_NAME_MAX, ECHO, FD_CLOEXEC, ISIG, KIND_DIR, KIND_FILE, MAX_FDS, O_APPEND,
-    O_CREAT, O_TRUNC, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, VMIN, VTIME,
+    O_CREAT, O_TRUNC, POLLERR, POLLHUP, POLLIN, POLLOUT, STDERR_FILENO, STDIN_FILENO,
+    STDOUT_FILENO, VEOF, VMIN, VTIME,
 };
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -653,6 +654,89 @@ impl OpenFile {
         Some((pp.id, pp.len > 0 || pp.writers == 0))
     }
 
+    /// Readiness of this descriptor for `SYS_POLL`: computes the `revents`
+    /// bits for `events` without consuming anything or allocating. `console`
+    /// supplies the console tty attributes/editor; `console_allowed` is false
+    /// for a background process that the fd-0 foreground gate would reject.
+    pub fn poll_revents(
+        &self,
+        events: i16,
+        console: &crate::tty::Tty,
+        console_allowed: bool,
+    ) -> i16 {
+        let Ok(k) = self.kind.try_borrow() else {
+            return POLLERR;
+        };
+        let mut rev = 0i16;
+        match &*k {
+            FileKind::Stdin => {
+                if console_allowed && console_ready(console) && events & POLLIN != 0 {
+                    rev |= POLLIN;
+                }
+            }
+            FileKind::Stdout | FileKind::Stderr => {
+                if events & POLLOUT != 0 {
+                    rev |= POLLOUT;
+                }
+            }
+            FileKind::File { file } => {
+                if file.console_input() {
+                    if console_allowed && console_ready(console) && events & POLLIN != 0 {
+                        rev |= POLLIN;
+                    }
+                } else if file.console_output() {
+                    if events & POLLOUT != 0 {
+                        rev |= POLLOUT;
+                    }
+                } else {
+                    // Regular files, tmpfs, procfs, devfs null/zero and
+                    // directory snapshots never block: readable/writable by
+                    // direction.
+                    if file.is_readable() && events & POLLIN != 0 {
+                        rev |= POLLIN;
+                    }
+                    if file.is_writable() && events & POLLOUT != 0 {
+                        rev |= POLLOUT;
+                    }
+                }
+            }
+            FileKind::Dir { .. } => {
+                if events & POLLIN != 0 {
+                    rev |= POLLIN;
+                }
+            }
+            FileKind::PipeRead(p) => {
+                if let Ok(pp) = p.try_borrow() {
+                    if (pp.len > 0 || pp.writers == 0) && events & POLLIN != 0 {
+                        rev |= POLLIN;
+                    }
+                    if pp.writers == 0 {
+                        rev |= POLLHUP;
+                    }
+                } else {
+                    rev |= POLLERR;
+                }
+            }
+            FileKind::PipeWrite(p) => {
+                if let Ok(pp) = p.try_borrow() {
+                    if pp.readers == 0 {
+                        rev |= POLLERR | POLLHUP;
+                    } else if pp.len < PIPE_CAP && events & POLLOUT != 0 {
+                        rev |= POLLOUT;
+                    }
+                } else {
+                    rev |= POLLERR;
+                }
+            }
+            FileKind::Udp { sock } => rev |= crate::net::poll_socket(*sock, events),
+            FileKind::TcpConn(conn) => rev |= crate::tcp::poll_conn(*conn, events),
+            FileKind::TcpListener(l) => rev |= crate::tcp::poll_listener(*l, events),
+            FileKind::PtyMaster(idx) => rev |= crate::pty::poll_master(*idx, events),
+            FileKind::PtySlave(idx) => rev |= crate::pty::poll_slave(*idx, events),
+        }
+        rev
+    }
+
     /// True for console output: stdout/stderr and a writable `/dev/tty`.
     pub fn is_console(&self) -> bool {
         match &*self.kind.borrow() {
@@ -755,6 +839,11 @@ impl OpenFile {
                     return Ok(Io::Done(0));
                 }
                 if pp.readers == 0 {
+                    // POSIX: a write with no reader raises SIGPIPE; the
+                    // disposition decides whether the caller dies (default
+                    // 141), runs a handler, or just receives -1 (ignored or
+                    // blocked).
+                    crate::process::post_sigpipe();
                     return Err("fd: broken pipe");
                 }
                 let space = PIPE_CAP - pp.len;
@@ -841,6 +930,26 @@ impl Drop for OpenFile {
             FileKind::PtyMaster(idx) => crate::pty::master_closed(*idx),
             FileKind::PtySlave(idx) => crate::pty::slave_closed(*idx),
             _ => {}
+        }
+    }
+}
+
+/// Non-consuming console input readiness for `poll`: canonical mode needs a
+/// complete line (`editor_ready` or a queued terminator), raw mode mirrors
+/// `read_raw`'s VMIN/VTIME conditions (VMIN=0/VTIME=0 returns 0 at once, so
+/// it is always readable).
+fn console_ready(t: &crate::tty::Tty) -> bool {
+    let term = t.termios();
+    let isig = term.lflag & ISIG != 0;
+    if t.canonical() {
+        t.editor_ready() || crate::keyboard::canonical_ready(isig, term.cc[VEOF])
+    } else {
+        let vmin = term.cc[VMIN] as usize;
+        let vtime = term.cc[VTIME] as u64;
+        if vmin == 0 {
+            vtime == 0 || crate::keyboard::input_ready(1, isig)
+        } else {
+            crate::keyboard::input_ready(vmin, isig)
         }
     }
 }

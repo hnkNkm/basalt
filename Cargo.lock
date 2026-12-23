@@ -139,6 +139,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tls"
+version = "0.1.0"
+
+[[package]]
 name = "ucs2"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -201,4 +205,5 @@ name = "user"
 version = "0.1.0"
 dependencies = [
  "common",
+ "tls",
 ]

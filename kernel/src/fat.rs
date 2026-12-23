@@ -1,8 +1,11 @@
 //! FAT16/FAT32 over `ahci::{read,write}_lba`: mount, lookup, streaming file
 //! I/O (`open_file`/`read_at`/`write_at`/`commit`/`close`), long file names,
 //! plus write support (create/truncate, unlink, mkdir, rmdir).
-//! Supports bare-FAT images (BPB at LBA 0) and MBR partition layouts. FAT 0 is
-//! cached in the heap.
+//! Supports bare-FAT images (BPB at LBA 0), MBR partition layouts and GPT
+//! volumes (protective MBR + primary GPT header at LBA 1, ESP/Basic
+//! Data/Linux filesystem type GUIDs; backup GPT is validated only as bounds,
+//! not used as a fallback when the primary is corrupt). FAT 0 is cached in
+//! the heap.
 //!
 //! All disk transfers bounce through one shared physical buffer (up to 16
 //! consecutive frames = 128 sectors, at least one frame = 8 sectors); results
@@ -54,6 +57,7 @@ use kcore::fat::{
     is_lfn_entry, live_len, long_name, long_name_run, parse_bpb, plan_name, RawEntry, Slot,
     ATTR_LFN,
 };
+use kcore::gpt;
 
 /// Drive layout info.
 struct Fat {
@@ -167,6 +171,23 @@ fn read_into(lba: u64, count: usize, dest_phys: u64) -> bool {
     ahci::read_lba(lba, count, dest_phys)
 }
 
+/// Read one sector through the shared bounce buffer into `out`.
+fn read_sector(lba: u64, out: &mut [u8; 512]) -> bool {
+    let b = bounce();
+    if !read_into(lba, 1, b) {
+        return false;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(alias(b) as *const u8, out.as_mut_ptr(), 512);
+    }
+    true
+}
+
+/// True when any MBR partition record carries the protective GPT type 0xEE.
+fn mbr_has_protective_entry(mbr: &[u8; 512]) -> bool {
+    (0..4).any(|i| mbr[446 + i * 16 + 4] == 0xee)
+}
+
 /// Read `count` sectors into a fresh heap Vec (bounce + copy).
 fn read_sectors_vec(lba: u64, count: usize) -> Option<Vec<u8>> {
     let b = bounce();
@@ -210,7 +231,124 @@ fn parse_volume(base: u64) -> Option<Fat> {
     })
 }
 
+/// Validate the GPT partition-entry array CRC32 without buffering it: the
+/// entries stream through the shared bounce buffer in chunks (no heap).
+fn gpt_entries_crc(hdr: &gpt::Header) -> Result<(), &'static str> {
+    let total = hdr.entries_bytes();
+    let buf = bounce();
+    let cap = bounce_sectors() * 512;
+    let mut crc = gpt::Crc32::new();
+    let mut lba = hdr.entries_lba;
+    let mut left = total;
+    while left > 0 {
+        let n = left.min(cap as u64) as usize;
+        let sectors = n.div_ceil(512);
+        if !read_into(lba, sectors, buf) {
+            return Err("gpt: cannot read partition entries");
+        }
+        let data = unsafe { core::slice::from_raw_parts(alias(buf) as *const u8, n) };
+        crc.update(data);
+        lba += sectors as u64;
+        left -= n as u64;
+    }
+    if crc.finish() == hdr.entries_crc32 {
+        Ok(())
+    } else {
+        Err("gpt: bad entries CRC32")
+    }
+}
+
+/// At most this many matching FAT partitions are remembered per GPT priority
+/// pass (only their parsed fields; no heap allocation).
+const MAX_GPT_CANDIDATES: usize = 8;
+
+/// Stream the GPT entry array looking for `want` partitions with a valid FAT
+/// BPB. Entries are read sequentially through the bounce buffer into a 4 KiB
+/// stack buffer (`gpt::MAX_ENTRY_SIZE`), so no heap is used and the stack
+/// stays a few KiB. The first candidates (up to `MAX_GPT_CANDIDATES`) are
+/// tried in on-disk order; a candidate with an invalid BPB falls through to
+/// the next.
+fn gpt_try_kind(
+    hdr: &gpt::Header,
+    disk_sectors: u64,
+    want: gpt::PartitionKind,
+) -> Result<Option<(gpt::Partition, Fat)>, &'static str> {
+    let esize = hdr.entry_size as usize;
+    let total = hdr.entries_bytes();
+    let mut cands = [None; MAX_GPT_CANDIDATES];
+    let mut ncands = 0usize;
+    let buf = bounce();
+    let cap = bounce_sectors() * 512;
+    let mut ebytes = [0u8; gpt::MAX_ENTRY_SIZE as usize];
+    let mut fill = 0usize;
+    let mut lba = hdr.entries_lba;
+    let mut left = total;
+    while left > 0 {
+        let want_bytes = left.min(cap as u64) as usize;
+        let sectors = want_bytes.div_ceil(512);
+        if !read_into(lba, sectors, buf) {
+            return Err("gpt: cannot read partition entries");
+        }
+        let chunk = want_bytes.min(sectors * 512);
+        let src = unsafe { core::slice::from_raw_parts(alias(buf) as *const u8, chunk) };
+        let mut p = 0usize;
+        while p < chunk && left > 0 {
+            let take = (esize - fill).min(chunk - p);
+            ebytes[fill..fill + take].copy_from_slice(&src[p..p + take]);
+            fill += take;
+            p += take;
+            left -= take as u64;
+            if fill == esize {
+                if let Ok(Some(part)) = gpt::parse_partition(&ebytes[..esize], hdr, disk_sectors) {
+                    if part.kind == want && ncands < MAX_GPT_CANDIDATES {
+                        cands[ncands] = Some(part);
+                        ncands += 1;
+                    }
+                }
+                fill = 0;
+            }
+        }
+        lba += sectors as u64;
+    }
+    for c in cands.iter().flatten() {
+        if let Some(f) = parse_volume(c.first_lba) {
+            return Ok(Some((*c, f)));
+        }
+    }
+    Ok(None)
+}
+
+/// Validate the protective MBR, primary GPT header and entries CRC32, then
+/// find the first mountable FAT partition in preference order: EFI System
+/// Partition, Microsoft Basic Data, Linux filesystem data.
+fn gpt_mount(
+    mbr: &[u8; 512],
+    lba1: &[u8; 512],
+    lba1_ok: bool,
+    disk_sectors: u64,
+) -> Result<Option<(gpt::Partition, Fat)>, &'static str> {
+    gpt::parse_protective_mbr(mbr, disk_sectors)?;
+    if !lba1_ok {
+        return Err("gpt: cannot read header at LBA 1");
+    }
+    let hdr = gpt::parse_header(lba1, disk_sectors)?;
+    gpt_entries_crc(&hdr)?;
+    for kind in gpt::PartitionKind::PRIORITY {
+        if let Some(found) = gpt_try_kind(&hdr, disk_sectors, kind)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
 /// Parse LBA 0 and mount. Called once after ahci::init().
+///
+/// GPT is probed first when LBA 0 has a protective MBR entry (type 0xEE) or
+/// LBA 1 carries the `EFI PART` signature: the protective MBR, primary header
+/// and entry-array CRC32 are validated against the disk's IDENTIFY sector
+/// count, and the first valid FAT partition is preferred in the order ESP,
+/// Basic Data, Linux filesystem. A corrupt GPT logs its reason and falls back
+/// to the legacy MBR/bare probing below.
 ///
 /// A volume is taken from MBR partition entry 1 only when that entry is sane:
 /// bootable flag 0x00/0x80, a FAT type, non-zero start LBA and size, 0x55AA,
@@ -218,10 +356,11 @@ fn parse_volume(base: u64) -> Option<Fat> {
 /// bytes where the partition table would be (byte 450 may even read 0x06), so
 /// anything else falls back to a bare BPB at LBA 0.
 pub fn init() {
-    let Some(bs) = read_sectors_vec(0, 1) else {
+    let mut bs = [0u8; 512];
+    if !read_sector(0, &mut bs) {
         print!("[os] fat: cannot read LBA 0\n");
         return;
-    };
+    }
     let sig = bs[510] == 0x55 && bs[511] == 0xaa;
 
     // MBR partition entry 1: status at 446, type at 450, LBA at 454, size 458.
@@ -237,20 +376,43 @@ pub fn init() {
         && psize != 0;
 
     let mut vol = None;
-    if mbr_entry_ok {
-        vol = parse_volume(start);
-        if vol.is_some() {
-            print!(
-                "[os] fat: MBR partition type {:#04x} at LBA {}\n",
-                ptype, start
-            );
+    let mut lba1 = [0u8; 512];
+    let lba1_ok = read_sector(1, &mut lba1);
+    let gpt_hint = sig && mbr_has_protective_entry(&bs);
+    let gpt_sig = lba1_ok && &lba1[..8] == b"EFI PART";
+    if gpt_hint || gpt_sig {
+        match gpt_mount(&bs, &lba1, lba1_ok, ahci::sectors()) {
+            Ok(Some((part, f))) => {
+                print!(
+                    "[os] fat: GPT partition {} at LBA {} ({} sectors)\n",
+                    part.kind.label(),
+                    part.first_lba,
+                    part.sectors
+                );
+                vol = Some(f);
+            }
+            Ok(None) => print!("[os] fat: GPT has no FAT partition\n"),
+            Err(e) => print!("[os] fat: GPT invalid ({})\n", e),
         }
     }
     if vol.is_none() {
-        vol = parse_volume(0);
-        if vol.is_some() {
-            print!("[os] fat: bare FAT volume (no partition table)\n");
+        let mut fallback = None;
+        if mbr_entry_ok {
+            fallback = parse_volume(start);
+            if fallback.is_some() {
+                print!(
+                    "[os] fat: MBR partition type {:#04x} at LBA {}\n",
+                    ptype, start
+                );
+            }
         }
+        if fallback.is_none() {
+            fallback = parse_volume(0);
+            if fallback.is_some() {
+                print!("[os] fat: bare FAT volume (no partition table)\n");
+            }
+        }
+        vol = fallback;
     }
     let Some(f) = vol else {
         print!(
@@ -523,22 +685,78 @@ fn open_dir(path: &str) -> Option<Option<u32>> {
     Some(cur)
 }
 
-/// Size and kind of a path: `(size, is_dir)`. The root (`/`, `""`) is a
-/// directory of size 0. None when the path does not exist.
-pub fn stat(path: &str) -> Option<(u32, bool)> {
+/// Modification time (UTC Unix seconds) stored in a 32-byte entry; 0 when
+/// the DOS date is zero or malformed.
+fn entry_mtime(e: &RawEntry) -> u64 {
+    let time = u16::from_le_bytes([e[22], e[23]]);
+    let date = u16::from_le_bytes([e[18], e[19]]);
+    kcore::fat::dos_to_unix(time, date)
+}
+
+/// Size, kind and modify time of a path: `(size, is_dir, mtime)`. The root
+/// (`/`, `""`) is a directory of size 0 with no timestamp. None when the
+/// path does not exist.
+pub fn statx(path: &str) -> Option<(u32, bool, u64)> {
     let comps: Vec<&str> = path
         .split('/')
         .filter(|c| !c.is_empty() && *c != ".")
         .collect();
     let Some((last, rest)) = comps.split_last() else {
-        return Some((0, true)); // "/" always exists
+        return Some((0, true, 0)); // "/" always exists, no root entry stamp
     };
     let slots = dir_slots(open_dir(&rest.join("/"))?)?;
     let e = &slots[find_slot(&slots, last)?].e;
     Some((
         u32::from_le_bytes([e[28], e[29], e[30], e[31]]),
         e[11] & ATTR_DIRECTORY != 0,
+        entry_mtime(e),
     ))
+}
+
+/// Set a regular file's modify/access timestamp. The DOS time is stored with
+/// 2-second granularity and clamped to 1980..2107; the directory entry update
+/// runs in a FAT transaction and ends with FLUSH CACHE. Directories, the root
+/// and missing paths fail.
+pub fn utime(path: &str, unix_secs: u64) -> Result<(), &'static str> {
+    transaction(|| {
+        let t = resolve(path)?;
+        let i = t.idx.ok_or("fat: no such file")?;
+        let e = &t.slots[i].e;
+        if e[11] & ATTR_DIRECTORY != 0 {
+            return Err("fat: is a directory");
+        }
+        let (time, date) = kcore::fat::unix_to_dos(unix_secs);
+        let mut ent = t.slots[i].e;
+        ent[18..20].copy_from_slice(&date.to_le_bytes()); // modify date
+        ent[22..24].copy_from_slice(&time.to_le_bytes()); // modify time
+        ent[24..26].copy_from_slice(&date.to_le_bytes()); // last access date
+        write_entry(t.slots[i].lba, t.slots[i].off, &ent)?;
+        device_flush()
+    })
+}
+
+/// Root-FAT capacity and free space in bytes: `(total, free, used)`. Free
+/// clusters are counted by scanning the in-memory FAT cache (cluster entry 0
+/// is free); `used = total - free` includes reserved/bad clusters. None when
+/// no FAT volume is mounted.
+pub fn fs_info() -> Option<(u64, u64, u64)> {
+    if !mounted() {
+        return None;
+    }
+    let f = fat();
+    let cluster_bytes = f.sectors_per_cluster as u64 * 512;
+    let total = u64::from(f.clusters) * cluster_bytes;
+    let mut free_clusters: u64 = 0;
+    let end = f.clusters.saturating_add(2);
+    let mut c = 2u32;
+    while c < end {
+        if fat_entry(c) == 0 {
+            free_clusters += 1;
+        }
+        c += 1;
+    }
+    let free = free_clusters * cluster_bytes;
+    Some((total, free, total - free))
 }
 
 // ---------------------------------------------------------------------------
