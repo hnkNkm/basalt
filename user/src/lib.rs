@@ -119,8 +119,10 @@ pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
 }
 
 /// `open(path, flags)` for a NUL-terminated path. Returns a fd or -1.
-/// `flags` are `O_RDONLY` or the `O_WRONLY` family, optionally with
-/// `O_CLOEXEC` (the new descriptor is closed by `exec`).
+/// `flags` are `O_RDONLY`, the `O_WRONLY` or the `O_RDWR` family (the latter
+/// with any of `O_CREAT`/`O_TRUNC`/`O_APPEND`), optionally with
+/// `O_CLOEXEC` (the new descriptor is closed by `exec`). An `O_RDWR`
+/// descriptor shares one position between reads and writes.
 ///
 /// Takes `&CStr` (`c"demo.txt"`), which is already NUL-terminated, so no
 /// path buffer has to be built.

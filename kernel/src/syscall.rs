@@ -1110,29 +1110,35 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysIo {
 
 /// `open(path, flags)`: copy a NUL-terminated path (max 256 bytes) and open a
 /// read-only streaming FAT file or a directory snapshot for `getdents`
-/// (`O_RDONLY` alone), or a writable file (`O_WRONLY` plus any of `O_CREAT`,
-/// `O_TRUNC`, `O_APPEND`). Exactly one of `O_RDONLY`/`O_WRONLY` is required;
-/// every other bit pattern is rejected. `O_CLOEXEC` is accepted with either
-/// and sets the new descriptor's flag.
+/// (`O_RDONLY` alone), a writable file (`O_WRONLY` plus any of `O_CREAT`,
+/// `O_TRUNC`, `O_APPEND`) or a read-write one (`O_RDWR` with the same bits).
+/// Exactly one of the three access modes is required; every other bit pattern
+/// is rejected (`O_RDONLY` stays strict: no create/truncate/append bits).
+/// `O_CLOEXEC` is accepted with any of them and sets the new descriptor's
+/// flag.
 fn sys_open(ptr: u64, flags: u64) -> u64 {
     const WRITE_BITS: u64 = O_CREAT | O_TRUNC | O_APPEND;
     let cloexec = flags & O_CLOEXEC != 0;
     let flags = flags & !O_CLOEXEC;
-    let writable = match flags & (O_RDONLY | O_WRONLY) {
-        O_RDONLY if flags == O_RDONLY => false,
-        O_WRONLY if flags & !(O_WRONLY | WRITE_BITS) == 0 => true,
+    let mode = match flags & (O_RDONLY | O_WRONLY) {
+        O_RDONLY if flags == O_RDONLY => crate::vfs::OpenMode::Read,
+        O_WRONLY if flags & !(O_WRONLY | WRITE_BITS) == 0 => crate::vfs::OpenMode::Write {
+            create: flags & O_CREAT != 0,
+            trunc: flags & O_TRUNC != 0,
+            append: flags & O_APPEND != 0,
+        },
+        O_RDWR if flags & !(O_RDWR | WRITE_BITS) == 0 => crate::vfs::OpenMode::ReadWrite {
+            create: flags & O_CREAT != 0,
+            trunc: flags & O_TRUNC != 0,
+            append: flags & O_APPEND != 0,
+        },
         _ => return SYSCALL_ERR,
     };
     let Some(path) = user_path(ptr) else {
         return SYSCALL_ERR;
     };
     let path = path.as_str();
-    let r = if writable {
-        process::fds().open_write(path, flags, cloexec)
-    } else {
-        process::fds().open_path(path, cloexec)
-    };
-    match r {
+    match process::fds().open_file(path, mode, cloexec) {
         Ok(fd) => fd,
         Err(_) => SYSCALL_ERR,
     }

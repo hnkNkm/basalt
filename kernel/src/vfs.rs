@@ -342,6 +342,13 @@ pub enum OpenMode {
         trunc: bool,
         append: bool,
     },
+    /// Both directions on one descriptor (`O_RDWR`): the same create/trunc/
+    /// append policy as `Write`, plus a readable handle.
+    ReadWrite {
+        create: bool,
+        trunc: bool,
+        append: bool,
+    },
 }
 
 enum FsHandle {
@@ -386,6 +393,11 @@ pub fn open(path: &str, mode: OpenMode) -> Result<VfsFile, VfsError> {
             trunc,
             append,
         } => (false, true, create, trunc, append),
+        OpenMode::ReadWrite {
+            create,
+            trunc,
+            append,
+        } => (true, true, create, trunc, append),
     };
     let h = match fs {
         Fs::Fat => {

@@ -42,10 +42,10 @@
 //! descriptors are snapshots of `vfs::list` (without `.`/`..`) as
 //! ready-to-copy `DirEnt` records.
 //!
-//! `open` with `O_WRONLY` creates a missing file (`O_CREAT`), empties an
-//! existing one (`O_TRUNC`, the old data stays on disk until the commit) and
-//! otherwise writes in place; `O_APPEND` moves `pos` to the live end before
-//! every write. Data is written through to disk as it is written; the file's
+//! `open` with `O_WRONLY` (or `O_RDWR`) creates a missing file (`O_CREAT`),
+//! empties an existing one (`O_TRUNC`, the old data stays on disk until the
+//! commit) and otherwise writes in place; `O_APPEND` moves `pos` to the live
+//! end before every write. Data is written through to disk as it is written; the file's
 //! metadata is made durable by `vfs::VfsFile::commit` (the backend's drop
 //! hook), which runs when the LAST reference to the object goes away: at
 //! `close`, at an overwriting `dup2`, or when the process's table is dropped
@@ -58,7 +58,10 @@
 //! of the last commit);
 //! a file unlinked while open stays readable and writable until the last
 //! close, then its clusters are freed. `lseek` accepts offsets up to the LIVE
-//! size; there is no `O_RDWR`: a descriptor is read-only or write-only.
+//! size. A descriptor is read-only (`O_RDONLY`), write-only (`O_WRONLY`) or
+//! read-write (`O_RDWR`); a read-write descriptor holds ONE shared position
+//! (this OS does not keep separate read/write offsets), and devices stay
+//! non-seekable.
 //!
 //! Pipes (`FileKind::PipeRead`/`PipeWrite`) share one 4 KiB ring (`Pipe`) with
 //! reader and writer counts of live end objects. A read on an empty pipe
@@ -85,14 +88,13 @@ use crate::process::Wait;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use common::{
-    DirEnt, DIRENT_NAME_MAX, ECHO, FD_CLOEXEC, ISIG, KIND_DIR, KIND_FILE, MAX_FDS, O_APPEND,
-    O_CREAT, O_TRUNC, POLLERR, POLLHUP, POLLIN, POLLOUT, STDERR_FILENO, STDIN_FILENO,
-    STDOUT_FILENO, VEOF, VMIN, VTIME,
+    DirEnt, DIRENT_NAME_MAX, ECHO, FD_CLOEXEC, ISIG, KIND_DIR, KIND_FILE, MAX_FDS, POLLERR,
+    POLLHUP, POLLIN, POLLOUT, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, VEOF, VMIN, VTIME,
 };
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// First descriptor handed out by `open_path` (0/1/2 are the std fds).
+/// First descriptor handed out by `open_file` (0/1/2 are the std fds).
 const FIRST_FILE_FD: usize = STDERR_FILENO as usize + 1;
 
 /// Pipe ring size.
@@ -475,58 +477,64 @@ impl FdTable {
         taken
     }
 
-    /// Open a file or directory read-only and return its descriptor. A file is
-    /// opened through the VFS; a directory becomes a `FileKind::Dir` snapshot
-    /// of `vfs::list` without `.`/`..`.
-    pub fn open_path(&mut self, path: &str, cloexec: bool) -> Result<u64, &'static str> {
-        if !self.slots[FIRST_FILE_FD..].iter().any(|s| s.is_none()) {
-            return Err("fd: no free descriptor");
-        }
-        let kind = match crate::vfs::open(path, crate::vfs::OpenMode::Read) {
-            Ok(file) => FileKind::File { file },
-            Err(_) => {
-                let list = crate::vfs::list(path).ok_or("fd: cannot open path")?;
-                let mut entries = Vec::with_capacity(list.len());
-                for (name, size, is_dir) in &list {
-                    if name == "." || name == ".." {
-                        continue;
-                    }
-                    let mut e = DirEnt::EMPTY;
-                    e.size = *size;
-                    e.kind = if *is_dir { KIND_DIR } else { KIND_FILE };
-                    let n = core::cmp::min(name.len(), DIRENT_NAME_MAX);
-                    e.name[..n].copy_from_slice(&name.as_bytes()[..n]);
-                    e.name_len = n as u8;
-                    entries.push(e);
-                }
-                FileKind::Dir { entries, pos: 0 }
-            }
-        };
-        self.install(new_ref(kind), cloexec)
-    }
-
-    /// Open a regular FAT file for writing (`O_WRONLY` plus the `O_CREAT` /
-    /// `O_TRUNC` / `O_APPEND` bits of `flags`, `cloexec` from `O_CLOEXEC`).
-    /// A missing file is created on disk right away (so errors surface here).
-    pub fn open_write(
+    /// Open a file and return its descriptor. `Read` also accepts a
+    /// directory, becoming a `FileKind::Dir` snapshot of `vfs::list` without
+    /// `.`/`..`; the writable modes open a regular file only (a missing file
+    /// is created on disk right away, so errors surface here).
+    pub fn open_file(
         &mut self,
         path: &str,
-        flags: u64,
+        mode: crate::vfs::OpenMode,
         cloexec: bool,
     ) -> Result<u64, &'static str> {
         if !self.slots[FIRST_FILE_FD..].iter().any(|s| s.is_none()) {
             return Err("fd: no free descriptor");
         }
-        let file = crate::vfs::open(
-            path,
+        let kind = match mode {
+            crate::vfs::OpenMode::Read => {
+                match crate::vfs::open(path, crate::vfs::OpenMode::Read) {
+                    Ok(file) => FileKind::File { file },
+                    Err(_) => {
+                        let list = crate::vfs::list(path).ok_or("fd: cannot open path")?;
+                        let mut entries = Vec::with_capacity(list.len());
+                        for (name, size, is_dir) in &list {
+                            if name == "." || name == ".." {
+                                continue;
+                            }
+                            let mut e = DirEnt::EMPTY;
+                            e.size = *size;
+                            e.kind = if *is_dir { KIND_DIR } else { KIND_FILE };
+                            let n = core::cmp::min(name.len(), DIRENT_NAME_MAX);
+                            e.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+                            e.name_len = n as u8;
+                            entries.push(e);
+                        }
+                        FileKind::Dir { entries, pos: 0 }
+                    }
+                }
+            }
             crate::vfs::OpenMode::Write {
                 create: flags & O_CREAT != 0,
                 trunc: flags & O_TRUNC != 0,
                 append: flags & O_APPEND != 0,
             },
-        )
-        .map_err(|_| "fd: cannot open path")?;
-        self.install(new_ref(FileKind::File { file }), cloexec)
+            crate::vfs::OpenMode::ReadWrite {
+                create,
+                trunc,
+                append,
+            } => FileKind::File {
+                file: crate::vfs::open(
+                    path,
+                    crate::vfs::OpenMode::ReadWrite {
+                        create,
+                        trunc,
+                        append,
+                    },
+                )
+                .map_err(|_| "fd: cannot open path")?,
+            },
+        };
+        self.install(new_ref(kind), cloexec)
     }
 }
 

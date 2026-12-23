@@ -492,14 +492,24 @@ pub const MAX_FDS: usize = 64;
 pub const STDOUT_FILENO: u64 = 1;
 pub const STDERR_FILENO: u64 = 2;
 
-/// `open` flags. Exactly one of `O_RDONLY` / `O_WRONLY` must be given
-/// (`O_RDONLY` alone; the others only with `O_WRONLY`).
+/// `open` flags. Exactly one of the three access modes must be given:
+/// `O_RDONLY` (alone), `O_WRONLY` or `O_RDWR` (each with the create/truncate/
+/// append bits).
 pub const O_RDONLY: u64 = 1;
 /// Open for writing. Data is written through to disk as it is written (no
 /// whole-file buffer, no size cap beyond FAT's own); the size and first
 /// cluster are committed when the last reference to the open file goes away
 /// (`close`, or when the process's descriptors are torn down).
 pub const O_WRONLY: u64 = 2;
+/// Open for both reading and writing on one descriptor. The value is the
+/// `O_RDONLY | O_WRONLY` bit pattern, so the low two bits are a clean access
+/// mode (1 read-only, 2 write-only, 3 read-write). Combinable with
+/// `O_CREAT` / `O_TRUNC` / `O_APPEND` / `O_CLOEXEC` like the `O_WRONLY`
+/// family. One descriptor holds ONE shared position: a `write` continues
+/// where the previous `write`/`read` ended, and `lseek` repositions both
+/// (this OS does not keep separate read/write offsets). Devices are still
+/// not seekable and procfs refuses any writable open.
+pub const O_RDWR: u64 = 3;
 /// Create the file if it does not exist (an 8.3 name, or a long file name
 /// stored with LFN entries and a generated alias).
 pub const O_CREAT: u64 = 4;
@@ -508,8 +518,9 @@ pub const O_TRUNC: u64 = 8;
 /// Every `write` goes to the end of the file.
 pub const O_APPEND: u64 = 16;
 /// Set `FD_CLOEXEC` on the new descriptor: `exec` closes it after the new
-/// image is committed. Combinable with `O_RDONLY` and with the `O_WRONLY`
-/// family, and accepted (alone) as the flag argument of `SYS_PIPE`; `socket`
+/// image is committed. Combinable with `O_RDONLY`, with the `O_WRONLY` and
+/// `O_RDWR` families, and accepted (alone) as the flag argument of
+/// `SYS_PIPE`; `socket`
 /// accepts it ORed into the type, like Linux's `SOCK_CLOEXEC`. 1 << 19, the
 /// Linux value, so it never collides with the low open bits.
 pub const O_CLOEXEC: u64 = 1 << 19;
