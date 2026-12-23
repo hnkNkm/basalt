@@ -1960,6 +1960,7 @@ sh_tools_warmup() {
     sh_script tests/sh6.sh || return 1
     sh_script tests/sh6b.sh || return 1
     sh_script tests/sh6c.sh || return 1
+    sh_script tests/sh6d.sh || return 1
 }
 
 # sh_tools_session: the measured tools session. It leaves only CPR (the
@@ -1972,6 +1973,7 @@ sh_tools_session() {
     sh_script tests/sh6.sh || return 1
     sh_script tests/sh6b.sh || return 1
     sh_script tests/sh6c.sh || return 1
+    sh_script tests/sh6d.sh || return 1
 }
 
 # sh_edit_warmup: load edit.elf and exercise raw-mode entry, insert, save and
@@ -6292,6 +6294,35 @@ if [ "$(grep -c '^sh: local: not in a function$' "$LOG")" -lt 2 ] \
     || [ "$(grep -c '^sh: type: nosuchcmd6: not found$' "$LOG")" -lt 2 ] \
     || [ "$(grep -c '^sh: subshell stopped, killed$' "$LOG")" -ne 0 ]; then
     echo "test: FAIL - sh: Wave 6b error markers missing or unexpected"
+    status=1
+fi
+if [ "$(grep -c '^sh6d: ok$' "$LOG")" -ne 2 ]; then
+    echo "test: FAIL - sh: Wave 6d script did not finish in warm-up and measured sessions"
+    status=1
+fi
+if ! awk '
+    BEGIN {
+        n = split("hd-line-one hd--mark hd-expand-expanded hd-literal-$HDX hd-read-value hd-shc-line first-body second-body hd-quoted-$notvar pf-val-42 pf-255 FF pf-a-c pf-% hist-line-a hist-line-b hd-hist-prefix-0 hd-neg-plain hd-negb-after-0", req, " ")
+    }
+    { c[$0]++ }
+    END {
+        bad = 0
+        for (i = 1; i <= n; i++) if (c[req[i]] < 2) { print "missing Wave 6d marker: " req[i]; bad = 1 }
+        exit bad ? 1 : 0
+    }' "$LOG"; then
+    echo "test: FAIL - sh: Wave 6d heredoc/glob/printf markers missing from warm-up/measured"
+    status=1
+fi
+if [ "$(grep -c '^a1.txt b2.txt$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^c3.txt$' "$LOG")" -lt 4 ] \
+    || [ "$(grep -c '^q\[.txt$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^sh: pf: invalid number$' "$LOG")" -lt 2 ]; then
+    echo "test: FAIL - sh: Wave 6d glob-class/printf error markers missing"
+    status=1
+fi
+if [ "$(grep -c '^sh: kill: %99: no such job$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^sh: kill: notapid: bad pid$' "$LOG")" -lt 2 ]; then
+    echo "test: FAIL - sh: Wave 6d kill error markers missing"
     status=1
 fi
 if [ "$(grep -c '^sh6c: ok$' "$LOG")" -ne 2 ]; then

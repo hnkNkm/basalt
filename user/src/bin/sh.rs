@@ -347,6 +347,119 @@ fn set_flag_u(on: bool) {
     unsafe { core::ptr::write(&raw mut SET_U, on) };
 }
 
+/// Signal from a `-N`/`-NAME`/`-SIGNAME` argument (without the dash), like
+/// `kill.elf`'s parser.
+fn parse_kill_sig(a: &[u8]) -> Option<u64> {
+    if a.is_empty() {
+        return None;
+    }
+    if a.iter().all(|c| c.is_ascii_digit()) {
+        let mut v = 0u64;
+        for &c in a {
+            v = v.saturating_mul(10).saturating_add((c - b'0') as u64);
+        }
+        return Some(v);
+    }
+    let name = a.strip_prefix(b"SIG").unwrap_or(a);
+    match name {
+        b"HUP" => Some(SIG_HUP),
+        b"INT" => Some(SIGINT),
+        b"QUIT" => Some(SIGQUIT),
+        b"KILL" => Some(SIGKILL),
+        b"USR1" => Some(SIGUSR1),
+        b"PIPE" => Some(SIGPIPE),
+        b"ALRM" => Some(SIGALRM),
+        b"TERM" => Some(SIGTERM),
+        b"CHLD" => Some(SIGCHLD),
+        b"CONT" => Some(SIGCONT),
+        b"TSTP" => Some(SIGTSTP),
+        b"TTIN" => Some(SIGTTIN),
+        b"TTOU" => Some(SIGTTOU),
+        _ => None,
+    }
+}
+
+/// The job form: `kill [-SIG] %N|%% ...` resolves each target to a job's
+/// process group and signals it. Returns the last error status (0 = all
+/// delivered).
+fn run_kill_jobs(args: &[&CStr]) -> u64 {
+    // The first argument may be `-SIG`.
+    let mut i = 0usize;
+    let mut sig = SIGKILL;
+    if i < args.len() {
+        let a = args[i].to_bytes();
+        if a.len() >= 2 && a[0] == b'-' {
+            match parse_kill_sig(&a[1..]) {
+                Some(s) => {
+                    sig = s;
+                    i += 1;
+                }
+                None => {
+                    report_arg(b"kill", a, "bad signal\n");
+                    return 1;
+                }
+            }
+        }
+    }
+    if i >= args.len() {
+        err_puts("usage: kill [-SIG] PID|%N|%%...\n");
+        return 2;
+    }
+    let mut ret = 0u64;
+    while i < args.len() {
+        let t = args[i].to_bytes();
+        if t == b"%%" {
+            match select_current_job() {
+                Some(idx) => {
+                    if kill_group(jobs()[idx].pgid, sig) < 0 {
+                        report_arg(b"kill", t, "no such job\n");
+                        ret = 1;
+                    }
+                }
+                None => {
+                    report_arg(b"kill", t, "no such job\n");
+                    ret = 1;
+                }
+            }
+        } else if t.len() >= 2 && t[0] == b'%' {
+            match parse_u64(&t[1..]) {
+                Some(n) => {
+                    if n == 0
+                        || n as usize > MAX_JOBS
+                        || !jobs()[(n - 1) as usize].used
+                        || kill_group(jobs()[(n - 1) as usize].pgid, sig) < 0
+                    {
+                        report_arg(b"kill", t, "no such job\n");
+                        ret = 1;
+                    }
+                }
+                None => {
+                    report_arg(b"kill", t, "bad job number\n");
+                    ret = 1;
+                }
+            }
+        } else {
+            report_arg(b"kill", t, "not a job\n");
+            ret = 1;
+        }
+        i += 1;
+    }
+    ret
+}
+
+/// The highest-numbered used job (the `fg`/`bg` default), or `None`.
+fn select_current_job() -> Option<usize> {
+    let mut idx: Option<usize> = None;
+    let mut i = 0usize;
+    while i < MAX_JOBS {
+        if jobs()[i].used {
+            idx = Some(i);
+        }
+        i += 1;
+    }
+    idx
+}
+
 /// Signal number a trap name or decimal refers to, or `None`. `EXIT`/`0`
 /// maps to the pseudo-signal 0 (handled at shell exit).
 fn trap_sig_number(name: &[u8]) -> Option<u64> {
@@ -1276,6 +1389,9 @@ fn history_expand(input: &[u8], out: &mut [u8; HIST_BUF]) -> Result<usize, &'sta
             continue;
         }
         if !double && b == b'!' {
+            // `!` followed by a blank (or end of line) is the pipeline
+            // negation word, not history (`! cmd`).
+            let next_blank = i + 1 >= input.len() || matches!(input[i + 1], b' ' | b'\t');
             let mut n = 0u64;
             let mut j = i + 1;
             let mut have = false;
@@ -1283,6 +1399,25 @@ fn history_expand(input: &[u8], out: &mut [u8; HIST_BUF]) -> Result<usize, &'sta
                 n = hist_total();
                 j += 1;
                 have = true;
+            } else if j < input.len() && input[j] == b'-' {
+                // `!-N`: the Nth previous event.
+                j += 1;
+                let mut back = 0u64;
+                while j < input.len() && input[j].is_ascii_digit() {
+                    back = back
+                        .saturating_mul(10)
+                        .saturating_add((input[j] - b'0') as u64);
+                    j += 1;
+                    have = true;
+                }
+                if have {
+                    let total = hist_total();
+                    n = if back >= 1 && back <= total {
+                        total + 1 - back
+                    } else {
+                        0
+                    };
+                }
             } else {
                 while j < input.len() && input[j].is_ascii_digit() {
                     n = n
@@ -1290,6 +1425,52 @@ fn history_expand(input: &[u8], out: &mut [u8; HIST_BUF]) -> Result<usize, &'sta
                         .saturating_add((input[j] - b'0') as u64);
                     j += 1;
                     have = true;
+                }
+                if !have && !next_blank {
+                    // `!str`: the newest history line starting with `str`.
+                    // The prefix must start with a word character (a letter,
+                    // digit, `_`, `/`, `.` or `-`); anything else (`!=`,
+                    // `!$`, ...) keeps the `!` literal so operators and the
+                    // negation word never trigger a search.
+                    let word_start = input[j].is_ascii_alphanumeric()
+                        || matches!(input[j], b'_' | b'/' | b'.' | b'-' | b'[' | b'{' | b'"');
+                    let mut k = j;
+                    while k < input.len()
+                        && !matches!(input[k], b' ' | b'\t' | b'\n' | b';' | b'|' | b'&')
+                    {
+                        k += 1;
+                    }
+                    let prefix = &input[j..k];
+                    if word_start && !prefix.is_empty() && prefix.len() <= 64 {
+                        let total = hist_total();
+                        let mut cand = total;
+                        let mut found = 0usize;
+                        let mut line = [0u8; LINE_BUF];
+                        // Newest first; entries older than the ring are gone.
+                        let first = total.saturating_sub(HIST_MAX as u64) + 1;
+                        while cand >= first {
+                            if let Some(len) = hist_get(cand, &mut line) {
+                                if line[..len].starts_with(prefix) {
+                                    found = len;
+                                    break;
+                                }
+                            }
+                            if cand == 0 {
+                                break;
+                            }
+                            cand -= 1;
+                        }
+                        if found > 0 {
+                            if o + found > HIST_BUF {
+                                return Err("line too long\n");
+                            }
+                            out[o..o + found].copy_from_slice(&line[..found]);
+                            o += found;
+                            i = k;
+                            continue;
+                        }
+                        return Err("event not found\n");
+                    }
                 }
             }
             if have {
@@ -1314,6 +1495,101 @@ fn history_expand(input: &[u8], out: &mut [u8; HIST_BUF]) -> Result<usize, &'sta
         i += 1;
     }
     Ok(o)
+}
+
+/// The prompt: `$PS1` (expanded for `$NAME`/`${NAME}`/`$?` only -- no
+/// substitution, arithmetic or command substitution) when the variable is
+/// non-empty, else the historical exact `$ ` (the tests' prompt contract).
+/// Fixed buffers only; an over-long expansion truncates.
+fn print_prompt() {
+    let mut ps1 = [0u8; VAR_VALUE_MAX];
+    let n = var_value(b"PS1", &mut ps1);
+    if n == 0 {
+        puts("$ ");
+        return;
+    }
+    let fmt = &ps1[..n];
+    let mut out = [0u8; VAR_VALUE_MAX * 2];
+    let mut olen = 0usize;
+    let mut i = 0usize;
+    // Append a slice to `out`.
+    let mut emit = |chunk: &[u8]| {
+        if olen + chunk.len() <= out.len() {
+            out[olen..olen + chunk.len()].copy_from_slice(chunk);
+            olen += chunk.len();
+            true
+        } else {
+            false
+        }
+    };
+    while i < fmt.len() {
+        let b = fmt[i];
+        if b == b'$' && i + 1 < fmt.len() {
+            // Only `$?`, `$NAME` and `${NAME}`: a `$` before anything else
+            // stays literal (the prompt is never a command).
+            let mut value = [0u8; VAR_VALUE_MAX];
+            let mut vlen = 0usize;
+            let mut used = 1usize;
+            if fmt[i + 1] == b'?' {
+                let mut d = [0u8; 20];
+                let mut v = status();
+                let mut k = d.len();
+                loop {
+                    k -= 1;
+                    d[k] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                vlen = d.len() - k;
+                value[..vlen].copy_from_slice(&d[k..]);
+                used = 2;
+            } else if fmt[i + 1] == b'{' {
+                let mut j = i + 2;
+                let mut name = [0u8; VAR_NAME_MAX];
+                let mut nlen = 0usize;
+                while j < fmt.len() && fmt[j] != b'}' && nlen < VAR_NAME_MAX {
+                    name[nlen] = fmt[j];
+                    nlen += 1;
+                    j += 1;
+                }
+                if j < fmt.len() && fmt[j] == b'}' && valid_var_name(&name[..nlen]) {
+                    vlen = var_value(&name[..nlen], &mut value);
+                    used = j + 1 - i;
+                }
+            } else if fmt[i + 1].is_ascii_alphabetic() || fmt[i + 1] == b'_' {
+                let mut j = i + 1;
+                let mut name = [0u8; VAR_NAME_MAX];
+                let mut nlen = 0usize;
+                while j < fmt.len()
+                    && (fmt[j].is_ascii_alphanumeric() || fmt[j] == b'_')
+                    && nlen < VAR_NAME_MAX
+                {
+                    name[nlen] = fmt[j];
+                    nlen += 1;
+                    j += 1;
+                }
+                vlen = var_value(&name[..nlen], &mut value);
+                used = j - i;
+            }
+            if vlen == 0 && used == 1 {
+                // A literal `$` (no expansion matched).
+                if !emit(b"$") {
+                    break;
+                }
+            } else if !emit(&value[..vlen]) {
+                break;
+            }
+            i += used;
+            continue;
+        }
+        if !emit(&[b]) {
+            break;
+        }
+        i += 1;
+    }
+    write_all(STDOUT_FILENO, &out[..olen]);
 }
 
 fn history_only(line: &[u8]) -> bool {
@@ -1566,8 +1842,26 @@ fn word_push(
 fn has_glob(word: &[u8], mask: &[bool]) -> bool {
     let mut i = 0;
     while i < word.len() {
-        if (word[i] == b'*' || word[i] == b'?') && !mask[i] {
-            return true;
+        let b = word[i];
+        if !mask[i] {
+            if b == b'*' || b == b'?' {
+                return true;
+            }
+            if b == b'[' {
+                // A bracket class only counts when a closing unquoted `]`
+                // follows (a lone `[` stays a literal).
+                let mut j = i + 1;
+                // A `]` first in the class is a literal member.
+                if j < word.len() && word[j] == b']' && !mask[j] {
+                    j += 1;
+                }
+                while j < word.len() && (word[j] != b']' || mask[j]) {
+                    j += 1;
+                }
+                if j < word.len() {
+                    return true;
+                }
+            }
         }
         i += 1;
     }
@@ -1595,6 +1889,18 @@ fn glob_match(pat: &[u8], pmask: &[bool], name: &[u8], fold: bool) -> bool {
     if c == b'?' && !pmask[0] {
         let step = utf8_unit_len(name);
         return glob_match(&pat[1..], &pmask[1..], &name[step..], fold);
+    }
+    if c == b'[' && !pmask[0] {
+        // Bracket class: reuse the case-expression matcher (codepoint-exact
+        // even on case-insensitive mounts, matching `case`).
+        let ulen = utf8_unit_len(name);
+        if let Some((m, next)) = class_match(pat, pmask, 0, &name[..ulen]) {
+            if m {
+                return glob_match(&pat[next..], &pmask[next..], &name[ulen..], fold);
+            }
+            return false;
+        }
+        // No closing `]`: the `[` is a literal (fall through).
     }
     let eq = if fold {
         c.eq_ignore_ascii_case(&name[0])
@@ -2050,20 +2356,42 @@ fn tokenize(
                 i += 1;
             }
             b'<' => {
-                emit_word(
-                    &word,
-                    &mask,
-                    wlen,
-                    &mut started,
-                    tok_buf,
-                    &mut tok_len,
-                    starts,
-                    ends,
-                    &mut n,
-                )?;
-                wlen = 0;
-                tok_push(tok_buf, &mut tok_len, starts, ends, &mut n, b"<")?;
-                i += 1;
+                if i + 1 < cmd.len() && cmd[i + 1] == b'<' {
+                    // Here-document operator. The BODY lives in the compound
+                    // source (the raw lexer skipped it); the simple-command
+                    // span the executor passes here ends at the tag word, so
+                    // the executor resolves the body from the FULL source
+                    // through the HdocRef the compound path collected.
+                    emit_word(
+                        &word,
+                        &mask,
+                        wlen,
+                        &mut started,
+                        tok_buf,
+                        &mut tok_len,
+                        starts,
+                        ends,
+                        &mut n,
+                    )?;
+                    wlen = 0;
+                    tok_push(tok_buf, &mut tok_len, starts, ends, &mut n, b"<<")?;
+                    i += 2;
+                } else {
+                    emit_word(
+                        &word,
+                        &mask,
+                        wlen,
+                        &mut started,
+                        tok_buf,
+                        &mut tok_len,
+                        starts,
+                        ends,
+                        &mut n,
+                    )?;
+                    wlen = 0;
+                    tok_push(tok_buf, &mut tok_len, starts, ends, &mut n, b"<")?;
+                    i += 1;
+                }
             }
             b'2' if !started && i + 1 < cmd.len() && cmd[i + 1] == b'>' => {
                 wlen = 0;
@@ -2938,6 +3266,10 @@ const RD_IN: u8 = 1;
 const RD_OUT: u8 = 2;
 const RD_ERR: u8 = 3;
 const RD_DUP: u8 = 4;
+/// `<< TAG`: consumed as a redirection; the data is ALREADY on fd 0 (the
+/// executor fed it through a pipe before `run_command`), so both the open
+/// and apply passes skip it.
+const RD_HEREDOC_OP: u8 = 5;
 
 #[derive(Clone, Copy)]
 struct RedirOp {
@@ -2975,6 +3307,7 @@ struct Pipeline {
 fn is_op(t: &[u8]) -> bool {
     t == b"|"
         || t == b"<"
+        || t == b"<<"
         || t == b">"
         || t == b">>"
         || t == b"2>"
@@ -3019,6 +3352,7 @@ fn parse(
             p.first[p.stages] = nwords;
             p.stages += 1;
         } else if t == b"<"
+            || t == b"<<"
             || t == b">"
             || t == b">>"
             || t == b"2>"
@@ -3069,6 +3403,23 @@ fn parse(
                 in_seen = true;
                 p.red[p.nred] = RedirOp {
                     kind: RD_IN,
+                    stage: 0,
+                    tok: i as u16,
+                    append: false,
+                    dst: 0,
+                    src: 0,
+                };
+                p.nred += 1;
+            } else if t == b"<<" {
+                // Here-document: the tag word is consumed as the target (the
+                // body was resolved by the compound path; fd 0 is already
+                // the stream when run through `run_command_hdoc`).
+                if p.stages != 1 || in_seen {
+                    return Err("syntax error\n");
+                }
+                in_seen = true;
+                p.red[p.nred] = RedirOp {
+                    kind: RD_HEREDOC_OP,
                     stage: 0,
                     tok: i as u16,
                     append: false,
@@ -3286,6 +3637,8 @@ fn open_redirs(
                 O_WRONLY | O_CREAT | mode | O_CLOEXEC
             }
             _ => {
+                // RD_DUP needs no fd; RD_HEREDOC_OP's stream is already on
+                // fd 0.
                 k += 1;
                 continue;
             }
@@ -3856,6 +4209,48 @@ fn run_builtin(argv: &[&CStr]) -> u64 {
                 i += 1;
             }
         }
+    } else if cmd == b"kill" {
+        // Only the job form reaches the builtin (see `run_line`: a plain
+        // pid list is an external `kill.elf`).
+        ret = run_kill_jobs(&argv[1..]);
+    } else if cmd == b"printf" {
+        // `printf FORMAT [ARGS...]`: the shared ulib engine (also used by
+        // printf.elf and awk). No trailing newline of its own.
+        if argc < 2 {
+            err_puts("usage: printf FORMAT [ARGS...]\n");
+            ret = 2;
+        } else {
+            let fmt = argv[1].to_bytes();
+            let mut args: [&[u8]; MAX_ARGC - 1] = [&b""[..]; MAX_ARGC - 1];
+            let mut na = 0usize;
+            let mut k = 2usize;
+            while k < argc && na < args.len() {
+                args[na] = argv[k].to_bytes();
+                na += 1;
+                k += 1;
+            }
+            let mut ok = true;
+            let r = ulib::printf::format_write(fmt, &args[..na], &mut |chunk| {
+                if !write_all(STDOUT_FILENO, chunk) {
+                    ok = false;
+                }
+            });
+            match r {
+                Ok(()) => {
+                    if !ok {
+                        ret = 1;
+                    }
+                }
+                Err(ulib::printf::PrintfError::InvalidNumber) => {
+                    report(cmd, "invalid number\n");
+                    ret = 1;
+                }
+                Err(_) => {
+                    report(cmd, "bad conversion\n");
+                    ret = 1;
+                }
+            }
+        }
     } else if cmd == b"trap" {
         // `trap` (list), `trap ['cmd'] SIGNAL...` (arm when the text is
         // non-empty and not `-`; disarm/restore otherwise; `''` also DISARMS
@@ -4237,6 +4632,7 @@ fn is_builtin(cmd: &[u8]) -> bool {
         || cmd == b"local"
         || cmd == b"trap"
         || cmd == b"set"
+        || cmd == b"printf"
         || cmd == b"exec"
         || cmd == b"jobs"
         || cmd == b"fg"
@@ -4914,6 +5310,30 @@ fn run_line(
                 return 1;
             }
             shell_stage[s] = true;
+        } else if c == b"kill" && argv[s].len() > 1 {
+            // `kill` is a builtin ONLY for the job form (`%N`/`%%`
+            // targets): a plain pid list stays an external `kill.elf` so
+            // its exit-status reporting (`sh: kill: exited with status N`)
+            // and error text stay byte-identical.
+            let args = &argv[s][1..];
+            let targets_are_jobs = {
+                let mut a = 0usize;
+                let a0 = args[0].to_bytes();
+                if a0.len() >= 2 && a0[0] == b'-' {
+                    a = 1;
+                }
+                a < args.len()
+                    && args[a..].iter().all(|x| {
+                        let b = x.to_bytes();
+                        b == b"%%"
+                            || (b.len() >= 2
+                                && b[0] == b'%'
+                                && b[1..].iter().all(|c| c.is_ascii_digit()))
+                    })
+            };
+            if targets_are_jobs {
+                shell_stage[s] = true;
+            }
         }
         s += 1;
     }
@@ -5342,6 +5762,29 @@ const RT_REDIR: u8 = 6;
 const RT_LPAREN: u8 = 7;
 const RT_RPAREN: u8 = 8;
 const RT_DSEMI: u8 = 9;
+/// The `<<` here-document operator (the token span covers only the `<<`
+/// bytes; the tag word follows as an RT_WORD and the body is skipped).
+const RT_HEREDOC: u8 = 10;
+/// Here-documents per simple command.
+const MAX_HDOCS: usize = 4;
+/// Expanded heredoc budget (matches WORD_BUF).
+const HDOC_MAX: usize = 2048;
+
+/// One here-document of a simple command: the body's byte range on the FULL
+/// compound source and whether the tag was quoted (a quoted tag suppresses
+/// expansion in the body).
+#[derive(Clone, Copy)]
+struct HdocRef {
+    quoted: bool,
+    body_start: usize,
+    body_end: usize,
+}
+
+const NO_HDOC: HdocRef = HdocRef {
+    quoted: false,
+    body_start: 0,
+    body_end: 0,
+};
 
 #[derive(Clone, Copy)]
 struct RawTok {
@@ -5410,13 +5853,40 @@ fn raw_tokenize(src: &[u8], out: &mut [RawTok; MAX_RTOK]) -> Result<usize, &'sta
                     (RT_PIPE, 1)
                 }
             }
-            b'<' => (RT_REDIR, 1),
-            b'>' => {
-                if i + 1 < src.len() && (src[i + 1] == b'>' || src[i + 1] == b'&') {
-                    (RT_REDIR, 2)
-                } else {
-                    (RT_REDIR, 1)
+            b'<' => {
+                if i + 1 < src.len() && src[i + 1] == b'<' {
+                    // Here-document: `<<TAG ... body ... TAG`. The body bytes
+                    // stay in `src` for the executor; the token stream skips
+                    // them (an unterminated body leaves the tokens ending
+                    // here so `scan_depth` reports the construct open).
+                    let Some((tstart, tend)) = heredoc_tag_span(src, i) else {
+                        return Err("syntax error\n");
+                    };
+                    if n + 2 > MAX_RTOK {
+                        return Err("too many tokens\n");
+                    }
+                    let tag = &src[tstart..tend];
+                    let body_after = match heredoc_body_end(src, tend, tag) {
+                        Some(after) => after,
+                        None => tend, // unterminated: stop the token stream
+                    };
+                    out[n] = RawTok {
+                        start: i as u16,
+                        end: (i + 2) as u16,
+                        kind: RT_HEREDOC,
+                    };
+                    n += 1;
+                    // Tokenize the tag word (so the parser can read it).
+                    out[n] = RawTok {
+                        start: tstart as u16,
+                        end: tend as u16,
+                        kind: RT_WORD,
+                    };
+                    n += 1;
+                    i = body_after;
+                    continue;
                 }
+                (RT_REDIR, 1)
             }
             _ => {
                 let start = i;
@@ -5525,6 +5995,68 @@ fn raw_tokenize(src: &[u8], out: &mut [RawTok; MAX_RTOK]) -> Result<usize, &'sta
         }
     }
     Ok(n)
+}
+
+/// Scan one here-document body starting at `after_tag` (just past the tag
+/// word and its trailing newline region): the body runs until a physical
+/// line that is exactly `tag` (the tag word with its original quotes, since
+/// the raw lexer keeps them in the span). Returns the index of the line
+/// AFTER the terminator (the tokenizer resumes there), or `None` when no
+/// terminator appears (the caller treats the construct as unterminated and
+/// reads more physical lines).
+fn heredoc_body_end(src: &[u8], after_tag: usize, tag: &[u8]) -> Option<usize> {
+    let mut i = after_tag;
+    // Skip to the end of the current physical line (the tag's line).
+    while i < src.len() && src[i] != b'\n' {
+        i += 1;
+    }
+    if i < src.len() {
+        i += 1; // past the newline
+    }
+    // One physical line at a time; a line equal to the tag ends the body.
+    while i <= src.len() {
+        let start = i;
+        let mut end = i;
+        while end < src.len() && src[end] != b'\n' {
+            end += 1;
+        }
+        let line = &src[start..end];
+        if line == tag {
+            return Some(end + 1);
+        }
+        if end >= src.len() {
+            return None; // no terminator
+        }
+        i = end + 1;
+    }
+    None
+}
+
+/// The `<<` operator's tag word after `i` (already at the `<<`): advances
+/// past the tag and returns the tag span, or `None` for a missing tag
+/// (a syntax error).
+fn heredoc_tag_span(src: &[u8], i: usize) -> Option<(usize, usize)> {
+    let mut j = i + 2;
+    while j < src.len() && matches!(src[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if j >= src.len() {
+        return None;
+    }
+    let start = j;
+    // The tag is one word: up to a blank, newline or operator byte.
+    while j < src.len()
+        && !matches!(
+            src[j],
+            b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>'
+        )
+    {
+        j += 1;
+    }
+    if j == start {
+        return None;
+    }
+    Some((start, j))
 }
 
 fn kw_at(src: &[u8], tok: RawTok) -> Option<Kw> {
@@ -5802,10 +6334,13 @@ fn scan_depth(src: &[u8], toks: &[RawTok]) -> (i32, bool) {
     let mut kw_depth = 0i32;
     let mut brace_depth = 0i32;
     let mut paren_depth = 0i32;
+    let mut heredoc_depth = 0i32;
     let mut expect_brace = false;
     let mut saw = false;
     let mut cmd_pos = true;
-    for &tok in toks {
+    let mut i = 0usize;
+    while i < toks.len() {
+        let tok = toks[i];
         if expect_brace {
             if tok.kind == RT_WORD && word_is(src, tok, b"{") {
                 brace_depth += 1;
@@ -5817,6 +6352,30 @@ fn scan_depth(src: &[u8], toks: &[RawTok]) -> (i32, bool) {
             expect_brace = false;
             saw = true;
             cmd_pos = true;
+        }
+        if tok.kind == RT_HEREDOC {
+            // A here-document: `heredoc_body_end` found the body when the
+            // token stream continues past the tag; an unterminated body
+            // stops the tokens right after the tag word, which is exactly
+            // what this scan sees (and counts as an open construct).
+            saw = true;
+            let tag_tok = toks.get(i + 1).copied();
+            let open = match tag_tok {
+                Some(t) if t.kind == RT_WORD => {
+                    let tag = &src[t.start as usize..t.end as usize];
+                    heredoc_body_end(src, t.end as usize, tag).is_none()
+                }
+                _ => true,
+            };
+            if open {
+                heredoc_depth += 1;
+            }
+            cmd_pos = false;
+            i += 1;
+            if toks.get(i).is_some_and(|t| t.kind == RT_WORD) {
+                i += 1; // the tag word
+            }
+            continue;
         }
         match tok.kind {
             RT_SEP | RT_AND | RT_OR | RT_BG | RT_PIPE | RT_DSEMI => cmd_pos = true,
@@ -5886,8 +6445,9 @@ fn scan_depth(src: &[u8], toks: &[RawTok]) -> (i32, bool) {
             },
             _ => {}
         }
+        i += 1;
     }
-    (kw_depth + brace_depth + paren_depth, saw)
+    (kw_depth + brace_depth + paren_depth + heredoc_depth, saw)
 }
 
 fn has_tokens(toks: &[RawTok], start: usize, end: usize) -> bool {
@@ -6370,10 +6930,46 @@ fn run_list(
             return Err("syntax error\n");
         }
         let bg = i < end && toks[i].kind == RT_BG;
+        // Collect the here-document bodies of this pipeline (up to 4): the
+        // `<<` operator's tag word index and the body's byte range on the
+        // FULL source (the executor reads the body from `src`, never from
+        // the pipeline's own span).
+        let mut hdocs = [NO_HDOC; MAX_HDOCS];
+        let mut nh = 0usize;
+        {
+            let mut k = start_i;
+            while k < i {
+                if toks[k].kind == RT_HEREDOC && nh < MAX_HDOCS {
+                    let tag_tok = toks[k + 1];
+                    let tag = &src[tag_tok.start as usize..tag_tok.end as usize];
+                    if let Some(after) = heredoc_body_end(src, tag_tok.end as usize, tag) {
+                        // The body runs from the line after the tag's line to
+                        // just before the terminator line.
+                        let mut body_start = tag_tok.end as usize;
+                        while body_start < src.len() && src[body_start] != b'\n' {
+                            body_start += 1;
+                        }
+                        body_start = (body_start + 1).min(after);
+                        let body_end = after.saturating_sub(tag.len() + 1);
+                        hdocs[nh] = HdocRef {
+                            quoted: tag.contains(&b'\'') || tag.contains(&b'"'),
+                            body_start,
+                            body_end,
+                        };
+                        nh += 1;
+                    }
+                }
+                k += 1;
+            }
+        }
         if exec && run {
             let bs = toks[start_i].start as usize;
             let be = toks[i - 1].end as usize;
-            st = run_command(&src[bs..be], bg);
+            st = if nh > 0 {
+                run_command_hdoc(&src[bs..be], src, bg, &hdocs[..nh])
+            } else {
+                run_command(&src[bs..be], bg)
+            };
             if negate_next {
                 st = if st == 0 { 1 } else { 0 };
             }
@@ -7327,6 +7923,19 @@ fn run_text_source(src: &mut LineSource, preserve: bool, consume_return: bool) -
                 if d <= 0 {
                     break;
                 }
+                // Inside an open here-document body: the continuation line
+                // is raw (no comment strip or blank skip; the terminator
+                // line is the tag word alone).
+                let in_heredoc = last_ntoks >= 2
+                    && rtoks[last_ntoks - 2].kind == RT_HEREDOC
+                    && rtoks[last_ntoks - 1].kind == RT_WORD
+                    && heredoc_body_end(
+                        &cmd_buf[..cmd_len],
+                        rtoks[last_ntoks - 1].end as usize,
+                        &cmd_buf[rtoks[last_ntoks - 1].start as usize
+                            ..rtoks[last_ntoks - 1].end as usize],
+                    )
+                    .is_none();
                 match src.next_line(&mut line_buf) {
                     None => {
                         err_puts("sh: syntax error\n");
@@ -7340,10 +7949,15 @@ fn run_text_source(src: &mut LineSource, preserve: bool, consume_return: bool) -
                             src.too_long();
                             continue;
                         }
-                        let clen = comment_len(&line_buf[..n]);
-                        if is_blank(&line_buf[..clen]) {
-                            continue;
-                        }
+                        let clen = if in_heredoc {
+                            n
+                        } else {
+                            let c = comment_len(&line_buf[..n]);
+                            if is_blank(&line_buf[..c]) {
+                                continue;
+                            }
+                            c
+                        };
                         if cmd_len + clen + 1 > MAX_CMD {
                             err_puts("sh: command too long\n");
                             set_status(1);
@@ -7673,6 +8287,125 @@ fn run_command_ex(raw: &[u8], background: bool, errexit_exempt: bool) -> u64 {
 fn errexit_exit(st: u64) -> ! {
     sh_quit(st)
 }
+/// Expand one here-document body: `$NAME`/`${NAME}`/`$?`/`$@`-join (the
+/// expand_dollar rules) unless the tag was quoted. The result keeps the
+/// body's own newlines; `HDOC_MAX` bounds it.
+fn expand_heredoc(
+    full: &[u8],
+    h: &HdocRef,
+    out: &mut [u8; HDOC_MAX],
+) -> Result<usize, &'static str> {
+    let body = &full[h.body_start..h.body_end];
+    let mut olen = 0usize;
+    if h.quoted {
+        if body.len() > HDOC_MAX {
+            return Err("here-document too long\n");
+        }
+        out[..body.len()].copy_from_slice(body);
+        return Ok(body.len());
+    }
+    // Reuse the tokenizer's expansion loop, unquoted, with word boundaries
+    // disabled (the body is one blob; only `$...` sequences are special).
+    let mut i = 0usize;
+    while i < body.len() {
+        if body[i] == b'$' && i + 1 < body.len() {
+            let mut tmp = [0u8; WORD_BUF];
+            let mut tmask = [false; WORD_BUF];
+            let mut tlen = 0usize;
+            let mut started = false;
+            // Determine the end of the `$` construct the same way
+            // expand_dollar does, by scanning ahead for the forms we accept.
+            if body[i + 1] == b'(' {
+                // No command substitution/arith in a heredoc body.
+            } else {
+                let next = expand_dollar(
+                    body,
+                    i,
+                    &mut tmp,
+                    &mut tmask,
+                    &mut tlen,
+                    false,
+                    &mut started,
+                )?;
+                if olen + tlen > HDOC_MAX {
+                    return Err("here-document too long\n");
+                }
+                out[olen..olen + tlen].copy_from_slice(&tmp[..tlen]);
+                olen += tlen;
+                i = next;
+                continue;
+            }
+        }
+        if olen == HDOC_MAX {
+            return Err("here-document too long\n");
+        }
+        out[olen] = body[i];
+        olen += 1;
+        i += 1;
+    }
+    Ok(olen)
+}
+
+/// Run one list command that carries here-documents: expand every body,
+/// concatenate them in source order into one stream (a simplified
+/// divergence: multiple `<<` on one line feed ONE stdin stream, not one per
+/// redirection), feed it through a pipe whose write end lives in a forked
+/// writer child (so EOF arrives even while a builtin still reads), and run
+/// the command with that pipe as fd 0.
+fn run_command_hdoc(raw: &[u8], full: &[u8], background: bool, hdocs: &[HdocRef]) -> u64 {
+    // One buffer: the bodies concatenated in order (HDOC_MAX bounds the
+    // total, not each body).
+    let mut body = [0u8; HDOC_MAX];
+    let mut blen = 0usize;
+    for h in hdocs {
+        let mut piece = [0u8; HDOC_MAX];
+        match expand_heredoc(full, h, &mut piece) {
+            Ok(n) => {
+                if blen + n > HDOC_MAX {
+                    err_puts("sh: here-document too long\n");
+                    return 1;
+                }
+                body[blen..blen + n].copy_from_slice(&piece[..n]);
+                blen += n;
+            }
+            Err(msg) => {
+                err_write(b"sh: ");
+                err_puts(msg);
+                return 1;
+            }
+        }
+    }
+    let Some((rd, wr)) = pipe_flags(O_CLOEXEC) else {
+        err_puts("sh: cannot create a pipe\n");
+        return 1;
+    };
+    let writer = fork();
+    if writer < 0 {
+        close(rd);
+        close(wr);
+        err_puts("sh: cannot fork\n");
+        return 1;
+    }
+    if writer == 0 {
+        close(rd);
+        set_pipeline_child();
+        let ok = write_all(wr, &body[..blen]);
+        exit(if ok { 0 } else { 1 })
+    }
+    close(wr);
+    // fd 0 = the heredoc stream for the whole command (the command's own
+    // `< file` redirection, if any, still wins: `open_redirs` applies it on
+    // top of this base).
+    let saved_in = save_fd(STDIN_FILENO);
+    dup2(rd, STDIN_FILENO);
+    close(rd);
+    let st = run_command(raw, background);
+    restore_redir(saved_in, STDIN_FILENO);
+    // Reap the writer (a zombie would hold a process slot).
+    let mut wst = 0u64;
+    let _ = wait_flags(writer as u64, Some(&mut wst), 0);
+    st
+}
 
 /// Guard so an `exit` INSIDE an EXIT-trap command cannot recurse.
 static mut EXIT_TRAP_RUNNING: bool = false;
@@ -7832,7 +8565,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                 }
             },
             None => {
-                puts("$ ");
+                print_prompt();
                 match read_line(&mut buf) {
                     Input::Line(len) => len,
                     Input::Interrupted => continue,
@@ -7925,16 +8658,50 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             if depth <= 0 {
                 break;
             }
+            // Inside an open here-document body: the continuation line is
+            // RAW (no comment strip, blank skip, history expansion or
+            // recording; the terminator line is the tag word alone).
+            let in_heredoc = ntoks >= 2
+                && rtoks[ntoks - 2].kind == RT_HEREDOC
+                && rtoks[ntoks - 1].kind == RT_WORD
+                && heredoc_body_end(
+                    &cmd_buf[..cmd_len],
+                    rtoks[ntoks - 1].end as usize,
+                    &cmd_buf[rtoks[ntoks - 1].start as usize..rtoks[ntoks - 1].end as usize],
+                )
+                .is_none();
             let cont_len = match script.as_mut() {
-                Some(sc) => match sc.next_visible_line(&mut buf) {
-                    Some(n) => n,
-                    None => {
-                        err_puts("sh: syntax error\n");
-                        set_status(1);
-                        script_done(sc.path);
-                        sh_quit(1);
+                // A heredoc body line is raw: read it through `line` (no
+                // comment skipping, no `$ line` transcript).
+                Some(sc) => {
+                    if in_heredoc {
+                        match sc.line(&mut buf) {
+                            Some((n, too)) => {
+                                if too {
+                                    sc.line_too_long();
+                                    continue;
+                                }
+                                n
+                            }
+                            None => {
+                                err_puts("sh: syntax error\n");
+                                set_status(1);
+                                script_done(sc.path);
+                                sh_quit(1);
+                            }
+                        }
+                    } else {
+                        match sc.next_visible_line(&mut buf) {
+                            Some(n) => n,
+                            None => {
+                                err_puts("sh: syntax error\n");
+                                set_status(1);
+                                script_done(sc.path);
+                                sh_quit(1);
+                            }
+                        }
                     }
-                },
+                }
                 None => {
                     puts(">> ");
                     match read_line(&mut buf) {
@@ -7951,21 +8718,25 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                     }
                 }
             };
-            let cclen = comment_len(&buf[..cont_len]);
-            if is_blank(&buf[..cclen]) {
-                continue;
-            }
-            let cel = match history_expand(&buf[..cclen], &mut expanded) {
-                Ok(n) => n,
-                Err(msg) => {
-                    err_write(b"sh: ");
-                    err_puts(msg);
-                    set_status(1);
-                    aborted = true;
-                    break;
+            let cel = if in_heredoc {
+                cont_len
+            } else {
+                let cclen = comment_len(&buf[..cont_len]);
+                if is_blank(&buf[..cclen]) {
+                    continue;
+                }
+                match history_expand(&buf[..cclen], &mut expanded) {
+                    Ok(n) => n,
+                    Err(msg) => {
+                        err_write(b"sh: ");
+                        err_puts(msg);
+                        set_status(1);
+                        aborted = true;
+                        break;
+                    }
                 }
             };
-            if !is_blank(&expanded[..cel]) && !history_only(&expanded[..cel]) {
+            if !in_heredoc && !is_blank(&expanded[..cel]) && !history_only(&expanded[..cel]) {
                 hist_add(&expanded[..cel]);
             }
             if cmd_len + cel + 1 > MAX_CMD {
@@ -7974,7 +8745,11 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
                 aborted = true;
                 break;
             }
-            cmd_buf[cmd_len..cmd_len + cel].copy_from_slice(&expanded[..cel]);
+            if in_heredoc {
+                cmd_buf[cmd_len..cmd_len + cel].copy_from_slice(&buf[..cel]);
+            } else {
+                cmd_buf[cmd_len..cmd_len + cel].copy_from_slice(&expanded[..cel]);
+            }
             cmd_len += cel;
             cmd_buf[cmd_len] = b'\n';
             cmd_len += 1;

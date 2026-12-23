@@ -14,6 +14,7 @@ pub mod atomic;
 pub mod filetree;
 pub mod gui;
 pub mod path;
+pub mod printf;
 
 /// `alloc` for every program (`Vec`, `String`, `Box`, `format!`): the global
 /// allocator lives in this crate and grows only through `brk`. Programs use
