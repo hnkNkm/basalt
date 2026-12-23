@@ -4,11 +4,10 @@
 cd /
 # --- trap: USR1 delivered to this shell runs at the next boundary.
 trap 'echo trap-usr1-ran' USR1
-P=$(pid)
-kill -USR1 $P
+kill -USR1 $$
 echo trap-after-boundary
 trap 'echo trap-alrm-ran' 14
-kill -ALRM $P
+kill -ALRM $$
 echo trap-alrm-boundary
 # trap list shows both armed traps.
 trap

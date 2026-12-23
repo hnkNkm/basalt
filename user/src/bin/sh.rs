@@ -347,6 +347,31 @@ fn set_flag_u(on: bool) {
     unsafe { core::ptr::write(&raw mut SET_U, on) };
 }
 
+/// `set -e` suppression depth: while > 0, a nonzero simple-command status
+/// does NOT exit the shell. `&&`/`||` list items and `if`/`while`/`until`
+/// conditions run inside this (POSIX errexit candidates are lone pipelines).
+static mut ERREXIT_SUPPRESS: u32 = 0;
+
+fn errexit_suppressed() -> bool {
+    unsafe { core::ptr::read(&raw const ERREXIT_SUPPRESS) > 0 }
+}
+
+fn errexit_push() {
+    unsafe {
+        core::ptr::write(
+            &raw mut ERREXIT_SUPPRESS,
+            core::ptr::read(&raw const ERREXIT_SUPPRESS) + 1,
+        )
+    };
+}
+
+fn errexit_pop() {
+    unsafe {
+        let d = core::ptr::read(&raw const ERREXIT_SUPPRESS);
+        core::ptr::write(&raw mut ERREXIT_SUPPRESS, d.saturating_sub(1));
+    }
+}
+
 /// Signal from a `-N`/`-NAME`/`-SIGNAME` argument (without the dash), like
 /// `kill.elf`'s parser.
 fn parse_kill_sig(a: &[u8]) -> Option<u64> {
@@ -1431,9 +1456,13 @@ fn history_expand(input: &[u8], out: &mut [u8; HIST_BUF]) -> Result<usize, &'sta
                     // The prefix must start with a word character (a letter,
                     // digit, `_`, `/`, `.` or `-`); anything else (`!=`,
                     // `!$`, ...) keeps the `!` literal so operators and the
-                    // negation word never trigger a search.
-                    let word_start = input[j].is_ascii_alphanumeric()
-                        || matches!(input[j], b'_' | b'/' | b'.' | b'-' | b'[' | b'{' | b'"');
+                    // negation word never trigger a search. A `!` inside a
+                    // glob bracket class (`[!a-c]`) is part of the class,
+                    // never history.
+                    let in_bracket = i > 0 && input[i - 1] == b'[';
+                    let word_start = !in_bracket
+                        && (input[j].is_ascii_alphanumeric()
+                            || matches!(input[j], b'_' | b'/' | b'.' | b'-' | b'[' | b'{' | b'"'));
                     let mut k = j;
                     while k < input.len()
                         && !matches!(input[k], b' ' | b'\t' | b'\n' | b';' | b'|' | b'&')
@@ -2181,9 +2210,10 @@ fn emit_split_at(
 ) -> Result<bool, &'static str> {
     let f = *cur_pos();
     if f.n == 0 {
-        // Empty frame: drop the partial word entirely (an empty `"$@"` is no
-        // field) and let the caller reset its started state.
-        *wlen = 0;
+        // Empty frame: a transparent expansion. The partial word stays (the
+        // bytes before/after the `$@` join into one field, `a"$@"b` -> `ab`)
+        // and no parameter token is emitted; the caller leaves `started`
+        // unchanged.
         return Ok(false);
     }
     emit_word(
@@ -2272,11 +2302,8 @@ fn tokenize(
                                 ends,
                                 &mut n,
                             )? {
-                                // An empty frame dropped the partial word;
-                                // nothing else in this quoted span may turn
-                                // it back into an empty token (e.g. `""`
-                                // after it stays its own empty token).
-                                started = false;
+                                // Empty frame: a transparent expansion; the
+                                // partial word (and its started state) stays.
                             }
                             i += if cmd[i + 1] == b'{' { 4 } else { 2 };
                         } else {
@@ -2324,7 +2351,8 @@ fn tokenize(
                         ends,
                         &mut n,
                     )? {
-                        started = false;
+                        // Empty frame: a transparent expansion; the partial
+                        // word (and its started state) stays.
                     }
                     i += if cmd[i + 1] == b'{' { 4 } else { 2 };
                 } else {
@@ -2632,336 +2660,48 @@ fn arith_end(cmd: &[u8], start: usize) -> Result<usize, &'static str> {
     Err("arithmetic: missing '))'\n")
 }
 
-struct Arith<'a> {
-    s: &'a [u8],
-    i: usize,
-}
+// The arithmetic engine lives in the shared `user/src/arith.rs`
+// (`#[path]` include, the same module `expr.elf` uses); the shell provides
+// the variable resolution below.
+#[path = "../arith.rs"]
+mod arith;
 
-impl<'a> Arith<'a> {
-    fn ws(&mut self) {
-        while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\r' | b'\n') {
-            self.i += 1;
+use arith::{eval_with, ArithCtx};
+
+/// The shell's `$((...))` variable context: `$?`, `$#`, `$1..$9` and shell
+/// variables (unset/empty 0, non-decimal an error).
+struct ShArith;
+
+impl ArithCtx for ShArith {
+    const NAME_MAX: usize = VAR_NAME_MAX;
+
+    fn var(&mut self, name: &[u8]) -> Result<Option<i64>, &'static str> {
+        let mut val = [0u8; VAR_VALUE_MAX];
+        let n = var_value(name, &mut val);
+        if n == 0 {
+            return Ok(None);
+        }
+        match parse_i64_strict(&val[..n]) {
+            Some(v) => Ok(Some(v)),
+            None => Err("arithmetic: invalid variable value\n"),
         }
     }
 
-    fn parse(mut self) -> Result<i64, &'static str> {
-        self.ws();
-        if self.i >= self.s.len() {
-            return Err("arithmetic: syntax error\n");
+    fn special(&mut self, sigil: u8) -> Result<i64, &'static str> {
+        if sigil == b'?' {
+            return Ok(status() as i64);
         }
-        let v = self.parse_or()?;
-        self.ws();
-        if self.i != self.s.len() {
-            return Err("arithmetic: syntax error\n");
+        if sigil == b'#' {
+            return Ok(pos_count() as i64);
         }
-        Ok(v)
-    }
-
-    fn parse_or(&mut self) -> Result<i64, &'static str> {
-        let mut v = self.parse_and()?;
-        loop {
-            self.ws();
-            if self.i + 1 < self.s.len() && self.s[self.i] == b'|' && self.s[self.i + 1] == b'|' {
-                self.i += 2;
-                let r = self.parse_and()?;
-                v = if v != 0 || r != 0 { 1 } else { 0 };
-            } else {
-                break;
-            }
-        }
-        Ok(v)
-    }
-
-    fn parse_and(&mut self) -> Result<i64, &'static str> {
-        let mut v = self.parse_bit_or()?;
-        loop {
-            self.ws();
-            if self.i + 1 < self.s.len() && self.s[self.i] == b'&' && self.s[self.i + 1] == b'&' {
-                self.i += 2;
-                let r = self.parse_bit_or()?;
-                v = if v != 0 && r != 0 { 1 } else { 0 };
-            } else {
-                break;
-            }
-        }
-        Ok(v)
-    }
-
-    fn parse_bit_or(&mut self) -> Result<i64, &'static str> {
-        let mut v = self.parse_bit_xor()?;
-        loop {
-            self.ws();
-            if self.i < self.s.len()
-                && self.s[self.i] == b'|'
-                && !(self.i + 1 < self.s.len() && self.s[self.i + 1] == b'|')
-            {
-                self.i += 1;
-                let r = self.parse_bit_xor()?;
-                v |= r;
-            } else {
-                break;
-            }
-        }
-        Ok(v)
-    }
-
-    fn parse_bit_xor(&mut self) -> Result<i64, &'static str> {
-        let mut v = self.parse_bit_and()?;
-        loop {
-            self.ws();
-            if self.i < self.s.len() && self.s[self.i] == b'^' {
-                self.i += 1;
-                let r = self.parse_bit_and()?;
-                v ^= r;
-            } else {
-                break;
-            }
-        }
-        Ok(v)
-    }
-
-    fn parse_bit_and(&mut self) -> Result<i64, &'static str> {
-        let mut v = self.parse_equality()?;
-        loop {
-            self.ws();
-            if self.i < self.s.len()
-                && self.s[self.i] == b'&'
-                && !(self.i + 1 < self.s.len() && self.s[self.i + 1] == b'&')
-            {
-                self.i += 1;
-                let r = self.parse_equality()?;
-                v &= r;
-            } else {
-                break;
-            }
-        }
-        Ok(v)
-    }
-
-    fn parse_equality(&mut self) -> Result<i64, &'static str> {
-        let mut v = self.parse_relational()?;
-        loop {
-            self.ws();
-            if self.i + 1 < self.s.len() && self.s[self.i] == b'=' && self.s[self.i + 1] == b'=' {
-                self.i += 2;
-                let r = self.parse_relational()?;
-                v = if v == r { 1 } else { 0 };
-            } else if self.i + 1 < self.s.len()
-                && self.s[self.i] == b'!'
-                && self.s[self.i + 1] == b'='
-            {
-                self.i += 2;
-                let r = self.parse_relational()?;
-                v = if v != r { 1 } else { 0 };
-            } else {
-                break;
-            }
-        }
-        Ok(v)
-    }
-
-    fn parse_relational(&mut self) -> Result<i64, &'static str> {
-        let mut v = self.parse_shift()?;
-        loop {
-            self.ws();
-            let op;
-            if self.i + 1 < self.s.len() && self.s[self.i] == b'<' && self.s[self.i + 1] == b'=' {
-                op = 1;
-                self.i += 2;
-            } else if self.i + 1 < self.s.len()
-                && self.s[self.i] == b'>'
-                && self.s[self.i + 1] == b'='
-            {
-                op = 2;
-                self.i += 2;
-            } else if self.i < self.s.len() && self.s[self.i] == b'<' {
-                op = 3;
-                self.i += 1;
-            } else if self.i < self.s.len() && self.s[self.i] == b'>' {
-                op = 4;
-                self.i += 1;
-            } else {
-                break;
-            }
-            let r = self.parse_shift()?;
-            v = match op {
-                1 => (v <= r) as i64,
-                2 => (v >= r) as i64,
-                3 => (v < r) as i64,
-                _ => (v > r) as i64,
-            };
-        }
-        Ok(v)
-    }
-
-    fn parse_shift(&mut self) -> Result<i64, &'static str> {
-        let mut v = self.parse_additive()?;
-        loop {
-            self.ws();
-            if self.i + 1 < self.s.len() && self.s[self.i] == b'<' && self.s[self.i + 1] == b'<' {
-                self.i += 2;
-                let r = self.parse_additive()?;
-                v = v.wrapping_shl(r as u32);
-            } else if self.i + 1 < self.s.len()
-                && self.s[self.i] == b'>'
-                && self.s[self.i + 1] == b'>'
-            {
-                self.i += 2;
-                let r = self.parse_additive()?;
-                v = v.wrapping_shr(r as u32);
-            } else {
-                break;
-            }
-        }
-        Ok(v)
-    }
-
-    fn parse_additive(&mut self) -> Result<i64, &'static str> {
-        let mut v = self.parse_multiplicative()?;
-        loop {
-            self.ws();
-            if self.i < self.s.len() && self.s[self.i] == b'+' {
-                self.i += 1;
-                let r = self.parse_multiplicative()?;
-                v = v.wrapping_add(r);
-            } else if self.i < self.s.len() && self.s[self.i] == b'-' {
-                self.i += 1;
-                let r = self.parse_multiplicative()?;
-                v = v.wrapping_sub(r);
-            } else {
-                break;
-            }
-        }
-        Ok(v)
-    }
-
-    fn parse_multiplicative(&mut self) -> Result<i64, &'static str> {
-        let mut v = self.parse_unary()?;
-        loop {
-            self.ws();
-            if self.i >= self.s.len() {
-                break;
-            }
-            let op = self.s[self.i];
-            if op != b'*' && op != b'/' && op != b'%' {
-                break;
-            }
-            self.i += 1;
-            let r = self.parse_unary()?;
-            if op == b'*' {
-                v = v.wrapping_mul(r);
-            } else if op == b'/' {
-                if r == 0 {
-                    return Err("arithmetic: division by zero\n");
-                }
-                v = v.wrapping_div(r);
-            } else {
-                if r == 0 {
-                    return Err("arithmetic: modulo by zero\n");
-                }
-                v = v.wrapping_rem(r);
-            }
-        }
-        Ok(v)
-    }
-
-    fn parse_unary(&mut self) -> Result<i64, &'static str> {
-        self.ws();
-        if self.i < self.s.len() {
-            match self.s[self.i] {
-                b'+' => {
-                    self.i += 1;
-                    return self.parse_unary();
-                }
-                b'-' => {
-                    self.i += 1;
-                    return Ok(self.parse_unary()?.wrapping_neg());
-                }
-                b'!' => {
-                    self.i += 1;
-                    return Ok(if self.parse_unary()? == 0 { 1 } else { 0 });
-                }
-                _ => {}
-            }
-        }
-        self.parse_primary()
-    }
-
-    fn parse_primary(&mut self) -> Result<i64, &'static str> {
-        self.ws();
-        if self.i >= self.s.len() {
-            return Err("arithmetic: syntax error\n");
-        }
-        let b = self.s[self.i];
-        if b == b'(' {
-            self.i += 1;
-            let v = self.parse_or()?;
-            self.ws();
-            if self.i >= self.s.len() || self.s[self.i] != b')' {
-                return Err("arithmetic: syntax error\n");
-            }
-            self.i += 1;
-            return Ok(v);
-        }
-        if b.is_ascii_digit() {
-            let mut v: u64 = 0;
-            while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
-                v = v
-                    .wrapping_mul(10)
-                    .wrapping_add((self.s[self.i] - b'0') as u64);
-                self.i += 1;
-            }
-            return Ok(v as i64);
-        }
-        if b == b'$' || b.is_ascii_alphabetic() || b == b'_' {
-            if b == b'$' {
-                self.i += 1;
-                if self.i >= self.s.len() {
-                    return Err("arithmetic: syntax error\n");
-                }
-                if self.s[self.i] == b'?' {
-                    self.i += 1;
-                    return Ok(status() as i64);
-                }
-                if self.s[self.i] == b'#' {
-                    self.i += 1;
-                    return Ok(pos_count() as i64);
-                }
-                if self.s[self.i].is_ascii_digit() {
-                    let idx = (self.s[self.i] - b'0') as usize;
-                    self.i += 1;
-                    let mut out = [0u8; POS_ARG_MAX];
-                    let n = pos_value_to(idx, &mut out);
-                    if n == 0 {
-                        return Ok(0);
-                    }
-                    return match parse_i64_strict(&out[..n]) {
-                        Some(v) => Ok(v),
-                        None => Err("arithmetic: invalid variable value\n"),
-                    };
-                }
-            }
-            if self.i >= self.s.len()
-                || !(self.s[self.i].is_ascii_alphabetic() || self.s[self.i] == b'_')
-            {
-                return Err("arithmetic: syntax error\n");
-            }
-            let start = self.i;
-            while self.i < self.s.len()
-                && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_')
-            {
-                self.i += 1;
-            }
-            let name = &self.s[start..self.i];
-            if name.len() > VAR_NAME_MAX {
-                return Err("arithmetic: variable name too long\n");
-            }
-            let mut val = [0u8; VAR_VALUE_MAX];
-            let n = var_value(name, &mut val);
+        if sigil.is_ascii_digit() {
+            let idx = (sigil - b'0') as usize;
+            let mut out = [0u8; POS_ARG_MAX];
+            let n = pos_value_to(idx, &mut out);
             if n == 0 {
                 return Ok(0);
             }
-            return match parse_i64_strict(&val[..n]) {
+            return match parse_i64_strict(&out[..n]) {
                 Some(v) => Ok(v),
                 None => Err("arithmetic: invalid variable value\n"),
             };
@@ -2971,7 +2711,7 @@ impl<'a> Arith<'a> {
 }
 
 fn eval_arith(expr: &[u8]) -> Result<i64, &'static str> {
-    Arith { s: expr, i: 0 }.parse()
+    eval_with(expr, ShArith)
 }
 
 /// Find the end of `$(...)` starting at `start` (the `$`); respects single
@@ -3065,6 +2805,12 @@ fn expand_dollar(
     if j < cmd.len() && cmd[j] == b'!' {
         *started = true;
         push_i64(word, mask, wlen, last_bg_pid() as i64, quoted)?;
+        return Ok(j + 1);
+    }
+    if j < cmd.len() && cmd[j] == b'$' {
+        // `$$`: this shell's pid (POSIX).
+        *started = true;
+        push_i64(word, mask, wlen, getpid() as i64, quoted)?;
         return Ok(j + 1);
     }
     if j < cmd.len() && cmd[j] == b'#' {
@@ -5310,12 +5056,14 @@ fn run_line(
                 return 1;
             }
             shell_stage[s] = true;
-        } else if c == b"kill" && argv[s].len() > 1 {
+        } else if c == b"kill" && p.len[s] > 1 {
             // `kill` is a builtin ONLY for the job form (`%N`/`%%`
             // targets): a plain pid list stays an external `kill.elf` so
             // its exit-status reporting (`sh: kill: exited with status N`)
-            // and error text stay byte-identical.
-            let args = &argv[s][1..];
+            // and error text stay byte-identical. `argv[s]` is a FIXED
+            // array (the slots past `p.len[s]` are empty): slice by the
+            // real count.
+            let args = &argv[s][1..p.len[s]];
             let targets_are_jobs = {
                 let mut a = 0usize;
                 let a0 = args[0].to_bytes();
@@ -5999,12 +5747,24 @@ fn raw_tokenize(src: &[u8], out: &mut [RawTok; MAX_RTOK]) -> Result<usize, &'sta
 
 /// Scan one here-document body starting at `after_tag` (just past the tag
 /// word and its trailing newline region): the body runs until a physical
-/// line that is exactly `tag` (the tag word with its original quotes, since
-/// the raw lexer keeps them in the span). Returns the index of the line
-/// AFTER the terminator (the tokenizer resumes there), or `None` when no
-/// terminator appears (the caller treats the construct as unterminated and
-/// reads more physical lines).
+/// line that is exactly `tag` (the tag word WITHOUT its quotes -- POSIX
+/// strips them from the operator's operand; the terminator line is the bare
+/// word). Returns the index of the line AFTER the terminator (the tokenizer
+/// resumes there), or `None` when no terminator appears (the caller treats
+/// the construct as unterminated and reads more physical lines).
 fn heredoc_body_end(src: &[u8], after_tag: usize, tag: &[u8]) -> Option<usize> {
+    // The effective tag: the operand with any surrounding quotes removed.
+    let mut eff = [0u8; 64];
+    let mut elen = tag.len().min(eff.len());
+    eff[..elen].copy_from_slice(&tag[..elen]);
+    if elen >= 2
+        && ((eff[0] == b'\'' && eff[elen - 1] == b'\'')
+            || (eff[0] == b'"' && eff[elen - 1] == b'"'))
+    {
+        eff.copy_within(1..elen - 1, 0);
+        elen -= 2;
+    }
+    let tag = &eff[..elen];
     let mut i = after_tag;
     // Skip to the end of the current physical line (the tag's line).
     while i < src.len() && src[i] != b'\n' {
@@ -6459,6 +6219,36 @@ fn has_tokens(toks: &[RawTok], start: usize, end: usize) -> bool {
         i += 1;
     }
     false
+}
+/// True when the token stream over `src` ends inside an OPEN here-document
+/// body (a `<< TAG` whose terminator line has not appeared yet). The
+/// tokenizer stops right after the tag word for such a construct, so the
+/// LAST tokens are `[..., RT_HEREDOC, tag_word]` (a trailing RT_SEP may
+/// follow the tag on the same physical line).
+fn heredoc_open(src: &[u8], toks: &[RawTok]) -> bool {
+    let n = toks.len();
+    if n < 2 {
+        return false;
+    }
+    // The last RT_HEREDOC token (the most recent `<<`).
+    let mut hi = None;
+    let mut k = n;
+    while k > 0 {
+        k -= 1;
+        if toks[k].kind == RT_HEREDOC {
+            hi = Some(k);
+            break;
+        }
+    }
+    let Some(h) = hi else {
+        return false;
+    };
+    // The tag word follows the operator.
+    if h + 1 >= n || toks[h + 1].kind != RT_WORD {
+        return true; // a missing tag is a syntax error; treat as open
+    }
+    let tag = &src[toks[h + 1].start as usize..toks[h + 1].end as usize];
+    heredoc_body_end(src, toks[h + 1].end as usize, tag).is_none()
 }
 /// Find the `)` closing a subshell opened at `toks[open]` (`RT_LPAREN`).
 /// Nested `( ... )` groups and `case` clause `)`/`;;` bodies are handled by
@@ -6944,13 +6734,21 @@ fn run_list(
                     let tag = &src[tag_tok.start as usize..tag_tok.end as usize];
                     if let Some(after) = heredoc_body_end(src, tag_tok.end as usize, tag) {
                         // The body runs from the line after the tag's line to
-                        // just before the terminator line.
+                        // just before the terminator line (the BARE tag:
+                        // `heredoc_body_end` strips the operand's quotes).
                         let mut body_start = tag_tok.end as usize;
                         while body_start < src.len() && src[body_start] != b'\n' {
                             body_start += 1;
                         }
                         body_start = (body_start + 1).min(after);
-                        let body_end = after.saturating_sub(tag.len() + 1);
+                        let mut bare = tag.len();
+                        if tag.len() >= 2
+                            && ((tag[0] == b'\'' && tag[tag.len() - 1] == b'\'')
+                                || (tag[0] == b'"' && tag[tag.len() - 1] == b'"'))
+                        {
+                            bare = tag.len() - 2;
+                        }
+                        let body_end = after.saturating_sub(bare + 1);
                         hdocs[nh] = HdocRef {
                             quoted: tag.contains(&b'\'') || tag.contains(&b'"'),
                             body_start,
@@ -6965,11 +6763,27 @@ fn run_list(
         if exec && run {
             let bs = toks[start_i].start as usize;
             let be = toks[i - 1].end as usize;
+            // A &&/|| list item is not an errexit candidate: suppress for
+            // the item's whole execution (the design's simplified rule).
+            // The separator at/after this item decides (&& or || ahead),
+            // and an &&/|| that already ran behind it too.
+            let cond_ctx = (i < end && matches!(toks[i].kind, RT_AND | RT_OR))
+                || toks[start_i..i]
+                    .iter()
+                    .any(|t| matches!(t.kind, RT_AND | RT_OR));
+            // A `!`-negated pipeline is not an errexit candidate (POSIX); a
+            // &&/|| list item likewise.
+            if cond_ctx || negate_next {
+                errexit_push();
+            }
             st = if nh > 0 {
                 run_command_hdoc(&src[bs..be], src, bg, &hdocs[..nh])
             } else {
                 run_command(&src[bs..be], bg)
             };
+            if cond_ctx || negate_next {
+                errexit_pop();
+            }
             if negate_next {
                 st = if st == 0 { 1 } else { 0 };
             }
@@ -7404,7 +7218,11 @@ fn run_if(
         if exec && !matched {
             match cond {
                 Some((cs, ce)) => {
-                    let r = run_list(src, toks, cs, ce, &[], nest + 1, true)?;
+                    // `set -e` never fires on a condition (POSIX).
+                    errexit_push();
+                    let r = run_list(src, toks, cs, ce, &[], nest + 1, true);
+                    errexit_pop();
+                    let r = r?;
                     if r.control {
                         return Ok(BranchRes {
                             next: body_end,
@@ -7652,13 +7470,17 @@ fn run_while(
     let mut result_st = 0u64;
     let mut ctrl = false;
     loop {
+        // `set -e` never fires on a condition (POSIX).
+        errexit_push();
         let c = match run_list(src, toks, cond_start, do_pos, &[], nest + 1, true) {
             Ok(r) => r,
             Err(e) => {
+                errexit_pop();
                 set_loop_depth(old_depth);
                 return Err(e);
             }
         };
+        errexit_pop();
         if c.control {
             let kind = control_kind();
             if kind == CONTROL_RETURN {
@@ -7794,6 +7616,12 @@ fn exec_line_from_tokens(line: &[u8], rtoks: &[RawTok], ntoks: usize, preserve: 
         if nlist == 0 {
             return status();
         }
+        // A line containing `&&`/`||` runs every item with `set -e` exempt
+        // (POSIX: commands in a list are not candidates for errexit; only a
+        // lone pipeline is). A `;`-only list keeps the plain rule.
+        let cond_list = list[..nlist]
+            .iter()
+            .any(|it| matches!(it.next, Sep::And | Sep::Or));
         let mut st = status();
         let mut j = 0;
         while j < nlist {
@@ -7806,7 +7634,11 @@ fn exec_line_from_tokens(line: &[u8], rtoks: &[RawTok], ntoks: usize, preserve: 
                     Sep::End => false,
                 };
             if run {
-                st = run_command(&line[item.start..item.end], item.background);
+                st = if cond_list {
+                    run_command_ex(&line[item.start..item.end], item.background, true)
+                } else {
+                    run_command(&line[item.start..item.end], item.background)
+                };
                 set_status(st);
                 if control_kind() != 0 {
                     break;
@@ -7926,16 +7758,7 @@ fn run_text_source(src: &mut LineSource, preserve: bool, consume_return: bool) -
                 // Inside an open here-document body: the continuation line
                 // is raw (no comment strip or blank skip; the terminator
                 // line is the tag word alone).
-                let in_heredoc = last_ntoks >= 2
-                    && rtoks[last_ntoks - 2].kind == RT_HEREDOC
-                    && rtoks[last_ntoks - 1].kind == RT_WORD
-                    && heredoc_body_end(
-                        &cmd_buf[..cmd_len],
-                        rtoks[last_ntoks - 1].end as usize,
-                        &cmd_buf[rtoks[last_ntoks - 1].start as usize
-                            ..rtoks[last_ntoks - 1].end as usize],
-                    )
-                    .is_none();
+                let in_heredoc = heredoc_open(&cmd_buf[..cmd_len], &rtoks[..last_ntoks]);
                 match src.next_line(&mut line_buf) {
                     None => {
                         err_puts("sh: syntax error\n");
@@ -8229,6 +8052,8 @@ fn run_command_ex(raw: &[u8], background: bool, errexit_exempt: bool) -> u64 {
         let mut len = 0usize;
         line[len] = b'+';
         len += 1;
+        line[len] = b' ';
+        len += 1;
         let mut k = 0usize;
         while k < ntok && len + 1 < line.len() {
             let w = &tok_buf[starts[k]..ends[k]];
@@ -8273,9 +8098,10 @@ fn run_command_ex(raw: &[u8], background: bool, errexit_exempt: bool) -> u64 {
             1
         }
     };
-    if set_e() && st != 0 && !errexit_exempt && !background {
+    if set_e() && st != 0 && !errexit_exempt && !background && !errexit_suppressed() {
         // A background launch reports its own status later; -e does not
-        // fire on it (POSIX).
+        // fire on it (POSIX). A suppressed context (list item, condition)
+        // is not a candidate either.
         errexit_exit(st);
     }
     st
@@ -8534,6 +8360,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if cmd_mode {
         // Inline text mode: the text is the second argument; run it with the
         // fresh-context rules of a script (loop state, control cleared).
+        // The source slice covers ONLY the text (a fixed buffer padded with
+        // NULs must never become script input).
         let text = unsafe { arg(argv, 2) }.to_bytes();
         if text.len() > CMD_BUF {
             err_puts("sh: command too long\n");
@@ -8542,7 +8370,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         let mut body = [0u8; CMD_BUF];
         body[..text.len()].copy_from_slice(text);
         let mut src = LineSource::Mem {
-            data: &body,
+            data: &body[..text.len()],
             pos: 0,
         };
         let st = run_text_source(&mut src, false, false);
@@ -8661,15 +8489,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
             // Inside an open here-document body: the continuation line is
             // RAW (no comment strip, blank skip, history expansion or
             // recording; the terminator line is the tag word alone).
-            let in_heredoc = ntoks >= 2
-                && rtoks[ntoks - 2].kind == RT_HEREDOC
-                && rtoks[ntoks - 1].kind == RT_WORD
-                && heredoc_body_end(
-                    &cmd_buf[..cmd_len],
-                    rtoks[ntoks - 1].end as usize,
-                    &cmd_buf[rtoks[ntoks - 1].start as usize..rtoks[ntoks - 1].end as usize],
-                )
-                .is_none();
+            let in_heredoc = heredoc_open(&cmd_buf[..cmd_len], &rtoks[..ntoks]);
             let cont_len = match script.as_mut() {
                 // A heredoc body line is raw: read it through `line` (no
                 // comment skipping, no `$ line` transcript).

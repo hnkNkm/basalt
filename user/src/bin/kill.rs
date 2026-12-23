@@ -12,7 +12,8 @@
 
 use core::ffi::c_char;
 use ulib::{
-    arg, exit, kill, puts, Line, SIGCHLD, SIGINT, SIGKILL, SIGQUIT, SIGTERM, SIGUSR1, SIG_HUP,
+    arg, exit, kill, puts, Line, SIGALRM, SIGCHLD, SIGCONT, SIGINT, SIGKILL, SIGPIPE, SIGQUIT,
+    SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_HUP,
 };
 
 fn usage() -> ! {
@@ -47,8 +48,14 @@ fn parse_sig(a: &[u8]) -> Option<u64> {
         b"QUIT" => Some(SIGQUIT),
         b"KILL" => Some(SIGKILL),
         b"USR1" => Some(SIGUSR1),
+        b"PIPE" => Some(SIGPIPE),
+        b"ALRM" => Some(SIGALRM),
         b"TERM" => Some(SIGTERM),
         b"CHLD" => Some(SIGCHLD),
+        b"CONT" => Some(SIGCONT),
+        b"TSTP" => Some(SIGTSTP),
+        b"TTIN" => Some(SIGTTIN),
+        b"TTOU" => Some(SIGTTOU),
         _ => None,
     }
 }

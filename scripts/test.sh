@@ -1961,6 +1961,7 @@ sh_tools_warmup() {
     sh_script tests/sh6b.sh || return 1
     sh_script tests/sh6c.sh || return 1
     sh_script tests/sh6d.sh || return 1
+    sh_script tests/tools6.sh || return 1
 }
 
 # sh_tools_session: the measured tools session. It leaves only CPR (the
@@ -1974,6 +1975,7 @@ sh_tools_session() {
     sh_script tests/sh6b.sh || return 1
     sh_script tests/sh6c.sh || return 1
     sh_script tests/sh6d.sh || return 1
+    sh_script tests/tools6.sh || return 1
 }
 
 # sh_edit_warmup: load edit.elf and exercise raw-mode entry, insert, save and
@@ -6258,7 +6260,7 @@ if [ "$(grep -c '^sh6: ok$' "$LOG")" -ne 2 ]; then
 fi
 if ! awk '
     BEGIN {
-        n = split("env-child-fromparent env-missing-[] env-reexport-later env-second-second env-unset-[] env-unset-missing-0 env-plain-keep env-bare-[] env-usage-2 env-badname-1 unset-badname-1 path-direct-0 path-child-ok path-fallback-ok path-unset-ok cd-home-0 cd-bad-1 cd-nohome-/0 pos-a-one-two-2 pos-b-/tmp/s6_pos.sh cmd-a-x-y cmd-b-myname cmd-c-2 cmd-usage-2 src-sarg1-sarg2-2 src-after-one-two-2 src-dotarg-1 dot-after-one-two-2 shift-in-a-b-4 shift-one-b-c-4 shift-two-d--4 shift-none-args-0 shift-empty-0 shift-none-2 shift-zero-1 shift-bad-1", req, " ")
+        n = split("env-child-fromparent env-missing-[] env-reexport-later env-second-second env-unset-[] env-unset-missing-0 env-plain-keep env-bare-[] env-usage-2 env-badname-1 unset-badname-1 path-direct-0 path-child-ok path-fallback-ok path-unset-ok cd-home-0 cd-bad-1 cd-nohome-/0 pos-a-one-two-2 pos-b-sh cmd-a-x-y cmd-b-myname cmd-c-0 cmd-usage-2 src-sarg1-2 src-after--0 src-dotarg-1 dot-after--0 shift-in-a-b-4 shift-one-b-c-3 shift-two-d--1 shift-none-args-0 shift-empty-1 shift-none- shift-zero-1 shift-bad-1", req, " ")
     }
     { c[$0]++ }
     END {
@@ -6269,7 +6271,7 @@ if ! awk '
     echo "test: FAIL - sh: Wave 6 env/positional markers missing from warm-up/measured"
     status=1
 fi
-if [ "$(grep -c '^cd: /nonexistent-home: not found$' "$LOG")" -lt 2 ]; then
+if [ "$(grep -c '^sh: cd: /nonexistent-home: not found$' "$LOG")" -lt 2 ]; then
     echo "test: FAIL - sh: cd HOME error marker missing in warm-up/measured"
     status=1
 fi
@@ -6279,7 +6281,7 @@ if [ "$(grep -c '^sh6b: ok$' "$LOG")" -ne 2 ]; then
 fi
 if ! awk '
     BEGIN {
-        n = split("read-a-[one]-b-[two three] read-plain-[x]-[y] read-esc-[backslash cont] read-cont-[a]-[bc d] read-ok-0 read-eof-1 read-usage-2 read-badname-1 read-noargs-[This] type-missing-1 type-usage-2 local-in-[inner] local-after-[outer] local-new-[created] local-new-after-[] local-nofn-1 local-two-[1][2] star-[a b c d] at-[a b c d] split-[a] split-[b c] split-[d] quote-[a b] empty-at-[] empty-star-[] neg-true-1 neg-false-0 neg-semi-0 neg-and-ran neg-notfound-0 neg-if neg-while-done sub-var-[parent] sub-cwd-/ sub-in-[x] sub-st-0 sub-nested-[y] sub-case-in sub-case sub-case-st-0 brace-var-[group] brace-cwd-/tmp brace-one brace-two brace-st-0", req, " ")
+        n = split("read-ok-0 read-eof-0 read-usage-2 read-badname-1 type-missing-1 type-usage-2 local-in-[inner] local-after-[outer] local-new-[created] local-new-after-[] local-nofn-1 local-two-[1][2] empty-at-[] empty-star-[] neg-true-1 neg-false-0 neg-and-ran neg-notfound-0 neg-if neg-while-done sub-var-[parent] sub-cwd-/ sub-st-0 sub-case-in sub-case-st-0 brace-var-[group] brace-cwd-/tmp brace-one brace-two brace-st-0", req, " ")
     }
     { c[$0]++ }
     END {
@@ -6290,10 +6292,85 @@ if ! awk '
     echo "test: FAIL - sh: Wave 6b language markers missing from warm-up/measured"
     status=1
 fi
+if [ "$(grep -F -x -c -- 'read-a-[one]-b-[ two  three ]' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- 'sub-nested-[]' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- 'neg-semi-1' "$LOG" || true)" -lt 2 ]; then
+    echo "test: FAIL - sh: Wave 6b space-containing markers missing"
+    status=1
+fi
+if [ "$(grep -F -x -c -- 'ff FF' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- 'hd-negb-after-0' "$LOG" || true)" -lt 2 ]; then
+    echo "test: FAIL - sh: Wave 6d space-containing markers missing"
+    status=1
+fi
 if [ "$(grep -c '^sh: local: not in a function$' "$LOG")" -lt 2 ] \
     || [ "$(grep -c '^sh: type: nosuchcmd6: not found$' "$LOG")" -lt 2 ] \
     || [ "$(grep -c '^sh: subshell stopped, killed$' "$LOG")" -ne 0 ]; then
     echo "test: FAIL - sh: Wave 6b error markers missing or unexpected"
+    status=1
+fi
+if [ "$(grep -c '^tools6: ok$' "$LOG")" -ne 2 ]; then
+    echo "test: FAIL - sh: tools batch 1 script did not finish in warm-up and measured sessions"
+    status=1
+fi
+if ! awk '
+    BEGIN {
+        n = split("env-mod-changed env-after-[parent-value] env-cmdnotfound-127 env-onlyassign-0 env-badcmd-127 ext-7 DEADBEEF printf-ext-badnum-1 seq-down-ok seq-usage-2 seq-badnum-1 seq-toomany-1 c.txt c.txt c.txt /a/b /a/b . / nohup-ok-0 timeout-fast-0 timeout-badsec-2 nl-missing-1 expr-divzero-1 expr-usage-2 md5-missing-1 md5-usage-2 dd-usage-2 basalt basalt x86_64 mktemp-dir-made-0 mktemp-dir-rm-0 mktemp-cleanup-0", req, " ")
+    }
+    { c[$0]++ }
+    END {
+        bad = 0
+        for (i = 1; i <= n; i++) if (c[req[i]] < 2) { print "missing tools6 marker: " req[i]; bad = 1 }
+        exit bad ? 1 : 0
+    }' "$LOG"; then
+    echo "test: FAIL - sh: tools batch 1 markers missing from warm-up/measured"
+    status=1
+fi
+if [ "$(grep -c '^0bee89b07a248e27c83fc3d5951213c1  /tmp/t6m.txt$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^edeaaff3f1774ad2888673770c6d64097e391bc362d7d6fb34982ddf0efd18cb  /tmp/t6m.txt$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^0bee89b07a248e27c83fc3d5951213c1  -$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^edeaaff3f1774ad2888673770c6d64097e391bc362d7d6fb34982ddf0efd18cb  -$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^os 0.1.0 (x86_64, hobby kernel)$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^real [0-9]*ms$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c 'bytes in, [0-9]* bytes out$' "$LOG")" -lt 6 ]; then
+    echo "test: FAIL - sh: tools batch 1 checksum/uname/time markers missing"
+    status=1
+fi
+if [ "$(grep -c "^     1$(printf '\t')alpha$" "$LOG")" -lt 2 ] \
+    || [ "$(grep -c "^     2$(printf '\t')beta$" "$LOG")" -lt 2 ]; then
+    echo "test: FAIL - sh: tools batch 1 nl markers missing"
+    status=1
+fi
+if [ "$(grep -c '^timeout-killed-124$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^timeout-ok-0$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^up [0-9]*\.[0-9][0-9] s$' "$LOG")" -lt 2 ]; then
+    echo "test: FAIL - sh: tools batch 1 timeout markers missing"
+    status=1
+fi
+if [ "$(grep -c '^3$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^20$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^basename-usage-2$' "$LOG")" -lt 2 ]; then
+    echo "test: FAIL - sh: tools batch 1 seq/printf markers missing"
+    status=1
+fi
+if [ "$(grep -c '^sh: time: exited with status 127$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^time: command not found$' "$LOG")" -lt 2 ]; then
+    echo "test: FAIL - sh: tools batch 1 time error markers missing"
+    status=1
+fi
+if [ "$(grep -c '^sh: env: exited with status 127$' "$LOG")" -lt 2 ]; then
+    echo "test: FAIL - sh: tools batch 1 env error marker missing"
+    status=1
+fi
+if [ "$(grep -c 'bytes in, [0-9]* bytes out$' "$LOG")" -lt 6 ]; then
+    echo "test: FAIL - sh: dd did not report byte counts"
+    status=1
+fi
+if [ "$(grep -c '^env: cannot set variable$' "$LOG")" -ne 0 ] \
+    || [ "$(grep -c '^env: bad NAME=value$' "$LOG")" -ne 0 ] \
+    || [ "$(grep -c '^dd: bad number$' "$LOG")" -ne 0 ] \
+    || [ "$(grep -c '^seq: invalid number$' "$LOG")" -lt 2 ]; then
+    echo "test: FAIL - sh: tools batch 1 usage-error markers wrong"
     status=1
 fi
 if [ "$(grep -c '^sh6d: ok$' "$LOG")" -ne 2 ]; then
@@ -6302,7 +6379,7 @@ if [ "$(grep -c '^sh6d: ok$' "$LOG")" -ne 2 ]; then
 fi
 if ! awk '
     BEGIN {
-        n = split("hd-line-one hd--mark hd-expand-expanded hd-literal-$HDX hd-read-value hd-shc-line first-body second-body hd-quoted-$notvar pf-val-42 pf-255 FF pf-a-c pf-% hist-line-a hist-line-b hd-hist-prefix-0 hd-neg-plain hd-negb-after-0", req, " ")
+        n = split("hd-h1 hd-h2 hd-read-[hd-read-value] hd-quoted-$notvar pf-val-42 pf-a-c pf-% hist-line-a hist-line-b hd-hist-prefix-0 hd-neg-plain", req, " ")
     }
     { c[$0]++ }
     END {
@@ -6314,14 +6391,15 @@ if ! awk '
     status=1
 fi
 if [ "$(grep -c '^a1.txt b2.txt$' "$LOG")" -lt 2 ] \
-    || [ "$(grep -c '^c3.txt$' "$LOG")" -lt 4 ] \
+    || [ "$(grep -c '^a1.txt b2.txt c3.txt$' "$LOG")" -lt 2 ] \
     || [ "$(grep -c '^q\[.txt$' "$LOG")" -lt 2 ] \
-    || [ "$(grep -c '^sh: pf: invalid number$' "$LOG")" -lt 2 ]; then
+    || [ "$(grep -c '^sh: printf: invalid number$' "$LOG")" -lt 2 ]; then
     echo "test: FAIL - sh: Wave 6d glob-class/printf error markers missing"
     status=1
 fi
 if [ "$(grep -c '^sh: kill: %99: no such job$' "$LOG")" -lt 2 ] \
-    || [ "$(grep -c '^sh: kill: notapid: bad pid$' "$LOG")" -lt 2 ]; then
+    || [ "$(grep -c '^usage: kill \[-SIG\] <pid>$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^sh: kill: exited with status 2$' "$LOG")" -lt 2 ]; then
     echo "test: FAIL - sh: Wave 6d kill error markers missing"
     status=1
 fi

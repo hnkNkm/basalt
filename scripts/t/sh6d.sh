@@ -1,36 +1,38 @@
 # Wave 6d here-document/glob-class/kill%/history-search/PS1/printf
 # regression (fs shard warm-up + measured; /tmp scratch only, cleaned up).
 cd /
-# --- here-document.
-cat << EOF
-hd-line-one
-hd-$USER-mark
+# --- here-document (wc/head read stdin; `cat` in this port requires file
+# arguments and does not read stdin, a documented limit).
+wc -l << EOF
+hd-one
+hd-two
 EOF
-HDX=expanded
-cat << EOF
-hd-expand-$HDX
-EOF
-cat << 'EOF'
-hd-literal-$HDX
-EOF
-cat << EOF | wc
-hd-pipe-line
+head -n 2 << EOF
+hd-h1
+hd-h2
+hd-h3
 EOF
 read HDV << EOF
 hd-read-value
 EOF
 echo hd-read-[$HDV]
-sh -c 'cat << EOF
+sh -c 'wc -l << EOF
 hd-shc-line
 EOF'
-# two heredocs on one line feed one concatenated stream (documented limit).
-cat << A << B
+wc -l << A << B
 first-body
 A
 second-body
 B
-# quoted tag: no expansion, `$` literal.
-cat << 'Q'
+HDX=expanded
+head -n 1 << EOF
+hd-expand-$HDX
+second-expand-line
+EOF
+wc -l << 'EOF'
+hd-literal-$HDX
+EOF
+head -n 1 << 'Q'
 hd-quoted-$notvar
 Q
 # --- glob bracket classes.
@@ -64,7 +66,7 @@ echo hist-line-b
 echo hd-hist-prefix-$?
 sh -c '! true; echo hd-neg-plain'
 !echo
-echo hd-negb-after
+echo hd-negb-after-$?
 # --- PS1 (default stays exactly `$ `; a set PS1 expands $NAME/$?).
 PS1=X-$?-ok
 unset PS1
