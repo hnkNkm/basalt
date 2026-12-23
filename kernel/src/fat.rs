@@ -1941,6 +1941,39 @@ fn lfn_owned(slots: &[Slot], live: usize, k: usize) -> bool {
     }
     matches!(long_name_run(slots, j), Some((_, n)) if j - n <= k)
 }
+/// True when the directory `dir` is `cluster` itself or lies below it (a
+/// destination parent inside the directory being moved would orphan the
+/// directory entry being created). Walked through the `..` entries, bounded
+/// by the volume's cluster count; parent cluster 0 is the root, which ends
+/// the walk. `Err` on an unreadable or cyclic chain (the caller refuses the
+/// rename).
+fn dir_is_within(dir: Option<u32>, cluster: u32) -> Result<bool, &'static str> {
+    if dir == Some(cluster) {
+        return Ok(true);
+    }
+    let mut cur = dir;
+    let mut steps = 0u32;
+    while let Some(c) = cur {
+        if c == cluster {
+            return Ok(true);
+        }
+        steps += 1;
+        if steps > fat().clusters {
+            return Err("fat: directory chain too long");
+        }
+        let slots = dir_slots(Some(c)).ok_or("fat: cannot read directory")?;
+        let Some(dotdot) = slots.iter().find(|s| &s.e[0..2] == b"..") else {
+            return Err("fat: directory has no ..");
+        };
+        let parent = entry_cluster(&dotdot.e);
+        cur = if valid_cluster(parent) {
+            Some(parent)
+        } else {
+            None
+        };
+    }
+    Ok(false)
+}
 
 /// Move every open node keyed by an entry position after a rename. The
 /// directory entry identity is the (lba, offset) pair, so an open file must

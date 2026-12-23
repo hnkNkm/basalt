@@ -39,12 +39,12 @@ use ulib::{
     tcgets, tcsets, tiocgkana, tiocgpgrp, tiocgwinsz, tiocskana, tiocspgrp, unlink, utime, wait,
     wait_nohang, write, yield_now, DirEnt, FsInfo, Stat, Statx, Termios, Winsize, ECHO, ECHOE,
     FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY,
-    O_RDWR, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL,
-    SIGPIPE, SIGTTOU, SIGUSR1, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_EXEC,
-    SYS_FCNTL, SYS_FS_INFO, SYS_GETCWD, SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN, SYS_PIPE,
-    SYS_READ, SYS_RENAME, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_STATX, SYS_SYNC,
-    SYS_UNLINK, SYS_UTIME, SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ,
-    TIOCSKANA, TIOCSPGRP, VEOF, VERASE, VKILL, VMIN, VTIME,
+    O_RDWR, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, RENAME_REPLACE, SEEK_CUR, SEEK_END, SEEK_SET,
+    SIGKILL, SIGPIPE, SIGTTOU, SIGUSR1, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR,
+    SYS_EXEC, SYS_FCNTL, SYS_FS_INFO, SYS_GETCWD, SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN,
+    SYS_PIPE, SYS_READ, SYS_RENAME, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_STATX,
+    SYS_SYNC, SYS_UNLINK, SYS_UTIME, SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP,
+    TIOCGWINSZ, TIOCSKANA, TIOCSPGRP, VEOF, VERASE, VKILL, VMIN, VTIME,
 };
 
 /// A kernel-text pointer and an address no user mapping covers.
@@ -1431,6 +1431,50 @@ pub extern "C" fn _start() -> ! {
     check(open_cstr(c"/proc/uptime", O_RDWR) == -1, 347);
     check(open_cstr(c"efi", O_RDWR) == -1, 347);
     check(unlink(c"fdt.rw") == 0, 347);
+
+    // 348. rename validates flags before any filesystem work on the
+    // cross-directory path too, and a FAT file moves across directories
+    // (content preserved) and back.
+    check(mkdir(c"FDT.RD") == 0, 348);
+    check(
+        unsafe {
+            raw_syscall(
+                SYS_RENAME,
+                c"demo.txt".as_ptr() as u64,
+                c"FDT.RD/X".as_ptr() as u64,
+                2,
+            ) == ERR
+        },
+        348,
+    );
+    check(
+        unsafe {
+            raw_syscall(
+                SYS_RENAME,
+                c"demo.txt".as_ptr() as u64,
+                c"FDT.RD/X".as_ptr() as u64,
+                0,
+            ) == 0
+        },
+        348,
+    );
+    check(
+        stat(c"demo.txt", &mut st) == -1 && stat(c"FDT.RD/X", &mut st) == 0 && st.size == 73,
+        348,
+    );
+    check(
+        unsafe {
+            raw_syscall(
+                SYS_RENAME,
+                c"FDT.RD/X".as_ptr() as u64,
+                c"demo.txt".as_ptr() as u64,
+                RENAME_REPLACE,
+            ) == 0
+        },
+        348,
+    );
+    check(stat(c"demo.txt", &mut st) == 0 && st.size == 73, 348);
+    check(rmdir(c"FDT.RD") == 0, 348);
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)
