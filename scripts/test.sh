@@ -5643,9 +5643,11 @@ sh_expect 1 "curl --cacert /TLSP384.PEM https://10.0.2.2:$NET_HTTPS/hello" '^hel
         status=1
     fi
     # P13.2 NTP: fixed epoch 1893456000 = 2030-01-01 00:00:00 UTC; literal
-    # IPv4 and hostname (DNS via /tmp/net.cfg) each set the RTC.
+    # IPv4 and hostname (DNS via /tmp/net.cfg) each set the RTC. `date` runs
+    # in a separate process after settime, so allow the RTC to tick over the
+    # next second (00 or 01) between the NTP call and `date`.
     sh_expect 1 "ntp 10.0.2.2:$NET_P4" '^ntp: 1893456000$'
-    sh_expect 1 "date" '^date: 2030-01-01 00:00:00$'
+    sh_expect 1 "date" '^date: 2030-01-01 00:00:0[01]$'
     sh_expect 1 "ntp fake.test:$NET_P4" '^ntp: 1893456000$'
     if [ "${NET_NTP_OK:-0}" != 1 ] \
         || ! grep -q '^host: ntp ok$' build/ntp.out \
@@ -5656,7 +5658,7 @@ sh_expect 1 "curl --cacert /TLSP384.PEM https://10.0.2.2:$NET_HTTPS/hello" '^hel
         status=1
     fi
     if [ "$(log_count '^ntp: 1893456000$')" -lt 4 ] \
-        || [ "$(log_count '^date: 2030-01-01 00:00:00$')" -lt 2 ]; then
+        || [ "$(log_count '^date: 2030-01-01 00:00:0[01]$')" -lt 2 ]; then
         echo "test: FAIL - NTP output/date markers missing from warm-up or measured net session"
         status=1
     fi
