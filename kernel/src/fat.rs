@@ -1333,6 +1333,28 @@ pub fn size(id: FileId) -> u64 {
     node(id).size as u64
 }
 
+/// Size, kind and modify time of an open file, read from its directory entry
+/// (the last committed size/mtime, matching `statx(path)`). An unlinked (or
+/// leaked) open file has no usable entry: report its live size and mtime 0.
+/// None when the directory sector cannot be read.
+pub fn statx_id(id: FileId) -> Option<(u64, bool, u64)> {
+    let n = node(id);
+    if n.unlinked || n.leaked {
+        return Some((n.size as u64, false, 0));
+    }
+    let mut sec = [0u8; 512];
+    if !read_sector(n.lba, &mut sec) {
+        return None;
+    }
+    let mut e = [0u8; 32];
+    e.copy_from_slice(sec.get(n.off..n.off + 32)?);
+    Some((
+        u32::from_le_bytes([e[28], e[29], e[30], e[31]]) as u64,
+        false,
+        entry_mtime(&e),
+    ))
+}
+
 /// Per-descriptor chain position cache (the cluster holding file bytes
 /// `idx * cluster_bytes ..`); `cl == 0` = nothing cached.
 #[derive(Clone, Copy)]
@@ -1371,16 +1393,26 @@ fn find_node(lba: u64, off: usize) -> Option<usize> {
 }
 
 /// Open the file `path` (`create`: make it when missing, as an empty file with
-/// an 8.3 or long-name entry; `trunc`: empty it, see the notes above). A
-/// directory (or the root) is an error (`ERR_IS_DIR` for a named directory).
-/// Every successful call must be balanced by one `close`.
-pub fn open_file(path: &str, create: bool, trunc: bool) -> Result<FileId, &'static str> {
+/// an 8.3 or long-name entry; `trunc`: empty it, see the notes above; `excl`:
+/// fail when the path already exists, checked before `trunc` and in the same
+/// BKL-atomic operation as creation). A directory (or the root) is an error
+/// (`ERR_IS_DIR` for a named directory). Every successful call must be
+/// balanced by one `close`.
+pub fn open_file(
+    path: &str,
+    create: bool,
+    trunc: bool,
+    excl: bool,
+) -> Result<FileId, &'static str> {
     if !ahci::present() || !mounted() {
         return Err("fat: not mounted");
     }
     let t = resolve(path)?;
     let (lba, off, first, size) = match t.idx {
         Some(i) => {
+            if excl {
+                return Err("fat: already exists");
+            }
             let slot = &t.slots[i];
             if slot.e[11] & ATTR_DIRECTORY != 0 {
                 return Err(ERR_IS_DIR);

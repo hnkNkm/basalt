@@ -20,15 +20,15 @@ use alloc::vec::Vec;
 use common::{
     DirEnt, FsInfo, PollFd, SockAddr, Stat, Statx, Termios, WaitSpec, Winsize, CWD_MAX,
     ENV_NAME_MAX, ENV_VALUE_MAX, F_GETFD, F_SETFD, KIND_DIR, KIND_FILE, MAX_POLL_FDS, MAX_WAIT_ANY,
-    MSG_DONTWAIT, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+    MSG_DONTWAIT, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
     RENAME_REPLACE, SIGFRAME_STATUS, SOCK_DGRAM, SOCK_STREAM, SPAWN_PGID_NEW_FG, STDIN_FILENO,
     SYS_ACCEPT, SYS_ALARM, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2,
     SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET, SYS_EXEC, SYS_EXIT, SYS_FB_INFO, SYS_FCNTL, SYS_FORK,
-    SYS_FS_INFO, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID,
-    SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT,
-    SYS_MUNMAP, SYS_NET_CONFIG, SYS_NET_MAC, SYS_OPEN, SYS_PING, SYS_PIPE, SYS_POLL, SYS_POWEROFF,
-    SYS_PTY_OPEN, SYS_READ, SYS_RECVFROM, SYS_RENAME, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID,
-    SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN, SYS_SIGACTION,
+    SYS_FSTATX, SYS_FS_INFO, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID,
+    SYS_GETSID, SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
+    SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG, SYS_NET_MAC, SYS_OPEN, SYS_PING, SYS_PIPE, SYS_POLL,
+    SYS_POWEROFF, SYS_PTY_OPEN, SYS_READ, SYS_RECVFROM, SYS_RENAME, SYS_RMDIR, SYS_SENDTO,
+    SYS_SETPGID, SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN, SYS_SIGACTION,
     SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_STATX,
     SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_UTIME, SYS_WAIT,
     SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ,
@@ -167,6 +167,7 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         SYS_GETDENTS => regs.rax = sys_getdents(regs.rdi, regs.rsi, regs.rdx),
         SYS_STAT => regs.rax = sys_stat(regs.rdi, regs.rsi),
         SYS_STATX => regs.rax = sys_statx(regs.rdi, regs.rsi),
+        SYS_FSTATX => regs.rax = sys_fstatx(regs.rdi, regs.rsi),
         SYS_UTIME => regs.rax = sys_utime(regs.rdi, regs.rsi),
         SYS_FS_INFO => regs.rax = sys_fs_info(regs.rdi),
         SYS_YIELD => {
@@ -1115,26 +1116,32 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysIo {
 /// `open(path, flags)`: copy a NUL-terminated path (max 256 bytes) and open a
 /// read-only streaming FAT file or a directory snapshot for `getdents`
 /// (`O_RDONLY` alone), a writable file (`O_WRONLY` plus any of `O_CREAT`,
-/// `O_TRUNC`, `O_APPEND`) or a read-write one (`O_RDWR` with the same bits).
-/// Exactly one of the three access modes is required; every other bit pattern
-/// is rejected (`O_RDONLY` stays strict: no create/truncate/append bits).
+/// `O_TRUNC`, `O_APPEND`, `O_EXCL`) or a read-write one (`O_RDWR` with the
+/// same bits). Exactly one of the three access modes is required; every other
+/// bit pattern is rejected (`O_RDONLY` stays strict: no create/truncate/
+/// append/excl bits). `O_EXCL` requires `O_CREAT`; without it the call is -1.
 /// `O_CLOEXEC` is accepted with any of them and sets the new descriptor's
 /// flag.
 fn sys_open(ptr: u64, flags: u64) -> u64 {
-    const WRITE_BITS: u64 = O_CREAT | O_TRUNC | O_APPEND;
+    const WRITE_BITS: u64 = O_CREAT | O_TRUNC | O_APPEND | O_EXCL;
     let cloexec = flags & O_CLOEXEC != 0;
     let flags = flags & !O_CLOEXEC;
+    if flags & O_EXCL != 0 && flags & O_CREAT == 0 {
+        return SYSCALL_ERR;
+    }
     let mode = match flags & (O_RDONLY | O_WRONLY) {
         O_RDONLY if flags == O_RDONLY => crate::vfs::OpenMode::Read,
         O_WRONLY if flags & !(O_WRONLY | WRITE_BITS) == 0 => crate::vfs::OpenMode::Write {
             create: flags & O_CREAT != 0,
             trunc: flags & O_TRUNC != 0,
             append: flags & O_APPEND != 0,
+            excl: flags & O_EXCL != 0,
         },
         O_RDWR if flags & !(O_RDWR | WRITE_BITS) == 0 => crate::vfs::OpenMode::ReadWrite {
             create: flags & O_CREAT != 0,
             trunc: flags & O_TRUNC != 0,
             append: flags & O_APPEND != 0,
+            excl: flags & O_EXCL != 0,
         },
         _ => return SYSCALL_ERR,
     };
@@ -1637,6 +1644,31 @@ fn sys_statx(path_ptr: u64, out_ptr: u64) -> u64 {
     };
     let path = path.as_str();
     let Some((size, is_dir, mtime)) = crate::vfs::statx(path) else {
+        return SYSCALL_ERR;
+    };
+    let kind = if is_dir { KIND_DIR } else { KIND_FILE } as u64;
+    let mut out = [0u8; 24];
+    out[..8].copy_from_slice(&size.to_le_bytes());
+    out[8..16].copy_from_slice(&kind.to_le_bytes());
+    out[16..].copy_from_slice(&mtime.to_le_bytes());
+    match process::copy_to_user(out_ptr, &out) {
+        Ok(()) => 0,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `fstatx(fd, out)`: extended metadata of an open descriptor. The 24-byte
+/// output pointer is validated writable before any filesystem work. Writes a
+/// 24-byte `Statx` and returns 0, or -1 for a bad pointer, a closed/bad fd,
+/// or a descriptor that is not a regular file or directory.
+fn sys_fstatx(fd: u64, out_ptr: u64) -> u64 {
+    if process::validate_user_range(out_ptr, core::mem::size_of::<Statx>() as u64, true).is_err() {
+        return SYSCALL_ERR;
+    }
+    let Ok(file) = process::fds().get(fd) else {
+        return SYSCALL_ERR;
+    };
+    let Some((size, is_dir, mtime)) = file.statx() else {
         return SYSCALL_ERR;
     };
     let kind = if is_dir { KIND_DIR } else { KIND_FILE } as u64;

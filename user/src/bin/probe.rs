@@ -7,12 +7,12 @@
 
 use ulib::{
     bind, close, dup, dup2, exit, fcntl_getfd, ip4, lseek, puts, raw_syscall, read, recvfrom,
-    sendto, write, SockAddr, FD_CLOEXEC, MMAP_BASE, MMAP_END, MSG_DONTWAIT, O_CLOEXEC, PROT_READ,
-    PROT_WRITE, SIGUSR1, SOCK_DGRAM, SOCK_STREAM, STDOUT_FILENO, SYS_ACCEPT, SYS_CHDIR,
-    SYS_CONNECT, SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET, SYS_EXEC, SYS_FS_INFO, SYS_GETCWD,
-    SYS_IOCTL, SYS_LISTEN, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG, SYS_NET_MAC,
-    SYS_READ, SYS_SIGACTION, SYS_SOCKET, SYS_STATX, SYS_UTIME, SYS_WRITE, TCGETS, TCSETS,
-    TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCSKANA, TIOCSPGRP,
+    sendto, write, SockAddr, FD_CLOEXEC, MMAP_BASE, MMAP_END, MSG_DONTWAIT, O_CLOEXEC, O_RDONLY,
+    PROT_READ, PROT_WRITE, SIGUSR1, SOCK_DGRAM, SOCK_STREAM, STDOUT_FILENO, SYS_ACCEPT, SYS_CHDIR,
+    SYS_CONNECT, SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET, SYS_EXEC, SYS_FSTATX, SYS_FS_INFO,
+    SYS_GETCWD, SYS_IOCTL, SYS_LISTEN, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG,
+    SYS_NET_MAC, SYS_OPEN, SYS_READ, SYS_SIGACTION, SYS_SOCKET, SYS_STATX, SYS_UTIME, SYS_WRITE,
+    TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCSKANA, TIOCSPGRP,
 };
 
 static PROBE_OK: &str = "probe: no leak\n";
@@ -142,9 +142,9 @@ pub extern "C" fn _start() -> ! {
         puts("probe: netmac FAIL\n");
         exit(1);
     }
-    // Metadata ABI 64-66: hostile path/output pointers are rejected before
-    // any filesystem work; a read-only output page is rejected; valid calls
-    // agree with demo.txt (73 bytes, KIND_FILE) and add up.
+    // Metadata ABI 64-66 and 72: hostile path/output pointers are rejected
+    // before any filesystem work; a read-only output page is rejected; valid
+    // calls agree with demo.txt (73 bytes, KIND_FILE) and add up.
     let mut meta_bad = false;
     let mut meta = [0u8; 24];
     for &ptr in &bad {
@@ -187,6 +187,37 @@ pub extern "C" fn _start() -> ! {
         let free = u64::from_le_bytes(meta[8..16].try_into().unwrap());
         let used = u64::from_le_bytes(meta[16..24].try_into().unwrap());
         if total == 0 || free > total || used != total - free {
+            meta_bad = true;
+        }
+    }
+    // SYS_FSTATX 72: hostile output pointers, a read-only page and bad fds are
+    // rejected before any filesystem work; a valid fd reports demo.txt
+    // (73 bytes, KIND_FILE).
+    let ffd = unsafe { raw_syscall(SYS_OPEN, c"demo.txt".as_ptr() as u64, O_RDONLY, 0) };
+    if ffd == u64::MAX {
+        meta_bad = true;
+    } else {
+        for &ptr in &bad {
+            meta_bad |= unsafe { raw_syscall(SYS_FSTATX, ffd, ptr, 0) } != u64::MAX;
+        }
+        let fro = unsafe { raw_syscall(SYS_MMAP, 0, 4096, PROT_READ) };
+        if fro == u64::MAX || fro == 0 {
+            meta_bad = true;
+        } else {
+            meta_bad |= unsafe { raw_syscall(SYS_FSTATX, ffd, fro, 0) } != u64::MAX;
+            meta_bad |= unsafe { raw_syscall(SYS_MUNMAP, fro, 4096, 0) } != 0;
+        }
+        meta_bad |= unsafe { raw_syscall(SYS_FSTATX, 63, meta.as_mut_ptr() as u64, 0) } != u64::MAX;
+        if unsafe { raw_syscall(SYS_FSTATX, ffd, meta.as_mut_ptr() as u64, 0) } != 0 {
+            meta_bad = true;
+        } else {
+            let size = u64::from_le_bytes(meta[0..8].try_into().unwrap());
+            let kind = u64::from_le_bytes(meta[8..16].try_into().unwrap());
+            if size != 73 || kind != 1 {
+                meta_bad = true;
+            }
+        }
+        if close(ffd) != 0 {
             meta_bad = true;
         }
     }
