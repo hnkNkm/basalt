@@ -3111,6 +3111,9 @@ drive_shard() {
         # the first meminfo so the counts below isolate run/exit teardown.
         run_interactive "run echo.elf" "run: loaded .echo\.elf." "warmup" || return 1
         run_cmd "run heap.elf" || return 1
+        # External SDK example (independent Cargo project): warm its ELF
+        # snapshot before the baseline meminfo.
+        run_cmd "run HELLO_SDK.ELF" || return 1
         run_cmd "run fdtest.elf" || return 1
         # panic.elf is warmed up here for the same reason (new ELF snapshot).
         run_cmd "run panic.elf" || return 1
@@ -3232,6 +3235,11 @@ drive_shard() {
 
     # FAT fd table: open/read/lseek/close plus the error paths.
     run_cmd "run fdtest.elf" || return 1
+    run_cmd "meminfo" || return 1
+
+    # External SDK example (independent Cargo project): argc/argv, getppid
+    # and getrandom; every frame must come back (warmed up above).
+    run_cmd "run HELLO_SDK.ELF" || return 1
     run_cmd "meminfo" || return 1
 
     # Framebuffer info + USER mapping write (ELF warmed up above).
@@ -3830,6 +3838,11 @@ if grep -q '^probe: abi FAIL$' "$LOG"; then
 fi
 
 if [ "$SHARD" = kern ]; then
+if ! awk '/^> run HELLO_SDK\.ELF$/{cmd=NR; loaded=0; argc=0; argv=0; ppid=0; rnd=0; done=0} /^run: loaded .HELLO_SDK\.ELF./{if (cmd) loaded=NR} /^hello-sdk: argc=1$/{if (loaded && NR > loaded) argc=NR} /^hello-sdk: argv\[0\]=HELLO_SDK\.ELF$/{if (argc && NR > argc) argv=NR} /^hello-sdk: pid=[0-9]+ ppid=0$/{if (argv && NR > argv) ppid=NR} /^hello-sdk: getrandom ok$/{if (ppid && NR > ppid) rnd=NR} /^hello-sdk: done$/{if (rnd && NR > rnd) done=NR} /^> /{if (done && NR > done) ok++} END{exit ok>=2?0:1}' "$LOG"; then
+    echo "test: FAIL - hello-sdk.elf did not print argc/argv/pid/ppid/getrandom/done markers in both runs"
+    status=1
+fi
+
 if ! awk '/^> run echo\.elf$/{cmd=NR; loaded=0} /^run: loaded .echo\.elf./{if (cmd) loaded=NR} /^hello$/{if (loaded && NR > loaded) echoed=NR} /^> /{if (echoed && NR > echoed) prompt=1} END{exit (cmd && loaded && echoed && prompt)?0:1}' "$LOG"; then
     echo "test: FAIL - echo.elf did not print 'hello' and return to the prompt in order"
     status=1

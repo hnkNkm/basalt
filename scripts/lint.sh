@@ -9,6 +9,8 @@ export RUST_TARGET_PATH="$PWD/kernel:$PWD/user"
 HOST=$(rustc -vV | sed -n 's/^host: //p')
 
 cargo fmt --all --check
+(cd examples/hello-sdk && env -u RUST_TARGET_PATH cargo fmt --check)
+(cd examples/hello-sdk && env -u RUST_TARGET_PATH cargo clippy --release --target x86_64-user -- -D warnings)
 cargo clippy --release -p boot --target x86_64-unknown-uefi -- -D warnings
 cargo clippy --release -p kernel --target x86_64-os -- -D warnings
 cargo clippy --release -p ulib --target x86_64-user -- -D warnings
