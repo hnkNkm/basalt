@@ -1962,6 +1962,8 @@ sh_tools_warmup() {
     sh_script tests/sh6c.sh || return 1
     sh_script tests/sh6d.sh || return 1
     sh_script tests/tools6.sh || return 1
+    sh_script tests/tools7.sh || return 1
+    sh_script tests/awk.sh || return 1
 }
 
 # sh_tools_session: the measured tools session. It leaves only CPR (the
@@ -1976,6 +1978,8 @@ sh_tools_session() {
     sh_script tests/sh6c.sh || return 1
     sh_script tests/sh6d.sh || return 1
     sh_script tests/tools6.sh || return 1
+    sh_script tests/tools7.sh || return 1
+    sh_script tests/awk.sh || return 1
 }
 
 # sh_edit_warmup: load edit.elf and exercise raw-mode entry, insert, save and
@@ -6373,6 +6377,107 @@ if [ "$(grep -c '^env: cannot set variable$' "$LOG")" -ne 0 ] \
     || [ "$(grep -c '^dd: bad number$' "$LOG")" -ne 0 ] \
     || [ "$(grep -c '^seq: invalid number$' "$LOG")" -lt 2 ]; then
     echo "test: FAIL - sh: tools batch 1 usage-error markers wrong"
+    status=1
+fi
+
+if [ "$(grep -c '^tools7: ok$' "$LOG")" -ne 2 ]; then
+    echo "test: FAIL - sh: tools batch 2 script did not finish in warm-up and measured sessions"
+    status=1
+fi
+if ! awk '
+    BEGIN {
+        n = split("which-found-0 which-missing-1 which-usage-2 which-fallback-0 /ls.elf /sh.elf rev-missing-1 cba 語本日 ba dc fold-bad-2 fold-missing-1 abc def g 日本 語 paste-missing-1 a,1 b,2 ,3 a,b 1,2,3 1,2:3 x,a y,b a:1 b:2 :3 comm-usage-2 comm-missing-1 both1 both2 only1 only2 ::both1 :only2 split-bad-2 split-missing-1 efgh join-usage-2 join-missing-1 k1:p:q:r column-missing-1 column-rows-1 zz9", req, " ")
+    }
+    { c[$0]++ }
+    END {
+        bad = 0
+        for (i = 1; i <= n; i++) if (c[req[i]] < 2) { print "missing tools7 marker: " req[i]; bad = 1 }
+        exit bad ? 1 : 0
+    }' "$LOG"; then
+    echo "test: FAIL - sh: tools batch 2 markers missing from warm-up/measured"
+    status=1
+fi
+if [ "$(grep -F -x -c -- 'k1 a x' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- 'k2 b y' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- 'a    bb  c' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- 'ddd  e   ffff' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- '日本  x' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- 'ab    y' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- 'hello world' "$LOG" || true)" -lt 4 ] \
+    || [ "$(grep -F -x -c -- '2 /tmp/t7paa' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- '2 /tmp/t7pab' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- '1 /tmp/t7pac' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- '4 /tmp/t7qaa' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- '4 /tmp/t7qab' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- '1 /tmp/t7qac' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- '2 /tmp/xaa' "$LOG" || true)" -lt 2 ]; then
+    echo "test: FAIL - sh: tools batch 2 space-containing markers missing"
+    status=1
+fi
+if [ "$(grep -c '^zz9$' "$LOG")" -lt 6 ]; then
+    echo "test: FAIL - sh: yes did not produce three default lines per session"
+    status=1
+fi
+if [ "$(grep -c '^which: nosuchcmd7: not found$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^usage: which NAME\.\.\.$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^sh: which: exited with status 2$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^rev: /tmp/t7_nosuch: not found$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^fold: /tmp/t7_nosuch: not found$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^usage: fold \[-w N\] \[file\.\.\.\]$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^sh: fold: exited with status 2$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^paste: /tmp/t7_nosuch: not found$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^comm: /tmp/t7_nosuch: not found$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^usage: comm \[-123\] file1 file2$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^sh: comm: exited with status 2$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^split: /tmp/t7_nosuch: not found$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^usage: split \[-l N\] \[-b N\] \[file \[prefix\]\]$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^sh: split: exited with status 2$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^join: /tmp/t7_nosuch: not found$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^usage: join \[-t CHAR\] \[-1 N\] \[-2 N\] file1 file2$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^sh: join: exited with status 2$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^column: /tmp/t7_nosuch: not found$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^column: too many rows$' "$LOG")" -lt 2 ]; then
+    echo "test: FAIL - sh: tools batch 2 error markers missing"
+    status=1
+fi
+
+if [ "$(grep -c '^awk: ok$' "$LOG")" -ne 2 ]; then
+    echo "test: FAIL - sh: awk script did not finish in warm-up and measured sessions"
+    status=1
+fi
+if ! awk '
+    BEGIN {
+        n = split("two beta 3:1 2:2 a-c d-f begin-mark one alpha end-2 match-one high:20 small big for-1 for-2 for-3 while-1 while-2 while-3 x=3 y=1 one:two alpha:beta 14-3-1-16 1-1-1 one=1 alpha=2 line-alpha awk-exit-3 2-1-0 日本語テスト こんにちは xtwo xbeta", req, " ")
+    }
+    { c[$0]++ }
+    END {
+        bad = 0
+        for (i = 1; i <= n; i++) if (c[req[i]] < 2) { print "missing awk marker: " req[i]; bad = 1 }
+        exit bad ? 1 : 0
+    }' "$LOG"; then
+    echo "test: FAIL - sh: awk markers missing from warm-up/measured"
+    status=1
+fi
+if [ "$(grep -F -x -c -- 'alpha beta' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- 'one two three' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- 'one Z three' "$LOG" || true)" -lt 2 ] \
+    || [ "$(grep -F -x -c -- 'alpha Z' "$LOG" || true)" -lt 2 ]; then
+    echo "test: FAIL - sh: awk line-output markers missing"
+    status=1
+fi
+if [ "$(grep -c '^awk-syntax-2$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^awk-divzero-1$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^awk-missing-1$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^awk-usage-2$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^awk-arrfull-1$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^awk-long-1$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^awk: missing }$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^awk: division by zero$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^awk: /tmp/tawk_nosuch: not found$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^usage: awk \[-F sep\] .program. \[file\.\.\.\]$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^awk: too many array entries$' "$LOG")" -lt 2 ] \
+    || [ "$(grep -c '^awk: line too long$' "$LOG")" -lt 2 ]; then
+    echo "test: FAIL - sh: awk error markers missing"
     status=1
 fi
 if [ "$(grep -c '^sh6d: ok$' "$LOG")" -ne 2 ]; then

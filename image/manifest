@@ -153,3 +153,15 @@ app       MD5SUM.ELF                  build/esp/md5sum.elf
 app       SHA256SUM.ELF               build/esp/sha256sum.elf
 app       DD.ELF                      build/esp/dd.elf
 data      TESTS/TOOLS6.SH              scripts/t/tools6.sh
+app       WHICH.ELF                   build/esp/which.elf
+app       REV.ELF                     build/esp/rev.elf
+app       FOLD.ELF                    build/esp/fold.elf
+app       PASTE.ELF                   build/esp/paste.elf
+app       COMM.ELF                    build/esp/comm.elf
+app       SPLIT.ELF                   build/esp/split.elf
+app       JOIN.ELF                    build/esp/join.elf
+app       COLUMN.ELF                  build/esp/column.elf
+app       YES.ELF                     build/esp/yes.elf
+data      TESTS/TOOLS7.SH             scripts/t/tools7.sh
+app       AWK.ELF                     build/esp/awk.elf
+data      TESTS/AWK.SH                scripts/t/awk.sh
