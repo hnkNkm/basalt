@@ -1312,6 +1312,10 @@ struct Node {
     epoch: u32,
     /// First clusters of chains to free once `commit` wrote the entry.
     pending_free: Vec<u32>,
+    /// A truncated tail: `(last kept cluster, first freed cluster)`. After
+    /// `commit` writes the smaller entry and flushes it, the kept cluster is
+    /// terminated and the tail chain is freed.
+    pending_cut: Option<(u32, u32)>,
 }
 
 static mut NODES: Vec<Option<Node>> = Vec::new();
@@ -1456,6 +1460,7 @@ pub fn open_file(
                 dirty: false,
                 epoch: 1,
                 pending_free: Vec::new(),
+                pending_cut: None,
             });
             match nodes().iter().position(|s| s.is_none()) {
                 Some(i) => {
@@ -1819,10 +1824,12 @@ pub fn commit(id: FileId) -> Result<(), &'static str> {
     n.dirty = false;
     if n.leaked {
         n.pending_free = Vec::new();
+        n.pending_cut = None;
         return Ok(());
     }
     let (lba, off, first, size, unlinked) = (n.lba, n.off, n.first, n.size, n.unlinked);
     let old = core::mem::take(&mut n.pending_free);
+    let old_cut = n.pending_cut.take();
     let r = transaction(|| {
         flush_fat()?;
         if !unlinked {
@@ -1836,6 +1843,13 @@ pub fn commit(id: FileId) -> Result<(), &'static str> {
             device_flush()?;
         }
         let mut freed = false;
+        if let Some((last, tail)) = old_cut {
+            if valid_cluster(last) && valid_cluster(tail) {
+                set_fat_entry(last, eoc_value());
+                free_chain(tail);
+                freed = true;
+            }
+        }
         for &c in &old {
             if valid_cluster(c) {
                 free_chain(c);
@@ -1856,8 +1870,185 @@ pub fn commit(id: FileId) -> Result<(), &'static str> {
         let mut pending = old;
         pending.append(&mut n.pending_free);
         n.pending_free = pending;
+        if old_cut.is_some() {
+            n.pending_cut = old_cut;
+        }
     }
     r
+}
+
+/// Flush the FAT cache and the AHCI write cache after committing `id`. Used
+/// by `SYS_FSYNC`; `commit` already performs the entry/FAT ordering.
+pub fn fsync(id: FileId) -> Result<(), &'static str> {
+    commit(id)?;
+    transaction(|| {
+        flush_fat()?;
+        device_flush()
+    })
+}
+
+/// Zero the bytes in `[off, end)` of the file chain starting at `first`
+/// (the chain must already cover every cluster through `end - 1`). The first
+/// partial sector is read-modify-written so bytes before `off` stay intact;
+/// remaining sectors are written as zeros. Data reaches disk before any FAT
+/// or directory metadata references it.
+fn zero_range(first: &mut u32, epoch: u32, off: u64, end: u64) -> Result<(), &'static str> {
+    if off >= end {
+        return Ok(());
+    }
+    let cb = cbytes() as u64;
+    let start_idx = off / cb;
+    let end_idx = (end - 1) / cb;
+    let mut cur = Cursor::new();
+    let mut idx = start_idx;
+    while idx <= end_idx {
+        let w = locate(first, epoch, &cur, idx as u32, false)?;
+        let start_in = if idx == start_idx {
+            (off % cb) as usize
+        } else {
+            0
+        };
+        let spc = fat().sectors_per_cluster;
+        let lba0 = cluster_lba(w.cl);
+        let b = bounce();
+        let cap = bounce_sectors();
+        let mut s = start_in / 512;
+        let in_sec = start_in % 512;
+        if in_sec != 0 {
+            if !ahci::read_lba(lba0 + s as u64, 1, b) {
+                return Err("fat: data read failed");
+            }
+            // SAFETY: bounce buffer covers this sector; zero only the tail.
+            unsafe { alias(b).add(in_sec).write_bytes(0, 512 - in_sec) };
+            if !ahci::write_lba(lba0 + s as u64, 1, b) {
+                return Err("fat: data write failed");
+            }
+            s += 1;
+        }
+        while s < spc {
+            let n = (spc - s).min(cap);
+            // SAFETY: bounce buffer covers n sectors.
+            unsafe { alias(b).write_bytes(0, n * 512) };
+            if !ahci::write_lba(lba0 + s as u64, n, b) {
+                return Err("fat: data write failed");
+            }
+            s += n;
+        }
+        cur = Cursor {
+            epoch,
+            idx: w.idx,
+            cl: w.cl,
+        };
+        if idx == end_idx {
+            break;
+        }
+        idx += 1;
+    }
+    Ok(())
+}
+
+/// Change the live size of an open FAT file. Shrinking parks the tail chain
+/// in `pending_cut` (cut and freed by `commit` only after the smaller entry
+/// is durable); growing allocates/extends the chain and zero-fills the new
+/// bytes on disk before the node is marked dirty. The caller commits (`commit`
+/// or the fd's `fsync`/close path). On failure the node is unchanged (except
+/// a prior dirty state was committed first).
+pub fn truncate_id(id: FileId, len: u64) -> Result<(), &'static str> {
+    if len > u32::MAX as u64 {
+        return Err("fat: file too large");
+    }
+    if !ahci::present() || !mounted() {
+        return Err("fat: not mounted");
+    }
+    let need_commit = {
+        let n = node(id);
+        if n.leaked {
+            return Err("fat: leaked file");
+        }
+        n.dirty || !n.pending_free.is_empty() || n.pending_cut.is_some()
+    };
+    if need_commit {
+        commit(id)?;
+    }
+    let new_len = len as u32;
+    let (old_size, old_first, epoch) = {
+        let n = node(id);
+        (n.size, n.first, n.epoch)
+    };
+    if new_len == old_size {
+        return Ok(());
+    }
+    let cb = cbytes() as u64;
+    if new_len < old_size {
+        if new_len == 0 {
+            let n = node(id);
+            if valid_cluster(n.first) {
+                n.pending_free.push(n.first);
+            }
+            n.first = 0;
+            n.size = 0;
+            n.epoch = n.epoch.wrapping_add(1);
+            n.dirty = true;
+        } else {
+            let keep = (new_len as u64).div_ceil(cb);
+            let last_idx = (keep - 1) as u32;
+            let mut first = old_first;
+            let w = locate(&mut first, epoch, &Cursor::new(), last_idx, false)?;
+            let next = fat_entry(w.cl);
+            let n = node(id);
+            if valid_cluster(next) {
+                n.pending_cut = Some((w.cl, next));
+            }
+            n.size = new_len;
+            n.epoch = n.epoch.wrapping_add(1);
+            n.dirty = true;
+        }
+        return Ok(());
+    }
+    let new_clusters = (new_len as u64).div_ceil(cb);
+    let first = transaction(|| {
+        let mut first = old_first;
+        let mut w = if valid_cluster(first) {
+            locate(&mut first, epoch, &Cursor::new(), 0, false)?
+        } else {
+            if old_size != 0 {
+                return Err("fat: file has no cluster chain");
+            }
+            let c = alloc_cluster().ok_or("fat: disk full")?;
+            first = c;
+            Walk { idx: 0, cl: c }
+        };
+        while u64::from(w.idx) + 1 < new_clusters {
+            w = chain_next(w, true)?;
+        }
+        let end = new_clusters * cb;
+        zero_range(&mut first, epoch, u64::from(old_size), end)?;
+        Ok(first)
+    })?;
+    let n = node(id);
+    n.first = first;
+    n.size = new_len;
+    n.epoch = n.epoch.wrapping_add(1);
+    n.dirty = true;
+    Ok(())
+}
+
+/// `SYS_TRUNCATE` for a FAT path. Opens the file node, applies the new size
+/// and commits it (the node is closed afterwards).
+pub fn truncate(path: &str, len: u64) -> Result<(), &'static str> {
+    if len > u32::MAX as u64 {
+        return Err("fat: file too large");
+    }
+    let id = open_file(path, false, false, false)?;
+    let r = truncate_id(id, len);
+    let c = close(id);
+    match r {
+        Ok(()) => c,
+        Err(e) => {
+            let _ = c;
+            Err(e)
+        }
+    }
 }
 
 /// Drop one use of the file: `commit` it, and when it was the last use free

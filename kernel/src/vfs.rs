@@ -31,7 +31,7 @@
 use crate::{devfs, fat, procfs, tmpfs};
 use alloc::string::String;
 use alloc::vec::Vec;
-use common::{SEEK_CUR, SEEK_END, SEEK_SET};
+use common::{O_RDONLY, O_RDWR, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET};
 use kcore::path::RESOLVED_MAX;
 
 /// Most simultaneous mounts (root + dev/tmp/proc + slack).
@@ -270,6 +270,24 @@ pub fn utime(path: &str, unix_secs: u64) -> Result<(), VfsError> {
     }
 }
 
+/// Change the size of a regular file (`SYS_TRUNCATE`). FAT and tmpfs files
+/// are supported; mount points, directories, devfs/procfs and missing paths
+/// fail.
+pub fn truncate(path: &str, len: u64) -> Result<(), VfsError> {
+    if mount_at(path).is_some() {
+        return Err(VfsError::MountPoint);
+    }
+    let mut ib = [0u8; RESOLVED_MAX];
+    let mut ob = [0u8; RESOLVED_MAX];
+    let abs = abs_path(path, &mut ib).ok_or(VfsError::NotFound)?;
+    let (fs, rel, _) = resolve(abs, &mut ob).ok_or(VfsError::NotFound)?;
+    match fs {
+        Fs::Fat => fat::truncate(rel, len).map_err(|_| VfsError::Io),
+        Fs::Tmp => tmpfs::truncate(rel, len),
+        Fs::Dev | Fs::Proc => Err(VfsError::Io),
+    }
+}
+
 /// Root-FAT capacity `(total_bytes, free_bytes, used_bytes)`, or None when
 /// no FAT filesystem is mounted at `/`.
 pub fn fs_info() -> Option<(u64, u64, u64)> {
@@ -460,6 +478,27 @@ impl VfsFile {
         self.writable
     }
 
+    /// `F_GETFL` access mode: `O_RDONLY`, `O_WRONLY` or `O_RDWR` according
+    /// to the open direction.
+    pub fn access_mode(&self) -> u64 {
+        match (self.readable, self.writable) {
+            (true, true) => O_RDWR,
+            (false, true) => O_WRONLY,
+            _ => O_RDONLY,
+        }
+    }
+
+    /// Whether writes append at the live end (`F_GETFL` `O_APPEND`).
+    pub fn append(&self) -> bool {
+        self.append
+    }
+
+    /// Toggle append mode (`F_SETFL` `O_APPEND`). Applies to regular files;
+    /// devices accept and ignore it.
+    pub fn set_append(&mut self, on: bool) {
+        self.append = on;
+    }
+
     /// True for a readable `/dev/tty` handle: the console input behind the
     /// same foreground gate as fd 0 (the fd layer checks readiness/wakes).
     pub fn console_input(&self) -> bool {
@@ -580,6 +619,34 @@ impl VfsFile {
             (Fs::Tmp, FsHandle::Tmp(h)) => tmpfs::statx_handle(h),
             (Fs::Proc, FsHandle::Proc(s)) => Some((s.size(), false, 0)),
             _ => None,
+        }
+    }
+
+    /// `SYS_FTRUNCATE`: change the size of a writable regular FAT/tmpfs
+    /// file. The change is committed immediately (FAT entry/FAT/FLUSH), so
+    /// metadata syscalls observe it before close.
+    pub fn truncate(&mut self, len: u64) -> Result<(), VfsError> {
+        if !self.writable {
+            return Err(VfsError::NotWritable);
+        }
+        match (self.fs, &mut self.h) {
+            (Fs::Fat, FsHandle::Fat { id, .. }) => {
+                fat::truncate_id(*id, len).map_err(|_| VfsError::Io)?;
+                fat::commit(*id).map_err(|_| VfsError::Io)
+            }
+            (Fs::Tmp, FsHandle::Tmp(h)) => tmpfs::truncate_handle(h, len),
+            _ => Err(VfsError::Io),
+        }
+    }
+
+    /// `SYS_FSYNC`: flush this descriptor's filesystem state. FAT commits
+    /// the open node and flushes FAT copies/FSInfo plus AHCI FLUSH CACHE;
+    /// tmpfs/procfs/devfs and non-file descriptors have nothing persistent
+    /// to sync and succeed.
+    pub fn fsync(&mut self) -> Result<(), VfsError> {
+        match (self.fs, &mut self.h) {
+            (Fs::Fat, FsHandle::Fat { id, .. }) => fat::fsync(*id).map_err(|_| VfsError::Io),
+            _ => Ok(()),
         }
     }
 

@@ -504,6 +504,27 @@ pub fn bind(conn: u8, port: u16) -> bool {
     true
 }
 
+/// Local port of stream endpoint `conn` (0 when unbound/closed), or `None`
+/// when the TCB slot is not an active endpoint with an fd.
+pub fn conn_local_port(conn: u8) -> Option<u16> {
+    let t = table();
+    let idx = conn as usize;
+    if idx >= MAX_TCP_CONNS || !t.conns[idx].used || !t.conns[idx].has_fd {
+        return None;
+    }
+    Some(t.conns[idx].local_port)
+}
+
+/// Listening port of `listener`, or `None` when the slot is not active.
+pub fn listener_local_port(listener: u8) -> Option<u16> {
+    let t = table();
+    let li = listener as usize;
+    if li >= MAX_TCP_LISTENERS || !t.listeners[li].used {
+        return None;
+    }
+    Some(t.listeners[li].port)
+}
+
 /// Turn a bound, unconnected stream endpoint into a listener. The original
 /// TCB slot is released so accepted/connected endpoints can use all 16 slots.
 pub fn listen(conn: u8, backlog: u8) -> Option<u8> {

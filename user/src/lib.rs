@@ -29,28 +29,29 @@ pub use common::{
     jdict_find_suffix, jdict_lookup, jdict_validate, jfont_narrow, jfont_wide, text_width,
     utf8_decode, utf8_encode, utf8_trim_incomplete_len, utf8_unit_len, wifcontinued, wifstopped,
     wstopsig, DirEnt, FbInfo, FsInfo, InputEvent, JdictEntry, PollFd, SigFrame, SockAddr, Stat,
-    Statx, Termios, Utf8Accumulator, Utf8Feed, WaitSpec, Winsize, CONT_TAG, CWD_MAX,
+    Statx, Termios, Utf8Accumulator, Utf8Feed, WaitSpec, Winsize, ABI_VERSION, CONT_TAG, CWD_MAX,
     DHCP_DEFAULT_LEASE_SECS, ECHO, ECHOE, ENV_MAX, ENV_NAME_MAX, ENV_VALUE_MAX, FD_CLOEXEC,
-    F_GETFD, F_SETFD, ICANON, INPUT_KEY, INPUT_MOUSE, INPUT_MOUSE_BUTTON, INPUT_MOUSE_MOVE,
-    INPUT_NONBLOCK, ISIG, JDICT_MAX_CANDIDATES, JDICT_MAX_READING, JDICT_MAX_SUFFIX_BYTES,
-    KIND_DIR, KIND_FILE, MAX_FDS, MAX_POLL_FDS, MAX_WAIT_ANY, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES,
-    MSG_DONTWAIT, NSIG, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
-    POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PROT_EXEC, PROT_READ, PROT_WRITE, RENAME_REPLACE,
-    SEEK_CUR, SEEK_END, SEEK_SET, SHM_CREATE, SIGALRM, SIGCHLD, SIGCONT, SIGFRAME_SIZE,
-    SIGFRAME_STATUS, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN,
-    SIGTTOU, SIGUSR1, SIG_BLOCK, SIG_DFL, SIG_HUP, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SOCK_DGRAM,
-    SOCK_STREAM, SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STDERR_FILENO,
-    STDIN_FILENO, STDOUT_FILENO, STOP_TAG, SYS_ACCEPT, SYS_ALARM, SYS_BIND, SYS_BRK, SYS_CHDIR,
-    SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2, SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET, SYS_EXEC,
-    SYS_EXIT, SYS_FB_INFO, SYS_FCNTL, SYS_FORK, SYS_FSTATX, SYS_FS_INFO, SYS_GETCPU, SYS_GETCWD,
-    SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETSID, SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN,
+    F_GETFD, F_GETFL, F_SETFD, F_SETFL, ICANON, INPUT_KEY, INPUT_MOUSE, INPUT_MOUSE_BUTTON,
+    INPUT_MOUSE_MOVE, INPUT_NONBLOCK, ISIG, JDICT_MAX_CANDIDATES, JDICT_MAX_READING,
+    JDICT_MAX_SUFFIX_BYTES, KIND_DIR, KIND_FILE, MAX_FDS, MAX_POLL_FDS, MAX_WAIT_ANY, MMAP_BASE,
+    MMAP_END, MMAP_MAX_BYTES, MSG_DONTWAIT, NSIG, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY,
+    O_RDWR, O_TRUNC, O_WRONLY, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PROT_EXEC, PROT_READ,
+    PROT_WRITE, RENAME_REPLACE, SEEK_CUR, SEEK_END, SEEK_SET, SHM_CREATE, SIGALRM, SIGCHLD,
+    SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSTOP, SIGTERM,
+    SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_BLOCK, SIG_DFL, SIG_HUP, SIG_IGN, SIG_SETMASK,
+    SIG_UNBLOCK, SOCK_DGRAM, SOCK_STREAM, SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG,
+    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, STOP_TAG, SYS_ACCEPT, SYS_ALARM, SYS_BIND, SYS_BRK,
+    SYS_CHDIR, SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2, SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET,
+    SYS_EXEC, SYS_EXIT, SYS_FB_INFO, SYS_FCNTL, SYS_FORK, SYS_FSTATX, SYS_FSYNC, SYS_FS_INFO,
+    SYS_FTRUNCATE, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETPPID,
+    SYS_GETRANDOM, SYS_GETSID, SYS_GETSOCKNAME, SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN,
     SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG, SYS_NET_MAC,
     SYS_OPEN, SYS_PING, SYS_PIPE, SYS_POLL, SYS_POWEROFF, SYS_PTY_OPEN, SYS_READ, SYS_RECVFROM,
     SYS_RENAME, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE,
     SYS_SHM_MAP, SYS_SHM_OPEN, SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP,
     SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_STATX, SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME,
-    SYS_UNLINK, SYS_UPTIME, SYS_UTIME, SYS_WAIT, SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS,
-    TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSKANA, TIOCSPGRP,
+    SYS_TRUNCATE, SYS_UNLINK, SYS_UPTIME, SYS_UTIME, SYS_WAIT, SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD,
+    TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSKANA, TIOCSPGRP,
     UDP_MAX_PAYLOAD, UTF8_REPLACEMENT, VEOF, VERASE, VKILL, VMIN, VTIME, WAIT_ANY_CHILD,
     WAIT_ANY_INPUT, WAIT_ANY_PIPE, WAIT_ANY_SOCKET, WAIT_ANY_TIMEOUT, WCONTINUED, WNOHANG,
     WUNTRACED,
@@ -150,6 +151,18 @@ pub fn fcntl_setfd(fd: u64, flags: u64) -> i64 {
     unsafe { raw_syscall(SYS_FCNTL, fd, F_SETFD, flags) as i64 }
 }
 
+/// `fcntl(fd, F_GETFL)`: the open-file status flags (`O_RDONLY`/`O_WRONLY`/
+/// `O_RDWR` plus `O_APPEND`), or -1.
+pub fn fcntl_getfl(fd: u64) -> i64 {
+    unsafe { raw_syscall(SYS_FCNTL, fd, F_GETFL, 0) as i64 }
+}
+
+/// `fcntl(fd, F_SETFL, flags)`: set status flags; only `O_APPEND` (or 0 to
+/// clear it) is accepted. 0 or -1.
+pub fn fcntl_setfl(fd: u64, flags: u64) -> i64 {
+    unsafe { raw_syscall(SYS_FCNTL, fd, F_SETFL, flags) as i64 }
+}
+
 /// Set or clear `FD_CLOEXEC` on `fd`: `exec` closes a flagged descriptor after
 /// the new image is committed. 0 or -1.
 pub fn set_cloexec(fd: u64, on: bool) -> i64 {
@@ -195,6 +208,18 @@ pub fn time() -> u64 {
 /// `getpid()`: the caller's process id (starts at 1, never reused).
 pub fn getpid() -> i64 {
     unsafe { raw_syscall(SYS_GETPID, 0, 0, 0) as i64 }
+}
+
+/// `getppid()`: the caller's parent pid (0 for a direct kernel `run` child
+/// or after the parent exited).
+pub fn getppid() -> i64 {
+    unsafe { raw_syscall(SYS_GETPPID, 0, 0, 0) as i64 }
+}
+
+/// `getrandom(buf)`: fill `buf` with random bytes; returns `buf.len()` or
+/// -1 for a non-writable/invalid range.
+pub fn getrandom(buf: &mut [u8]) -> i64 {
+    unsafe { raw_syscall(SYS_GETRANDOM, buf.as_mut_ptr() as u64, buf.len() as u64, 0) as i64 }
 }
 
 /// `spawn(path, argv)`: start `path` as a child with `argv` and return its pid,
@@ -625,6 +650,13 @@ pub fn bind(fd: u64, port: u16) -> i64 {
     unsafe { raw_syscall(SYS_BIND, fd, port as u64, 0) as i64 }
 }
 
+/// `getsockname(fd, out)`: store the socket's local address (interface IP and
+/// bound/connected port, flags 0) and return 0, or -1 for a bad/non-socket
+/// fd or invalid pointer.
+pub fn getsockname(fd: u64, out: &mut SockAddr) -> i64 {
+    unsafe { raw_syscall(SYS_GETSOCKNAME, fd, out as *mut SockAddr as u64, 0) as i64 }
+}
+
 /// `sendto(fd, buf, to)`: bytes sent or -1. An unbound socket gets an
 /// ephemeral port.
 pub fn sendto(fd: u64, buf: &[u8], to: &SockAddr) -> i64 {
@@ -824,6 +856,18 @@ pub fn utime(path: &CStr, unix_secs: u64) -> i64 {
     unsafe { raw_syscall(SYS_UTIME, path.as_ptr() as u64, unix_secs, 0) as i64 }
 }
 
+/// `truncate(path, len)`: change a FAT/tmpfs regular file's size (zero-filled
+/// growth, cluster/page-freeing shrink). Returns 0 or -1.
+pub fn truncate(path: &CStr, len: u64) -> i64 {
+    unsafe { raw_syscall(SYS_TRUNCATE, path.as_ptr() as u64, len, 0) as i64 }
+}
+
+/// `ftruncate(fd, len)`: change the size of a writable FAT/tmpfs file fd and
+/// commit the new size immediately. Returns 0 or -1.
+pub fn ftruncate(fd: u64, len: u64) -> i64 {
+    unsafe { raw_syscall(SYS_FTRUNCATE, fd, len, 0) as i64 }
+}
+
 /// `fs_info(out)`: root-FAT capacity in bytes. Returns 0, or -1 when no root
 /// FAT is mounted or the pointer is bad.
 pub fn fs_info(out: &mut FsInfo) -> i64 {
@@ -883,6 +927,12 @@ pub fn env_dump(idx: u64, buf: &mut [u8]) -> i64 {
 /// `sync()`: flush dirty FAT nodes/copies and the AHCI write cache.
 pub fn sync() -> i64 {
     unsafe { raw_syscall(SYS_SYNC, 0, 0, 0) as i64 }
+}
+
+/// `fsync(fd)`: commit and flush a FAT file's dirty state; 0 for other open
+/// descriptors, -1 for a bad/closed fd or a failed flush.
+pub fn fsync(fd: u64) -> i64 {
+    unsafe { raw_syscall(SYS_FSYNC, fd, 0, 0) as i64 }
 }
 
 /// `poweroff()`: sync all filesystem state and power off through ACPI S5.

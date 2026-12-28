@@ -2513,6 +2513,12 @@ pub fn current_pid() -> u64 {
     pcb().pid
 }
 
+/// `SYS_GETPPID`: the caller's parent pid (0 for a kernel `run` child or an
+/// orphan whose parent exited).
+pub fn current_ppid() -> u64 {
+    pcb().ppid
+}
+
 /// The running process's pid, or `None` in kernel/shell context (procfs
 /// `/proc/self` lookup and listing must not panic there).
 pub fn try_current_pid() -> Option<u64> {

@@ -33,10 +33,13 @@
 //! pages, dump in slot order with the 0 terminator, and `fork` copying the
 //! table), `O_EXCL` (353: requires `O_CREAT`, creates only a missing name on
 //! FAT/tmpfs without touching an existing target, rejected on devfs/procfs/
-//! directories), and `fstatx` (354-355: matches `statx(path)` on FAT and
+//! directories), `fstatx` (354-355: matches `statx(path)` on FAT and
 //! tmpfs, procfs snapshot length, devfs/directory size 0/mtime 0, unlinked
 //! open FAT file live size, non-file kinds and closed fds -1, hostile/
-//! read-only output pointers rejected).
+//! read-only output pointers rejected), and the ABI extension (356-362:
+//! `getppid` direct/child/orphan, FAT and tmpfs `truncate`/`ftruncate` with
+//! zero-filled growth and limits, `fsync`, `fcntl` `F_GETFL`/`F_SETFL`,
+//! `getsockname` UDP/TCP, and `getrandom` length/pointer validation).
 //! Leaves no file behind.
 //! Prints `fdtest: ok`, or `fdtest: FAIL <n>` naming the first failed check,
 //! then exits.
@@ -45,21 +48,23 @@
 
 use core::arch::asm;
 use ulib::{
-    chdir, close, dup, dup2, env_dump, env_get, env_set, exit, fcntl_getfd, fcntl_setfd, fork,
-    fs_info, fstatx, getdents, getpgid, getpid, getsid, kill, lseek, mkdir, mmap, munmap,
-    open_cstr, pipe, pipe_flags, raw_syscall, read, rmdir, setpgid, setsid, sig_bit, sig_default,
-    sig_ignore, sigaction_raw, sigprocmask, spawn, stat, statx, tcgetpgrp, tcgets, tcsets,
-    tiocgkana, tiocgpgrp, tiocgwinsz, tiocskana, tiocspgrp, unlink, utime, wait, wait_nohang,
-    write, yield_now, DirEnt, FsInfo, Stat, Statx, Termios, Winsize, ECHO, ECHOE, ENV_MAX,
-    ENV_NAME_MAX, ENV_VALUE_MAX, FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, O_APPEND,
-    O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE,
-    RENAME_REPLACE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGPIPE, SIGQUIT, SIGTTOU, SIGUSR1,
-    SIG_BLOCK, SIG_UNBLOCK, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_ENV_DUMP,
-    SYS_ENV_GET, SYS_ENV_SET, SYS_EXEC, SYS_FCNTL, SYS_FSTATX, SYS_FS_INFO, SYS_GETCWD,
-    SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RENAME, SYS_RMDIR,
-    SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_STATX, SYS_SYNC, SYS_UNLINK, SYS_UTIME, SYS_WAIT,
-    SYS_WRITE, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCSKANA, TIOCSPGRP, VEOF,
-    VERASE, VKILL, VMIN, VTIME,
+    accept, bind, chdir, close, connect, dup, dup2, env_dump, env_get, env_set, exit, fcntl_getfd,
+    fcntl_getfl, fcntl_setfd, fcntl_setfl, fork, fs_info, fstatx, fsync, ftruncate, getdents,
+    getpgid, getpid, getppid, getrandom, getsid, getsockname, ip4, kill, listen, lseek, mkdir,
+    mmap, munmap, open_cstr, pipe, pipe_flags, raw_syscall, read, rmdir, setpgid, setsid, sig_bit,
+    sig_default, sig_ignore, sigaction_raw, sigprocmask, socket, socket_stream, spawn, stat, statx,
+    tcgetpgrp, tcgets, tcsets, tiocgkana, tiocgpgrp, tiocgwinsz, tiocskana, tiocspgrp, truncate,
+    unlink, utime, wait, wait_nohang, write, yield_now, DirEnt, FsInfo, SockAddr, Stat, Statx,
+    Termios, Winsize, ECHO, ECHOE, ENV_MAX, ENV_NAME_MAX, ENV_VALUE_MAX, FD_CLOEXEC, F_SETFD,
+    ICANON, ISIG, KIND_DIR, KIND_FILE, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY, O_RDWR,
+    O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, RENAME_REPLACE, SEEK_CUR, SEEK_END, SEEK_SET,
+    SIGKILL, SIGPIPE, SIGQUIT, SIGTTOU, SIGUSR1, SIG_BLOCK, SIG_UNBLOCK, SOCK_DGRAM, STDIN_FILENO,
+    STDOUT_FILENO, SYS_CHDIR, SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET, SYS_EXEC, SYS_FCNTL,
+    SYS_FSTATX, SYS_FS_INFO, SYS_GETCWD, SYS_GETDENTS, SYS_GETRANDOM, SYS_GETSOCKNAME, SYS_IOCTL,
+    SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RENAME, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET,
+    SYS_STAT, SYS_STATX, SYS_SYNC, SYS_TRUNCATE, SYS_UNLINK, SYS_UTIME, SYS_WAIT, SYS_WRITE,
+    TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCSKANA, TIOCSPGRP, VEOF, VERASE, VKILL,
+    VMIN, VTIME,
 };
 
 /// A kernel-text pointer and an address no user mapping covers.
@@ -1833,6 +1838,489 @@ pub extern "C" fn _start() -> ! {
         355,
     );
     check(close(fd as u64) == 0, 355);
+
+    // 356. getppid: a direct kernel `run` child has ppid 0; a fork child sees
+    // its parent's pid; once that parent exits the orphan's ppid becomes 0.
+    check(getppid() == 0, 356);
+    let parent_pid = getpid() as u64;
+    let pkid = fork();
+    check(pkid >= 0, 356);
+    if pkid == 0 {
+        exit(if getppid() == parent_pid as i64 { 0 } else { 1 });
+    }
+    let mut pst = 0u64;
+    check(wait(pkid as u64, Some(&mut pst)) == pkid && pst == 0, 356);
+    let (init_r, init_w) = match pipe() {
+        Some(p) => p,
+        None => fail(356),
+    };
+    let (done_r, done_w) = match pipe() {
+        Some(p) => p,
+        None => fail(356),
+    };
+    let mid = fork();
+    check(mid >= 0, 356);
+    if mid == 0 {
+        let mid_pid = getpid() as i64;
+        let grand = fork();
+        if grand < 0 {
+            exit(2);
+        }
+        if grand == 0 {
+            let b = if getppid() == mid_pid { 1u8 } else { 0u8 };
+            let _ = write(init_w, &[b]);
+            let mut spins = 0u32;
+            while getppid() != 0 && spins < 200_000 {
+                yield_now();
+                spins += 1;
+            }
+            let b2 = if getppid() == 0 { 1u8 } else { 0u8 };
+            let _ = write(done_w, &[b2]);
+            exit(if b2 == 1 { 0 } else { 1 });
+        }
+        let _ = close(done_r);
+        let _ = close(done_w);
+        let _ = close(init_w);
+        let mut b = [0u8; 1];
+        let n = read(init_r, &mut b);
+        let ok = n == 1 && b[0] == 1;
+        exit(if ok { 0 } else { 1 });
+    }
+    let _ = close(init_r);
+    let _ = close(init_w);
+    let _ = close(done_w);
+    let mut mst = 0u64;
+    check(wait(mid as u64, Some(&mut mst)) == mid && mst == 0, 356);
+    let mut orphan = [0u8; 1];
+    check(read(done_r, &mut orphan) == 1 && orphan[0] == 1, 356);
+    let _ = close(done_r);
+
+    // 357. truncate/ftruncate on FAT: shrink/grow, zero fill across a
+    // cluster boundary, committed size visible via statx, and error paths.
+    let mut tsx = Statx::default();
+    let mut tb = [0u8; 512];
+    let fd = open_cstr(c"fdt.tr", O_RDWR | O_CREAT | O_TRUNC);
+    check(
+        fd >= 3 && write(fd as u64, b"abcdefghij") == 10 && close(fd as u64) == 0,
+        357,
+    );
+    check(truncate(c"fdt.tr", 4) == 0, 357);
+    check(
+        statx(c"fdt.tr", &mut tsx) == 0 && tsx.size == 4 && tsx.kind == KIND_FILE as u64,
+        357,
+    );
+    let r = open_cstr(c"fdt.tr", O_RDONLY);
+    check(
+        r >= 3
+            && read(r as u64, &mut tb[..4]) == 4
+            && &tb[..4] == b"abcd"
+            && read(r as u64, &mut tb[..1]) == 0
+            && close(r as u64) == 0,
+        357,
+    );
+    check(truncate(c"fdt.tr", 8) == 0, 357);
+    let r = open_cstr(c"fdt.tr", O_RDONLY);
+    check(
+        r >= 3
+            && read(r as u64, &mut tb[..8]) == 8
+            && &tb[..8] == b"abcd\0\0\0\0"
+            && close(r as u64) == 0,
+        357,
+    );
+    check(
+        truncate(c"fdt.tr", u32::MAX as u64 + 1) == -1
+            && truncate(c"efi", 0) == -1
+            && truncate(c"/", 0) == -1
+            && truncate(c"/tmp", 0) == -1
+            && truncate(c"/dev/null", 0) == -1
+            && truncate(c"/proc/version", 0) == -1
+            && truncate(c"no-such-file", 0) == -1,
+        357,
+    );
+    check(
+        unsafe {
+            raw_syscall(SYS_TRUNCATE, KERNEL_PTR, 0, 0) == ERR
+                && raw_syscall(SYS_TRUNCATE, UNMAPPED_PTR, 0, 0) == ERR
+        },
+        357,
+    );
+    let fd = open_cstr(c"fdt.tr", O_RDWR | O_TRUNC);
+    check(
+        fd >= 3 && write(fd as u64, b"0123456789") == 10 && ftruncate(fd as u64, 3) == 0,
+        357,
+    );
+    check(
+        statx(c"fdt.tr", &mut tsx) == 0 && tsx.size == 3 && tsx.kind == KIND_FILE as u64,
+        357,
+    );
+    check(
+        lseek(fd as u64, 0, SEEK_SET) == 0
+            && read(fd as u64, &mut tb[..6]) == 3
+            && &tb[..3] == b"012",
+        357,
+    );
+    check(ftruncate(fd as u64, 5000) == 0, 357);
+    check(statx(c"fdt.tr", &mut tsx) == 0 && tsx.size == 5000, 357);
+    let mut off = 0usize;
+    let mut grown_ok = lseek(fd as u64, 0, SEEK_SET) == 0;
+    while grown_ok && off < 5000 {
+        let want = core::cmp::min(tb.len(), 5000 - off);
+        let n = read(fd as u64, &mut tb[..want]);
+        if n != want as i64 {
+            grown_ok = false;
+            break;
+        }
+        if off == 0 {
+            if &tb[..3] != b"012" || tb[3..want].iter().any(|&b| b != 0) {
+                grown_ok = false;
+            }
+        } else if tb[..want].iter().any(|&b| b != 0) {
+            grown_ok = false;
+        }
+        off += want;
+    }
+    check(grown_ok, 357);
+    check(ftruncate(fd as u64, 4) == 0, 357);
+    check(
+        lseek(fd as u64, 0, SEEK_SET) == 0
+            && read(fd as u64, &mut tb[..8]) == 4
+            && &tb[..4] == b"012\0",
+        357,
+    );
+    check(ftruncate(fd as u64, u32::MAX as u64 + 1) == -1, 357);
+    check(close(fd as u64) == 0, 357);
+    let rofd = open_cstr(c"fdt.tr", O_RDONLY);
+    let devfd = open_cstr(c"/dev/null", O_WRONLY);
+    let procfd = open_cstr(c"/proc/version", O_RDONLY);
+    let dirfd = open_cstr(c"/", O_RDONLY);
+    check(
+        rofd >= 3
+            && devfd >= 3
+            && procfd >= 3
+            && dirfd >= 3
+            && ftruncate(rofd as u64, 0) == -1
+            && ftruncate(devfd as u64, 0) == -1
+            && ftruncate(procfd as u64, 0) == -1
+            && ftruncate(dirfd as u64, 0) == -1
+            && ftruncate(99, 0) == -1
+            && ftruncate(STDIN_FILENO, 0) == -1,
+        357,
+    );
+    check(
+        close(rofd as u64) == 0
+            && close(devfd as u64) == 0
+            && close(procfd as u64) == 0
+            && close(dirfd as u64) == 0,
+        357,
+    );
+    check(unlink(c"fdt.tr") == 0, 357);
+
+    // 358. truncate/ftruncate on tmpfs: shrink/grow, zero fill, the 256 KiB
+    // page limit, and error paths.
+    let fd = open_cstr(c"/tmp/fdt.tr", O_RDWR | O_CREAT | O_TRUNC);
+    check(
+        fd >= 3 && write(fd as u64, b"abcdef") == 6 && close(fd as u64) == 0,
+        358,
+    );
+    check(truncate(c"/tmp/fdt.tr", 2) == 0, 358);
+    check(statx(c"/tmp/fdt.tr", &mut tsx) == 0 && tsx.size == 2, 358);
+    check(truncate(c"/tmp/fdt.tr", 5000) == 0, 358);
+    check(
+        statx(c"/tmp/fdt.tr", &mut tsx) == 0 && tsx.size == 5000,
+        358,
+    );
+    let r = open_cstr(c"/tmp/fdt.tr", O_RDONLY);
+    let mut zok = r >= 3;
+    if zok {
+        let n = read(r as u64, &mut tb[..512]);
+        zok = n == 512 && &tb[..2] == b"ab" && tb[2..512].iter().all(|&b| b == 0);
+        let mut left = 5000usize - 512;
+        while zok && left > 0 {
+            let want = core::cmp::min(tb.len(), left);
+            let n = read(r as u64, &mut tb[..want]);
+            if n != want as i64 || tb[..want].iter().any(|&b| b != 0) {
+                zok = false;
+                break;
+            }
+            left -= want;
+        }
+    }
+    check(zok && close(r as u64) == 0, 358);
+    check(
+        truncate(c"/tmp/fdt.tr", 262_145) == -1
+            && statx(c"/tmp/fdt.tr", &mut tsx) == 0
+            && tsx.size == 5000,
+        358,
+    );
+    check(
+        truncate(c"/tmp/fdt.tr", 0) == 0 && statx(c"/tmp/fdt.tr", &mut tsx) == 0 && tsx.size == 0,
+        358,
+    );
+    let fd = open_cstr(c"/tmp/fdt.tr", O_RDWR);
+    check(fd >= 3 && ftruncate(fd as u64, 4097) == 0, 358);
+    check(
+        statx(c"/tmp/fdt.tr", &mut tsx) == 0 && tsx.size == 4097,
+        358,
+    );
+    check(
+        lseek(fd as u64, 0, SEEK_SET) == 0
+            && read(fd as u64, &mut tb[..512]) == 512
+            && tb.iter().all(|&b| b == 0),
+        358,
+    );
+    check(ftruncate(fd as u64, 262_144) == 0, 358);
+    check(
+        statx(c"/tmp/fdt.tr", &mut tsx) == 0 && tsx.size == 262_144,
+        358,
+    );
+    check(ftruncate(fd as u64, 262_145) == -1, 358);
+    check(ftruncate(fd as u64, 1) == 0 && close(fd as u64) == 0, 358);
+    let rofd = open_cstr(c"/tmp/fdt.tr", O_RDONLY);
+    let devfd = open_cstr(c"/dev/null", O_WRONLY);
+    let dirfd = open_cstr(c"/tmp", O_RDONLY);
+    check(
+        rofd >= 3
+            && devfd >= 3
+            && dirfd >= 3
+            && ftruncate(rofd as u64, 0) == -1
+            && ftruncate(devfd as u64, 0) == -1
+            && ftruncate(dirfd as u64, 0) == -1,
+        358,
+    );
+    check(
+        close(rofd as u64) == 0 && close(devfd as u64) == 0 && close(dirfd as u64) == 0,
+        358,
+    );
+    check(
+        truncate(c"/tmp", 0) == -1
+            && truncate(c"/dev/null", 0) == -1
+            && truncate(c"/proc/version", 0) == -1
+            && truncate(c"/tmp/no-such", 0) == -1
+            && unlink(c"/tmp/fdt.tr") == 0,
+        358,
+    );
+
+    // 359. fsync: a FAT write is committed and its size becomes visible
+    // before close; other open descriptors are no-ops and bad/closed fds -1.
+    let fd = open_cstr(c"fdt.fsy", O_RDWR | O_CREAT | O_TRUNC);
+    check(fd >= 3 && write(fd as u64, b"sync") == 4, 359);
+    check(statx(c"fdt.fsy", &mut tsx) == 0 && tsx.size == 0, 359);
+    check(fsync(fd as u64) == 0, 359);
+    check(statx(c"fdt.fsy", &mut tsx) == 0 && tsx.size == 4, 359);
+    check(close(fd as u64) == 0 && unlink(c"fdt.fsy") == 0, 359);
+    let fd = open_cstr(c"demo.txt", O_RDONLY);
+    check(
+        fd >= 3 && fsync(fd as u64) == 0 && close(fd as u64) == 0,
+        359,
+    );
+    let fd = open_cstr(c"/tmp/fdt.fsy", O_RDWR | O_CREAT | O_TRUNC);
+    check(
+        fd >= 3
+            && write(fd as u64, b"t") == 1
+            && fsync(fd as u64) == 0
+            && close(fd as u64) == 0
+            && unlink(c"/tmp/fdt.fsy") == 0,
+        359,
+    );
+    let fd = open_cstr(c"/proc/version", O_RDONLY);
+    check(
+        fd >= 3 && fsync(fd as u64) == 0 && close(fd as u64) == 0,
+        359,
+    );
+    let fd = open_cstr(c"/dev/null", O_WRONLY);
+    check(
+        fd >= 3 && fsync(fd as u64) == 0 && close(fd as u64) == 0,
+        359,
+    );
+    let fd = open_cstr(c"/", O_RDONLY);
+    check(
+        fd >= 3 && fsync(fd as u64) == 0 && close(fd as u64) == 0,
+        359,
+    );
+    let fd = open_cstr(c"demo.txt", O_RDONLY);
+    check(
+        fd >= 3 && close(fd as u64) == 0 && fsync(fd as u64) == -1,
+        359,
+    );
+    check(fsync(99) == -1, 359);
+
+    // 360. fcntl F_GETFL/F_SETFL: access mode plus O_APPEND, append toggling
+    // shared across dup, and strict rejection of other bits/commands/fds.
+    let fd = open_cstr(c"fdt.fl", O_RDWR | O_CREAT | O_TRUNC);
+    check(fd >= 3 && fcntl_getfl(fd as u64) == O_RDWR as i64, 360);
+    check(
+        write(fd as u64, b"abc") == 3
+            && lseek(fd as u64, 0, SEEK_SET) == 0
+            && fcntl_setfl(fd as u64, O_APPEND) == 0
+            && fcntl_getfl(fd as u64) == (O_RDWR | O_APPEND) as i64,
+        360,
+    );
+    check(
+        write(fd as u64, b"d") == 1
+            && fcntl_setfl(fd as u64, 0) == 0
+            && fcntl_getfl(fd as u64) == O_RDWR as i64
+            && lseek(fd as u64, 0, SEEK_SET) == 0
+            && write(fd as u64, b"X") == 1,
+        360,
+    );
+    check(
+        fcntl_setfl(fd as u64, O_RDONLY) == -1
+            && fcntl_setfl(fd as u64, O_WRONLY) == -1
+            && fcntl_setfl(fd as u64, O_RDWR) == -1
+            && fcntl_setfl(fd as u64, 64) == -1
+            && fcntl_setfl(fd as u64, O_APPEND | 64) == -1
+            && fcntl_getfl(fd as u64) == O_RDWR as i64,
+        360,
+    );
+    check(fcntl_setfl(fd as u64, O_APPEND) == 0, 360);
+    let d = dup(fd as u64);
+    check(
+        d >= 3
+            && fcntl_getfl(d as u64) == (O_RDWR | O_APPEND) as i64
+            && close(d as u64) == 0
+            && fcntl_setfl(fd as u64, 0) == 0,
+        360,
+    );
+    check(close(fd as u64) == 0, 360);
+    let r = open_cstr(c"fdt.fl", O_RDONLY);
+    check(
+        r >= 3 && read(r as u64, &mut tb[..4]) == 4 && &tb[..4] == b"Xbcd",
+        360,
+    );
+    check(close(r as u64) == 0, 360);
+    let w = open_cstr(c"fdt.fl", O_WRONLY);
+    check(w >= 3 && fcntl_getfl(w as u64) == O_WRONLY as i64, 360);
+    check(close(w as u64) == 0, 360);
+    let wa = open_cstr(c"fdt.fl", O_WRONLY | O_APPEND);
+    check(
+        wa >= 3 && fcntl_getfl(wa as u64) == (O_WRONLY | O_APPEND) as i64,
+        360,
+    );
+    check(close(wa as u64) == 0, 360);
+    check(
+        fcntl_getfl(99) == -1 && fcntl_setfl(99, O_APPEND) == -1,
+        360,
+    );
+    let f = open_cstr(c"fdt.fl", O_RDONLY);
+    check(
+        f >= 3 && unsafe { raw_syscall(SYS_FCNTL, f as u64, 99, 0) } == ERR && close(f as u64) == 0,
+        360,
+    );
+    let (pr, pw) = match pipe() {
+        Some(p) => p,
+        None => fail(360),
+    };
+    check(
+        fcntl_getfl(pr) == O_RDONLY as i64
+            && fcntl_getfl(pw) == O_WRONLY as i64
+            && close(pr) == 0
+            && close(pw) == 0,
+        360,
+    );
+    check(unlink(c"fdt.fl") == 0, 360);
+
+    // 361. getsockname: UDP unbound/bound, TCP unbound/bound/listener/
+    // connected/accepted, non-socket/bad fds and hostile pointers.
+    let mut sa = SockAddr::default();
+    let u = socket();
+    check(
+        u >= 3
+            && getsockname(u as u64, &mut sa) == 0
+            && sa.port == 0
+            && sa.flags == 0
+            && sa.ip == ip4(10, 0, 2, 15),
+        361,
+    );
+    check(
+        bind(u as u64, 45_751) == 0
+            && getsockname(u as u64, &mut sa) == 0
+            && sa.port == 45_751
+            && sa.flags == 0
+            && sa.ip == ip4(10, 0, 2, 15),
+        361,
+    );
+    check(close(u as u64) == 0, 361);
+    let s = socket_stream();
+    check(
+        s >= 3 && getsockname(s as u64, &mut sa) == 0 && sa.port == 0 && sa.flags == 0,
+        361,
+    );
+    check(
+        bind(s as u64, 45_752) == 0 && getsockname(s as u64, &mut sa) == 0 && sa.port == 45_752,
+        361,
+    );
+    check(
+        listen(s as u64, 1) == 0
+            && getsockname(s as u64, &mut sa) == 0
+            && sa.port == 45_752
+            && sa.ip == ip4(10, 0, 2, 15),
+        361,
+    );
+    let c = socket_stream();
+    let to = SockAddr {
+        ip: ip4(127, 0, 0, 1),
+        port: 45_752,
+        flags: 0,
+    };
+    check(
+        c >= 3 && connect(c as u64, &to) == 0 && getsockname(c as u64, &mut sa) == 0,
+        361,
+    );
+    let client_port = sa.port;
+    check(
+        client_port != 0 && client_port != 45_752 && sa.flags == 0,
+        361,
+    );
+    let mut peer = SockAddr::default();
+    let a = accept(s as u64, Some(&mut peer));
+    check(
+        a >= 3
+            && getsockname(a as u64, &mut sa) == 0
+            && sa.port == 45_752
+            && sa.flags == 0
+            && peer.port == client_port,
+        361,
+    );
+    check(
+        close(a as u64) == 0 && close(c as u64) == 0 && close(s as u64) == 0,
+        361,
+    );
+    let f = open_cstr(c"demo.txt", O_RDONLY);
+    let mut sa2 = SockAddr::default();
+    check(
+        f >= 3
+            && getsockname(f as u64, &mut sa2) == -1
+            && getsockname(99, &mut sa2) == -1
+            && getsockname(STDIN_FILENO, &mut sa2) == -1
+            && close(f as u64) == 0,
+        361,
+    );
+    let s = socket();
+    check(
+        s >= 3
+            && unsafe {
+                raw_syscall(SYS_GETSOCKNAME, s as u64, KERNEL_PTR, 0) == ERR
+                    && raw_syscall(SYS_GETSOCKNAME, s as u64, UNMAPPED_PTR, 0) == ERR
+                    && raw_syscall(SYS_GETSOCKNAME, s as u64, text, 0) == ERR
+            }
+            && close(s as u64) == 0,
+        361,
+    );
+
+    // 362. getrandom: length return, zero length, and hostile/read-only
+    // destination pointers rejected before any byte is written.
+    let mut rnd = [0u8; 32];
+    check(getrandom(&mut rnd) == 32, 362);
+    check(getrandom(&mut []) == 0, 362);
+    check(
+        unsafe {
+            raw_syscall(SYS_GETRANDOM, KERNEL_PTR, 16, 0) == ERR
+                && raw_syscall(SYS_GETRANDOM, UNMAPPED_PTR, 16, 0) == ERR
+                && raw_syscall(SYS_GETRANDOM, text, 16, 0) == ERR
+                && raw_syscall(SYS_GETRANDOM, rnd.as_mut_ptr() as u64, u64::MAX, 0) == ERR
+        },
+        362,
+    );
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)

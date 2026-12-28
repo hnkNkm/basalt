@@ -25,6 +25,12 @@ pub const BOOT_STACK_SIZE: u64 = 16 * PAGE_SIZE;
 /// strictly below this; addresses at or above it belong to the kernel.
 pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
 
+/// Current syscall ABI version (`int 0x80` ABI v2). Existing syscall numbers
+/// and their meanings never change; new operations are added with new
+/// numbers, and shared structures keep their fixed `#[repr(C)]` layout
+/// (extensions use a new syscall or a new structure).
+pub const ABI_VERSION: u64 = 2;
+
 // Syscall ABI v2 (`int 0x80`): rax = number, rdi/rsi/rdx = args 1/2/3,
 // return value in rax. Errors are `u64::MAX` (-1); `SYS_READ` returns 0 at
 // EOF. Kernel and user programs share these values so the ABI cannot drift.
@@ -298,13 +304,20 @@ pub const SYS_SENDTO: u64 = 36;
 /// address block (its `ip`/`port` may be ignored on return) to poll.
 pub const SYS_RECVFROM: u64 = 37;
 
-/// `fcntl(fd, cmd, arg)`: descriptor flags. `cmd` = `F_GETFD`: returns the
-/// flags (`FD_CLOEXEC` or 0), ignoring `arg`; `cmd` = `F_SETFD`: sets them
-/// from `arg`, which must be 0 or `FD_CLOEXEC`. Any other command or flag
-/// value, or a bad (closed/out-of-range) fd, is -1. The flag belongs to the
-/// descriptor SLOT, not the shared open file: `dup`/`dup2` clear it on the
-/// new fd, `fork` copies it and `exec` closes the flagged descriptors after
-/// the new image is committed.
+/// `fcntl(fd, cmd, arg)`: descriptor and open-file flags. `cmd` = `F_GETFD`
+/// (1) returns the descriptor flags (`FD_CLOEXEC` or 0), ignoring `arg`;
+/// `cmd` = `F_SETFD` (2) sets them from `arg`, which must be 0 or
+/// `FD_CLOEXEC`; `cmd` = `F_GETFL` (3) returns the open-file status flags:
+/// the access mode (`O_RDONLY`/`O_WRONLY`/`O_RDWR`) plus `O_APPEND` when
+/// set; `cmd` = `F_SETFL` (4) sets `arg` (0 or `O_APPEND`; any other bit is
+/// rejected), toggling append mode for regular files. Any other command or
+/// flag value, or a bad (closed/out-of-range) fd, is -1 and changes nothing.
+/// The `FD_CLOEXEC` flag belongs to the descriptor SLOT, not the shared open
+/// file: `dup`/`dup2` clear it on the new fd, `fork` copies it and `exec`
+/// closes the flagged descriptors after the new image is committed. The
+/// access mode and `O_APPEND` belong to the shared open file: `dup`/`fork`
+/// share them and `F_SETFL` on one descriptor changes writes through the
+/// others.
 pub const SYS_FCNTL: u64 = 38;
 
 /// `sigprocmask(how, set)`: change the caller's blocked-signal set (its signal
@@ -380,6 +393,12 @@ pub const RENAME_REPLACE: u64 = 1;
 pub const F_GETFD: u64 = 1;
 /// `fcntl` command: set the descriptor flags (`arg` = 0 or `FD_CLOEXEC`).
 pub const F_SETFD: u64 = 2;
+/// `fcntl` command: get the open-file status flags (`O_RDONLY`/`O_WRONLY`/
+/// `O_RDWR` plus `O_APPEND`).
+pub const F_GETFL: u64 = 3;
+/// `fcntl` command: set the open-file status flags; `arg` must be 0 or
+/// `O_APPEND` (all other bits are rejected).
+pub const F_SETFL: u64 = 4;
 /// `fcntl`/`FD_CLOEXEC`: close this descriptor on a successful `exec`.
 pub const FD_CLOEXEC: u64 = 1;
 
@@ -390,7 +409,8 @@ pub const MSG_DONTWAIT: u16 = 1;
 /// Largest UDP payload (1500 MTU - 20 IPv4 - 8 UDP).
 pub const UDP_MAX_PAYLOAD: usize = 1472;
 
-/// IPv4 endpoint passed to `sendto`/`recvfrom`: 8 bytes, `repr(C)`. `ip` is in
+/// IPv4 endpoint passed to `sendto`/`recvfrom`/`getsockname`: 8 bytes,
+/// `repr(C)`. `ip` is in
 /// host order with the first octet in the top byte (10.0.2.15 =
 /// `0x0a00020f`); `port` in host order.
 #[repr(C)]
@@ -400,6 +420,9 @@ pub struct SockAddr {
     pub port: u16,
     pub flags: u16,
 }
+
+const _: () = assert!(core::mem::size_of::<SockAddr>() == 8);
+const _: () = assert!(core::mem::align_of::<SockAddr>() == 4);
 
 /// Signal numbers (Linux values). SIGKILL cannot be caught or ignored.
 /// Hangup (controlling terminal leader exit/`TIOCNOTTY`); default terminates.
@@ -1689,6 +1712,46 @@ pub const SYS_ENV_DUMP: u64 = 71;
 /// or a descriptor that is neither a regular file nor a directory (std fds,
 /// pipes, pty, sockets).
 pub const SYS_FSTATX: u64 = 72;
+/// `getppid()`: return the caller's parent pid (0 when started directly by
+/// the kernel `run` path, when the parent exited, or when there is no parent).
+/// `fork`/`spawn` children start with the creator's pid; when a parent exits
+/// its children's `ppid` becomes 0. Never fails.
+pub const SYS_GETPPID: u64 = 73;
+/// `truncate(path, len)`: change the size of the regular file at `path` to
+/// `len` bytes. Supported for FAT and tmpfs files only; directories, mount
+/// points, devfs/procfs and missing paths are -1. Shrinking frees the
+/// trailing clusters/pages (FAT follows the commit order: the directory entry
+/// is made durable before the tail chain is freed); growing zero-fills the
+/// new region (FAT new clusters are zeroed before the size is updated; tmpfs
+/// pages are zeroed and the limit is 64 pages = 256 KiB). `len` above
+/// `u32::MAX` on FAT or above 256 KiB on tmpfs is -1. Returns 0 or -1.
+pub const SYS_TRUNCATE: u64 = 74;
+/// `ftruncate(fd, len)`: like [`SYS_TRUNCATE`] on an open descriptor, which
+/// must be writable and refer to a regular FAT or tmpfs file (a read-only fd,
+/// directory, devfs/procfs, pipe, socket, pty or bad fd is -1). The size
+/// change is committed immediately, so `SYS_STATX`/`SYS_FSTATX` observe it
+/// before `close`. Returns 0 or -1.
+pub const SYS_FTRUNCATE: u64 = 75;
+/// `getrandom(buf, len)`: fill the writable user range `[buf, buf+len)` with
+/// random bytes and return `len` (0 for `len == 0`). The range is validated
+/// writable before any byte is written (no demand paging: kernel, unmapped
+/// and read-only addresses are -1). The kernel uses CPUID-checked
+/// RDRAND/RDSEED when available and otherwise a ChaCha20 DRBG seeded from
+/// timer ticks, TSC and pid; no heap, no locks, never panics.
+pub const SYS_GETRANDOM: u64 = 76;
+/// `fsync(fd)`: make the file's dirty data/metadata durable. For a FAT file
+/// this commits the open node, flushes the FAT copies/FSInfo and issues AHCI
+/// FLUSH CACHE; tmpfs, procfs, devfs, directory and other open descriptors
+/// have no persistent dirty state and return 0. A bad/closed fd is -1.
+pub const SYS_FSYNC: u64 = 77;
+/// `getsockname(fd, out)`: write the socket's local `SockAddr` (8 bytes:
+/// `ip`, `port`, `flags = 0`) to the writable user pointer `out` and return
+/// 0. `ip` is the configured interface address (0 when unconfigured); a UDP
+/// socket reports its bound port or 0 when unbound, a TCP stream reports its
+/// bound/ephemeral local port (0 when unbound/closed) and a listener its
+/// listening port. A bad fd, non-socket fd, invalid/read-only pointer or
+/// closed socket is -1.
+pub const SYS_GETSOCKNAME: u64 = 78;
 /// Environment table capacity per process. The table lives in the process
 /// slot (static `.data`, ~4.6 KiB per slot, ~72 KiB = 18 frames across the
 /// 16 slots).

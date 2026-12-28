@@ -3824,6 +3824,10 @@ if grep -q '^probe: meta FAIL$' "$LOG"; then
     echo "test: FAIL - probe.elf metadata ABI (statx/fstatx/utime/fs_info) validation failed"
     status=1
 fi
+if grep -q '^probe: abi FAIL$' "$LOG"; then
+    echo "test: FAIL - probe.elf ABI extension (73-78) pointer/fd validation failed"
+    status=1
+fi
 
 if [ "$SHARD" = kern ]; then
 if ! awk '/^> run echo\.elf$/{cmd=NR; loaded=0} /^run: loaded .echo\.elf./{if (cmd) loaded=NR} /^hello$/{if (loaded && NR > loaded) echoed=NR} /^> /{if (echoed && NR > echoed) prompt=1} END{exit (cmd && loaded && echoed && prompt)?0:1}' "$LOG"; then
@@ -4485,7 +4489,7 @@ if ! awk "$SHS"' ins && /^\$ mmapt ro$/{st=1; next} ins && st==1 && /^mmapt: wri
     status=1
 fi
 
-if grep -q "mmap: FAIL\|probe: mmap FAIL\|probe: path FAIL" "$LOG"; then
+if grep -q "mmap: FAIL\|probe: mmap FAIL\|probe: path FAIL\|probe: abi FAIL" "$LOG"; then
     echo "test: FAIL - mmapt or probe reported a failing mmap check"
     status=1
 fi
