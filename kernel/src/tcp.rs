@@ -875,7 +875,11 @@ fn try_send(n: &mut Net, t: &mut TcpStateTable, idx: usize) {
         }
         if !matches!(
             c.state,
-            TcpState::Established | TcpState::CloseWait | TcpState::FinWait1 | TcpState::LastAck
+            TcpState::Established
+                | TcpState::CloseWait
+                | TcpState::FinWait1
+                | TcpState::Closing
+                | TcpState::LastAck
         ) {
             return;
         }
@@ -910,7 +914,10 @@ fn try_send(n: &mut Net, t: &mut TcpStateTable, idx: usize) {
                 c.local_port,
                 c.remote_port,
             )
-        } else if matches!(c.state, TcpState::FinWait1 | TcpState::LastAck) {
+        } else if matches!(
+            c.state,
+            TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
+        ) {
             c.fin_sent = true;
             c.retries = 0;
             c.rtt_active = true;
@@ -1329,7 +1336,11 @@ fn process_ack(n: &mut Net, t: &mut TcpStateTable, idx: usize, ack: u32, now: u6
         if !free_now
             && c.tx_sent == 0
             && (c.tx_len > 0
-                || (!c.fin_sent && matches!(c.state, TcpState::FinWait1 | TcpState::LastAck)))
+                || (!c.fin_sent
+                    && matches!(
+                        c.state,
+                        TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
+                    )))
         {
             try_after = true;
         }
@@ -1472,7 +1483,12 @@ fn process_conn(
             c.peer_fin = true;
             match c.state {
                 TcpState::Established => c.state = TcpState::CloseWait,
-                TcpState::FinWait1 => c.state = TcpState::Closing,
+                TcpState::FinWait1 => {
+                    c.state = TcpState::Closing;
+                    // The peer's FIN beat our FIN (e.g. close() had pending
+                    // TX data). Send our FIN once the data is acknowledged.
+                    try_after = true;
+                }
                 TcpState::FinWait2 | TcpState::Closing => {
                     c.state = TcpState::TimeWait;
                     c.expire_deadline = now + TIME_WAIT_TICKS;

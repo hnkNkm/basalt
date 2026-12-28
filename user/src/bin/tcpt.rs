@@ -11,10 +11,14 @@
 //! - `tcpt loopback <port>`: no host/NIC needed: listener + client on
 //!   127.0.0.1:<port> and on our own IP 10.0.2.15:<port+1> exchange a line,
 //!   reach EOF on close, and a connect to closed 127.0.0.1:<port+2> is refused.
+//! - `tcpt closeburst <ip> <port> <count>`: COUNT connect -> write -> close
+//!   cycles against a host peer that sends FIN before ACKing the data; after
+//!   the legitimate TIME_WAIT expires, all 16 stream slots must be free
+//!   again (a TCB stuck in CLOSING without sending FIN would fail).
 //!
 //! Markers: `tcp: limit`, `tcp: refused`, `tcp: connect`, `tcp: listen`,
 //! `tcp: accept`, `tcp: echo`, `tcp: eof`, `tcp: http`, `tcp: close`,
-//! `tcp: loopback`.
+//! `tcp: loopback`, `tcp: closeburst`.
 //! Failure is `tcp: FAIL <n>` (exit 1).
 
 #![no_std]
@@ -24,7 +28,7 @@ use core::ffi::c_char;
 use core::sync::atomic::{AtomicI64, Ordering};
 use ulib::{
     accept, arg, bind, close, connect, exit, fork, getpid, ip4, kill, listen, parse_ip4, parse_num,
-    read, socket_stream, wait, wait_any, write_all, Line, SockAddr, WaitSpec, SIGKILL,
+    read, socket_stream, wait, wait_any, write, write_all, Line, SockAddr, WaitSpec, SIGKILL,
     WAIT_ANY_SOCKET,
 };
 
@@ -384,6 +388,34 @@ fn mode_loopback(port: u16) -> ! {
     exit(0)
 }
 
+fn mode_closeburst(ip: u32, port: u16, count: u16) -> ! {
+    let to = SockAddr { ip, port, flags: 0 };
+    let mut i = 0u16;
+    while i < count {
+        let fd = socket_stream();
+        check(fd >= 3, 10);
+        check(connect(fd as u64, &to) == 0, 11);
+        check(write(fd as u64, b"x") == 1, 12);
+        close_ok(fd as u64, 13);
+        i += 1;
+    }
+    // Let the legitimate post-close TCBs (TIME_WAIT 750 ms) expire; only a
+    // leaked slot can keep one of the 16 stream slots busy afterwards.
+    ulib::sleep_ms(900);
+    let mut fds = [0i64; 16];
+    for (j, slot) in fds.iter_mut().enumerate() {
+        let fd = socket_stream();
+        check(fd >= 3, 20 + j as u32);
+        *slot = fd;
+    }
+    for (j, &fd) in fds.iter().enumerate() {
+        close_ok(fd as u64, 40 + j as u32);
+    }
+    Line::new().str("tcp: closeburst\n").flush();
+    stop_watchdog();
+    exit(0)
+}
+
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
@@ -420,6 +452,11 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     } else if mode == b"loopback" {
         let port = parse_port(argc, argv, 2, 3);
         mode_loopback(port);
+    } else if mode == b"closeburst" {
+        let ip = parse_ip(argc, argv, 2, 3);
+        let port = parse_port(argc, argv, 3, 3);
+        let count = parse_port(argc, argv, 4, 3);
+        mode_closeburst(ip, port, count);
     }
     fail(4)
 }

@@ -2419,6 +2419,24 @@ sh_net_session() {
         return 1
     fi
     NET_TCP_HTTP_OK=1
+    # Closing with pending TX data while the peer sends FIN first must still
+    # complete the close (CLOSING sends our FIN after the data ACK) and free
+    # every slot. The host sends FIN before reading/ACKing the guest's byte.
+    rm -f build/tcp_close.out
+    python3 scripts/tcp_host.py close-race "$NET_TCP_HTTP" 12 30 >build/tcp_close.out 2>&1 &
+    listener=$!
+    wait_host_tcp_ready build/tcp_close.out || return 1
+    sh_cmd "tcpt closeburst 10.0.2.2 $NET_TCP_HTTP 12" "$SPIN_TIMEOUT" || return 1
+    if ! wait "$listener"; then
+        echo "test: FAIL - host tcp close-race: $(cat build/tcp_close.out)" >&2
+        return 1
+    fi
+    listener=
+    if ! grep -q '^host: tcp ok$' build/tcp_close.out || grep -q '^host: FAIL' build/tcp_close.out; then
+        echo "test: FAIL - host tcp close-race did not print ok" >&2
+        return 1
+    fi
+    NET_TCP_CLOSE_OK=1
     listen_before=$(log_count 'tcp: listen$')
     # A background job's first output can share the line with the shell's
     # unterminated `$ ` prompt (as `tcp: listen$` already allows).
@@ -5458,12 +5476,15 @@ if [ "$NET" = 1 ]; then
     sh_expect 1 "tcpt checks $NET_TCP_CLOSED" '^tcp: limit$' '^tcp: refused$'
     sh_expect 1 "tcpt outbound 10.0.2.2 $NET_TCP_ECHO" '^tcp: connect$' '^tcp: echo$' '^tcp: eof$' '^tcp: close$'
     sh_expect 1 "tcpt http 10.0.2.2 $NET_TCP_HTTP" '^tcp: connect$' '^tcp: http$' '^tcp: close$'
+    sh_expect 1 "tcpt closeburst 10.0.2.2 $NET_TCP_HTTP 12" '^tcp: closeburst$'
     if [ "${NET_TCP_CHECKS_OK:-0}" != 1 ] || [ "${NET_TCP_ECHO_OK:-0}" != 1 ] \
         || [ "${NET_TCP_HTTP_OK:-0}" != 1 ] || [ "${NET_TCP_CONNECT_OK:-0}" != 1 ] \
+        || [ "${NET_TCP_CLOSE_OK:-0}" != 1 ] \
         || ! grep -q '^host: tcp ok$' build/tcp_echo.out \
         || ! grep -q '^host: tcp ok$' build/tcp_http.out \
+        || ! grep -q '^host: tcp ok$' build/tcp_close.out \
         || ! grep -q '^host: tcp ok$' build/tcp_connect.out; then
-        echo "test: FAIL - host: TCP echo/http/connect-echo tests did not all complete"
+        echo "test: FAIL - host: TCP echo/http/close-race/connect-echo tests did not all complete"
         status=1
     fi
     if [ "$(log_count '^tcp: limit$')" -lt 2 ] \
@@ -5474,7 +5495,8 @@ if [ "$NET" = 1 ]; then
         || [ "$(log_count '^tcp: close$')" -lt 6 ] \
         || [ "$(log_count 'tcp: listen$')" -lt 2 ] \
         || [ "$(log_count 'tcp: accept$')" -lt 2 ] \
-        || [ "$(log_count '^tcp: http$')" -lt 2 ]; then
+        || [ "$(log_count '^tcp: http$')" -lt 2 ] \
+        || [ "$(log_count '^tcp: closeburst$')" -lt 2 ]; then
         echo "test: FAIL - P13 TCP markers missing from a warm-up or measured net session"
         status=1
     fi
