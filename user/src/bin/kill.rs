@@ -1,6 +1,7 @@
 //! `kill [-SIG] <pid>`: send a signal to a process. `SIG` is a number or a
-//! name (`HUP`, `INT`, `KILL`, `USR1`, `TERM`, `CHLD`, with or without a `SIG`
-//! prefix); the default is `KILL` (exit status 137). `kill -0 <pid>` sends
+//! name (`HUP`, `INT`, `QUIT`, `KILL`, `USR1`, `TERM`, `CHLD`, with or
+//! without a `SIG` prefix); the default is `KILL` (exit status 137).
+//! `kill -0 <pid>` sends
 //! nothing: it only checks that the process is live (exit 0, no output).
 //! Prints
 //! `kill: <pid>: no such process` and exits 1 when the kernel rejects the pid
@@ -10,7 +11,10 @@
 #![no_main]
 
 use core::ffi::c_char;
-use ulib::{arg, exit, kill, puts, Line, SIGCHLD, SIGINT, SIGKILL, SIGTERM, SIGUSR1, SIG_HUP};
+use ulib::{
+    arg, exit, kill, puts, Line, SIGALRM, SIGCHLD, SIGCONT, SIGINT, SIGKILL, SIGPIPE, SIGQUIT,
+    SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_HUP,
+};
 
 fn usage() -> ! {
     puts("usage: kill [-SIG] <pid>\n");
@@ -41,10 +45,17 @@ fn parse_sig(a: &[u8]) -> Option<u64> {
     match name {
         b"HUP" => Some(SIG_HUP),
         b"INT" => Some(SIGINT),
+        b"QUIT" => Some(SIGQUIT),
         b"KILL" => Some(SIGKILL),
         b"USR1" => Some(SIGUSR1),
+        b"PIPE" => Some(SIGPIPE),
+        b"ALRM" => Some(SIGALRM),
         b"TERM" => Some(SIGTERM),
         b"CHLD" => Some(SIGCHLD),
+        b"CONT" => Some(SIGCONT),
+        b"TSTP" => Some(SIGTSTP),
+        b"TTIN" => Some(SIGTTIN),
+        b"TTOU" => Some(SIGTTOU),
         _ => None,
     }
 }

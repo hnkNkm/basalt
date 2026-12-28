@@ -361,3 +361,103 @@ path = "src/bin/xargs.rs"
 [[bin]]
 name = "sed"
 path = "src/bin/sed.rs"
+
+[[bin]]
+name = "env"
+path = "src/bin/env.rs"
+
+[[bin]]
+name = "printf"
+path = "src/bin/printf.rs"
+
+[[bin]]
+name = "seq"
+path = "src/bin/seq.rs"
+
+[[bin]]
+name = "basename"
+path = "src/bin/basename.rs"
+
+[[bin]]
+name = "dirname"
+path = "src/bin/dirname.rs"
+
+[[bin]]
+name = "mktemp"
+path = "src/bin/mktemp.rs"
+
+[[bin]]
+name = "uname"
+path = "src/bin/uname.rs"
+
+[[bin]]
+name = "time"
+path = "src/bin/time.rs"
+
+[[bin]]
+name = "timeout"
+path = "src/bin/timeout.rs"
+
+[[bin]]
+name = "nohup"
+path = "src/bin/nohup.rs"
+
+[[bin]]
+name = "nl"
+path = "src/bin/nl.rs"
+
+[[bin]]
+name = "expr"
+path = "src/bin/expr.rs"
+
+[[bin]]
+name = "md5sum"
+path = "src/bin/md5sum.rs"
+
+[[bin]]
+name = "sha256sum"
+path = "src/bin/sha256sum.rs"
+
+[[bin]]
+name = "dd"
+path = "src/bin/dd.rs"
+
+[[bin]]
+name = "which"
+path = "src/bin/which.rs"
+
+[[bin]]
+name = "rev"
+path = "src/bin/rev.rs"
+
+[[bin]]
+name = "fold"
+path = "src/bin/fold.rs"
+
+[[bin]]
+name = "paste"
+path = "src/bin/paste.rs"
+
+[[bin]]
+name = "comm"
+path = "src/bin/comm.rs"
+
+[[bin]]
+name = "split"
+path = "src/bin/split.rs"
+
+[[bin]]
+name = "join"
+path = "src/bin/join.rs"
+
+[[bin]]
+name = "column"
+path = "src/bin/column.rs"
+
+[[bin]]
+name = "yes"
+path = "src/bin/yes.rs"
+
+[[bin]]
+name = "awk"
+path = "src/bin/awk.rs"
