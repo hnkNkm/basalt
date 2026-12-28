@@ -19,20 +19,22 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use common::{
     DirEnt, FsInfo, PollFd, SockAddr, Stat, Statx, Termios, WaitSpec, Winsize, CWD_MAX,
-    ENV_NAME_MAX, ENV_VALUE_MAX, F_GETFD, F_SETFD, KIND_DIR, KIND_FILE, MAX_POLL_FDS, MAX_WAIT_ANY,
-    MSG_DONTWAIT, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
-    RENAME_REPLACE, SIGFRAME_STATUS, SOCK_DGRAM, SOCK_STREAM, SPAWN_PGID_NEW_FG, STDIN_FILENO,
-    SYS_ACCEPT, SYS_ALARM, SYS_BIND, SYS_BRK, SYS_CHDIR, SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2,
-    SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET, SYS_EXEC, SYS_EXIT, SYS_FB_INFO, SYS_FCNTL, SYS_FORK,
-    SYS_FSTATX, SYS_FS_INFO, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID,
-    SYS_GETSID, SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
-    SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG, SYS_NET_MAC, SYS_OPEN, SYS_PING, SYS_PIPE, SYS_POLL,
-    SYS_POWEROFF, SYS_PTY_OPEN, SYS_READ, SYS_RECVFROM, SYS_RENAME, SYS_RMDIR, SYS_SENDTO,
-    SYS_SETPGID, SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN, SYS_SIGACTION,
-    SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_STATX,
-    SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_UNLINK, SYS_UPTIME, SYS_UTIME, SYS_WAIT,
-    SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ,
-    TIOCNOTTY, TIOCSCTTY, TIOCSKANA, TIOCSPGRP, UDP_MAX_PAYLOAD, WAIT_ANY_TIMEOUT,
+    ENV_NAME_MAX, ENV_VALUE_MAX, F_GETFD, F_GETFL, F_SETFD, F_SETFL, KIND_DIR, KIND_FILE,
+    MAX_POLL_FDS, MAX_WAIT_ANY, MSG_DONTWAIT, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY,
+    O_RDWR, O_TRUNC, O_WRONLY, RENAME_REPLACE, SIGFRAME_STATUS, SOCK_DGRAM, SOCK_STREAM,
+    SPAWN_PGID_NEW_FG, STDIN_FILENO, SYS_ACCEPT, SYS_ALARM, SYS_BIND, SYS_BRK, SYS_CHDIR,
+    SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2, SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET, SYS_EXEC,
+    SYS_EXIT, SYS_FB_INFO, SYS_FCNTL, SYS_FORK, SYS_FSTATX, SYS_FSYNC, SYS_FS_INFO, SYS_FTRUNCATE,
+    SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM,
+    SYS_GETSID, SYS_GETSOCKNAME, SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MKDIR,
+    SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG, SYS_NET_MAC, SYS_OPEN, SYS_PING, SYS_PIPE,
+    SYS_POLL, SYS_POWEROFF, SYS_PTY_OPEN, SYS_READ, SYS_RECVFROM, SYS_RENAME, SYS_RMDIR,
+    SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN,
+    SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT,
+    SYS_STATX, SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_TRUNCATE, SYS_UNLINK,
+    SYS_UPTIME, SYS_UTIME, SYS_WAIT, SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGKANA,
+    TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSKANA, TIOCSPGRP, UDP_MAX_PAYLOAD,
+    WAIT_ANY_TIMEOUT,
 };
 use kcore::path::{self, Cwd};
 
@@ -143,6 +145,7 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
             }
         }
         SYS_GETPID => regs.rax = process::current_pid(),
+        SYS_GETPPID => regs.rax = process::current_ppid(),
         SYS_SPAWN => match sys_spawn(regs.rdi, regs.rsi, regs.rdx, regs.r10) {
             SpawnOutcome::Pid(pid) => regs.rax = pid,
             SpawnOutcome::Failed => regs.rax = SYSCALL_ERR,
@@ -168,6 +171,11 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         SYS_STAT => regs.rax = sys_stat(regs.rdi, regs.rsi),
         SYS_STATX => regs.rax = sys_statx(regs.rdi, regs.rsi),
         SYS_FSTATX => regs.rax = sys_fstatx(regs.rdi, regs.rsi),
+        SYS_TRUNCATE => regs.rax = sys_truncate(regs.rdi, regs.rsi),
+        SYS_FTRUNCATE => regs.rax = sys_ftruncate(regs.rdi, regs.rsi),
+        SYS_GETRANDOM => regs.rax = sys_getrandom(regs.rdi, regs.rsi),
+        SYS_FSYNC => regs.rax = sys_fsync(regs.rdi),
+        SYS_GETSOCKNAME => regs.rax = sys_getsockname(regs.rdi, regs.rsi),
         SYS_UTIME => regs.rax = sys_utime(regs.rdi, regs.rsi),
         SYS_FS_INFO => regs.rax = sys_fs_info(regs.rdi),
         SYS_YIELD => {
@@ -1265,10 +1273,10 @@ fn sys_dup2(old: u64, new: u64) -> u64 {
     }
 }
 
-/// `fcntl(fd, cmd, arg)`: descriptor flags. `F_GETFD` returns them
-/// (`FD_CLOEXEC` or 0) and ignores `arg`; `F_SETFD` sets them from `arg`,
-/// which must be 0 or `FD_CLOEXEC`. An unknown command, an unknown flag bit or
-/// a bad descriptor is -1 and changes nothing.
+/// `fcntl(fd, cmd, arg)`: descriptor flags (`F_GETFD`/`F_SETFD`) and
+/// open-file status flags (`F_GETFL`/`F_SETFL`). `F_GETFL` returns the access
+/// mode plus `O_APPEND`; `F_SETFL` accepts only 0 or `O_APPEND`. An unknown
+/// command, an unknown flag bit or a bad descriptor is -1 and changes nothing.
 fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> u64 {
     match cmd {
         F_GETFD => process::fds().get_flags(fd).unwrap_or(SYSCALL_ERR),
@@ -1276,6 +1284,21 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> u64 {
             Ok(()) => 0,
             Err(_) => SYSCALL_ERR,
         },
+        F_GETFL => {
+            let Ok(file) = process::fds().get(fd) else {
+                return SYSCALL_ERR;
+            };
+            file.getfl().unwrap_or(SYSCALL_ERR)
+        }
+        F_SETFL => {
+            let Ok(file) = process::fds().get(fd) else {
+                return SYSCALL_ERR;
+            };
+            match file.setfl(arg) {
+                Ok(()) => 0,
+                Err(_) => SYSCALL_ERR,
+            }
+        }
         _ => SYSCALL_ERR,
     }
 }
@@ -1677,6 +1700,102 @@ fn sys_fstatx(fd: u64, out_ptr: u64) -> u64 {
     out[8..16].copy_from_slice(&kind.to_le_bytes());
     out[16..].copy_from_slice(&mtime.to_le_bytes());
     match process::copy_to_user(out_ptr, &out) {
+        Ok(()) => 0,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `truncate(path, len)`: path resolution uses `user_path`; the VFS routes
+/// FAT/tmpfs regular files and rejects directories, mount points and
+/// pseudo-filesystems.
+fn sys_truncate(path_ptr: u64, len: u64) -> u64 {
+    let Some(path) = user_path(path_ptr) else {
+        return SYSCALL_ERR;
+    };
+    match crate::vfs::truncate(path.as_str(), len) {
+        Ok(()) => 0,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `ftruncate(fd, len)`: the fd layer requires a writable regular FAT/tmpfs
+/// file; the size change is committed immediately.
+fn sys_ftruncate(fd: u64, len: u64) -> u64 {
+    let Ok(file) = process::fds().get(fd) else {
+        return SYSCALL_ERR;
+    };
+    match file.truncate(len) {
+        Ok(()) => 0,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `getrandom(buf, len)`: validate the whole writable range first (no demand
+/// paging), then fill it in bounded stack chunks from the kernel RNG.
+fn sys_getrandom(ptr: u64, len: u64) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    if process::validate_user_range(ptr, len, true).is_err() {
+        return SYSCALL_ERR;
+    }
+    let mut chunk = [0u8; 256];
+    let mut done = 0u64;
+    while done < len {
+        let n = core::cmp::min(len - done, chunk.len() as u64) as usize;
+        crate::rng::fill(&mut chunk[..n]);
+        if process::copy_to_user(ptr + done, &chunk[..n]).is_err() {
+            return SYSCALL_ERR;
+        }
+        done += n as u64;
+    }
+    len
+}
+
+/// `fsync(fd)`: FAT files commit and flush; other open descriptors have no
+/// persistent dirty state and return 0; a bad fd is -1.
+fn sys_fsync(fd: u64) -> u64 {
+    let Ok(file) = process::fds().get(fd) else {
+        return SYSCALL_ERR;
+    };
+    match file.fsync() {
+        Ok(()) => 0,
+        Err(_) => SYSCALL_ERR,
+    }
+}
+
+/// `getsockname(fd, out)`: validate the writable 8-byte `SockAddr` first,
+/// then report the local interface IP and the socket's bound/connected port.
+fn sys_getsockname(fd: u64, out: u64) -> u64 {
+    if process::validate_user_range(out, 8, true).is_err() {
+        return SYSCALL_ERR;
+    }
+    let Ok(file) = process::fds().get(fd) else {
+        return SYSCALL_ERR;
+    };
+    let port = if let Some(sock) = file.udp_sock() {
+        match crate::net::socket_port(sock) {
+            Some(p) => p,
+            None => return SYSCALL_ERR,
+        }
+    } else if let Some(conn) = file.tcp_conn() {
+        match crate::tcp::conn_local_port(conn) {
+            Some(p) => p,
+            None => return SYSCALL_ERR,
+        }
+    } else if let Some(listener) = file.tcp_listener() {
+        match crate::tcp::listener_local_port(listener) {
+            Some(p) => p,
+            None => return SYSCALL_ERR,
+        }
+    } else {
+        return SYSCALL_ERR;
+    };
+    let mut raw = [0u8; 8];
+    raw[0..4].copy_from_slice(&crate::net::local_ip().to_le_bytes());
+    raw[4..6].copy_from_slice(&port.to_le_bytes());
+    raw[6..8].copy_from_slice(&0u16.to_le_bytes());
+    match process::copy_to_user(out, &raw) {
         Ok(()) => 0,
         Err(_) => SYSCALL_ERR,
     }

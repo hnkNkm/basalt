@@ -92,10 +92,11 @@ use crate::process::Wait;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use common::{
-    DirEnt, DIRENT_NAME_MAX, ECHO, FD_CLOEXEC, ISIG, KIND_DIR, KIND_FILE, MAX_FDS, POLLERR,
-    POLLHUP, POLLIN, POLLOUT, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, VEOF, VMIN, VTIME,
+    DirEnt, DIRENT_NAME_MAX, ECHO, FD_CLOEXEC, ISIG, KIND_DIR, KIND_FILE, MAX_FDS, O_APPEND,
+    O_RDONLY, O_RDWR, O_WRONLY, POLLERR, POLLHUP, POLLIN, POLLOUT, STDERR_FILENO, STDIN_FILENO,
+    STDOUT_FILENO, VEOF, VMIN, VTIME,
 };
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// First descriptor handed out by `open_file` (0/1/2 are the std fds).
@@ -160,6 +161,9 @@ pub enum FileKind {
 /// One open-file description (shared by every fd referring to it).
 pub struct OpenFile {
     kind: RefCell<FileKind>,
+    /// `O_APPEND` for descriptors that are not regular files (regular files
+    /// keep the flag in `VfsFile`, where `write` consults it).
+    append: Cell<bool>,
 }
 
 /// A counted reference to an open file, as stored in fd slots.
@@ -168,6 +172,7 @@ pub type FileRef = Rc<OpenFile>;
 fn new_ref(kind: FileKind) -> FileRef {
     Rc::new(OpenFile {
         kind: RefCell::new(kind),
+        append: Cell::new(false),
     })
 }
 
@@ -557,6 +562,60 @@ impl FdTable {
 }
 
 impl OpenFile {
+    /// `fcntl(F_GETFL)`: access mode plus `O_APPEND` for this open file.
+    pub fn getfl(&self) -> Result<u64, &'static str> {
+        let k = self.kind.try_borrow().map_err(|_| "fd: busy")?;
+        let (mode, append) = match &*k {
+            FileKind::File { file } => (file.access_mode(), file.append()),
+            FileKind::Dir { .. } | FileKind::Stdin | FileKind::PipeRead(_) => {
+                (O_RDONLY, self.append.get())
+            }
+            FileKind::Stdout | FileKind::Stderr | FileKind::PipeWrite(_) => {
+                (O_WRONLY, self.append.get())
+            }
+            FileKind::Udp { .. }
+            | FileKind::TcpConn(_)
+            | FileKind::TcpListener(_)
+            | FileKind::PtyMaster(_)
+            | FileKind::PtySlave(_) => (O_RDWR, self.append.get()),
+        };
+        Ok(mode | if append { O_APPEND } else { 0 })
+    }
+
+    /// `fcntl(F_SETFL)`: set status flags. Only `O_APPEND` is accepted (0
+    /// clears it); any other bit is rejected without changing anything.
+    pub fn setfl(&self, flags: u64) -> Result<(), &'static str> {
+        if flags & !O_APPEND != 0 {
+            return Err("fd: bad status flags");
+        }
+        let on = flags & O_APPEND != 0;
+        let mut k = self.kind.try_borrow_mut().map_err(|_| "fd: busy")?;
+        match &mut *k {
+            FileKind::File { file } => file.set_append(on),
+            _ => self.append.set(on),
+        }
+        Ok(())
+    }
+
+    /// `SYS_FTRUNCATE`: change the size of a writable regular FAT/tmpfs file.
+    pub fn truncate(&self, len: u64) -> Result<(), &'static str> {
+        let mut k = self.kind.try_borrow_mut().map_err(|_| "fd: busy")?;
+        match &mut *k {
+            FileKind::File { file } => file.truncate(len).map_err(|_| "fd: truncate failed"),
+            _ => Err("fd: not a regular file"),
+        }
+    }
+
+    /// `SYS_FSYNC`: flush this descriptor's persistent state (no-op for
+    /// descriptors without a backing filesystem).
+    pub fn fsync(&self) -> Result<(), &'static str> {
+        let mut k = self.kind.try_borrow_mut().map_err(|_| "fd: busy")?;
+        match &mut *k {
+            FileKind::File { file } => file.fsync().map_err(|_| "fd: fsync failed"),
+            _ => Ok(()),
+        }
+    }
+
     /// `SYS_FSTATX`: metadata of this descriptor. Regular files delegate to
     /// the VFS handle; a directory snapshot reports KIND_DIR/size 0/mtime 0;
     /// every other kind (std fds, pipes, pty, sockets) is `None` (-1).

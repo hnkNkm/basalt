@@ -276,6 +276,22 @@ pub(crate) fn is_local_ip(n: &Net, ip: u32) -> bool {
     ip != 0 && (ip == n.ip || ip >> 24 == 127)
 }
 
+/// The configured interface IPv4 address in host order (0 when the
+/// interface is unconfigured). Used by `SYS_GETSOCKNAME`.
+pub fn local_ip() -> u32 {
+    net().ip
+}
+
+/// The bound port of UDP socket slot `sock`, or `None` when the slot is not
+/// an active socket. Unbound sockets report `Some(0)`.
+pub fn socket_port(sock: usize) -> Option<u16> {
+    let n = net();
+    if sock >= MAX_SOCKETS || !n.sockets[sock].used {
+        return None;
+    }
+    Some(n.sockets[sock].port)
+}
+
 /// The active NIC's MAC address, or `None` when no NIC came up (`NET=0`).
 /// Runs under the BKL like every net path; no heap.
 pub fn mac() -> Option<[u8; 6]> {

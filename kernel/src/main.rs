@@ -41,6 +41,7 @@ mod print;
 mod process;
 mod procfs;
 mod pty;
+mod rng;
 mod rtc;
 mod serial;
 mod shell;

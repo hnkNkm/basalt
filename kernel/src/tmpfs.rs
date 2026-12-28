@@ -16,7 +16,7 @@ use crate::vfs::VfsError;
 use alloc::string::String;
 use alloc::vec::Vec;
 use common::{PAGE_SIZE, PHYSMAP_BASE};
-use kcore::tmpfs::{valid_name, write_capacity, MAX_PAGES, NAME_MAX};
+use kcore::tmpfs::{valid_name, write_capacity, FILE_MAX, MAX_PAGES, NAME_MAX};
 
 pub const MAX_NODES: usize = 16;
 /// 256 frames = 1 MiB across the whole tmpfs.
@@ -392,6 +392,142 @@ pub fn write(h: &Handle, off: u64, src: &[u8]) -> Result<usize, VfsError> {
 
 pub fn size(h: &Handle) -> u64 {
     nodes()[h.ino as usize].size
+}
+
+/// Zero the bytes in `[start, end)` of a tmpfs file through the physmap.
+fn zero_file_bytes(n: &mut Node, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    let mut pos = start;
+    while pos < end {
+        let idx = (pos / PAGE_SIZE) as usize;
+        let po = (pos % PAGE_SIZE) as usize;
+        let chunk = core::cmp::min(end - pos, PAGE_SIZE - po as u64) as usize;
+        let phys = n.pages[idx];
+        if phys != 0 {
+            // SAFETY: a page owned by this file, inside the physmap window.
+            unsafe {
+                core::ptr::write_bytes(
+                    (PHYSMAP_BASE + u64::from(phys) + po as u64) as *mut u8,
+                    0,
+                    chunk,
+                );
+            }
+        }
+        pos += chunk as u64;
+    }
+}
+
+fn truncate_node(idx: usize, len: u64) -> Result<(), VfsError> {
+    if len > FILE_MAX {
+        return Err(VfsError::Io);
+    }
+    let n = &mut nodes()[idx];
+    if n.kind != Kind::File {
+        return if n.kind == Kind::Dir {
+            Err(VfsError::IsDir)
+        } else {
+            Err(VfsError::NotFound)
+        };
+    }
+    let old_size = n.size;
+    if len == old_size {
+        n.mtime = now_unix();
+        return Ok(());
+    }
+    if len < old_size {
+        let keep_pages = len.div_ceil(PAGE_SIZE) as usize;
+        let mut total = total_pages();
+        for i in keep_pages..MAX_PAGES {
+            let p = n.pages[i];
+            if p != 0 {
+                free_frame(u64::from(p));
+                n.pages[i] = 0;
+                total = total.saturating_sub(1);
+            }
+        }
+        n.size = len;
+        if keep_pages > 0 {
+            let off = (len % PAGE_SIZE) as usize;
+            if off != 0 {
+                let phys = n.pages[keep_pages - 1];
+                if phys != 0 {
+                    // SAFETY: a retained page of this file, inside the physmap.
+                    unsafe {
+                        core::ptr::write_bytes(
+                            (PHYSMAP_BASE + u64::from(phys) + off as u64) as *mut u8,
+                            0,
+                            PAGE_SIZE as usize - off,
+                        );
+                    }
+                }
+            }
+        }
+        n.mtime = now_unix();
+        set_total_pages(total);
+        return Ok(());
+    }
+    let new_pages = len.div_ceil(PAGE_SIZE) as usize;
+    let old_pages = n.pages;
+    let mut missing = 0usize;
+    for i in 0..new_pages {
+        if old_pages[i] == 0 {
+            missing += 1;
+        }
+    }
+    if total_pages() + missing > MAX_TOTAL_PAGES {
+        return Err(VfsError::Io);
+    }
+    let mut total = total_pages();
+    let mut failed = false;
+    for i in 0..new_pages {
+        if n.pages[i] == 0 {
+            let Some(phys) = alloc_frame() else {
+                failed = true;
+                break;
+            };
+            let Ok(frame) = u32::try_from(phys) else {
+                free_frame(phys);
+                failed = true;
+                break;
+            };
+            // SAFETY: a fresh frame, zeroed through the physmap.
+            unsafe {
+                core::ptr::write_bytes((PHYSMAP_BASE + phys) as *mut u8, 0, PAGE_SIZE as usize);
+            }
+            n.pages[i] = frame;
+            total += 1;
+        }
+    }
+    if failed {
+        for i in 0..new_pages {
+            if old_pages[i] == 0 && n.pages[i] != 0 {
+                free_frame(u64::from(n.pages[i]));
+                n.pages[i] = 0;
+            }
+        }
+        return Err(VfsError::Io);
+    }
+    // New pages are already zero; also clear any stale bytes in existing
+    // pages between the old size and the new size (an earlier shrink may
+    // have left bytes beyond its size in the retained page).
+    zero_file_bytes(n, old_size, len);
+    n.size = len;
+    n.mtime = now_unix();
+    set_total_pages(total);
+    Ok(())
+}
+
+/// `SYS_TRUNCATE` for a tmpfs path (regular files only; 256 KiB cap).
+pub fn truncate(path: &str, len: u64) -> Result<(), VfsError> {
+    let i = resolve(path).ok_or(VfsError::NotFound)?;
+    truncate_node(i, len)
+}
+
+/// `SYS_FTRUNCATE` for an open tmpfs handle.
+pub fn truncate_handle(h: &Handle, len: u64) -> Result<(), VfsError> {
+    truncate_node(h.ino as usize, len)
 }
 
 /// Size, kind and modify time of an open tmpfs handle (a live inode; an

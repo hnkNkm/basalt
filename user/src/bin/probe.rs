@@ -9,10 +9,11 @@ use ulib::{
     bind, close, dup, dup2, exit, fcntl_getfd, ip4, lseek, puts, raw_syscall, read, recvfrom,
     sendto, write, SockAddr, FD_CLOEXEC, MMAP_BASE, MMAP_END, MSG_DONTWAIT, O_CLOEXEC, O_RDONLY,
     PROT_READ, PROT_WRITE, SIGUSR1, SOCK_DGRAM, SOCK_STREAM, STDOUT_FILENO, SYS_ACCEPT, SYS_CHDIR,
-    SYS_CONNECT, SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET, SYS_EXEC, SYS_FSTATX, SYS_FS_INFO,
-    SYS_GETCWD, SYS_IOCTL, SYS_LISTEN, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG,
-    SYS_NET_MAC, SYS_OPEN, SYS_READ, SYS_SIGACTION, SYS_SOCKET, SYS_STATX, SYS_UTIME, SYS_WRITE,
-    TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCSKANA, TIOCSPGRP,
+    SYS_CONNECT, SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET, SYS_EXEC, SYS_FSTATX, SYS_FSYNC,
+    SYS_FS_INFO, SYS_FTRUNCATE, SYS_GETCWD, SYS_GETPPID, SYS_GETRANDOM, SYS_GETSOCKNAME, SYS_IOCTL,
+    SYS_LISTEN, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG, SYS_NET_MAC, SYS_OPEN,
+    SYS_READ, SYS_SIGACTION, SYS_SOCKET, SYS_STATX, SYS_TRUNCATE, SYS_UTIME, SYS_WRITE, TCGETS,
+    TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCSKANA, TIOCSPGRP,
 };
 
 static PROBE_OK: &str = "probe: no leak\n";
@@ -345,6 +346,63 @@ pub extern "C" fn _start() -> ! {
     }
     if env_bad {
         puts("probe: env FAIL\n");
+        exit(1);
+    }
+
+    // ABI extension 73-78: hostile pointers, read-only destinations and bad
+    // fds are rejected with -1; valid calls behave as documented.
+    let mut abi_bad = false;
+    for &ptr in &bad {
+        abi_bad |= unsafe { raw_syscall(SYS_TRUNCATE, ptr, 0, 0) } != u64::MAX;
+        abi_bad |= unsafe { raw_syscall(SYS_GETRANDOM, ptr, 16, 0) } != u64::MAX;
+        abi_bad |= unsafe { raw_syscall(SYS_GETSOCKNAME, 63, ptr, 0) } != u64::MAX;
+    }
+    abi_bad |= unsafe { raw_syscall(SYS_FTRUNCATE, 63, 0, 0) } != u64::MAX;
+    abi_bad |= unsafe { raw_syscall(SYS_FSYNC, 63, 0, 0) } != u64::MAX;
+    let mut abi_addr = [0u8; 8];
+    abi_bad |=
+        unsafe { raw_syscall(SYS_GETSOCKNAME, 63, abi_addr.as_mut_ptr() as u64, 0) } != u64::MAX;
+    abi_bad |=
+        unsafe { raw_syscall(SYS_GETSOCKNAME, 0, abi_addr.as_mut_ptr() as u64, 0) } != u64::MAX;
+    let ro = unsafe { raw_syscall(SYS_MMAP, 0, 4096, PROT_READ) };
+    if ro == u64::MAX || ro == 0 {
+        abi_bad = true;
+    } else {
+        let _ = unsafe { core::ptr::read_volatile(ro as *const u8) };
+        abi_bad |= unsafe { raw_syscall(SYS_GETRANDOM, ro, 16, 0) } != u64::MAX;
+        let s = unsafe { raw_syscall(SYS_SOCKET, SOCK_DGRAM, 0, 0) };
+        if s == u64::MAX || s < 3 {
+            abi_bad = true;
+        } else {
+            abi_bad |= unsafe { raw_syscall(SYS_GETSOCKNAME, s, ro, 0) } != u64::MAX;
+            let mut addr = [0u8; 8];
+            let r = unsafe { raw_syscall(SYS_GETSOCKNAME, s, addr.as_mut_ptr() as u64, 0) };
+            if r != 0 || u16::from_le_bytes([addr[4], addr[5]]) != 0 {
+                abi_bad = true;
+            }
+            if close(s) != 0 {
+                abi_bad = true;
+            }
+        }
+        abi_bad |= unsafe { raw_syscall(SYS_MUNMAP, ro, 4096, 0) } != 0;
+    }
+    let mut rnd = [0u8; 16];
+    abi_bad |= unsafe { raw_syscall(SYS_GETRANDOM, rnd.as_mut_ptr() as u64, 16, 0) } != 16;
+    let ffd = unsafe { raw_syscall(SYS_OPEN, c"demo.txt".as_ptr() as u64, O_RDONLY, 0) };
+    if ffd == u64::MAX {
+        abi_bad = true;
+    } else {
+        abi_bad |= unsafe { raw_syscall(SYS_FSYNC, ffd, 0, 0) } != 0;
+        abi_bad |= unsafe { raw_syscall(SYS_FTRUNCATE, ffd, 0, 0) } != u64::MAX;
+        if close(ffd) != 0 {
+            abi_bad = true;
+        }
+    }
+    abi_bad |= unsafe { raw_syscall(SYS_GETPPID, 0, 0, 0) } == u64::MAX;
+    abi_bad |=
+        unsafe { raw_syscall(SYS_TRUNCATE, c"no-such-file".as_ptr() as u64, 0, 0) } != u64::MAX;
+    if abi_bad {
+        puts("probe: abi FAIL\n");
         exit(1);
     }
     if leak {
