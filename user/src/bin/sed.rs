@@ -21,13 +21,10 @@
 #![no_std]
 #![no_main]
 
-#[path = "../regex.rs"]
-mod regex;
-
 use core::ffi::{c_char, CStr};
-use regex::{compile, Regex};
 use ulib::alloc::vec::Vec;
 use ulib::atomic::AtomicFile;
+use ulib::regex::{compile, Regex};
 use ulib::{
     arg, close, exit, open_cstr, read, stat, utf8_unit_len, write_all, Stat, KIND_DIR, O_RDONLY,
     STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO,
@@ -354,7 +351,7 @@ fn out_push(out: &mut [u8; OUT_MAX], olen: &mut usize, bytes: &[u8]) -> Result<(
 fn expand_repl(
     src: &[u8],
     repl: &[u8],
-    m: &regex::Match,
+    m: &ulib::regex::Match,
     out: &mut [u8; OUT_MAX],
     olen: &mut usize,
 ) -> Result<(), ()> {

@@ -11,6 +11,7 @@ HOST=$(rustc -vV | sed -n 's/^host: //p')
 cargo fmt --all --check
 cargo clippy --release -p boot --target x86_64-unknown-uefi -- -D warnings
 cargo clippy --release -p kernel --target x86_64-os -- -D warnings
+cargo clippy --release -p ulib --target x86_64-user -- -D warnings
 cargo clippy --release -p user --target x86_64-user -- -D warnings
 cargo clippy -Zbuild-std= --target "$HOST" -p common -- -D warnings
 cargo clippy -Zbuild-std= --target "$HOST" -p kcore --tests -- -D warnings

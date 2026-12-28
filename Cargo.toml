@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["common", "kcore", "boot", "kernel", "user", "tls"]
+members = ["common", "kcore", "boot", "kernel", "user", "tls", "crates/ulib"]
 
 [workspace.package]
 version = "0.1.0"

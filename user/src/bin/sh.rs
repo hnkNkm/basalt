@@ -2660,13 +2660,10 @@ fn arith_end(cmd: &[u8], start: usize) -> Result<usize, &'static str> {
     Err("arithmetic: missing '))'\n")
 }
 
-// The arithmetic engine lives in the shared `user/src/arith.rs`
-// (`#[path]` include, the same module `expr.elf` uses); the shell provides
-// the variable resolution below.
-#[path = "../arith.rs"]
-mod arith;
-
-use arith::{eval_with, ArithCtx};
+// The arithmetic engine lives in the shared `crates/ulib/src/arith.rs`
+// (`ulib::arith`, the same module `expr.elf` uses); the shell provides the
+// variable resolution below.
+use ulib::arith::{eval_with, ArithCtx};
 
 /// The shell's `$((...))` variable context: `$?`, `$#`, `$1..$9` and shell
 /// variables (unset/empty 0, non-decimal an error).

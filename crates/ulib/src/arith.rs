@@ -1,9 +1,9 @@
-//! Shared shell-style arithmetic: the recursive-descent i64 evaluator used
-//! by the shell's `$((...))` and by `expr.elf` (the same operator set,
-//! precedence and wrapping semantics). Consumers `#[path]`-include this
-//! module and provide the variable resolution through [`ArithCtx`]: the
-//! shell resolves `$?`/`$#`/`$N`/shell variables, `expr` resolves nothing
-//! (a bare name is an error there).
+//! Shared shell-style arithmetic (`ulib::arith`): the recursive-descent i64
+//! evaluator used by the shell's `$((...))` and by `expr.elf` (the same
+//! operator set, precedence and wrapping semantics). Consumers provide the
+//! variable resolution through [`ArithCtx`]: the shell resolves
+//! `$?`/`$#`/`$N`/shell variables, `expr` resolves nothing (a bare name is
+//! an error there).
 //!
 //! Semantics (shared with the shell): all arithmetic is wrapping 64-bit
 //! signed; `/` and `%` by zero are errors; shift counts are masked to 6 bits

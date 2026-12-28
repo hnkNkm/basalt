@@ -1,5 +1,5 @@
 //! `expr ARG...`: evaluate an arithmetic expression with the shared shell
-//! engine (`user/src/arith.rs`, the same operators, precedence and wrapping
+//! engine (`crates/ulib/src/arith.rs`, the same operators, precedence and wrapping
 //! i64 semantics as `$((...))`). Arguments are joined with blanks first
 //! (so `expr 1 + 2` and `expr '1 + 2'` both work). A bare NAME is an error
 //! (`expr: undefined variable`, exit 1); `expr` has no variables of its
@@ -10,10 +10,7 @@
 #![no_main]
 
 use core::ffi::c_char;
-#[path = "../arith.rs"]
-mod arith;
-
-use arith::{eval_with, ArithCtx};
+use ulib::arith::{eval_with, ArithCtx};
 use ulib::{arg, exit, puts};
 
 /// `expr` resolves no variables: a bare name is an error.
