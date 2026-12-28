@@ -6,11 +6,8 @@ edition.workspace = true
 # silently become build/lint targets (the manifest is the single source).
 autobins = false
 
-[lib]
-name = "ulib"
-path = "src/lib.rs"
-
 [dependencies]
+ulib = { path = "../crates/ulib" }
 common = { path = "../common" }
 tls = { path = "../tls" }
 

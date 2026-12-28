@@ -18,21 +18,18 @@
 //!
 //! Limits: program 8 KiB / 1024 tokens / 512 AST nodes, input line 8 KiB,
 //! 64 fields, 64 scalar variables (names 24 B), 4 arrays x 16 entries,
-//! 16 regexes (BRE via `user/src/regex.rs`). Exit status: 0 success, 1 I/O
+//! 16 regexes (BRE via `crates/ulib/src/regex.rs`). Exit status: 0 success, 1 I/O
 //! or runtime error, 2 usage/syntax/regex error. Errors go to stderr as
 //! `awk: <reason>`.
 
 #![no_std]
 #![no_main]
 
-#[path = "../regex.rs"]
-mod regex;
-
 use core::cmp::Ordering;
 use core::ffi::{c_char, CStr};
-use regex::{compile, Regex};
 use ulib::alloc::boxed::Box;
 use ulib::alloc::vec::Vec;
+use ulib::regex::{compile, Regex};
 use ulib::{
     arg, close, exit, open_cstr, read, stat, write_all, Stat, KIND_DIR, O_RDONLY, STDERR_FILENO,
     STDIN_FILENO, STDOUT_FILENO,

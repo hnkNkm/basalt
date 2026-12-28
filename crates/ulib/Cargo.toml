@@ -1,0 +1,11 @@
+[package]
+name = "ulib"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "ulib"
+path = "src/lib.rs"
+
+[dependencies]
+common = { path = "../../common" }

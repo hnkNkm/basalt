@@ -6,7 +6,7 @@
 //! case-folds ASCII letters only; `-v` inverts the match; `-n` prefixes the
 //! 1-based line number; `-c` prints only the count of matching lines per
 //! file; `-q` prints nothing and exits 0 as soon as a line matches. Regex
-//! syntax/limits are those of the shared small engine (`user/src/regex.rs`):
+//! syntax/limits are those of the shared small engine (`crates/ulib/src/regex.rs`):
 //! 256-byte patterns, UTF-8 scalar `.`, classes ([...]/[:alpha:] etc.),
 //! anchors, BRE `\(..\)`/`\|` and ERE `()`, `|`, `+`, `?`. Lines are limited
 //! to 8 KiB (`grep: <file>: line too long`).
@@ -18,11 +18,8 @@
 #![no_std]
 #![no_main]
 
-#[path = "../regex.rs"]
-mod regex;
-
 use core::ffi::c_char;
-use regex::{compile, Regex};
+use ulib::regex::{compile, Regex};
 use ulib::{
     arg, close, exit, open_cstr, read, stat, write_all, Line, Stat, KIND_DIR, O_RDONLY,
     STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO,

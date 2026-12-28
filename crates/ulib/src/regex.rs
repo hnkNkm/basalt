@@ -1,4 +1,5 @@
-//! Small shared regular-expression engine for `grep` and `sed`.
+//! Small shared regular-expression engine (`ulib::regex`) for `grep`, `sed`
+//! and `awk`.
 //!
 //! Supported subset:
 //! - literals (UTF-8 aware for `.`, `?`, `*` and bracket expressions),
@@ -21,9 +22,9 @@
 
 #![allow(dead_code)]
 
-use ulib::alloc::boxed::Box;
-use ulib::alloc::vec::Vec;
-use ulib::{utf8_decode, utf8_unit_len};
+use crate::alloc::boxed::Box;
+use crate::alloc::vec::Vec;
+use crate::{utf8_decode, utf8_unit_len};
 
 pub const MAX_GROUPS: usize = 9;
 const MAX_PATTERN: usize = 256;
@@ -703,7 +704,7 @@ impl Regex {
     /// Linear-time NFA existence test (unanchored search over `text`).
     pub fn is_match(&self, text: &[u8]) -> bool {
         let n = self.insts.len();
-        let mut visited: Vec<u32> = ulib::alloc::vec![0u32; n];
+        let mut visited: Vec<u32> = crate::alloc::vec![0u32; n];
         let mut raw: Vec<u16> = Vec::new();
         let mut out: Vec<u16> = Vec::new();
         let mut stack: Vec<u16> = Vec::new();
