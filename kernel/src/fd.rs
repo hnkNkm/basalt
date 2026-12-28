@@ -45,7 +45,11 @@
 //! `open` with `O_WRONLY` (or `O_RDWR`) creates a missing file (`O_CREAT`),
 //! empties an existing one (`O_TRUNC`, the old data stays on disk until the
 //! commit) and otherwise writes in place; `O_APPEND` moves `pos` to the live
-//! end before every write. Data is written through to disk as it is written; the file's
+//! end before every write. `O_EXCL` (32, valid only with `O_CREAT` in the
+//! writable modes) fails with -1 when the name already exists, without
+//! truncating or changing it; FAT and tmpfs check and create in one
+//! BKL-atomic operation, while devfs and procfs reject it. Data is written
+//! through to disk as it is written; the file's
 //! metadata is made durable by `vfs::VfsFile::commit` (the backend's drop
 //! hook), which runs when the LAST reference to the object goes away: at
 //! `close`, at an overwriting `dup2`, or when the process's table is dropped
@@ -517,6 +521,7 @@ impl FdTable {
                 create,
                 trunc,
                 append,
+                excl,
             } => FileKind::File {
                 file: crate::vfs::open(
                     path,
@@ -524,6 +529,7 @@ impl FdTable {
                         create,
                         trunc,
                         append,
+                        excl,
                     },
                 )
                 .map_err(|_| "fd: cannot open path")?,
@@ -532,6 +538,7 @@ impl FdTable {
                 create,
                 trunc,
                 append,
+                excl,
             } => FileKind::File {
                 file: crate::vfs::open(
                     path,
@@ -539,6 +546,7 @@ impl FdTable {
                         create,
                         trunc,
                         append,
+                        excl,
                     },
                 )
                 .map_err(|_| "fd: cannot open path")?,
@@ -549,6 +557,18 @@ impl FdTable {
 }
 
 impl OpenFile {
+    /// `SYS_FSTATX`: metadata of this descriptor. Regular files delegate to
+    /// the VFS handle; a directory snapshot reports KIND_DIR/size 0/mtime 0;
+    /// every other kind (std fds, pipes, pty, sockets) is `None` (-1).
+    pub fn statx(&self) -> Option<(u64, bool, u64)> {
+        let k = self.kind.try_borrow().ok()?;
+        match &*k {
+            FileKind::File { file } => file.statx(),
+            FileKind::Dir { .. } => Some((0, true, 0)),
+            _ => None,
+        }
+    }
+
     /// Deliver up to `max` directory entries of a directory descriptor as raw
     /// `DirEnt` bytes to `deliver`; they are consumed only when `deliver`
     /// returns true (so a failed copy can be retried). Returns the number of

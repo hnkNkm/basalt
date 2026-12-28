@@ -31,7 +31,12 @@
 //! empty-delete round trip, the 16-entry table limit with 32-byte names and
 //! 256-byte values refused, '=' in a name, hostile pointers and read-only
 //! pages, dump in slot order with the 0 terminator, and `fork` copying the
-//! table).
+//! table), `O_EXCL` (353: requires `O_CREAT`, creates only a missing name on
+//! FAT/tmpfs without touching an existing target, rejected on devfs/procfs/
+//! directories), and `fstatx` (354-355: matches `statx(path)` on FAT and
+//! tmpfs, procfs snapshot length, devfs/directory size 0/mtime 0, unlinked
+//! open FAT file live size, non-file kinds and closed fds -1, hostile/
+//! read-only output pointers rejected).
 //! Leaves no file behind.
 //! Prints `fdtest: ok`, or `fdtest: FAIL <n>` naming the first failed check,
 //! then exits.
@@ -41,19 +46,20 @@
 use core::arch::asm;
 use ulib::{
     chdir, close, dup, dup2, env_dump, env_get, env_set, exit, fcntl_getfd, fcntl_setfd, fork,
-    fs_info, getdents, getpgid, getpid, getsid, kill, lseek, mkdir, mmap, munmap, open_cstr, pipe,
-    pipe_flags, raw_syscall, read, rmdir, setpgid, setsid, sig_bit, sig_default, sig_ignore,
-    sigaction_raw, sigprocmask, spawn, stat, statx, tcgetpgrp, tcgets, tcsets, tiocgkana,
-    tiocgpgrp, tiocgwinsz, tiocskana, tiocspgrp, unlink, utime, wait, wait_nohang, write,
-    yield_now, DirEnt, FsInfo, Stat, Statx, Termios, Winsize, ECHO, ECHOE, ENV_MAX, ENV_NAME_MAX,
-    ENV_VALUE_MAX, FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, O_APPEND, O_CLOEXEC,
-    O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, RENAME_REPLACE, SEEK_CUR,
-    SEEK_END, SEEK_SET, SIGKILL, SIGPIPE, SIGQUIT, SIGTTOU, SIGUSR1, SIG_BLOCK, SIG_UNBLOCK,
-    SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET,
-    SYS_EXEC, SYS_FCNTL, SYS_FS_INFO, SYS_GETCWD, SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN,
-    SYS_PIPE, SYS_READ, SYS_RENAME, SYS_RMDIR, SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_STATX,
-    SYS_SYNC, SYS_UNLINK, SYS_UTIME, SYS_WAIT, SYS_WRITE, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP,
-    TIOCGWINSZ, TIOCSKANA, TIOCSPGRP, VEOF, VERASE, VKILL, VMIN, VTIME,
+    fs_info, fstatx, getdents, getpgid, getpid, getsid, kill, lseek, mkdir, mmap, munmap,
+    open_cstr, pipe, pipe_flags, raw_syscall, read, rmdir, setpgid, setsid, sig_bit, sig_default,
+    sig_ignore, sigaction_raw, sigprocmask, spawn, stat, statx, tcgetpgrp, tcgets, tcsets,
+    tiocgkana, tiocgpgrp, tiocgwinsz, tiocskana, tiocspgrp, unlink, utime, wait, wait_nohang,
+    write, yield_now, DirEnt, FsInfo, Stat, Statx, Termios, Winsize, ECHO, ECHOE, ENV_MAX,
+    ENV_NAME_MAX, ENV_VALUE_MAX, FD_CLOEXEC, F_SETFD, ICANON, ISIG, KIND_DIR, KIND_FILE, O_APPEND,
+    O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE,
+    RENAME_REPLACE, SEEK_CUR, SEEK_END, SEEK_SET, SIGKILL, SIGPIPE, SIGQUIT, SIGTTOU, SIGUSR1,
+    SIG_BLOCK, SIG_UNBLOCK, SOCK_DGRAM, STDIN_FILENO, STDOUT_FILENO, SYS_CHDIR, SYS_ENV_DUMP,
+    SYS_ENV_GET, SYS_ENV_SET, SYS_EXEC, SYS_FCNTL, SYS_FSTATX, SYS_FS_INFO, SYS_GETCWD,
+    SYS_GETDENTS, SYS_IOCTL, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_READ, SYS_RENAME, SYS_RMDIR,
+    SYS_SIGRETURN, SYS_SOCKET, SYS_STAT, SYS_STATX, SYS_SYNC, SYS_UNLINK, SYS_UTIME, SYS_WAIT,
+    SYS_WRITE, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ, TIOCSKANA, TIOCSPGRP, VEOF,
+    VERASE, VKILL, VMIN, VTIME,
 };
 
 /// A kernel-text pointer and an address no user mapping covers.
@@ -309,7 +315,7 @@ pub extern "C" fn _start() -> ! {
     let rw = open_cstr(c"demo.txt", O_RDONLY | O_WRONLY);
     check(rw >= 3 && close(rw as u64) == 0, 45);
     check(open_cstr(c"demo.txt", O_RDONLY | O_CREAT) == -1, 46);
-    check(open_cstr(c"demo.txt", O_WRONLY | 32) == -1, 47);
+    check(open_cstr(c"demo.txt", O_WRONLY | 64) == -1, 47);
     check(open_cstr(c"fdt.tmp", O_WRONLY) == -1, 48); // missing, no O_CREAT
     check(open_cstr(c"efi", O_WRONLY) == -1, 49); // a directory
     check(open_cstr(c"nodir/x.txt", O_WRONLY | O_CREAT) == -1, 50);
@@ -1054,7 +1060,7 @@ pub extern "C" fn _start() -> ! {
         open_cstr(c"demo.txt", O_RDONLY | O_CLOEXEC | O_TRUNC) == -1,
         317,
     );
-    check(open_cstr(c"demo.txt", O_WRONLY | O_CLOEXEC | 32) == -1, 318);
+    check(open_cstr(c"demo.txt", O_WRONLY | O_CLOEXEC | 64) == -1, 318);
 
     // Sessions: the caller is in the boot session (0) and is a group leader
     // (spawned with its own group), so `setsid` must fail. A forked child is
@@ -1444,7 +1450,7 @@ pub extern "C" fn _start() -> ! {
     );
     check(close(fd as u64) == 0, 347);
     check(open_cstr(c"fdt.rw", 0) == -1, 347);
-    check(open_cstr(c"fdt.rw", O_RDWR | 32) == -1, 347);
+    check(open_cstr(c"fdt.rw", O_RDWR | 64) == -1, 347);
     check(open_cstr(c"demo.txt", O_RDONLY | O_TRUNC) == -1, 347);
     check(open_cstr(c"/proc/uptime", O_RDWR) == -1, 347);
     check(open_cstr(c"efi", O_RDWR) == -1, 347);
@@ -1632,6 +1638,201 @@ pub extern "C" fn _start() -> ! {
         check(env_set(from_nul(&nb, 3), c"") == 0, 352);
     }
     check(env_dump(0, &mut vbuf) == 0, 352); // the table is empty again
+
+    // 353. O_EXCL requires O_CREAT and creates only a missing name: a second
+    // create with O_WRONLY/O_RDWR (even with O_TRUNC) is -1 and leaves the
+    // file untouched; without O_CREAT (or with O_RDONLY) it is -1; FAT and
+    // tmpfs create once, devfs/procfs/directories reject it.
+    let fd = open_cstr(c"fdt.ex", O_WRONLY | O_CREAT | O_EXCL);
+    check(
+        fd >= 3 && write(fd as u64, b"keep") == 4 && close(fd as u64) == 0,
+        353,
+    );
+    check(open_cstr(c"fdt.ex", O_WRONLY | O_CREAT | O_EXCL) == -1, 353);
+    check(
+        open_cstr(c"fdt.ex", O_WRONLY | O_CREAT | O_TRUNC | O_EXCL) == -1,
+        353,
+    );
+    check(open_cstr(c"fdt.ex", O_RDWR | O_CREAT | O_EXCL) == -1, 353);
+    let fd = open_cstr(c"fdt.ex", O_RDONLY);
+    check(
+        fd >= 3
+            && read(fd as u64, &mut rbuf) == 4
+            && &rbuf[..4] == b"keep"
+            && close(fd as u64) == 0,
+        353,
+    );
+    check(open_cstr(c"fdt.ex", O_WRONLY | O_EXCL) == -1, 353);
+    check(open_cstr(c"fdt.ex", O_RDWR | O_EXCL) == -1, 353);
+    check(open_cstr(c"fdt.ex", O_RDONLY | O_EXCL) == -1, 353);
+    check(open_cstr(c"fdt.ex", O_RDONLY | O_CREAT | O_EXCL) == -1, 353);
+    check(
+        open_cstr(c"fdt.ex", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) == -1,
+        353,
+    );
+    check(unlink(c"fdt.ex") == 0, 353);
+    let fd = open_cstr(c"fdt.ex", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC);
+    check(
+        fd >= 3 && write(fd as u64, b"rw") == 2 && close(fd as u64) == 0,
+        353,
+    );
+    check(open_cstr(c"fdt.ex", O_WRONLY | O_CREAT | O_EXCL) == -1, 353);
+    check(unlink(c"fdt.ex") == 0, 353);
+    let fd = open_cstr(c"/tmp/fdt.ex", O_WRONLY | O_CREAT | O_EXCL);
+    check(
+        fd >= 3 && write(fd as u64, b"tmp") == 3 && close(fd as u64) == 0,
+        353,
+    );
+    check(
+        open_cstr(c"/tmp/fdt.ex", O_WRONLY | O_CREAT | O_EXCL) == -1,
+        353,
+    );
+    check(
+        open_cstr(c"/tmp/fdt.ex", O_RDWR | O_CREAT | O_EXCL) == -1,
+        353,
+    );
+    check(unlink(c"/tmp/fdt.ex") == 0, 353);
+    check(mkdir(c"/tmp/fdt.exd") == 0, 353);
+    check(
+        open_cstr(c"/tmp/fdt.exd", O_WRONLY | O_CREAT | O_EXCL) == -1,
+        353,
+    );
+    check(rmdir(c"/tmp/fdt.exd") == 0, 353);
+    check(open_cstr(c"efi", O_WRONLY | O_CREAT | O_EXCL) == -1, 353);
+    check(
+        open_cstr(c"/dev/null", O_WRONLY | O_CREAT | O_EXCL) == -1,
+        353,
+    );
+    check(
+        open_cstr(c"/proc/version", O_WRONLY | O_CREAT | O_EXCL) == -1,
+        353,
+    );
+    check(
+        open_cstr(c"/proc/version", O_RDWR | O_CREAT | O_EXCL) == -1,
+        353,
+    );
+
+    // 354. fstatx reports the same 24-byte Statx for an open descriptor as
+    // statx(path) on FAT (committed entry size/mtime; before close the entry
+    // still has the old size) and tmpfs (live inode), the snapshot length for
+    // procfs, size 0/mtime 0 for devfs and directory fds, live size/mtime 0
+    // for an unlinked open FAT file, and -1 for non-file kinds and closed or
+    // bad fds.
+    let mut sx2 = Statx::default();
+    let fd = open_cstr(c"fdt.fs", O_RDWR | O_CREAT | O_TRUNC);
+    check(fd >= 3 && write(fd as u64, b"fstatx") == 6, 354);
+    check(
+        statx(c"fdt.fs", &mut sx) == 0
+            && fstatx(fd as u64, &mut sx2) == 0
+            && sx == sx2
+            && sx.size == 0
+            && sx.kind == KIND_FILE as u64,
+        354,
+    );
+    check(close(fd as u64) == 0, 354);
+    let fd = open_cstr(c"fdt.fs", O_RDONLY);
+    check(
+        fd >= 3
+            && statx(c"fdt.fs", &mut sx) == 0
+            && fstatx(fd as u64, &mut sx2) == 0
+            && sx == sx2
+            && sx.size == 6
+            && sx.kind == KIND_FILE as u64
+            && sx.mtime > 0,
+        354,
+    );
+    check(close(fd as u64) == 0, 354);
+    check(unlink(c"fdt.fs") == 0, 354);
+    let fd = open_cstr(c"fdt.un", O_RDWR | O_CREAT | O_TRUNC);
+    check(
+        fd >= 3 && write(fd as u64, b"gone") == 4 && unlink(c"fdt.un") == 0,
+        354,
+    );
+    check(
+        fstatx(fd as u64, &mut sx2) == 0
+            && sx2.size == 4
+            && sx2.kind == KIND_FILE as u64
+            && sx2.mtime == 0,
+        354,
+    );
+    check(close(fd as u64) == 0, 354);
+    let fd = open_cstr(c"/tmp/fdt.fs", O_RDWR | O_CREAT | O_TRUNC);
+    check(fd >= 3 && write(fd as u64, b"tmpfs") == 5, 354);
+    check(
+        fstatx(fd as u64, &mut sx2) == 0
+            && sx2.size == 5
+            && sx2.kind == KIND_FILE as u64
+            && statx(c"/tmp/fdt.fs", &mut sx) == 0
+            && sx == sx2,
+        354,
+    );
+    check(close(fd as u64) == 0, 354);
+    check(unlink(c"/tmp/fdt.fs") == 0, 354);
+    let fd = open_cstr(c"/proc/version", O_RDONLY);
+    let mut pbuf = [0u8; 256];
+    check(
+        fd >= 3
+            && fstatx(fd as u64, &mut sx2) == 0
+            && sx2.kind == KIND_FILE as u64
+            && sx2.mtime == 0
+            && sx2.size > 0
+            && sx2.size < pbuf.len() as u64,
+        354,
+    );
+    let n = read(fd as u64, &mut pbuf);
+    check(n > 0 && n as u64 == sx2.size, 354);
+    check(close(fd as u64) == 0, 354);
+    let fd = open_cstr(c"/dev/null", O_RDONLY);
+    check(
+        fd >= 3
+            && fstatx(fd as u64, &mut sx2) == 0
+            && sx2.size == 0
+            && sx2.kind == KIND_FILE as u64
+            && sx2.mtime == 0
+            && close(fd as u64) == 0,
+        354,
+    );
+    let fd = open_cstr(c"/", O_RDONLY);
+    check(
+        fd >= 3
+            && fstatx(fd as u64, &mut sx2) == 0
+            && sx2.size == 0
+            && sx2.kind == KIND_DIR as u64
+            && sx2.mtime == 0
+            && close(fd as u64) == 0,
+        354,
+    );
+    check(fstatx(STDIN_FILENO, &mut sx2) == -1, 354);
+    let Some((pr, pw)) = pipe() else { fail(354) };
+    check(
+        fstatx(pr, &mut sx2) == -1
+            && fstatx(pw, &mut sx2) == -1
+            && close(pr) == 0
+            && close(pw) == 0,
+        354,
+    );
+    let closed = open_cstr(c"demo.txt", O_RDONLY);
+    check(closed >= 3 && close(closed as u64) == 0, 354);
+    check(
+        fstatx(closed as u64, &mut sx2) == -1 && fstatx(99, &mut sx2) == -1,
+        354,
+    );
+
+    // 355. fstatx validates the 24-byte output pointer before filesystem work
+    // and rejects kernel/unmapped/read-only addresses and bad fds.
+    let fd = open_cstr(c"demo.txt", O_RDONLY);
+    check(fd >= 3, 355);
+    check(
+        unsafe {
+            raw_syscall(SYS_FSTATX, fd as u64, KERNEL_PTR, 0) == ERR
+                && raw_syscall(SYS_FSTATX, fd as u64, UNMAPPED_PTR, 0) == ERR
+                && raw_syscall(SYS_FSTATX, fd as u64, text, 0) == ERR
+                && raw_syscall(SYS_FSTATX, 99, &mut sx as *mut Statx as u64, 0) == ERR
+                && raw_syscall(SYS_FSTATX, STDIN_FILENO, &mut sx as *mut Statx as u64, 0) == ERR
+        },
+        355,
+    );
+    check(close(fd as u64) == 0, 355);
 
     write(STDOUT_FILENO, b"fdtest: ok\n");
     exit(0)

@@ -3821,7 +3821,7 @@ if grep -q '^probe: tcp FAIL$' "$LOG"; then
     status=1
 fi
 if grep -q '^probe: meta FAIL$' "$LOG"; then
-    echo "test: FAIL - probe.elf metadata ABI (statx/utime/fs_info) validation failed"
+    echo "test: FAIL - probe.elf metadata ABI (statx/fstatx/utime/fs_info) validation failed"
     status=1
 fi
 

@@ -232,15 +232,22 @@ pub struct Handle {
     ino: u8,
 }
 
-/// Open/create a file. Directories are `IsDir`; `trunc` frees the old pages.
-pub fn open(path: &str, create: bool, trunc: bool) -> Result<Handle, VfsError> {
+/// Open/create a file. Directories are `IsDir`; `trunc` frees the old pages;
+/// `excl` fails when the name already exists (checked before `trunc` and in
+/// the same BKL-atomic operation as creation).
+pub fn open(path: &str, create: bool, trunc: bool, excl: bool) -> Result<Handle, VfsError> {
     let (parent, name) = parent_and_name(path).ok_or(VfsError::NotFound)?;
     if !valid_name(name.as_bytes()) {
         return Err(VfsError::Io);
     }
     let dir = resolve_dir(parent).ok_or(VfsError::NotFound)?;
     let idx = match find_child(dir, name.as_bytes()) {
-        Some(i) => i,
+        Some(i) => {
+            if excl {
+                return Err(VfsError::Io);
+            }
+            i
+        }
         None => {
             if !create {
                 return Err(VfsError::NotFound);
@@ -385,6 +392,16 @@ pub fn write(h: &Handle, off: u64, src: &[u8]) -> Result<usize, VfsError> {
 
 pub fn size(h: &Handle) -> u64 {
     nodes()[h.ino as usize].size
+}
+
+/// Size, kind and modify time of an open tmpfs handle (a live inode; an
+/// unlinked file still reports its size/mtime until the last close).
+pub fn statx_handle(h: &Handle) -> Option<(u64, bool, u64)> {
+    let n = &nodes()[h.ino as usize];
+    match n.kind {
+        Kind::File => Some((n.size, false, n.mtime)),
+        _ => None,
+    }
 }
 
 /// Release one open handle; the last close of an unlinked file frees its

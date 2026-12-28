@@ -341,13 +341,15 @@ pub enum OpenMode {
         create: bool,
         trunc: bool,
         append: bool,
+        excl: bool,
     },
     /// Both directions on one descriptor (`O_RDWR`): the same create/trunc/
-    /// append policy as `Write`, plus a readable handle.
+    /// append/excl policy as `Write`, plus a readable handle.
     ReadWrite {
         create: bool,
         trunc: bool,
         append: bool,
+        excl: bool,
     },
 }
 
@@ -370,8 +372,10 @@ pub struct VfsFile {
 }
 
 /// Open a file. A mount point or a synthesized mount parent is a directory
-/// (`IsDir`). Devices accept and ignore `O_CREAT`/`O_TRUNC`/`O_APPEND`;
-/// procfs is read-only (a write open is `NotWritable`).
+/// (`IsDir`). Devices accept and ignore `O_CREAT`/`O_TRUNC`/`O_APPEND` but
+/// reject `O_EXCL`; procfs is read-only (a write open is `NotWritable`) and
+/// also rejects `O_EXCL`. FAT/tmpfs perform the `O_EXCL` check and creation
+/// atomically under the BKL.
 pub fn open(path: &str, mode: OpenMode) -> Result<VfsFile, VfsError> {
     let mut ib = [0u8; RESOLVED_MAX];
     let mut ob = [0u8; RESOLVED_MAX];
@@ -386,22 +390,24 @@ pub fn open(path: &str, mode: OpenMode) -> Result<VfsFile, VfsError> {
     if is_mount_point {
         return Err(VfsError::IsDir);
     }
-    let (readable, writable, create, trunc, append) = match mode {
-        OpenMode::Read => (true, false, false, false, false),
+    let (readable, writable, create, trunc, append, excl) = match mode {
+        OpenMode::Read => (true, false, false, false, false, false),
         OpenMode::Write {
             create,
             trunc,
             append,
-        } => (false, true, create, trunc, append),
+            excl,
+        } => (false, true, create, trunc, append, excl),
         OpenMode::ReadWrite {
             create,
             trunc,
             append,
-        } => (true, true, create, trunc, append),
+            excl,
+        } => (true, true, create, trunc, append, excl),
     };
     let h = match fs {
         Fs::Fat => {
-            let id = fat::open_file(rel, create, trunc).map_err(|e| {
+            let id = fat::open_file(rel, create, trunc, excl).map_err(|e| {
                 if e == fat::ERR_IS_DIR {
                     VfsError::IsDir
                 } else {
@@ -414,15 +420,18 @@ pub fn open(path: &str, mode: OpenMode) -> Result<VfsFile, VfsError> {
             }
         }
         Fs::Dev => {
+            if excl {
+                return Err(VfsError::Io);
+            }
             let id = devfs::lookup(leaf(rel)).ok_or(VfsError::NotFound)?;
             if id == devfs::DevId::Tty && !crate::process::has_ctty() {
                 return Err(VfsError::NotFound);
             }
             FsHandle::Dev(id)
         }
-        Fs::Tmp => FsHandle::Tmp(tmpfs::open(rel, create, trunc)?),
+        Fs::Tmp => FsHandle::Tmp(tmpfs::open(rel, create, trunc, excl)?),
         Fs::Proc => {
-            if writable {
+            if writable || excl {
                 return Err(VfsError::NotWritable);
             }
             FsHandle::Proc(procfs::open(leaf(rel))?)
@@ -556,6 +565,21 @@ impl VfsFile {
             (Fs::Tmp, FsHandle::Tmp(h)) => tmpfs::size(h),
             (Fs::Proc, FsHandle::Proc(s)) => s.size(),
             _ => 0,
+        }
+    }
+
+    /// Metadata for `SYS_FSTATX`: `(size, is_dir, mtime)`. FAT reports the
+    /// directory entry's committed size and modify time (matching
+    /// `vfs::statx(path)`; an unlinked open file reports its live size and
+    /// mtime 0), tmpfs the live inode, procfs the open snapshot's length,
+    /// and devfs size 0/mtime 0. `None` when the backend cannot report it.
+    pub fn statx(&self) -> Option<(u64, bool, u64)> {
+        match (self.fs, &self.h) {
+            (Fs::Fat, FsHandle::Fat { id, .. }) => fat::statx_id(*id),
+            (Fs::Dev, _) => Some((0, false, 0)),
+            (Fs::Tmp, FsHandle::Tmp(h)) => tmpfs::statx_handle(h),
+            (Fs::Proc, FsHandle::Proc(s)) => Some((s.size(), false, 0)),
+            _ => None,
         }
     }
 

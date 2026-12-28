@@ -493,8 +493,9 @@ pub const STDOUT_FILENO: u64 = 1;
 pub const STDERR_FILENO: u64 = 2;
 
 /// `open` flags. Exactly one of the three access modes must be given:
-/// `O_RDONLY` (alone), `O_WRONLY` or `O_RDWR` (each with the create/truncate/
-/// append bits).
+/// `O_RDONLY` (alone), `O_WRONLY` or `O_RDWR` (each with any of the
+/// `O_CREAT`/`O_TRUNC`/`O_APPEND`/`O_EXCL` bits; `O_EXCL` requires
+/// `O_CREAT`). `O_CLOEXEC` is accepted with every mode.
 pub const O_RDONLY: u64 = 1;
 /// Open for writing. Data is written through to disk as it is written (no
 /// whole-file buffer, no size cap beyond FAT's own); the size and first
@@ -504,9 +505,9 @@ pub const O_WRONLY: u64 = 2;
 /// Open for both reading and writing on one descriptor. The value is the
 /// `O_RDONLY | O_WRONLY` bit pattern, so the low two bits are a clean access
 /// mode (1 read-only, 2 write-only, 3 read-write). Combinable with
-/// `O_CREAT` / `O_TRUNC` / `O_APPEND` / `O_CLOEXEC` like the `O_WRONLY`
-/// family. One descriptor holds ONE shared position: a `write` continues
-/// where the previous `write`/`read` ended, and `lseek` repositions both
+/// `O_CREAT` / `O_TRUNC` / `O_APPEND` / `O_EXCL` / `O_CLOEXEC` like the
+/// `O_WRONLY` family. One descriptor holds ONE shared position: a `write`
+/// continues where the previous `write`/`read` ended, and `lseek` repositions both
 /// (this OS does not keep separate read/write offsets). Devices are still
 /// not seekable and procfs refuses any writable open.
 pub const O_RDWR: u64 = 3;
@@ -517,6 +518,12 @@ pub const O_CREAT: u64 = 4;
 pub const O_TRUNC: u64 = 8;
 /// Every `write` goes to the end of the file.
 pub const O_APPEND: u64 = 16;
+/// Fail with -1 if the target already exists (`O_CREAT` is required; a
+/// combination without it, including with `O_RDONLY`, is -1). The existence
+/// check and creation are one BKL-atomic backend operation: FAT and tmpfs
+/// create only a missing name (an existing file is never truncated or
+/// changed); devfs and procfs reject `O_EXCL` with -1.
+pub const O_EXCL: u64 = 32;
 /// Set `FD_CLOEXEC` on the new descriptor: `exec` closes it after the new
 /// image is committed. Combinable with `O_RDONLY`, with the `O_WRONLY` and
 /// `O_RDWR` families, and accepted (alone) as the flag argument of
@@ -587,10 +594,10 @@ pub struct Stat {
 
 const _: () = assert!(core::mem::size_of::<Stat>() == 16);
 
-/// Result of `SYS_STATX`: 24 bytes, `repr(C)`, no padding. `mtime` is UTC
-/// Unix epoch seconds; FAT timestamps have 2-second granularity and assume
-/// UTC. A filesystem without timestamps (devfs/procfs, the FAT root, or a
-/// malformed DOS date) reports 0.
+/// Result of `SYS_STATX` / `SYS_FSTATX`: 24 bytes, `repr(C)`, no padding.
+/// `mtime` is UTC Unix epoch seconds; FAT timestamps have 2-second
+/// granularity and assume UTC. A filesystem without timestamps (devfs/procfs,
+/// the FAT root, or a malformed DOS date) reports 0.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Statx {
@@ -1671,6 +1678,17 @@ pub const SYS_ENV_GET: u64 = 70;
 /// `idx` past the last entry returns 0 (the terminator); -1 for a bad
 /// pointer or a too-small `len`.
 pub const SYS_ENV_DUMP: u64 = 71;
+/// `fstatx(fd, *mut Statx)`: copy the 24-byte [`Statx`] of an open descriptor
+/// into `out` (the output pointer is validated writable before any
+/// filesystem work) and return 0. Regular files match `SYS_STATX` for the
+/// same path: FAT reports the directory entry's committed size and modify
+/// time (an unlinked open file reports its live size and mtime 0), tmpfs the
+/// live inode size and mtime, procfs the open snapshot's length (mtime 0),
+/// and devfs size 0/mtime 0. A directory fd reports `KIND_DIR`, size 0,
+/// mtime 0. -1 for a bad/read-only output pointer, a closed/bad descriptor,
+/// or a descriptor that is neither a regular file nor a directory (std fds,
+/// pipes, pty, sockets).
+pub const SYS_FSTATX: u64 = 72;
 /// Environment table capacity per process. The table lives in the process
 /// slot (static `.data`, ~4.6 KiB per slot, ~72 KiB = 18 frames across the
 /// 16 slots).
