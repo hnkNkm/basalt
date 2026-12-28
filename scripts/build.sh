@@ -13,9 +13,17 @@ LLVM_OBJCOPY="$LLVM_TOOLS/llvm-objcopy"
 cargo build --release -p boot --target x86_64-unknown-uefi
 cargo build --release -p kernel --target x86_64-os
 cargo build --release -p user --target x86_64-user
+# External SDK example: an independent Cargo project (not a workspace member).
+# Unset RUST_TARGET_PATH so examples/hello-sdk/.cargo/config.toml has to supply
+# the x86_64-user target path itself (RUSTC_BOOTSTRAP=1 is already exported).
+(
+    cd examples/hello-sdk
+    env -u RUST_TARGET_PATH cargo build --release
+)
 
 rm -rf build
 mkdir -p build/esp
+cp examples/hello-sdk/target/x86_64-user/release/hello-sdk build/esp/hello-sdk.elf
 # The image carries stripped copies; build/kernel.debug.elf keeps the kernel's
 # (and its deps') full DWARF for scripts/symbolize.sh. --strip-debug keeps
 # .symtab, which the offline symbolizer uses even without addr2line.
@@ -71,6 +79,7 @@ while IFS=' ' read -r class name source extra; do
             ;;
         app|service)
             case $source in
+                build/esp/hello-sdk.elf) continue ;;
                 build/esp/*.elf) ;;
                 *) echo "build: $class source $source is not a build/esp/*.elf" >&2; exit 1 ;;
             esac

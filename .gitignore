@@ -1,5 +1,7 @@
 /target
 /build
+/examples/hello-sdk/target
+/examples/hello-sdk/Cargo.lock
 serial.log
 dbg-serial.log
 dbg2-serial.log

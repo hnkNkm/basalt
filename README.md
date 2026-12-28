@@ -13,8 +13,23 @@ kcore/    カーネルと共有する純粋ロジック (path / VMA / ELF 検証
 crates/ulib/ リング3 共通ランタイム ulib (syscall ラッパ・アロケータ・panic ハンドラ・path/filetree/regex/arith/printf/atomic/gui, x86_64-user 独自ターゲット, no_std, common のみ依存)
 user/     リング3 プログラム (init のユーザシェル sh を含む, x86_64-user 独自ターゲット, no_std, ulib に依存)
 common/   boot・kernel・user・ulib で共有する BootInfo 構造体・アドレス定数・システムコール番号・fd/seek 定数
-scripts/  build.sh / run.sh / test.sh / unit.sh / debug.sh / symbolize.sh / lint.sh
+examples/hello-sdk/ 外部プロジェクト向け SDK テンプレート (独立 Cargo workspace、ulib に path 依存、docs/sdk.md 参照)
+scripts/  build.sh / run.sh / test.sh / unit.sh / debug.sh / symbolize.sh / lint.sh / install-app.sh
 ```
+
+## 外部アプリの SDK
+
+外部 Cargo プロジェクトから `ulib` に path 依存してビルドし、既存イメージへ投入・実行できます。ガイドは [`docs/sdk.md`](docs/sdk.md)、動くテンプレートは [`examples/hello-sdk/`](examples/hello-sdk/) です。
+
+```sh
+cd examples/hello-sdk
+nix develop -c cargo build --release   # target/x86_64-user/release/hello-sdk
+cd ../..
+nix develop -c scripts/install-app.sh examples/hello-sdk/target/x86_64-user/release/hello-sdk TESTAPP
+# ゲスト sh で /TESTAPP、またはカーネルシェルで run TESTAPP
+```
+
+`examples/hello-sdk` は `scripts/build.sh` でも独立 Cargo プロジェクトとしてビルドされ、`HELLO_SDK.ELF` として base image に入り、`scripts/test.sh` の kern シャードで実行が検証されます。`scripts/install-app.sh` は既存の `build/os.img` の FAT ルートへ ELF を入れるクイック経路です (`build.sh` でイメージを作り直すと消えます)。
 
 ## ビルド・実行・テスト
 
@@ -38,7 +53,7 @@ JOBS=2 nix develop -c scripts/test.sh
 
 `scripts/run.sh` は `build/os.img` がない場合にだけビルドするため、ソースを変更したら先に `scripts/build.sh` を実行してください。`build.sh` は `build/` を丸ごと作り直す (`build/VARS.fd` の NVRAM も初期化される)。イメージには 1 MiB を超えるファイルのテスト用に、awk で生成した 3 MiB の `BIG.BIN` (4 バイトずつ一意な 786432 語。ブロックの取り違えが比較で分かる) も置く。
 
-FAT イメージの内容と作成順は `image/manifest` が唯一の宣言です。各行は `class in-image-name source` (class は `kernel`/`app`/`service`/`data`) で、親ディレクトリは最初に現れたファイルの位置で作られます。`scripts/build.sh` は source 列から kernel/app の staging も導出し、mcopy/mmd もこの manifest だけを読むので、app の追加で build.sh を編集する必要はありません。生成入力 `BIG.BIN` は `build/esp/big.bin`、`DEMO.TXT`/`long-file-name.txt` は `scripts/demo.txt` で、これらは明示的な入力です。親の `test.sh` は QEMU 前に `scripts/manifest_check.py --self-test` と本検査を実行します。本検査は `mdir -b` が返す FAT の作成順と manifest の順序、大文字小文字を含む LFN の綴りをソートせず比較し、app を差し替えたイメージの kernel class 全ファイルのバイト安定性を確認します (これは image の安定性の検査で、kernel に app code がないことの証明ではありません)。
+FAT イメージの内容と作成順は `image/manifest` が唯一の宣言です。各行は `class in-image-name source` (class は `kernel`/`app`/`service`/`data`) で、親ディレクトリは最初に現れたファイルの位置で作られます。現在は 160 エントリで、`examples/hello-sdk` を `scripts/build.sh` が個別にビルドして `build/esp/hello-sdk.elf` にステージし、`app HELLO_SDK.ELF` として含みます。`scripts/build.sh` は source 列から kernel/app の staging も導出し、mcopy/mmd もこの manifest だけを読むので、通常の app の追加で build.sh を編集する必要はありません (独立 Cargo プロジェクトの example だけは build.sh がビルド/ステージし、手元の試作は `scripts/install-app.sh` を使います)。生成入力 `BIG.BIN` は `build/esp/big.bin`、`DEMO.TXT`/`long-file-name.txt` は `scripts/demo.txt` で、これらは明示的な入力です。親の `test.sh` は QEMU 前に `scripts/manifest_check.py --self-test` と本検査を実行します。本検査は `mdir -b` が返す FAT の作成順と manifest の順序、大文字小文字を含む LFN の綴りをソートせず比較し、app を差し替えたイメージの kernel class 全ファイルのバイト安定性を確認します (これは image の安定性の検査で、kernel に app code がないことの証明ではありません)。
 
 起動時の設定はルートの固定 8.3 ファイル `CONFIG.TXT` を sh が読む (manifest の `data CONFIG.TXT scripts/config.txt`)。形式は 1 行 1 個の `NAME=value` で、空行と `#` 行は無視、値はクォート/展開なしの literal、未定義/長すぎる行は黙って無視。`CONFIG.TXT` は環境の取り込みより後に読むので、同名の環境変数より優先される。既定は `CONFIG=ok`。sh の起動時に読み、`echo config: $CONFIG` が `config: ok` になる。`SUPERVISOR=1` を追加すると対話 sh が `/SUPERVISOR.ELF` を新しい背景プロセスグループで起動し、sh 終了時に SIGTERM で停止・回収する (既定では無効なので従来の起動マーカー/テストは不変)。
 
@@ -68,7 +83,7 @@ nix develop -c scripts/unit.sh -- --nocapture
 
 ## 整形・Lint
 
-`rustfmt.toml` は edition だけを指定した最小構成です。整形は `cargo fmt --all`、Lint は `scripts/lint.sh` が `cargo fmt --all --check` と全クレートの clippy (`-D warnings`) を実行します（kernel/user/boot は実ターゲット、common/kcore はホスト、kcore は `--tests` も）。`scripts/test.sh` には入れていません。CI がこれを呼びます。
+`rustfmt.toml` は edition だけを指定した最小構成です。整形は `cargo fmt --all`、Lint は `scripts/lint.sh` が `cargo fmt --all --check` と全クレートの clippy (`-D warnings`) を実行します（boot/kernel/ulib/user/tls は実ターゲット、common/kcore/tls はホスト、kcore/tls は `--tests` も、`examples/hello-sdk` は独立 workspace として fmt と clippy）。`scripts/test.sh` には入れていません。CI がこれを呼びます。
 
 ```sh
 nix develop -c scripts/lint.sh

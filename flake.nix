@@ -103,11 +103,13 @@
             shellHook = if system == "x86_64-linux" then ''
               export OVMF_CODE="${ovmf.firmware}"
               export OVMF_VARS="${ovmf.variables}"
+              export RUSTC_BOOTSTRAP=1
               echo "OVMF_CODE=$OVMF_CODE"
               echo "OVMF_VARS=$OVMF_VARS"
             '' else ''
               export OVMF_CODE="${ovmf.fd}/FV/OVMF_CODE.fd"
               export OVMF_VARS="${ovmf.fd}/FV/OVMF_VARS.fd"
+              export RUSTC_BOOTSTRAP=1
               echo "OVMF_CODE=$OVMF_CODE"
               echo "OVMF_VARS=$OVMF_VARS"
             '';
