@@ -16,6 +16,12 @@ tcp_host.py connect-echo PORT TEXT SECS
     Connect to 127.0.0.1:PORT (QEMU hostfwd to the guest listener), send
     TEXT + "\\n", require the same bytes back and close.
 
+tcp_host.py close-race PORT COUNT SECS
+    Serve COUNT connections: accept, immediately send FIN (shutdown SHUT_WR)
+    before reading the guest's data, then read/drain it (ACKing it after the
+    FIN) and close. Exercises the guest's FIN_WAIT_1 -> CLOSING path when a
+    close has pending TX data.
+
 Success prints "host: tcp ok"; failure prints "host: FAIL ..." and exits 1.
 """
 import socket
@@ -119,6 +125,38 @@ def connect_echo(port, text, secs):
     print("host: tcp ok", flush=True)
 
 
+def close_race(port, count, secs):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.listen(8)
+    s.settimeout(secs)
+    print("host: tcp listening", flush=True)
+    try:
+        for i in range(count):
+            try:
+                conn, _ = s.accept()
+            except socket.timeout:
+                fail("timeout in close-race waiting for connection %d" % i)
+            conn.settimeout(1.0)
+            try:
+                try:
+                    conn.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                try:
+                    conn.recv(4096)
+                except (socket.timeout, OSError):
+                    pass
+            finally:
+                conn.close()
+    except OSError as e:
+        fail("close-race error: %s" % (e,))
+    finally:
+        s.close()
+    print("host: tcp ok", flush=True)
+
+
 def main():
     a = sys.argv[1:]
     if len(a) == 2 and a[0] == "ports":
@@ -129,6 +167,8 @@ def main():
         http(int(a[1]), float(a[2]))
     elif len(a) == 4 and a[0] == "connect-echo":
         connect_echo(int(a[1]), a[2], float(a[3]))
+    elif len(a) == 4 and a[0] == "close-race":
+        close_race(int(a[1]), int(a[2]), float(a[3]))
     else:
         print(__doc__)
         sys.exit(2)
