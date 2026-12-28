@@ -156,7 +156,18 @@ impl<'a, C: ArithCtx> Arith<'a, C> {
         let mut v = self.parse_shift()?;
         loop {
             self.ws();
-            if self.i < self.s.len()
+            if self.i + 1 < self.s.len() && self.s[self.i] == b'<' && self.s[self.i + 1] == b'=' {
+                self.i += 2;
+                let r = self.parse_shift()?;
+                v = if v <= r { 1 } else { 0 };
+            } else if self.i + 1 < self.s.len()
+                && self.s[self.i] == b'>'
+                && self.s[self.i + 1] == b'='
+            {
+                self.i += 2;
+                let r = self.parse_shift()?;
+                v = if v >= r { 1 } else { 0 };
+            } else if self.i < self.s.len()
                 && self.s[self.i] == b'<'
                 && self.s[self.i + 1..].first() != Some(&b'<')
             {
@@ -170,20 +181,6 @@ impl<'a, C: ArithCtx> Arith<'a, C> {
                 self.i += 1;
                 let r = self.parse_shift()?;
                 v = if v > r { 1 } else { 0 };
-            } else if self.i + 1 < self.s.len()
-                && self.s[self.i] == b'<'
-                && self.s[self.i + 1] == b'='
-            {
-                self.i += 2;
-                let r = self.parse_shift()?;
-                v = if v <= r { 1 } else { 0 };
-            } else if self.i + 1 < self.s.len()
-                && self.s[self.i] == b'>'
-                && self.s[self.i + 1] == b'='
-            {
-                self.i += 2;
-                let r = self.parse_shift()?;
-                v = if v >= r { 1 } else { 0 };
             } else {
                 break;
             }
@@ -251,7 +248,7 @@ impl<'a, C: ArithCtx> Arith<'a, C> {
                 self.i += 1;
                 let r = self.parse_unary()?;
                 if r == 0 {
-                    return Err("arithmetic: division by zero\n");
+                    return Err("arithmetic: modulo by zero\n");
                 }
                 v = v.wrapping_rem(r);
             } else {

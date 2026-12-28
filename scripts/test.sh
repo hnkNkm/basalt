@@ -2109,11 +2109,13 @@ sh_edit_session() {
 # append ESC[?25h to the authoritative raw serial. serial.log is filtered and
 # cannot be used for this count.
 sh_hello_cursor() {
-    before=$(grep -F -o "$ESC_SHOW" "$SERIAL_RAW" 2>/dev/null | wc -l | tr -d ' ')
+    # Do not name these `before`/`after`: sh_cmd also uses `before` (its
+    # prompt count) and would clobber the raw-serial baseline.
+    raw_before=$(grep -F -o "$ESC_SHOW" "$SERIAL_RAW" 2>/dev/null | wc -l | tr -d ' ')
     sh_cmd "hello" || return 1
-    after=$(grep -F -o "$ESC_SHOW" "$SERIAL_RAW" 2>/dev/null | wc -l | tr -d ' ')
-    if [ "$after" -le "$before" ]; then
-        echo "test: FAIL - the shell did not emit ESC[?25h after a plain child (raw $before -> $after)" >&2
+    raw_after=$(grep -F -o "$ESC_SHOW" "$SERIAL_RAW" 2>/dev/null | wc -l | tr -d ' ')
+    if [ "$raw_after" -le "$raw_before" ]; then
+        echo "test: FAIL - the shell did not emit ESC[?25h after a plain child (raw $raw_before -> $raw_after)" >&2
         return 1
     fi
 }
