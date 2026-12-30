@@ -17,14 +17,14 @@
 
 ## 2. ABI バージョンと安定性
 
-- `common::ABI_VERSION = 2`。`int 0x80` ABI は v2（`rax` 番号、`rdi/rsi/rdx` 引数、`rax` 戻り値、`u64::MAX` = エラー）である。
+- `common::ABI_VERSION = 2`。`int 0x80` ABI は v2（`rax` 番号、`rdi/rsi/rdx` 引数、`rax` 戻り値、`u64::MAX` = エラー）である。P15 のスレッド拡張（79–82）も呼び出し規約を変えない追加拡張なので `ABI_VERSION` は 2 のまま。
 - **既存のシステムコール番号の意味は変えない。** 新しい操作は新しい番号（73 以降）を追加する。既存の定数値（`O_*`、`SEEK_*`、`F_*`、`SIG*`、`POLL*` など）も意味を変えない。
 - **共有構造体は固定レイアウト**（`#[repr(C)]`、`common/src/lib.rs` の `const` サイズ/アライメントアサートで固定）。既存構造体のフィールドを追加・削除・移動する拡張はしない。拡張は新 syscall または新構造体で行う。
 - `SYS_FCNTL` 38 のような既存番号へのコマンド追加は、未使用のコマンド番号を新設する形で行う（既存の `F_GETFD`/`F_SETFD` の意味は不変）。
 - POSIX / libc 互換は保証しない（`docs/design.md` §2 非目標）。名前と意味はこの OS の UI の便宜であり、`errno` ベースの runtime や Linux バイナリ互換は提供しない。
 - 静的リンクのみ。共有ライブラリ、動的リンク、`DYNAMIC`/`INTERP` を持たない。ABI バージョンを取得する専用 syscall は持たない（`common::ABI_VERSION` 定数で十分）。
 
-## 3. システムコール一覧（0–78）
+## 3. システムコール一覧（0–82）
 
 `ulib` 欄は `crates/ulib/src/lib.rs` の対応ラッパ（主なもの）を示す。引数は `rdi, rsi, rdx, r10` の順。戻り値は `u64`（エラーは `u64::MAX` = -1）で、`ulib` は `i64` の `-1` に変換する。
 
@@ -109,6 +109,10 @@
 | 76 | `getrandom` | `buf, len` | `len` / -1 | `getrandom` | 書き込み可能ユーザ範囲を事前検証（デマンドページなし）し、乱数で埋める。`len == 0` は 0。カーネルは CPUID 確認付き RDRAND/RDSEED、利用不可なら timer/TSC/pid 混入の ChaCha20 DRBG。 |
 | 77 | `fsync` | `fd` | 0 / -1 | `fsync` | FAT ファイルは node commit + FAT 全コピー/FSInfo flush + AHCI FLUSH CACHE。tmpfs/procfs/devfs/ディレクトリ/その他の有効 fd は 0。不正/閉じた fd や flush 失敗は -1。 |
 | 78 | `getsockname` | `fd, out` | 0 / -1 | `getsockname` | ソケットのローカル `SockAddr` (8 バイト) を書き込む。`ip` は設定済みインターフェースアドレス（未設定 0）、`flags` は 0。UDP 未 bind は port 0、bind 済みはその port。TCP stream は bind/エフェメラル local port（未 bind は 0）、listener は待受 port。不正 fd/非ソケット/不正・読み取り専用ポインタは -1。 |
+| 79 | `clone` | `entry, arg, stack_top` | tid / -1 | `clone` | 呼び出しプロセスに新しいスレッドを作る。新しいスレッドは mm (PML4/VMA/brk)・fd 表・シグナル disposition・cwd/env/shm ハンドル・プロセス ID/グループ/セッションを共有し、カーネルスタック・tid・TLS ベース (0)・シグナルマスク (呼び出し元から継承、pending は空) を独自に持つ。`entry` から `rdi = arg`、`rsp = stack_top` (16 バイト整列、`USER_TOP` 未満) で開始し、返ってはならない。16 スロットを消費する。他に生存スレッドがあるプロセスの `fork` は -1。 |
+| 80 | `futex` | `uaddr, op, val, timeout_ms (r10)` | 0 / -2 / 1 以上 / -1 | `futex`, `futex_wait`, `futex_wake` | 32 ビットユーザ語の WAIT/WAKE。`op`: `FUTEX_WAIT` 0 / `FUTEX_WAKE` 1。`uaddr` は現在マップ済みで読み取り可能な 4 バイト (1 ページ内、デマンドページなし)。待ちキーは物理アドレスなので同一 mm のスレッドと同一 shm フレームをマップした別プロセスが一致する。WAIT は値一致でブロックし、起床で 0、`timeout_ms > 0` の期限切れで -2 (`FUTEX_TIMEOUT`)、値不一致・不正で -1。`timeout_ms = 0` は無限。WAKE は最大 `val` 個起こし、起こした数を返す。 |
+| 81 | `set_tls` | `base` | 0 / -1 | `set_tls` | 呼び出しスレッドの FS ベース (`IA32_FS_BASE`) を `base` (`USER_TOP` 未満の正規ユーザアドレス、0 で解除) に設定する。ユーザは `fs:` 相対アクセスで TLS を使える。文脈切替で保存・復元され、新スレッドは 0 から始まり、`fork` は継承、`exec` は 0 に戻す。 |
+| 82 | `exit_group` | `code` | 戻らない | `exit_group` | 呼び出しプロセスの全スレッドを終了し、プロセスの終了コードを `code` にする。親の `wait` はプロセス単位で回収する。 |
 
 ## 4. フラグと定数
 
@@ -157,6 +161,8 @@
 | `SIG_DFL` / `SIG_IGN` | 0 / 1 | 既定動作 / 無視。 |
 | `SIG_BLOCK` / `SIG_UNBLOCK` / `SIG_SETMASK` | 0 / 1 / 2 | `sigprocmask` の操作。 |
 | `SIGFRAME_STATUS` | 139 | 不正なシグナルフレームによる終了コード。 |
+| `FUTEX_WAIT` / `FUTEX_WAKE` | 0 / 1 | `SYS_FUTEX` の操作。 |
+| `FUTEX_TIMEOUT` | -2 | `FUTEX_WAIT` のタイムアウト戻り値（`WAIT_ANY_TIMEOUT` と同じ値）。 |
 | `POLLIN` / `POLLOUT` / `POLLERR` / `POLLHUP` / `POLLNVAL` | 1 / 4 / 8 / 0x10 / 0x20 | `SYS_POLL` のイベントビット。 |
 | `MAX_POLL_FDS` | 16 | `poll` の最大 fd 数。 |
 | `MAX_WAIT_ANY` | 8 | `wait_any` の最大エントリ数。 |
@@ -203,7 +209,7 @@
 - 基本: `exit`, `write`, `read`, `open_cstr(&CStr, flags)`, `close`, `lseek`, `brk`, `sleep_ms`, `yield_now`, `uptime_ms`, `time`, `getpid`, `getppid`, `getrandom(&mut [u8])`, `write_all`, `puts`, `report`。
 - fd/flags: `fcntl_getfd`, `fcntl_setfd`, `fcntl_getfl`, `fcntl_setfl`, `set_cloexec`, `dup`, `dup2`, `pipe`, `pipe_flags`。
 - ファイル/メタデータ: `stat`, `statx`, `fstatx`, `utime`, `truncate(&CStr, len)`, `ftruncate(fd, len)`, `fs_info`, `unlink`, `mkdir`, `rmdir`, `rename`, `getdents`, `sync`, `fsync`, `poweroff`。
-- プロセス: `spawn(&CStr, &[&CStr])`, `spawn_flags(..., pgid)`, `exec`, `fork`, `wait`, `wait_flags`, `wait_nohang`, `kill`, `kill_group`, `setpgid`, `getpgid`, `setsid`, `getsid`, `getcpu`, `cpu_count`, `chdir`, `getcwd`, `alarm`, `env_set`, `env_get`, `env_dump`。
+- プロセス: `spawn(&CStr, &[&CStr])`, `spawn_flags(..., pgid)`, `exec`, `fork`, `clone(entry, arg, stack_top)`, `exit_group`, `wait`, `wait_flags`, `wait_nohang`, `kill`, `kill_group`, `setpgid`, `getpgid`, `setsid`, `getsid`, `getcpu`, `cpu_count`, `chdir`, `getcwd`, `alarm`, `env_set`, `env_get`, `env_dump`, `set_tls`, `futex(addr, op, val, timeout_ms)`, `futex_wait(addr, val, timeout_ms)`, `futex_wake(addr, count)`。
 - シグナル/待ち: `sigaction`, `sigaction_raw`, `sig_ignore`, `sig_default`, `sigprocmask`, `sig_bit`, `wifstopped`, `wstopsig`, `wifcontinued`, `poll(&mut [PollFd], i64)`, `wait_any(&[WaitSpec], u64)`, `input(&mut [InputEvent], flags)`。
 - ソケット: `socket`, `socket_type`, `socket_stream`, `bind`, `connect`, `listen`, `accept`, `sendto`, `recvfrom`, `getsockname`, `ip4`, `parse_ip4`, `net_config`, `net_mac`。
 - 端末/その他: `ioctl`, `tcgets`, `tcsets`, `tiocgwinsz`, `tiocgpgrp`, `tiocspgrp`, `tcsetpgrp`, `tcgetpgrp`, `tiocgkana`, `tiocskana`, `tiocsctty`, `tiocnotty`, `fb_info`, `shm_open`, `shm_map`, `shm_close`, `pty_open`, `ping`, `settime`。
@@ -221,6 +227,9 @@
 - **`clock_gettime` / `nanosleep`**: 既存の `SYS_UPTIME` 14（起動からの ms）、`SYS_TIME` 15（UTC Unix 秒）、`SYS_SLEEP` 7（ms、10 ms tick 切り上げ）で代替できる。高分解能タイマ・POSIX clock id は持たない。
 - **`shutdown`**: TCP は half-close（片方向だけ FIN）を持たない。`close` が最後の参照で FIN を送り、接続状態機械は最小の FIN/ACK 処理のみを行う。
 - **ABI バージョン取得 syscall**: 静的リンクでカーネルとユーザが同じ `common` クレートを共有するため、`common::ABI_VERSION` 定数で十分。実行時に動的リンク/ローダを交渉する仕組みはない。
+- **POSIX スレッド/libc 互換 (`pthread_*`、`CLONE_*` フラグ、`gettid`、スレッド単位の `kill`/`wait`)**: スレッドは `clone(entry, arg, stack_top)` の独自形式で作り、`getpid` はプロセス ID (tgid) を返す。`clone` の戻り値は情報用の一意な tid で、`kill`/`wait`/`getpgid`/`getsid` はプロセス ID を取る。スレッドを個別に待つ join は futex と共有メモリでユーザ空間が行う。`procfs` はプロセス (thread-group leader) 単位で列挙する。
+- **futex の PI/robust/requeue/ビットセット操作**: `SYS_FUTEX` は WAIT/WAKE の 2 操作のみ。待ち手は 16 スロットの `Process` 内の静的フィールドで、ヒープを持たない。所有権継承・ロバストリスト・requeue・複数語待ちはない。
+- **TLS の自動設定 ABI**: `clone` は TLS ベースを設定しない（新スレッドは 0）。ユーザが `set_tls` で設定する。GS ベース/`swapgs` はカーネルが使わないため未提供。
 
 ## 8. エラー規約のまとめ
 
@@ -229,3 +238,44 @@
 - パス不在・ディレクトリ/ファイル種別違い・マウントポイント・読み取り専用 fd・不正なフラグ/コマンド・範囲外/閉じた fd は -1。
 - `getrandom` は乱数源の失敗で -1 を返さない（ハードウェア不利用時は DRBG にフォールバックし、ポインタ検証失敗のみ -1）。`getppid` は失敗しない。`fsync` は非 FAT の有効 fd で 0 を返す。
 - 終了コード/シグナル: 既定のシグナル終了は `128 + sig`、リング3 フォルトは `128 + 例外ベクタ`（ページフォルト 142）。不正なシグナルフレームは 139。
+- `futex_wait` のタイムアウトは `-2`（`FUTEX_TIMEOUT`）、値不一致/不正ポインタは `-1`。`futex_wake` は 0 以上（起こした数）か -1。
+
+## 9. スレッドモデル (P15)
+
+### 9.1 プロセスとスレッド
+
+- 全 16 スロット (`MAX_PROCS`) をプロセスとスレッドで共有する。プロセスの最初のスレッド（thread-group leader）のスロットが共有状態（PML4、VMA、brk/heap、fd 表の共有コア、shm ハンドル、cwd/env、シグナル disposition、alarm、pid/ppid/pgid/sid/ctty/comm）を持ち、他スレッドはそれらを複製フィールドとして持ち、変更時に BKL 下で同期する。各スレッドは独自のカーネルスタック、tid、FS ベース、シグナル blocked/pending、wait/poll/futex 状態を持つ。
+- すべてのスレッドは同じ `pid` (tgid) を持ち、`getpid()` はそれを返す。`clone` は新しい一意な `tid`（リーダーは `tid == pid`）を返す。`kill`、`wait`、`getpgid`/`setpgid`、`getsid`/`setsid`、`/proc/<pid>` はプロセス単位。
+- fd 表は共有コア (`Rc<RefCell<FdCore>>`) をスレッド間で共有し、`open`/`close`/`dup`/`dup2`/`fcntl` は全スレッドに可視。最後のスレッドのハンドルが落ちたときに `OpenFile` を閉じる（`SYS_EXIT` のスレッド終了では、そのスレッドのハンドルだけが落ちる）。
+- shm ハンドル・cwd・env・シグナル disposition・alarm はプロセス共有。`mmap`/`munmap`/`mprotect`/`brk`/`shm_map`/`shm_open`/`shm_close`/`chdir`/`env_set`/`sigaction` は全スレッドへ同期される。新スレッドは `fork` ではなく `clone` で作られ、shm ハンドルは再 retain しない。
+
+### 9.2 終了・exec・fork・wait
+
+- `SYS_EXIT` (0) は呼び出しスレッドだけを終了する。リーダーが先に終了してもスロットは `LeaderExited` として共有状態を保持し、最後のスレッドが終了した時点でプロセスが `Zombie`（親が生存）または `Dead` になり、親の `wait` が回収する。終了コードは `exit_group`/プロセス致命的シグナルが設定されていればその値、なければ最後に終了したスレッドの `exit` コード。
+- `SYS_EXIT_GROUP` (82) は全スレッドを終了させ、指定コードをプロセス終了コードにする。Blocked/Stopped の他スレッドは起こされ、Running の他スレッドには reschedule IPI を送り、各スレッドは次の安全点 (`deliver_signals`) で終了する。
+- 既定動作が終了のシグナル（SIGKILL、SIGINT、SIGTERM、SIGQUIT、SIGPIPE、SIGHUP、SIGUSR1、SIGALRM）とリング3 フォルトはプロセス全体を終了させる（全スレッドに group exit）。捕捉ハンドラは選ばれた 1 スレッドだけが実行する。
+- `SYS_EXEC` (28) は他に生存スレッドがあれば、まずファイル/ELF を事前検証し（不正なら何も変更しない）、他スレッドに `exec_kill` を立てて終了させ、呼び出しスレッドが最後の 1 スレッドになってからイメージを置換する（`Wait::Exec` で待つ）。リーダーでも非リーダーでも実行でき、非リーダーの場合はリーダースロットの共有状態を更新して置換する。他スレッド終了後の構築 OOM などで失敗した場合、呼び出しスレッドは旧イメージのまま -1 を受ける（他スレッドは既に終了済み）。
+- `SYS_FORK` (27) はプロセスに他の生存スレッドがあるとき -1。単一スレッドでは従来どおり CoW 複製し、子は新しいリーダー (`tid = pid`)、親の FS ベースを継承する。
+- `SYS_WAIT` (10) / `SYS_WAIT_ANY` の `WAIT_ANY_CHILD` はプロセス単位。子プロセスの最後のスレッドが終了するまでブロックし、プロセスごとに 1 回だけ回収する。
+
+### 9.3 シグナル
+
+- disposition (`handler`/`restorer`) はプロセス共有。`sigprocmask` の blocked マスクと pending はスレッド単位。
+- プロセス宛てシグナル（`kill(pid)`、`kill(-pgid)`、tty の Ctrl-C/Ctrl-Z/SIGTTIN/SIGTTOU/SIGHUP、SIGCHLD、SIGALRM）は、block していない生存スレッドを 1 つ選んで配送する（リーダーを優先）。全スレッドが block していればリーダー（または最初の生存スレッド）に pending として残る。`SIGKILL` と既定終了シグナルはプロセス全体を終了させる。
+- `SIGPIPE` は呼び出しスレッドに直接 post する。
+- `SIGCONT` はプロセスの停止中スレッドをすべて再開する（捕捉ハンドラがあれば 1 スレッドに配送）。停止シグナル (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU) は配送先のスレッドだけを停止する（POSIX のプロセス全体停止とは異なる文書化された差分。`wait` は停止したスレッドを持つプロセスを停止として報告する）。
+- `clone` の子は呼び出し元の blocked マスクと disposition を継承し pending は空。`fork` の子は blocked と disposition を継承し pending は空。`exec` は blocked/pending を保持し捕捉ハンドラを既定に戻す。`spawn` の子は空マスク・既定 disposition。
+
+### 9.4 futex
+
+- `SYS_FUTEX` の待ちキーはユーザ語の物理アドレス（ページ内オフセット込み）。同一 mm のスレッドだけでなく、同じ shm フレームを別の仮想アドレスにマップした別プロセス間でも一致する。
+- `uaddr` は現在のページテーブルで `PRESENT|USER` かつ読み取り可能でなければ -1（デマンドページングしない）。4 バイトが 1 ページに収まる必要がある。
+- `FUTEX_WAIT`: 語が `val` と一致しなければ -1。一致すれば待ち状態 (`Wait::Futex`) に入り、`FUTEX_WAKE` で 0、タイムアウトで -2。シグナルでハンドラが走って再実行された場合も元の期限を保つ。`timeout_ms = 0` は無限。
+- `FUTEX_WAKE`: そのキーで待っている最大 `val` 個を起こし、起こした数を返す。待ち手は `Process` の静的フィールド (16 スロット) のみで、ヒープを使わない。
+- 制限: PI/robust/requeue/複数語待ちなし。スレッドの join はユーザ空間が futex と共有メモリで行う。
+
+### 9.5 TLS と SMP
+
+- `SYS_SET_TLS` は `IA32_FS_BASE` を設定する。`activate`/`go_idle` が各スレッドの FS ベースを MSR から保存・復元し、`scheduler_start` は最初のスレッドの FS ベースを `mov fs, ax` の後に `wrmsr` で設定する。`fork` は親の FS ベースを継承し、`exec` と新スレッドは 0 から始まる。GS ベースはカーネルが使わない。
+- 同一プロセスのスレッドは複数 CPU で並行実行できる。共有 PML4 の PTE を変更する操作 (`munmap`/`mprotect`/CoW ブレーク/shm ロールバック) は `VEC_TLB` (0x43) の純粋ベクタ IPI で他 CPU の TLB をシュートダウンし、BKL 待ちの CPU は取得直後の `sync_kgen` で CR3 を再ロードして追随する。同一ページへの競合デマンドフォールト/CoW フォールトは BKL 下で PTE を再確認して再実行する。
+- 制限: スレッドの CPU アフィニティなし。`WRFSBASE`/`WRGSBASE` は有効化しない（TLS は syscall 経由）。スレッドはプロセスごとに `procfs` に個別表示されない。

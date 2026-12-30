@@ -179,6 +179,7 @@ extern "sysv64" {
     fn isr64();
     fn isr65();
     fn isr66();
+    fn isr67();
     fn isr128();
     fn isr255();
 }
@@ -191,6 +192,7 @@ fn has_stub(v: usize) -> bool {
         || v == crate::irq::VEC_AHCI as usize
         || v == crate::irq::VEC_TIMER_WAIT as usize
         || v == crate::irq::VEC_RESCHED as usize
+        || v == crate::irq::VEC_TLB as usize
         || v == 0x80
         || v == crate::irq::VEC_SPURIOUS as usize
 }
@@ -248,6 +250,7 @@ unsafe fn stub_addr(v: usize) -> u64 {
         64 => isr64,
         65 => isr65,
         66 => isr66,
+        67 => isr67,
         128 => isr128,
         255 => isr255,
         _ => panic!("idt: no stub for vector {}", v),
@@ -278,6 +281,15 @@ fn pure_vector(vector: u32, frame: *mut InterruptFrame) -> u64 {
         // Spurious: the LAPIC's own vector, and the 8259's IRQ7/IRQ15 (a line
         // that dropped before the CPU's INTA). None of them has an in-service
         // bit, so none is acknowledged.
+        // TLB shootdown IPI (P15): full local flush (nothing is mapped
+        // global) and publish the generation; handled without the BKL because
+        // the sender holds it while waiting for this ack.
+        crate::irq::VEC_TLB => {
+            crate::percpu::flush_local_tlb();
+            let gen = crate::percpu::TLB_GEN.load(Ordering::Acquire);
+            crate::percpu::cpu().tlb_gen.store(gen, Ordering::Release);
+            crate::apic::eoi();
+        }
         crate::irq::VEC_SPURIOUS | 39 | 47 => {
             crate::irq::SPURIOUS_COUNT.fetch_add(1, Ordering::Relaxed);
         }
@@ -411,7 +423,9 @@ extern "sysv64" fn handle_interrupt(frame: *mut InterruptFrame, vector: u32) -> 
                 };
             }
         } else {
+            cpu.bkl_waiting.store(true, Ordering::SeqCst);
             crate::bkl::lock();
+            cpu.bkl_waiting.store(false, Ordering::SeqCst);
         }
         cpu.holds.store(true, Ordering::Relaxed);
         crate::percpu::sync_kgen(cpu);
@@ -607,6 +621,7 @@ core::arch::global_asm!(
     "def_isr 64",
     "def_isr 65",
     "def_isr 66",
+    "def_isr 67",
     "def_isr 128",
     "def_isr 255",
     ".set irq0, isr32",

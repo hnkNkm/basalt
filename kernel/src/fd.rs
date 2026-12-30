@@ -239,7 +239,11 @@ pub fn release(f: FileRef) -> Result<(), &'static str> {
     }
 }
 
-pub struct FdTable {
+/// The mutable descriptor slots behind an `FdTable` handle. Threads of one
+/// process share one core (`Rc` clone), so `open`/`close`/`dup` in one thread
+/// are visible in every sibling and the core's `OpenFile` references are
+/// dropped only when the last thread's handle goes away.
+struct FdCore {
     slots: [Option<FileRef>; MAX_FDS],
     /// `FD_CLOEXEC` per descriptor SLOT (POSIX: the flag belongs to the
     /// descriptor, not to the shared open-file object), one bit each.
@@ -247,13 +251,46 @@ pub struct FdTable {
     cloexec: u64,
 }
 
+impl FdCore {
+    const fn new() -> Self {
+        FdCore {
+            slots: [const { None }; MAX_FDS],
+            cloexec: 0,
+        }
+    }
+}
+
+/// A process/thread's handle to its descriptor table. `None` is an empty
+/// table (free slots and `FdTable::new()`); live processes allocate a core on
+/// first install and threads `share` it by cloning the `Rc`. All access holds
+/// the BKL (one CPU at a time), so the non-atomic `Rc`/`RefCell` are safe
+/// under the same premise as `OpenFile`'s `Rc` (see the module notes).
+pub struct FdTable {
+    core: Option<Rc<RefCell<FdCore>>>,
+}
+
 impl FdTable {
     /// Empty table; usable in the `Process` static initializer. Dropping a
     /// table drops its references (and so does the last-reference work).
     pub const fn new() -> Self {
-        FdTable {
-            slots: [const { None }; MAX_FDS],
-            cloexec: 0,
+        FdTable { core: None }
+    }
+
+    fn ensure_core(&mut self) -> Rc<RefCell<FdCore>> {
+        if self.core.is_none() {
+            self.core = Some(Rc::new(RefCell::new(FdCore::new())));
+        }
+        self.core.as_ref().expect("fd: core").clone()
+    }
+
+    /// A new handle for the SAME descriptor table (`clone`): the new thread
+    /// shares every slot and flag with the caller.
+    pub fn share(&self) -> FdTable {
+        match &self.core {
+            Some(c) => FdTable {
+                core: Some(c.clone()),
+            },
+            None => FdTable::new(),
         }
     }
 
@@ -261,9 +298,11 @@ impl FdTable {
     /// entries are replaced. Every installed (or emptied) slot starts with a
     /// clear flag: `spawn` passes `None` for an inherited flagged slot.
     pub fn install_std(&mut self, std: [Option<FileRef>; 3]) {
+        let core = self.ensure_core();
+        let mut c = core.borrow_mut();
         for (i, f) in std.into_iter().enumerate() {
-            self.slots[i] = f;
-            self.cloexec &= !(1u64 << i);
+            c.slots[i] = f;
+            c.cloexec &= !(1u64 << i);
         }
     }
 
@@ -271,55 +310,71 @@ impl FdTable {
     /// handed over (`None`): the child gets it empty, exactly as if the
     /// inherited descriptor had been closed by an exec.
     pub fn clone_std(&self) -> [Option<FileRef>; 3] {
+        let Some(core) = &self.core else {
+            return [None, None, None];
+        };
+        let c = core.borrow();
         [
             STDIN_FILENO as usize,
             STDOUT_FILENO as usize,
             STDERR_FILENO as usize,
         ]
         .map(|i| {
-            if self.cloexec & (1 << i) != 0 {
+            if c.cloexec & (1 << i) != 0 {
                 None
             } else {
-                self.slots[i].clone()
+                c.slots[i].clone()
             }
         })
     }
 
     /// References to EVERY open descriptor, same numbers and flags (`fork`:
     /// the child shares all open files with the parent, unlike `spawn`'s fds
-    /// 0/1/2).
+    /// 0/1/2). The returned handle owns a new, independent table.
     pub fn clone_all(&self) -> FdTable {
+        let Some(core) = &self.core else {
+            return FdTable::new();
+        };
+        let c = core.borrow();
         FdTable {
-            slots: self.slots.clone(),
-            cloexec: self.cloexec,
+            core: Some(Rc::new(RefCell::new(FdCore {
+                slots: c.slots.clone(),
+                cloexec: c.cloexec,
+            }))),
         }
     }
 
     /// A counted reference to the open file behind `fd`.
     pub fn get(&self, fd: u64) -> Result<FileRef, &'static str> {
-        match self.slots.get(fd as usize) {
+        let Some(core) = &self.core else {
+            return Err("fd: closed descriptor");
+        };
+        let c = core.borrow();
+        match c.slots.get(fd as usize) {
             Some(Some(f)) => Ok(f.clone()),
             Some(None) => Err("fd: closed descriptor"),
             None => Err("fd: bad descriptor"),
         }
     }
 
-    /// Borrow the open file behind `fd` without cloning (wait_any readiness
-    /// and wake scans). Caller must not keep the borrow across table changes.
-    pub fn peek(&self, fd: u64) -> Option<&FileRef> {
-        match self.slots.get(fd as usize) {
-            Some(Some(f)) => Some(f),
-            _ => None,
-        }
+    /// A counted reference to the open file behind `fd` (wait_any readiness
+    /// and poll scans; the `Rc` clone keeps the open file alive after the
+    /// table borrow ends).
+    pub fn peek(&self, fd: u64) -> Option<FileRef> {
+        let core = self.core.as_ref()?;
+        let c = core.borrow();
+        c.slots.get(fd as usize)?.clone()
     }
 
     /// Remove `fd` from the table and hand its reference to the caller, who
     /// must `release` it (outside any table borrow).
     pub fn take(&mut self, fd: u64) -> Result<FileRef, &'static str> {
-        match self.slots.get_mut(fd as usize) {
+        let core = self.ensure_core();
+        let mut c = core.borrow_mut();
+        match c.slots.get_mut(fd as usize) {
             Some(slot) => {
                 let f = slot.take().ok_or("fd: closed descriptor")?;
-                self.cloexec &= !(1u64 << fd);
+                c.cloexec &= !(1u64 << fd);
                 Ok(f)
             }
             None => Err("fd: bad descriptor"),
@@ -330,10 +385,12 @@ impl FdTable {
     /// new descriptor's flag is clear.
     pub fn dup(&mut self, old: u64) -> Result<u64, &'static str> {
         let f = self.get(old)?;
+        let core = self.ensure_core();
+        let mut c = core.borrow_mut();
         for i in 0..MAX_FDS {
-            if self.slots[i].is_none() {
-                self.slots[i] = Some(f);
-                self.cloexec &= !(1u64 << i);
+            if c.slots[i].is_none() {
+                c.slots[i] = Some(f);
+                c.cloexec &= !(1u64 << i);
                 return Ok(i as u64);
             }
         }
@@ -351,20 +408,24 @@ impl FdTable {
         if old == new {
             return Ok((new, None));
         }
-        let displaced = self.slots[new as usize].replace(f);
-        self.cloexec &= !(1u64 << new);
+        let core = self.ensure_core();
+        let mut c = core.borrow_mut();
+        let displaced = c.slots[new as usize].replace(f);
+        c.cloexec &= !(1u64 << new);
         Ok((new, displaced))
     }
 
     /// Put `f` into the first free file descriptor (3 and up).
     fn install(&mut self, f: FileRef, cloexec: bool) -> Result<u64, &'static str> {
+        let core = self.ensure_core();
+        let mut c = core.borrow_mut();
         for i in FIRST_FILE_FD..MAX_FDS {
-            if self.slots[i].is_none() {
-                self.slots[i] = Some(f);
-                self.cloexec = if cloexec {
-                    self.cloexec | (1u64 << i)
+            if c.slots[i].is_none() {
+                c.slots[i] = Some(f);
+                c.cloexec = if cloexec {
+                    c.cloexec | (1u64 << i)
                 } else {
-                    self.cloexec & !(1u64 << i)
+                    c.cloexec & !(1u64 << i)
                 };
                 return Ok(i as u64);
             }
@@ -375,21 +436,27 @@ impl FdTable {
     /// True when a file descriptor 3 or above is free (accept checks this
     /// before dequeuing a completed connection so nothing is consumed).
     pub fn has_free_file_fd(&self) -> bool {
-        self.slots[FIRST_FILE_FD..].iter().any(|s| s.is_none())
+        let Some(core) = &self.core else {
+            return false;
+        };
+        let c = core.borrow();
+        c.slots[FIRST_FILE_FD..].iter().any(|s| s.is_none())
     }
 
     /// Put a new open file into the first free descriptor (3 and up) with
     /// `cloexec` applied; on failure it is handed back so the caller drops it
     /// outside the borrow.
     pub fn install_new(&mut self, f: FileRef, cloexec: bool) -> Result<u64, FileRef> {
-        let slot = (FIRST_FILE_FD..MAX_FDS).find(|&i| self.slots[i].is_none());
+        let core = self.ensure_core();
+        let mut c = core.borrow_mut();
+        let slot = (FIRST_FILE_FD..MAX_FDS).find(|&i| c.slots[i].is_none());
         match slot {
             Some(i) => {
-                self.slots[i] = Some(f);
-                self.cloexec = if cloexec {
-                    self.cloexec | (1u64 << i)
+                c.slots[i] = Some(f);
+                c.cloexec = if cloexec {
+                    c.cloexec | (1u64 << i)
                 } else {
-                    self.cloexec & !(1u64 << i)
+                    c.cloexec & !(1u64 << i)
                 };
                 Ok(i as u64)
             }
@@ -421,17 +488,19 @@ impl FdTable {
         w: FileRef,
         cloexec: bool,
     ) -> Result<(u64, u64), (FileRef, FileRef)> {
-        let mut free = (0..MAX_FDS).filter(|&i| self.slots[i].is_none());
+        let core = self.ensure_core();
+        let mut c = core.borrow_mut();
+        let mut free = (0..MAX_FDS).filter(|&i| c.slots[i].is_none());
         let (Some(a), Some(b)) = (free.next(), free.next()) else {
             return Err((r, w));
         };
-        self.slots[a] = Some(r);
-        self.slots[b] = Some(w);
+        c.slots[a] = Some(r);
+        c.slots[b] = Some(w);
         for i in [a, b] {
-            self.cloexec = if cloexec {
-                self.cloexec | (1u64 << i)
+            c.cloexec = if cloexec {
+                c.cloexec | (1u64 << i)
             } else {
-                self.cloexec & !(1u64 << i)
+                c.cloexec & !(1u64 << i)
             };
         }
         Ok((a as u64, b as u64))
@@ -440,8 +509,12 @@ impl FdTable {
     /// `fd`'s descriptor flags (`FD_CLOEXEC` or 0), or an error for a closed
     /// or out-of-range descriptor (`fcntl` `F_GETFD`).
     pub fn get_flags(&self, fd: u64) -> Result<u64, &'static str> {
-        match self.slots.get(fd as usize) {
-            Some(Some(_)) => Ok(if self.cloexec & (1u64 << fd) != 0 {
+        let Some(core) = &self.core else {
+            return Err("fd: closed descriptor");
+        };
+        let c = core.borrow();
+        match c.slots.get(fd as usize) {
+            Some(Some(_)) => Ok(if c.cloexec & (1u64 << fd) != 0 {
                 FD_CLOEXEC
             } else {
                 0
@@ -458,12 +531,14 @@ impl FdTable {
         if flags & !FD_CLOEXEC != 0 {
             return Err("fd: bad descriptor flags");
         }
-        match self.slots.get(fd as usize) {
+        let core = self.ensure_core();
+        let mut c = core.borrow_mut();
+        match c.slots.get(fd as usize) {
             Some(Some(_)) => {
-                self.cloexec = if flags & FD_CLOEXEC != 0 {
-                    self.cloexec | (1u64 << fd)
+                c.cloexec = if flags & FD_CLOEXEC != 0 {
+                    c.cloexec | (1u64 << fd)
                 } else {
-                    self.cloexec & !(1u64 << fd)
+                    c.cloexec & !(1u64 << fd)
                 };
                 Ok(())
             }
@@ -477,12 +552,16 @@ impl FdTable {
     /// Returns them by value, so no allocation is needed.
     pub fn take_cloexec(&mut self) -> [Option<FileRef>; MAX_FDS] {
         let mut taken: [Option<FileRef>; MAX_FDS] = [const { None }; MAX_FDS];
+        let Some(core) = &self.core else {
+            return taken;
+        };
+        let mut c = core.borrow_mut();
         for i in 0..MAX_FDS {
-            if self.cloexec & (1u64 << i) != 0 {
-                taken[i] = self.slots[i].take();
+            if c.cloexec & (1u64 << i) != 0 {
+                taken[i] = c.slots[i].take();
             }
         }
-        self.cloexec = 0;
+        c.cloexec = 0;
         taken
     }
 
@@ -496,7 +575,7 @@ impl FdTable {
         mode: crate::vfs::OpenMode,
         cloexec: bool,
     ) -> Result<u64, &'static str> {
-        if !self.slots[FIRST_FILE_FD..].iter().any(|s| s.is_none()) {
+        if !self.has_free_file_fd() {
             return Err("fd: no free descriptor");
         }
         let kind = match mode {
