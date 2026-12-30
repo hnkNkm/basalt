@@ -1,9 +1,11 @@
 //! Minimal service supervisor (Wave 2).
 //!
-//! Reads up to 4 services from the fixed root config `/SERVICES.TXT`
+//! Reads up to 8 services from the fixed root config `/SERVICES.TXT`
 //! (`NAME=CMD [ARGS...]`, blank/`#` lines ignored; max 6 argv tokens, each
 //! NUL-terminated token at most 63 bytes). A missing or empty config falls
-//! back to the built-in default `NETD=/netd.elf daemon`.
+//! back to the built-in default `NETD=/netd.elf daemon`. Valid entries past
+//! the 8-service table limit are ignored with one
+//! `supervisor: too many services (max 8)` line (the first 8 still start).
 //!
 //! Behaviour:
 //! - Spawn every configured service (absolute command or root-relative: a
@@ -28,7 +30,7 @@ use ulib::{
     wait_flags, Line, WaitSpec, O_RDONLY, SIGINT, SIGKILL, SIGTERM, WAIT_ANY_CHILD, WNOHANG,
 };
 
-const MAX_SERVICES: usize = 4;
+const MAX_SERVICES: usize = 8;
 const MAX_ARGS: usize = 6;
 const ARG_BYTES: usize = 64;
 const NAME_BYTES: usize = 16;
@@ -96,11 +98,12 @@ fn arg_copy(dst: &mut [u8; ARG_BYTES], src: &[u8]) -> bool {
     true
 }
 
-fn parse_services(buf: &[u8]) -> usize {
+fn parse_services(buf: &[u8]) -> (usize, bool) {
     let table = services();
     let mut count = 0usize;
+    let mut overflow = false;
     let mut start = 0usize;
-    while start < buf.len() && count < MAX_SERVICES {
+    while start < buf.len() {
         let mut end = start;
         while end < buf.len() && buf[end] != b'\n' {
             end += 1;
@@ -129,8 +132,7 @@ fn parse_services(buf: &[u8]) -> usize {
         if name.is_empty() || name.len() > NAME_BYTES - 1 {
             continue;
         }
-        let svc = &mut table[count];
-        *svc = EMPTY_SERVICE;
+        let mut svc = EMPTY_SERVICE;
         svc.name[..name.len()].copy_from_slice(name);
         svc.name_len = name.len();
         let mut i = eq + 1;
@@ -168,17 +170,21 @@ fn parse_services(buf: &[u8]) -> usize {
         }
         if ok && svc.argc > 0 {
             svc.used = true;
-            count += 1;
-        } else {
-            *svc = EMPTY_SERVICE;
+            if count < MAX_SERVICES {
+                table[count] = svc;
+                count += 1;
+            } else {
+                overflow = true;
+            }
         }
     }
-    count
+    (count, overflow)
 }
 
-fn parse_and_load() -> usize {
+fn parse_and_load() -> (usize, bool) {
     let table = services();
     let mut count = 0usize;
+    let mut overflow = false;
     let fd = open_cstr(c"/SERVICES.TXT", O_RDONLY);
     if fd >= 0 {
         let mut buf = [0u8; CONFIG_BYTES];
@@ -194,7 +200,7 @@ fn parse_and_load() -> usize {
             len += n as usize;
         }
         let _ = close(fd as u64);
-        count = parse_services(&buf[..len]);
+        (count, overflow) = parse_services(&buf[..len]);
     }
     if count == 0 {
         let svc = &mut table[0];
@@ -207,7 +213,7 @@ fn parse_and_load() -> usize {
         svc.used = true;
         count = 1;
     }
-    count
+    (count, overflow)
 }
 
 fn spawn_service(svc: &mut Service) -> bool {
@@ -341,7 +347,14 @@ fn shutdown() -> ! {
 pub extern "C" fn _start(_argc: usize, _argv: *const *const c_char) -> ! {
     let _ = sigaction(SIGTERM, on_stop);
     let _ = sigaction(SIGINT, on_stop);
-    let count = parse_and_load();
+    let (count, overflow) = parse_and_load();
+    if overflow {
+        Line::new()
+            .str("supervisor: too many services (max ")
+            .num(MAX_SERVICES as u64)
+            .str(")\n")
+            .flush();
+    }
     let table = services();
     let mut i = 0usize;
     while i < count {

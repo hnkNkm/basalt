@@ -2828,6 +2828,26 @@ sh_wave2_net_session() {
     send_serial_ctrl_c
     wait_log_count '^supervisor: exit$' $((w2_sexit + 1)) "supervisor exit" "$PROMPT_TIMEOUT" || return 1
     wait_sh_prompt $((w2_prompt + 1)) "supervisor restart" "$PROMPT_TIMEOUT" || return 1
+    # Supervisor limit: 9 valid entries -> the first 8 start, the 9th is
+    # ignored with one warning; Ctrl-C shuts all 8 children down.
+    sh_cmd "wr /SERVICES.TXT S1=/sleep.elf 10000" || return 1
+    w2_i=2
+    while [ "$w2_i" -le 9 ]; do
+        sh_cmd "wr -a /SERVICES.TXT S$w2_i=/sleep.elf 10000" || return 1
+        w2_i=$((w2_i + 1))
+    done
+    w2_prompt=$(sh_prompt_count)
+    w2_over=$(log_count '^supervisor: too many services (max 8)$')
+    w2_s1=$(log_count '^supervisor: start S1$')
+    w2_s8=$(log_count '^supervisor: start S8$')
+    w2_sexit=$(log_count '^supervisor: exit$')
+    send_keys "supervisor"
+    wait_log_count '^supervisor: too many services (max 8)$' $((w2_over + 1)) "supervisor overflow warning" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^supervisor: start S1$' $((w2_s1 + 1)) "supervisor start S1" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^supervisor: start S8$' $((w2_s8 + 1)) "supervisor start S8" "$PROMPT_TIMEOUT" || return 1
+    send_serial_ctrl_c
+    wait_log_count '^supervisor: exit$' $((w2_sexit + 1)) "supervisor overflow exit" "$PROMPT_TIMEOUT" || return 1
+    wait_sh_prompt $((w2_prompt + 1)) "supervisor overflow" "$PROMPT_TIMEOUT" || return 1
     # Supervisor starts netd daemon and shuts it down cleanly on SIGINT.
     sh_cmd "wr /SERVICES.TXT NETD=/netd.elf daemon" || return 1
     sh_cmd "rm /NET.CFG" || return 1
@@ -3179,6 +3199,9 @@ drive_shard() {
         # paths (including spawned exec/exit_group helpers) before the
         # baseline meminfo.
         run_cmd "run threadt.elf" "$SPIN_TIMEOUT" || return 1
+        # P15-A stack canary: warm the canaryt ELF snapshot before the
+        # baseline meminfo (the measured run must return every frame).
+        run_cmd "run canaryt.elf" || return 1
         run_gui_session warmup || return 1
     fi
 
@@ -3363,6 +3386,10 @@ drive_shard() {
     # run sits between equal meminfo free counts (all thread stacks, kernel
     # stacks and shared-process resources must come back).
     run_cmd "run threadt.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "meminfo" || return 1
+    # P15-A stack canary: normal stack-buffer function returns; a 1-byte
+    # stack smash hits __stack_chk_fail (stderr message + status 101).
+    run_cmd "run canaryt.elf" || return 1
     run_cmd "meminfo" || return 1
     run_gui_session measured || return 1
     run_cmd "meminfo" || return 1
@@ -4668,6 +4695,18 @@ if grep -q '^threadt: FAIL' "$LOG"; then
     echo "test: FAIL - threadt reported a failing check"
     status=1
 fi
+# P15-A stack canary: canaryt prints 'canary: normal ok' before smashing the
+# saved canary, then __stack_chk_fail prints 'stack smashing detected' and
+# exits 101; 'canary: FAIL' must never appear, and the measured run sits
+# between equal meminfo free counts.
+if ! awk '/^> run canaryt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^canary: normal ok$/{normal++} /^stack smashing detected$/{smash++} /^canary: FAIL/{fail=1} /^run: .canaryt\.elf. exited with status 101$/{st++; if (runs==2) done=1} END{exit (runs>=2 && normal>=2 && smash>=2 && st>=2 && !fail && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - canaryt.elf did not print 'canary: normal ok', 'stack smashing detected' and exit 101 on both runs, or leaked frames around the measured run"
+    status=1
+fi
+if grep -q '^canary: FAIL' "$LOG"; then
+    echo "test: FAIL - canaryt reported a failing check (stack canary did not fire or false positive)"
+    status=1
+fi
 if ! awk '/^> run comp\.elf$/{runs++; in_comp=1; if (runs==2) before=last; next} /^> /{in_comp=0} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^gfx: up$/{gfx++} /^fb: 1280x800 4096000 bytes$/{fb++} /^surface 640x400 ×2$/{surf++} /^term: ready$/{ready++} /^focus term1$/{f1++} /^focus term2$/{f2++} /^hello from user mode$/ && in_comp {hello++} /^日本語テスト$/ && in_comp {jp1++} /^こんにちは$/ && in_comp {jp2++} /^ttyt: canon line にほんご$/ && in_comp {jk++} /^ttyt: canon line 日本語$/ && in_comp {jk2++} /^term2-ok$/{t2++} /^sh: busy: exited with status 130$/ && in_comp {cc++} /^damage [0-9]+$/{dmg++; if (runs==2) done=1} END{exit (done && gfx==2 && fb==2 && surf==2 && ready==4 && f1==2 && f2==2 && hello==2 && jp1==2 && jp2==2 && jk==2 && jk2==2 && t2==2 && cc==2 && dmg==2 && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
     echo "test: FAIL - comp.elf GUI markers/counts (including Japanese mirror/kana input and the GUI Ctrl-C status 130) did not match on both runs or leaked frames around the measured run"
     status=1
@@ -5743,7 +5782,11 @@ sh_expect 1 "curl --cacert /TLSP384.PEM https://10.0.2.2:$NET_HTTPS/hello" '^hel
         || [ "$(log_count '^supervisor: start BAD$')" -lt 2 ] \
         || [ "$(log_count '^supervisor: restart BAD (status 1)$')" -lt 2 ] \
         || [ "$(log_count '^supervisor: start NETD$')" -lt 2 ] \
-        || [ "$(log_count '^supervisor: exit$')" -lt 4 ]; then
+        || [ "$(log_count '^supervisor: too many services (max 8)$')" -lt 2 ] \
+        || [ "$(log_count '^supervisor: start S1$')" -lt 2 ] \
+        || [ "$(log_count '^supervisor: start S8$')" -lt 2 ] \
+        || [ "$(log_count '^supervisor: start S9$')" -ne 0 ] \
+        || [ "$(log_count '^supervisor: exit$')" -lt 6 ]; then
         echo "test: FAIL - Wave 2 netd daemon/atomic-config/supervisor markers missing from warm-up or measured session"
         status=1
     fi

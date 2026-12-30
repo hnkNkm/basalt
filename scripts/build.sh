@@ -9,10 +9,18 @@ HOST=$(rustc -vV | sed -n 's/^host: //p')
 LLVM_TOOLS="$(rustc --print sysroot)/lib/rustlib/$HOST/bin"
 LLVM_OBJCOPY="$LLVM_TOOLS/llvm-objcopy"
 [ -x "$LLVM_OBJCOPY" ] || { echo "build: llvm-objcopy not found in $LLVM_TOOLS" >&2; exit 1; }
+LLVM_NM="$LLVM_TOOLS/llvm-nm"
+[ -x "$LLVM_NM" ] || { echo "build: llvm-nm not found in $LLVM_TOOLS" >&2; exit 1; }
 
 cargo build --release -p boot --target x86_64-unknown-uefi
 cargo build --release -p kernel --target x86_64-os
 cargo build --release -p user --target x86_64-user
+# P15-A stack protector: the kernel is built with -Z stack-protector=strong
+# and must resolve both compiler symbols (defined in kernel/src/stack_chk.rs).
+"$LLVM_NM" target/x86_64-os/release/kernel | grep -q ' __stack_chk_guard$' \
+    || { echo "build: kernel lacks __stack_chk_guard" >&2; exit 1; }
+"$LLVM_NM" target/x86_64-os/release/kernel | grep -q ' __stack_chk_fail$' \
+    || { echo "build: kernel lacks __stack_chk_fail" >&2; exit 1; }
 # External SDK example: an independent Cargo project (not a workspace member).
 # Unset RUST_TARGET_PATH so examples/hello-sdk/.cargo/config.toml has to supply
 # the x86_64-user target path itself (RUSTC_BOOTSTRAP=1 is already exported).

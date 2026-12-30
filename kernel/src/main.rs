@@ -47,6 +47,7 @@ mod serial;
 mod shell;
 mod shm;
 mod smp;
+mod stack_chk;
 mod syscall;
 mod tcp;
 mod timer;
