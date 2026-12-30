@@ -9,9 +9,11 @@
 //! is (0, 0); PS/2 mouse moves are relative, so tests walk it into term2.
 //!
 //! Diagnostics on stdout (serial console): `gfx: up`, `fb: WxH BYTES bytes`,
-//! `surface 640x400 ×2`, `focus term1`, `focus term2` on click-to-focus, and
-//! one final `damage N` count. `gfx: FAIL <n>` reports an initialization
-//! failure.
+//! `surface 640x400 ×2`, `focus term1`, `focus term2` on click-to-focus, one
+//! final `damage N` count and `gfx: fps N` (damage-driven blits per second
+//! over the main loop: `damage * 1000 / elapsed_ms`, 0 when elapsed is 0 ms;
+//! a diagnostic, not a deterministic gate value). `gfx: FAIL <n>` reports an
+//! initialization failure.
 //!
 //! Quit path: when either terminal process exits (normally its shell got
 //! `exit`), the compositor kills the other terminal's process group, reaps
@@ -24,9 +26,9 @@ use core::ptr::{read_volatile, write_volatile};
 use ulib::gui;
 use ulib::{
     close, dup, dup2, exit, fb_info, input, kill, kill_group, pipe, read, shm_close, shm_map,
-    shm_open, sleep_ms, spawn_flags, tcgets, tcsets, wait, wait_nohang, write_all, FbInfo,
-    InputEvent, Line, Termios, INPUT_KEY, INPUT_MOUSE, INPUT_MOUSE_BUTTON, INPUT_MOUSE_MOVE,
-    INPUT_NONBLOCK, SHM_CREATE, SIGKILL,
+    shm_open, sleep_ms, spawn_flags, tcgets, tcsets, uptime_ms, wait, wait_nohang, write_all,
+    FbInfo, InputEvent, Line, Termios, INPUT_KEY, INPUT_MOUSE, INPUT_MOUSE_BUTTON,
+    INPUT_MOUSE_MOVE, INPUT_NONBLOCK, SHM_CREATE, SIGKILL,
 };
 
 fn fail(n: u64) -> ! {
@@ -218,6 +220,7 @@ pub extern "C" fn _start() -> ! {
         fail(10);
     }
 
+    let start_ms = uptime_ms();
     let mut last_seq = [0u64; 2];
     let mut damage: u64 = 0;
     let mut mx: i32 = 0;
@@ -323,7 +326,13 @@ pub extern "C" fn _start() -> ! {
     }
 
     let _ = tcsets(0, &orig_tty);
+    let elapsed_ms = uptime_ms().saturating_sub(start_ms);
+    let fps = damage
+        .saturating_mul(1000)
+        .checked_div(elapsed_ms)
+        .unwrap_or(0);
     let _ = Line::new().str("damage ").num(damage).str("\n").flush();
+    let _ = Line::new().str("gfx: fps ").num(fps).str("\n").flush();
     for h in handles {
         if h >= 0 {
             let _ = shm_close(h as u64);

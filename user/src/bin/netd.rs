@@ -41,9 +41,9 @@
 use core::ffi::{c_char, CStr};
 use core::sync::atomic::{AtomicBool, Ordering};
 use ulib::{
-    arg, bind, close, dhcp_lease_timers, exit, ip4, net_config, net_mac, open_cstr, parse_ip4,
-    parse_num, puts, read, recvfrom, rename, sendto, sigaction, sleep_ms, socket, sync, unlink,
-    uptime_ms, wait_any, write_all, Line, SockAddr, WaitSpec, DHCP_DEFAULT_LEASE_SECS,
+    arg, bind, close, dhcp_lease_timers, exit, hold_mark, ip4, net_config, net_mac, open_cstr,
+    parse_ip4, parse_num, puts, read, recvfrom, rename, sendto, sigaction, sleep_ms, socket, sync,
+    unlink, uptime_ms, wait_any, write_all, Line, SockAddr, WaitSpec, DHCP_DEFAULT_LEASE_SECS,
     MSG_DONTWAIT, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, RENAME_REPLACE, SIGINT, SIGTERM,
     WAIT_ANY_SOCKET, WAIT_ANY_TIMEOUT,
 };
@@ -213,11 +213,13 @@ fn write_root_cfg_atomic(data: &[u8]) -> bool {
         let _ = sync();
         return false;
     }
+    hold_mark("netd: temp-synced");
     if rename(c"/NET.TMP", c"/NET.CFG", RENAME_REPLACE) != 0 {
         let _ = unlink(c"/NET.TMP");
         let _ = sync();
         return false;
     }
+    hold_mark("netd: renamed");
     sync() == 0
 }
 
