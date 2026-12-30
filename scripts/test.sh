@@ -356,8 +356,32 @@ if [ -z "${P5_SHARD:-}" ]; then
     fi
     gpt_seconds=$(( $(date +%s) - gpt_t0 ))
     echo "test: gpt OK ($(cat build/gpt.log | tail -1))"
-    printf 'test: total %ss (crash %ss, poweroff %ss, diskfull %ss, fat32 %ss, gpt %ss)\n' "$(( $(date +%s) - run_t0 ))" "$crash_seconds" "$po_seconds" "$df_seconds" "$f32_seconds" "$gpt_seconds"
-    echo "test: OK (shards: $SHARD_LIST; boot + kernel shell/runs/leaks + user sh core/Ctrl-C/signals/jobs/SMP + FAT write/read/cwd/exec/big files with host-side mtools verification + save crash injection + ACPI S5 poweroff + disk-full atomic failure + FAT32/MBR boot/write/fsck + GPT/ESP boot/write/fsck + networking: virtio-net, ARP/IPv4/UDP, sockets, host echo and receive)"
+    # P14 power-cut injection on private image copies: SIGKILL QEMU at
+    # deterministic write-path markers (AtomicFile via cp/tar, mv rename,
+    # wr direct write, netd /NET.CFG atomic update), record the raw fsck,
+    # reboot and require the target file old-or-new plus a structurally clean
+    # fsck.
+    p14_t0=$(date +%s)
+    if ! python3 scripts/p14_crash.py build/os.img > build/p14-crash.log 2>&1; then
+        echo "test: FAIL - P14 power-cut injection failed" >&2
+        cat build/p14-crash.log >&2
+        exit 1
+    fi
+    p14_seconds=$(( $(date +%s) - p14_t0 ))
+    echo "p14_crash OK ($(cat build/p14-crash.log | tail -1))"
+    # Bounded soak: one create/write/copy/rename/delete/sync/poweroff/reboot
+    # cycle with a clean host fsck after every cycle (scripts/soak.sh takes
+    # CYCLES or SOAK_CYCLES for a longer manual run).
+    soak_t0=$(date +%s)
+    if ! scripts/soak.sh 1 > build/soak.log 2>&1; then
+        echo "test: FAIL - soak test failed" >&2
+        cat build/soak.log >&2
+        exit 1
+    fi
+    soak_seconds=$(( $(date +%s) - soak_t0 ))
+    echo "soak OK ($(cat build/soak.log | tail -1))"
+    printf 'test: total %ss (crash %ss, poweroff %ss, diskfull %ss, fat32 %ss, gpt %ss, p14_crash %ss, soak %ss)\n' "$(( $(date +%s) - run_t0 ))" "$crash_seconds" "$po_seconds" "$df_seconds" "$f32_seconds" "$gpt_seconds" "$p14_seconds" "$soak_seconds"
+    echo "test: OK (shards: $SHARD_LIST; boot + kernel shell/runs/leaks + user sh core/Ctrl-C/signals/jobs/SMP + FAT write/read/cwd/exec/big files with host-side mtools verification + save crash injection + ACPI S5 poweroff + disk-full atomic failure + FAT32/MBR boot/write/fsck + GPT/ESP boot/write/fsck + P14 power-cut injection + soak + networking: virtio-net, ARP/IPv4/UDP, sockets, host echo and receive)"
     exit 0
 fi
 
@@ -706,6 +730,7 @@ run_gui_session() {
     gui_hello_before=$(log_count '^hello from user mode$')
     gui_term2_before=$(log_count '^term2-ok$')
     gui_damage_before=$(log_count '^damage [0-9][0-9]*$')
+    gui_fps_before=$(log_count '^gfx: fps [0-9][0-9]*$')
     send_keys "run comp.elf"
     wait_log_count '^gfx: up$' $((gui_gfx_before + 1)) "GUI $gui_label gfx up" "$PROMPT_TIMEOUT" || return 1
     wait_log_count '^fb: 1280x800 4096000 bytes$' $((gui_fb_before + 1)) "GUI $gui_label fb line" "$PROMPT_TIMEOUT" || return 1
@@ -803,6 +828,7 @@ run_gui_session() {
     sleep "$KEY_DELAY"
     wait_prompt $((gui_prompt_before + 1)) "run comp.elf ($gui_label)" "$SPIN_TIMEOUT" || return 1
     wait_log_count '^damage [0-9][0-9]*$' $((gui_damage_before + 1)) "GUI $gui_label damage marker" "$PROMPT_TIMEOUT" || return 1
+    wait_log_count '^gfx: fps [0-9][0-9]*$' $((gui_fps_before + 1)) "GUI $gui_label fps marker" "$PROMPT_TIMEOUT" || return 1
 }
 
 # run_inputtest: run inputtest.elf in the kernel shell after injecting a
@@ -3713,6 +3739,12 @@ check_common() {
     # (4,194,304 bytes, separate from the frames budget).
     if [ "$SHARD" = kern ] && ! grep -q '^fb: 1280x800 4096000 bytes$' "$LOG"; then
         echo "test: FAIL - kern shard lacks the 'fb: 1280x800 4096000 bytes' marker"
+        status=1
+    fi
+    # P14 gfx: fps diagnostic: one line per normal GUI session (warm-up and
+    # measured). Only presence/format is checked; the value varies under TCG.
+    if [ "$SHARD" = kern ] && [ "$(log_count '^gfx: fps [0-9][0-9]*$')" -lt 2 ]; then
+        echo "test: FAIL - kern shard lacks 'gfx: fps <N>' in both warm-up and measured GUI sessions"
         status=1
     fi
     if ! awk '/^fb: [0-9]+x[0-9]+ [0-9]+ bytes$/ { match($0, / [0-9]+ bytes$/); v = substr($0, RSTART + 1, RLENGTH - 7) + 0; if (v > 4194304) bad = 1; n++ } END { exit bad ? 1 : 0 }' "$LOG"; then

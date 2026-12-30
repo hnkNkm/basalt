@@ -1196,6 +1196,20 @@ pub fn puts(s: &str) -> i64 {
     }
 }
 
+/// Test-only deterministic crash gate shared by `scripts/p9_crash.py` and
+/// `scripts/p14_crash.py`: while a root `SAVE.HOLD` file exists, print
+/// `\r\n<marker>\n` on stdout and sleep 1 s so the host can SIGKILL QEMU at
+/// that point. A normal system has no `SAVE.HOLD`, so this costs one `stat`.
+pub fn hold_mark(marker: &str) {
+    let mut st = Stat { size: 0, kind: 0 };
+    if stat(c"/SAVE.HOLD", &mut st) == 0 {
+        puts("\r\n");
+        puts(marker);
+        puts("\n");
+        sleep_ms(1000);
+    }
+}
+
 /// Shared panic handler for every program that links `ulib`: report on stderr
 /// and exit with status 101 (the Rust convention for a panicking process), so
 /// `run` returns instead of hanging. The message is fixed (no formatting, no

@@ -16,7 +16,9 @@
 use core::ffi::{c_char, CStr};
 use ulib::filetree::{copy_file, copy_tree, remove_tree};
 use ulib::path::{join_user_arg, Path, SYSCALL_PATH_MAX};
-use ulib::{arg, exit, puts, rename, report, stat, unlink, Stat, KIND_DIR, RENAME_REPLACE};
+use ulib::{
+    arg, exit, hold_mark, puts, rename, report, stat, unlink, Stat, KIND_DIR, RENAME_REPLACE,
+};
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
 #[unsafe(no_mangle)]
@@ -63,10 +65,12 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
         report("mv", src, "cannot move into itself");
         exit(1);
     }
+    hold_mark("mv: before-rename");
     if rename(src, dst_open, RENAME_REPLACE) >= 0 {
         // FAT moves files and directories (cross-directory included, with the
         // `..` fixup); tmpfs renames files. Keep the compatibility marker the
         // tests grep for.
+        hold_mark("mv: renamed");
         puts("mv: copy+unlink ok\n");
         exit(0);
     }

@@ -8,7 +8,8 @@
 
 use core::ffi::c_char;
 use ulib::{
-    arg, close, exit, open_cstr, puts, report, write, O_APPEND, O_CREAT, O_TRUNC, O_WRONLY,
+    arg, close, exit, hold_mark, open_cstr, puts, report, write, O_APPEND, O_CREAT, O_TRUNC,
+    O_WRONLY,
 };
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // kernel entry ABI; argv is validated there
@@ -46,8 +47,14 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
     if write(fd, b"\n") < 0 {
         ok = false;
     }
+    if ok {
+        hold_mark("wr: written");
+    }
     if close(fd) < 0 {
         ok = false;
+    }
+    if ok {
+        hold_mark("wr: closed");
     }
     if !ok {
         report("wr", file, "write error");

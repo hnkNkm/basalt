@@ -21,7 +21,9 @@
 //!   leftover from a crash is overwritten, never appended to.
 
 use crate::path::SYSCALL_PATH_MAX;
-use crate::{close, open_cstr, rename, sync, unlink, O_CREAT, O_TRUNC, O_WRONLY, RENAME_REPLACE};
+use crate::{
+    close, hold_mark, open_cstr, rename, sync, unlink, O_CREAT, O_TRUNC, O_WRONLY, RENAME_REPLACE,
+};
 use core::ffi::CStr;
 
 /// tmpfs component limit (`kcore::tmpfs::NAME_MAX`); temp components are kept
@@ -189,6 +191,7 @@ impl AtomicFile {
             self.discard(false);
             return Err("cannot sync temp file");
         }
+        hold_mark("atomic: temp-synced");
         let renamed = {
             let tc = unsafe {
                 // SAFETY: NUL-terminated by build_temp at `temp_len`.
@@ -201,6 +204,7 @@ impl AtomicFile {
             return Err("cannot rename temp file");
         }
         self.finished = true;
+        hold_mark("atomic: renamed");
         if sync() != 0 {
             return Err("cannot sync target file");
         }
