@@ -5,6 +5,7 @@ target = "x86_64-user"
 rustflags = [
   "-Zunstable-options",
   "-C", "force-frame-pointers=yes",
+  "-Z", "stack-protector=strong",
   "-C", "link-arg=-Tlink.ld",
 ]
 

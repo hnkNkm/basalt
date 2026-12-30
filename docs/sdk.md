@@ -63,6 +63,7 @@ target = "x86_64-user"
 rustflags = [
   "-Zunstable-options",
   "-C", "force-frame-pointers=yes",
+  "-Z", "stack-protector=strong",
   "-C", "link-arg=-Tlink.ld",
 ]
 
@@ -99,7 +100,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const c_char) -> ! {
 
 `ulib` が `#[panic_handler]` と `#[global_allocator]` (brk 上のフリーリスト) を提供するので、
 アプリ側で定義しません。`alloc` は `ulib::alloc` (再エクスポート) を使います。
-`memcpy`/`memmove`/`memset`/`memcmp`/`bcmp` も `ulib` が提供します。
+`memcpy`/`memmove`/`memset`/`memcmp`/`bcmp` も `ulib` が提供します。`-Z stack-protector=strong`
+でビルドする場合も `ulib` が `__stack_chk_guard` (固定の非秘密値) と `__stack_chk_fail`
+(標準エラーに `stack smashing detected` を出して終了コード 101) を提供するので、アプリ側で
+シンボルを定義する必要はありません。
 
 ## 3. ビルド
 
@@ -191,7 +195,7 @@ scripts/install-app.sh examples/hello-sdk/target/x86_64-user/release/hello-sdk T
 
 base image の内容と FAT 上の作成順は `image/manifest` が唯一の宣言です。1 行は
 `class in-image-name source` で、class は `kernel` / `app` / `service` / `data` です。
-現在は 161 エントリで、`examples/hello-sdk` は
+現在は 162 エントリで、`examples/hello-sdk` は
 
 ```text
 app       HELLO_SDK.ELF               build/esp/hello-sdk.elf
@@ -211,8 +215,12 @@ staging/mcopy を行います (このソースは build.sh 内で特殊扱い)�
 - **外部プロジェクトのアプリ**: そのプロジェクトで ELF をビルドし、`build/esp/<name>.elf`
   へステージする行を `scripts/build.sh` に追加してから manifest に登録します
   (`examples/hello-sdk` と同じ形)。手元の試作には `scripts/install-app.sh` を使うのが
-  簡単です。
-- **データファイル**: `data NAME source` を manifest に追加します。
+  簡単です。`app`/`service` の `source` は現状 `build/esp/<name>.elf` に限ります。外部パス
+  (`examples/...` など) を source 列に直接書く案は、cargo 出力の staging と
+  `--strip-debug`、`manifest_check.py` の「source 列 = staged 入力」契約が複雑になるため
+  見送りました (`docs/design.md` §6)。
+- **データファイル**: `data NAME source` を manifest に追加します (`source` は任意の
+  リポジトリ相対パスで、`scripts/...` のような既存ファイルを直接 mcopy します)。
 - 追加後は `nix develop -c scripts/build.sh` と
   `python3 scripts/manifest_check.py build/os.img image/manifest` で確認します。
 
@@ -224,8 +232,9 @@ staging/mcopy を行います (このソースは build.sh 内で特殊扱い)�
 NAME=CMD [ARGS...]
 ```
 
-- 空行と `#` 行は無視。最大 4 サービス、1 サービス最大 6 argv トークン、名前は最大 15
-  バイト、各トークンは NUL 込み 64 バイト未満です。
+- 空行と `#` 行は無視。最大 8 サービス、1 サービス最大 6 argv トークン、名前は最大 15
+  バイト、各トークンは NUL 込み 64 バイト未満です。9 個目以降の有効な定義は無視し、
+  `supervisor: too many services (max 8)` を 1 回出力します (先頭 8 サービスは起動します)。
 - 最初のトークン (`CMD`) が `/` で始まらない場合はルート基準 (`/CMD`) として解釈されます。
   例: `MYSVC=/MYSVC.ELF`、`NETD=/netd.elf daemon`。
 - 設定が無い/空の場合は既定の `NETD=/netd.elf daemon` にフォールバックします。
@@ -259,8 +268,10 @@ NAME=CMD [ARGS...]
 - **共有メモリ**: オブジェクトは全体で最大 8 個、プロセスごとに開けるハンドルは最大 4 個、
   1 オブジェクトは 1 MiB (256 ページ) 以下。
 - **pty**: 2 ペアまで。
-- **実行モデル**: no libc、動的リンク/共有ライブラリなし、スレッドなし (プロセスと
-  `fork`/`spawn`/`exec` を使う)。シグナルは `docs/abi.md` の対応集合のみ。
+- **実行モデル**: no libc、動的リンク/共有ライブラリなし。プロセスと `fork`/`spawn`/`exec`、
+  P15 の `clone`/`futex`/`set_tls`/`exit_group` スレッドを使えます。シグナルは
+  `docs/abi.md` の対応集合のみ。スタックカナリアは全 ELF で有効で、破壊時は
+  `stack smashing detected` + 終了コード 101 です。
 - **ABI 安定性**: ABI v2。既存 syscall 番号の意味は変えず、追加は新番号/新構造体で行う
   方針です。詳細は [`docs/abi.md`](abi.md)。
 
@@ -275,6 +286,7 @@ NAME=CMD [ARGS...]
 | `run: out of frames` | フレーム不足。大きな mmap/ヒープ/イメージを減らす。 |
 | `run: '<path>' exited with status N` | プログラムが非 0 で終了した。`128 + signal` や `128 + 例外番号` (ページフォルト 142 など) も含む。 |
 | `panic` + status 101 | `ulib` のパニックハンドラ。OOM (64 MiB ヒープ超過) や明示的 panic。スタック/ヒープ/panic 経路を見直す。 |
+| `stack smashing detected` + status 101 | `-Z stack-protector=strong` のカナリア検査失敗 (`__stack_chk_fail`)。ローカル配列やアドレスを取ったローカル変数の範囲外書き込みを確認する。 |
 | `process: fault` | リング3 の不正アクセス (未マップ/書き込み禁止/特権)。ポインタとバッファ範囲を確認する。 |
 | `sh: <cmd>: not found` | 名前解決失敗。`/NAME` で絶対パス指定するか、名前が `.ELF` で終わることを確認する。 |
 | `install-app: not an ET_EXEC ELF` / `not an x86_64 ELF` など | ビルドターゲット/プロファイルが違う。`x86_64-user` ターゲット、`ET_EXEC`、静的リンクでビルドする。 |

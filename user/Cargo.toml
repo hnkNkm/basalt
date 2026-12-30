@@ -462,3 +462,7 @@ path = "src/bin/awk.rs"
 [[bin]]
 name = "threadt"
 path = "src/bin/threadt.rs"
+
+[[bin]]
+name = "canaryt"
+path = "src/bin/canaryt.rs"

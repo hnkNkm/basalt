@@ -12,11 +12,13 @@ mod mem;
 
 pub mod arith;
 pub mod atomic;
+pub mod dns;
 pub mod filetree;
 pub mod gui;
 pub mod path;
 pub mod printf;
 pub mod regex;
+mod stack_chk;
 
 /// `alloc` for every program (`Vec`, `String`, `Box`, `format!`): the global
 /// allocator lives in this crate and grows only through `brk`. Programs use

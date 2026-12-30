@@ -213,6 +213,7 @@
 - シグナル/待ち: `sigaction`, `sigaction_raw`, `sig_ignore`, `sig_default`, `sigprocmask`, `sig_bit`, `wifstopped`, `wstopsig`, `wifcontinued`, `poll(&mut [PollFd], i64)`, `wait_any(&[WaitSpec], u64)`, `input(&mut [InputEvent], flags)`。
 - ソケット: `socket`, `socket_type`, `socket_stream`, `bind`, `connect`, `listen`, `accept`, `sendto`, `recvfrom`, `getsockname`, `ip4`, `parse_ip4`, `net_config`, `net_mac`。
 - 端末/その他: `ioctl`, `tcgets`, `tcsets`, `tiocgwinsz`, `tiocgpgrp`, `tiocspgrp`, `tcsetpgrp`, `tcgetpgrp`, `tiocgkana`, `tiocskana`, `tiocsctty`, `tiocnotty`, `fb_info`, `shm_open`, `shm_map`, `shm_close`, `pty_open`, `ping`, `settime`。
+- ネットワーク補助: `ulib::dns::resolve(name, server, id)` (`curl`/`ntp`/`ping` 共通の DNS A 解決。`/tmp/net.cfg` > `/NET.CFG` > `10.0.2.3:53` の優先順位、`server` で上書き可、ヒープなし)。
 
 `ulib` の戻り値は `i64` で、カーネルの `u64::MAX` は `-1` になる。`brk`/`time`/`uptime_ms`/`getcpu`/`cpu_count` などは `u64` を返す。
 
@@ -237,7 +238,7 @@
 - 書き込み先ポインタ（`out`, `buf`）は、ファイルシステム/ソケット/プロセス状態を変更する前に書き込み可能範囲として検証する。読み取り専用ページ・カーネルアドレス・未マップ・未タッチのデマンドページは -1。
 - パス不在・ディレクトリ/ファイル種別違い・マウントポイント・読み取り専用 fd・不正なフラグ/コマンド・範囲外/閉じた fd は -1。
 - `getrandom` は乱数源の失敗で -1 を返さない（ハードウェア不利用時は DRBG にフォールバックし、ポインタ検証失敗のみ -1）。`getppid` は失敗しない。`fsync` は非 FAT の有効 fd で 0 を返す。
-- 終了コード/シグナル: 既定のシグナル終了は `128 + sig`、リング3 フォルトは `128 + 例外ベクタ`（ページフォルト 142）。不正なシグナルフレームは 139。
+- 終了コード/シグナル: 既定のシグナル終了は `128 + sig`、リング3 フォルトは `128 + 例外ベクタ`（ページフォルト 142）。不正なシグナルフレームは 139。ユーザのスタックカナリア検査失敗 (`__stack_chk_fail`) は stderr に `stack smashing detected` を出して終了コード 101。
 - `futex_wait` のタイムアウトは `-2`（`FUTEX_TIMEOUT`）、値不一致/不正ポインタは `-1`。`futex_wake` は 0 以上（起こした数）か -1。
 
 ## 9. スレッドモデル (P15)

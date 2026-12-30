@@ -2,6 +2,7 @@
 rustflags = [
   "-Zunstable-options",
   "-C", "force-frame-pointers=yes",
+  "-Z", "stack-protector=strong",
   "-C", "link-arg=-Tkernel/linker.ld",
   "-C", "link-arg=--gc-sections",
   "-C", "link-arg=--nmagic",
@@ -11,6 +12,7 @@ rustflags = [
 rustflags = [
   "-Zunstable-options",
   "-C", "force-frame-pointers=yes",
+  "-Z", "stack-protector=strong",
 ]
 
 [env]
