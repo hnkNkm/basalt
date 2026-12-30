@@ -21,6 +21,7 @@ pub mod ime;
 pub mod net;
 pub mod path;
 pub mod sig;
+pub mod thread;
 pub mod tmpfs;
 pub mod tty;
 pub mod vfs;

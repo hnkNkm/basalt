@@ -166,3 +166,4 @@ data      TESTS/TOOLS7.SH             scripts/t/tools7.sh
 app       AWK.ELF                     build/esp/awk.elf
 data      TESTS/AWK.SH                scripts/t/awk.sh
 app       HELLO_SDK.ELF               build/esp/hello-sdk.elf
+app       THREADT.ELF                 build/esp/threadt.elf

@@ -30,12 +30,13 @@ use crate::paging::{NX, PCD, PRESENT, WRITABLE};
 use crate::tty::TtyKind;
 use alloc::vec::Vec;
 use common::{
-    BootInfo, PollFd, SigFrame, Termios, WaitSpec, Winsize, CONT_TAG, ISIG, MAX_WAIT_ANY,
-    MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE, PHYSMAP_BASE, PROT_READ, PROT_WRITE,
-    SIGALRM, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS, SIGINT, SIGKILL, SIGPIPE, SIGQUIT,
-    SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIG_DFL, SIG_HUP, SIG_IGN,
-    SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STOP_TAG, USER_TOP, WAIT_ANY_CHILD,
-    WAIT_ANY_INPUT, WAIT_ANY_PIPE, WAIT_ANY_SOCKET, WCONTINUED, WNOHANG, WUNTRACED,
+    BootInfo, PollFd, SigFrame, Termios, WaitSpec, Winsize, CONT_TAG, FUTEX_TIMEOUT, FUTEX_WAIT,
+    FUTEX_WAKE, ISIG, MAX_WAIT_ANY, MMAP_BASE, MMAP_END, MMAP_MAX_BYTES, NSIG, PAGE_SIZE,
+    PHYSMAP_BASE, PROT_READ, PROT_WRITE, SIGALRM, SIGCHLD, SIGCONT, SIGFRAME_SIZE, SIGFRAME_STATUS,
+    SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1,
+    SIG_DFL, SIG_HUP, SIG_IGN, SPAWN_PGID_INHERIT, SPAWN_PGID_NEW, SPAWN_PGID_NEW_FG, STOP_TAG,
+    USER_TOP, WAIT_ANY_CHILD, WAIT_ANY_INPUT, WAIT_ANY_PIPE, WAIT_ANY_SOCKET, WCONTINUED, WNOHANG,
+    WUNTRACED,
 };
 use core::arch::asm;
 use core::cell::UnsafeCell;
@@ -112,6 +113,8 @@ const IDLE_CURRENT: usize = crate::percpu::CUR_IDLE;
 const _: () = assert!(IDLE_CURRENT == MAX_PROCS + 1);
 /// `Process::on_cpu` of a slot that is not Running.
 const NO_CPU: u8 = 0xff;
+/// `Process::leader_slot` of a free slot (no thread group).
+const NO_LEADER: u8 = 0xff;
 
 /// argv limits for a new process (enforced on the `spawn` path): at most this
 /// many arguments, each at most `MAX_ARG_LEN` bytes including the NUL, and at
@@ -205,6 +208,14 @@ pub enum Wait {
     /// `write` on the pty slave with a full output ring; woken when the master
     /// reads or closes. The syscall is re-executed.
     PtySlaveWrite,
+    /// `futex` WAIT blocked on a matching word; woken by `wake_futex` (result
+    /// 0) or the timer deadline (result `FUTEX_TIMEOUT`). The syscall is
+    /// re-executed with the result stored in `Process::futex_*`.
+    Futex,
+    /// `exec` from a multithreaded process: waiting for the other threads
+    /// (marked `exec_kill`) to terminate, then the syscall restarts and
+    /// replaces the image single-threaded. Woken when a sibling exits.
+    Exec,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -220,6 +231,12 @@ enum State {
     /// close at exit, not at reap); SIGCONT makes it Runnable and continues
     /// it. Any other signal stays pending until the continue.
     Stopped,
+    /// The thread-group leader exited (`SYS_EXIT`) while other threads are
+    /// still alive. Not schedulable, not alive and not reapable: it keeps the
+    /// shared process state (PML4, fd handle, shm/cwd/env, signal
+    /// dispositions) until the last thread exits, at which point it becomes
+    /// `Zombie`/`Dead` and is reaped by the parent like any process.
+    LeaderExited,
     /// Exited with a live parent: only `pid`, `ppid`, `pgid`, `exit_code` and
     /// the still-allocated resources remain until the parent reaps it.
     Zombie,
@@ -241,9 +258,21 @@ impl State {
 
 struct Process {
     state: State,
-    /// Process id: monotonic from 1, never reused within a boot (0 = no
-    /// process; cleared when the slot is freed).
+    /// Process id (thread-group id): monotonic from 1, never reused within a
+    /// boot. Every thread of a process carries the same `pid`; `getpid`,
+    /// `kill`, `wait` and process-group/tty operations use it. 0 = free slot.
     pid: u64,
+    /// Per-thread id: unique and monotonic (the leader's `tid` equals its
+    /// `pid`; `clone` returns the new thread's tid). Not used as a process
+    /// id by `kill`/`wait`.
+    tid: u64,
+    /// Slot index of the thread-group leader (the slot holding the shared
+    /// process state). `NO_LEADER` for a free slot; the leader's own value is
+    /// its own slot index.
+    leader_slot: u8,
+    /// IA32_FS_BASE of this thread (TLS): set by `SYS_SET_TLS`, saved and
+    /// restored at every context switch (`activate`/`go_idle`).
+    fs_base: u64,
     /// Process name derived from the executable basename (sanitized ASCII,
     /// NUL-padded; set at load/exec, copied by fork, cleared at teardown).
     comm: [u8; COMM_MAX],
@@ -322,6 +351,21 @@ struct Process {
     /// Index of the CPU the slot is Running on (`NO_CPU` otherwise): a signal
     /// posted to it needs that CPU to enter the kernel (reschedule IPI).
     on_cpu: u8,
+    /// `exec` in a multithreaded process asked this thread to terminate
+    /// (set on the siblings of the exec caller, never on the caller).
+    exec_kill: bool,
+    /// Leader slot only: an `exit_group`/process-fatal event was requested
+    /// for the whole thread group; every thread terminates at its next safe
+    /// point with `group_exit_code`.
+    group_exit: bool,
+    group_exit_code: u64,
+    /// Per-thread futex wait state (`Wait::Futex`): armed while the thread is
+    /// blocked/restarting, keyed by the physical address of the user word.
+    /// `futex_result`: 0 = still waiting, 1 = woken, 2 = timed out.
+    futex_armed: bool,
+    futex_key: u64,
+    futex_deadline: u64,
+    futex_result: u8,
 }
 
 /// Armed `wait_any` state stored in a process slot (plain `Copy` data).
@@ -362,6 +406,9 @@ impl Process {
         Process {
             state: State::Free,
             pid: 0,
+            tid: 0,
+            leader_slot: NO_LEADER,
+            fs_base: 0,
             comm: [0; COMM_MAX],
             ppid: 0,
             pgid: 0,
@@ -389,6 +436,13 @@ impl Process {
             cwd: Cwd::root(),
             env: kcore::env::EnvTable::new(),
             on_cpu: NO_CPU,
+            exec_kill: false,
+            group_exit: false,
+            group_exit_code: 0,
+            futex_armed: false,
+            futex_key: 0,
+            futex_deadline: 0,
+            futex_result: 0,
         }
     }
 }
@@ -558,6 +612,122 @@ fn sched() -> &'static mut Sched {
     crate::bkl::assert_held();
     // SAFETY: sole accessor; the caller holds the BKL.
     unsafe { &mut *SCHED.0.get() }
+}
+
+/// IA32_FS_BASE MSR (user TLS base). The kernel uses no GS/FS state of its
+/// own; each thread's FS base is saved into its slot when it leaves the CPU
+/// and written back when it is dispatched.
+const IA32_FS_BASE: u32 = 0xC000_0100;
+
+unsafe fn read_fs_base() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    asm!(
+        "rdmsr",
+        in("ecx") IA32_FS_BASE,
+        out("eax") lo,
+        out("edx") hi,
+        options(nostack, preserves_flags)
+    );
+    (lo as u64) | ((hi as u64) << 32)
+}
+
+unsafe fn write_fs_base(base: u64) {
+    let lo = base as u32;
+    let hi = (base >> 32) as u32;
+    asm!(
+        "wrmsr",
+        in("ecx") IA32_FS_BASE,
+        in("eax") lo,
+        in("edx") hi,
+        options(nostack, preserves_flags)
+    );
+}
+
+/// Save the outgoing Running thread's FS base into its slot (no-op in idle or
+/// shell context).
+fn save_outgoing_fs_base(s: &mut Sched) {
+    let cur = s.current;
+    if cur < MAX_PROCS {
+        // SAFETY: ring 0 with the BKL held; the MSR is architectural.
+        let base = unsafe { read_fs_base() };
+        s.slots[cur].fs_base = base;
+    }
+}
+
+/// Copy the process-wide fields of slot `src` to every other live/LeaderExited
+/// thread of its group. Threads replicate these plain-data fields (rather than
+/// indirecting through the leader) so the existing single-threaded paths read
+/// their own slot; every mutation site calls this under the BKL. Per-thread
+/// state (state, tid, kstack, frame, signal pending/blocked, wait/poll/futex,
+/// TLS, exec_kill) is never touched, and `env` has its own helper because it
+/// is 4.6 KiB.
+fn sync_group_fields(s: &mut Sched, src: usize) {
+    let leader = s.slots[src].leader_slot;
+    let pml4 = s.slots[src].pml4;
+    let comm = s.slots[src].comm;
+    let ppid = s.slots[src].ppid;
+    let pgid = s.slots[src].pgid;
+    let sid = s.slots[src].sid;
+    let ctty = s.slots[src].ctty;
+    let heap_base = s.slots[src].heap_base;
+    let brk = s.slots[src].brk;
+    let stack_low = s.slots[src].stack_low;
+    let vmas = s.slots[src].vmas;
+    let shm = s.slots[src].shm;
+    let cwd = s.slots[src].cwd;
+    let alarm_deadline = s.slots[src].alarm_deadline;
+    let handler = s.slots[src].sig.handler;
+    let restorer = s.slots[src].sig.restorer;
+    for j in 0..MAX_PROCS {
+        if j == src {
+            continue;
+        }
+        let q = &mut s.slots[j];
+        if q.leader_slot != leader || !(q.state.is_alive() || q.state == State::LeaderExited) {
+            continue;
+        }
+        q.pml4 = pml4;
+        q.comm = comm;
+        q.ppid = ppid;
+        q.pgid = pgid;
+        q.sid = sid;
+        q.ctty = ctty;
+        q.heap_base = heap_base;
+        q.brk = brk;
+        q.stack_low = stack_low;
+        q.vmas = vmas;
+        q.shm = shm;
+        q.cwd = cwd;
+        q.alarm_deadline = alarm_deadline;
+        q.sig.handler = handler;
+        q.sig.restorer = restorer;
+    }
+}
+
+/// Copy the process environment table to every other live/LeaderExited thread
+/// of `src`'s group (only `env_set` changes it; 4.6 KiB per sibling).
+fn sync_group_env(s: &mut Sched, src: usize) {
+    let leader = s.slots[src].leader_slot;
+    let env = s.slots[src].env;
+    for j in 0..MAX_PROCS {
+        if j == src {
+            continue;
+        }
+        let q = &mut s.slots[j];
+        if q.leader_slot == leader && (q.state.is_alive() || q.state == State::LeaderExited) {
+            q.env = env;
+        }
+    }
+}
+
+/// True when `cur`'s process has another live thread besides `cur`.
+fn group_has_other_alive(s: &Sched, cur: usize) -> bool {
+    let pid = s.slots[cur].pid;
+    s.slots
+        .iter()
+        .enumerate()
+        .any(|(j, q)| j != cur && q.pid == pid && q.state.is_alive())
 }
 
 /// Idle CPUs with nothing to do may skip the BKL; false when a slot is
@@ -859,7 +1029,12 @@ pub fn tty_relinquish_for(kind: TtyKind) -> bool {
             }
         }
     } else {
-        s.slots[cur].ctty = None;
+        // ctty is process-wide (replicated across the thread group).
+        for q in s.slots.iter_mut() {
+            if q.pid == pid && (q.state.is_alive() || q.state == State::LeaderExited) {
+                q.ctty = None;
+            }
+        }
     }
     true
 }
@@ -879,24 +1054,29 @@ pub fn close_on_exec() {
 /// Drop every open shared-memory handle (`exec`, after the new image is
 /// committed). The last reference to an object releases its base frames.
 pub fn close_shm_on_exec() {
-    let mut handles = core::mem::replace(&mut pcb().shm, [0; crate::shm::MAX_SHM_HANDLES]);
+    let s = sched();
+    let cur = s.current;
+    let mut handles = core::mem::replace(&mut s.slots[cur].shm, [0; crate::shm::MAX_SHM_HANDLES]);
     crate::shm::release_handles(&mut handles);
+    sync_group_fields(s, cur);
 }
 
 /// `SYS_BRK`: move the page-aligned heap break inside the fixed window.
 /// `addr == 0` queries. No page is mapped here; first touches fault and are
 /// resolved by `try_demand_page`, so an untouched break costs no frames.
 pub fn brk(addr: u64) -> Result<u64, &'static str> {
-    let p = pcb();
+    let s = sched();
+    let cur = s.current;
     if addr == 0 {
-        return Ok(p.brk);
+        return Ok(s.slots[cur].brk);
     }
     let new = addr.checked_add(0xfff).ok_or("brk: address overflow")? & !0xfff;
     let limit = USER_HEAP_BASE + USER_HEAP_MAX;
     if new < USER_HEAP_BASE || new > limit {
         return Err("brk: address outside the user heap window");
     }
-    p.brk = new;
+    s.slots[cur].brk = new;
+    sync_group_fields(s, cur);
     Ok(new)
 }
 
@@ -947,7 +1127,9 @@ pub fn mmap(hint: u64, len: u64, prot: u64) -> Result<u64, &'static str> {
     }
     let len = (len + 0xfff) & !0xfff;
     let avoid = fb_avoid();
-    let p = pcb();
+    let s = sched();
+    let cur = s.current;
+    let p = &mut s.slots[cur];
     if p.vmas.total() + len > MMAP_MAX_BYTES {
         return Err("mmap: per-process limit reached");
     }
@@ -966,6 +1148,7 @@ pub fn mmap(hint: u64, len: u64, prot: u64) -> Result<u64, &'static str> {
     if !p.vmas.insert(start, start + len, prot) {
         return Err("mmap: area table full");
     }
+    sync_group_fields(s, cur);
     Ok(start)
 }
 
@@ -974,40 +1157,50 @@ pub fn mmap(hint: u64, len: u64, prot: u64) -> Result<u64, &'static str> {
 /// give back the page-table frames the range no longer needs (`reclaim_tables`).
 pub fn munmap(addr: u64, len: u64) -> Result<(), &'static str> {
     let (start, end) = window_range(addr, len)?;
-    let p = pcb();
+    let s = sched();
+    let cur = s.current;
+    let p = &mut s.slots[cur];
     let old = p.vmas;
     if !p.vmas.remove(start, end) {
         return Err("mmap: area table full");
     }
+    let pml4 = p.pml4;
+    let mut changed = false;
     for v in old.as_slice() {
         let (lo, hi) = (v.start.max(start), v.end.min(end));
         let mut page = lo;
         while page < hi {
             // SAFETY: the process's own PML4 is active (syscall context).
-            if let Some(pte) = unsafe { leaf_slot(p.pml4, page) } {
+            if let Some(pte) = unsafe { leaf_slot(pml4, page) } {
                 let e = unsafe { *pte };
                 if e & PRESENT != 0 {
-                    // Shared (forked) frames only lose one owner.
+                    // Shared (forked) frames only lose one owner. Frames are
+                    // freed before the shootdown but cannot be reused while
+                    // this CPU holds the BKL; the shootdown runs before the
+                    // BKL is released.
                     frames::release(e & PTE_ADDR);
                     unsafe { *pte = 0 };
                     unsafe {
                         asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags))
                     };
+                    changed = true;
                 }
             }
             page += 0x1000;
         }
     }
     // SAFETY: the process's own PML4 is active (syscall context).
-    if unsafe { reclaim_tables(p.pml4, start, end) } {
+    if unsafe { reclaim_tables(pml4, start, end) } {
         // Freed PT/PD/PDPT frames may still be named by cached paging-structure
         // entries (PDE/PDPTE caches), which a per-page `invlpg` of the leaves
         // does not reliably drop for ranges whose leaves were never present.
         // A frame reused as anything else would then be walked as a table, so
         // flush everything (CR3 reload) before this call returns.
-        unsafe {
-            asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack, preserves_flags))
-        };
+        changed = true;
+    }
+    sync_group_fields(s, cur);
+    if changed {
+        crate::percpu::tlb_shootdown();
     }
     Ok(())
 }
@@ -1075,13 +1268,17 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> Result<(), &'static str> {
         return Err("mprotect: unsupported protection");
     }
     let (start, end) = window_range(addr, len)?;
-    let p = pcb();
+    let s = sched();
+    let cur = s.current;
+    let p = &mut s.slots[cur];
     if !p.vmas.protect(start, end, prot) {
         return Err("mprotect: range not mapped or area table full");
     }
+    let pml4 = p.pml4;
+    let mut changed = false;
     let mut page = start;
     while page < end {
-        if let Some(pte) = unsafe { leaf_slot(p.pml4, page) } {
+        if let Some(pte) = unsafe { leaf_slot(pml4, page) } {
             let e = unsafe { *pte };
             if e & PRESENT != 0 {
                 let new = if prot & PROT_WRITE == 0 {
@@ -1104,10 +1301,15 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> Result<(), &'static str> {
                     unsafe {
                         asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags))
                     };
+                    changed = true;
                 }
             }
         }
         page += 0x1000;
+    }
+    sync_group_fields(s, cur);
+    if changed {
+        crate::percpu::tlb_shootdown();
     }
     Ok(())
 }
@@ -1115,14 +1317,24 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> Result<(), &'static str> {
 /// Open a shared-memory object for the caller (`SYS_SHM_OPEN`); the syscall
 /// layer has already validated the name/flags.
 pub fn shm_open(name: &[u8], size: u64, flags: u64) -> Option<u64> {
-    let p = pcb();
-    crate::shm::open(name, size, flags, &mut p.shm)
+    let s = sched();
+    let cur = s.current;
+    let r = crate::shm::open(name, size, flags, &mut s.slots[cur].shm);
+    if r.is_some() {
+        sync_group_fields(s, cur);
+    }
+    r
 }
 
 /// Close one of the caller's shared-memory handles.
 pub fn shm_close(id: u64) -> bool {
-    let p = pcb();
-    crate::shm::close(&mut p.shm, id)
+    let s = sched();
+    let cur = s.current;
+    let ok = crate::shm::close(&mut s.slots[cur].shm, id);
+    if ok {
+        sync_group_fields(s, cur);
+    }
+    ok
 }
 
 /// Clear + release the first `mapped` mappings starting at `start` (shm_map
@@ -1146,10 +1358,10 @@ fn shm_unmap_pages(pml4: u64, start: u64, mapped: usize, span: usize) {
         }
     }
     // SAFETY: the caller's own PML4 is active in syscall context.
-    if span > 0 && unsafe { reclaim_tables(pml4, start, start + span as u64 * PAGE_SIZE) } {
-        unsafe {
-            asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack, preserves_flags))
-        };
+    let reclaimed =
+        span > 0 && unsafe { reclaim_tables(pml4, start, start + span as u64 * PAGE_SIZE) };
+    if mapped > 0 || reclaimed {
+        crate::percpu::tlb_shootdown();
     }
 }
 
@@ -1158,11 +1370,13 @@ fn shm_unmap_pages(pml4: u64, start: u64, mapped: usize, span: usize) {
 /// `frames::share` + `map_user` (RW, NX, user). All-or-nothing: a failure
 /// unmaps and releases everything and leaves the VMA table unchanged.
 pub fn shm_map(id: u64, hint: u64) -> Result<u64, &'static str> {
-    let p = pcb();
+    let avoid = fb_avoid();
+    let s = sched();
+    let cur = s.current;
+    let p = &mut s.slots[cur];
     let oi = crate::shm::object_of(&p.shm, id).ok_or("shm: handle not open")?;
     let pages = crate::shm::pages(oi).ok_or("shm: bad object")?;
     let len = pages as u64 * PAGE_SIZE;
-    let avoid = fb_avoid();
     if p.vmas.total() + len > MMAP_MAX_BYTES {
         return Err("mmap: per-process limit reached");
     }
@@ -1206,6 +1420,7 @@ pub fn shm_map(id: u64, hint: u64) -> Result<u64, &'static str> {
         shm_unmap_pages(p.pml4, start, pages, pages);
         return Err("shm: area table full");
     }
+    sync_group_fields(s, cur);
     Ok(start)
 }
 
@@ -1242,6 +1457,9 @@ unsafe fn cow_break(root: u64, va: u64) -> Result<bool, &'static str> {
     }
     let page = va & !0xfff;
     asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags));
+    // The address space may be running on another CPU (threads): drop stale
+    // translations before the old frame can be reused after the BKL opens.
+    crate::percpu::tlb_shootdown();
     Ok(true)
 }
 
@@ -1401,7 +1619,26 @@ pub unsafe fn try_demand_page(
         if p.pml4 == 0 {
             return Ok(false);
         }
-        return cow_break(p.pml4, read_cr2());
+        let root = p.pml4;
+        let va = read_cr2();
+        match cow_break(root, va) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(e) => return Err(e),
+        }
+        // A sibling thread on another CPU may have broken the same CoW page
+        // (or mapped it writable) after this CPU cached the old read-only
+        // translation: the PTE is now writable, so flush the stale entry and
+        // retry instead of treating it as a protection fault.
+        if let Some(pte) = leaf_slot(root, va) {
+            let e = *pte;
+            if e & (PRESENT | USER | WRITABLE) == (PRESENT | USER | WRITABLE) {
+                let page = va & !0xfff;
+                asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags));
+                return Ok(true);
+            }
+        }
+        return Ok(false);
     }
     // Not-present faults are demand candidates; address 0 and anything
     // outside the heap, stack and mmap areas stay fatal.
@@ -1414,6 +1651,15 @@ pub unsafe fn try_demand_page(
         return Ok(false);
     }
     let page = cr2 & !0xfff;
+    // Another thread of the same address space may have mapped the page after
+    // this CPU took the not-present fault (both faults serialize on the BKL):
+    // flush any stale translation and retry.
+    if let Some(pte) = leaf_slot(p.pml4, page) {
+        if *pte & PRESENT != 0 {
+            asm!("invlpg [{0}]", in(reg) page, options(nostack, preserves_flags));
+            return Ok(true);
+        }
+    }
     let heap = cr2 >= p.heap_base && cr2 < p.brk;
     // Any page in the stack growth window may fault in out of order (a large
     // stack frame touched from its low end can skip pages that were not part
@@ -1851,7 +2097,7 @@ pub fn run(paths: &[&str]) {
     let first = (0..MAX_PROCS)
         .find(|&i| sched().slots[i].state == State::Runnable)
         .expect("process: no runnable slot after load");
-    let (pml4, frame) = {
+    let (pml4, frame, fs_base) = {
         let s = sched();
         s.current = first;
         // The batch is the console foreground group, but the kernel shell has
@@ -1863,11 +2109,15 @@ pub fn run(paths: &[&str]) {
         s.slots[first].state = State::Running;
         s.slots[first].on_cpu = crate::percpu::this_index() as u8;
         crate::gdt::set_rsp0(stack_top(first));
-        (s.slots[first].pml4, s.slots[first].frame_rsp)
+        (
+            s.slots[first].pml4,
+            s.slots[first].frame_rsp,
+            s.slots[first].fs_base,
+        )
     };
     // `scheduler_start` gives the BKL up (this CPU becomes an ordinary
     // worker) right before it enters ring 3.
-    unsafe { scheduler_start(pml4, frame) };
+    unsafe { scheduler_start(pml4, frame, fs_base) };
     // scheduler_start returns only after finish_scheduler's cleanup restored
     // the shell context and reset every slot to Free. Every batch process
     // is dead (it had no parent, so it never became a Zombie); its status
@@ -2001,6 +2251,16 @@ fn load(
     };
     let p = &mut sched().slots[slot];
     p.pid = pid;
+    p.tid = pid;
+    p.leader_slot = slot as u8;
+    p.fs_base = 0;
+    p.exec_kill = false;
+    p.group_exit = false;
+    p.group_exit_code = 0;
+    p.futex_armed = false;
+    p.futex_key = 0;
+    p.futex_deadline = 0;
+    p.futex_result = 0;
     p.comm = comm_from_path(path);
     p.ppid = ppid;
     p.pgid = match pgid {
@@ -2164,20 +2424,31 @@ fn proc_info_of(p: &Process) -> ProcInfo {
 }
 
 /// `/proc/<pid>`: a live process (Stopped included; Zombie/Dead are not alive).
+/// Prefers the thread-group leader; if the leader exited early (`LeaderExited`)
+/// the first live sibling represents the process.
 pub fn proc_info(pid: u64) -> Option<ProcInfo> {
-    sched()
-        .slots
-        .iter()
-        .find(|p| p.state.is_alive() && p.pid == pid)
-        .map(proc_info_of)
+    let s = sched();
+    let mut fallback = None;
+    for (i, p) in s.slots.iter().enumerate() {
+        if p.state.is_alive() && p.pid == pid {
+            if p.leader_slot as usize == i {
+                return Some(proc_info_of(p));
+            }
+            if fallback.is_none() {
+                fallback = Some(proc_info_of(p));
+            }
+        }
+    }
+    fallback
 }
 
 /// Fill `out` with every live process (a fixed snapshot, no allocation) and
-/// return the count.
+/// return the count. Threads are not separate processes: only each group's
+/// leader slot is listed (a process whose leader exited early is omitted).
 pub fn proc_snapshot(out: &mut [ProcInfo; MAX_PROCS]) -> usize {
     let mut n = 0;
-    for p in sched().slots.iter() {
-        if p.state.is_alive() && n < MAX_PROCS {
+    for (i, p) in sched().slots.iter().enumerate() {
+        if p.leader_slot as usize == i && p.state.is_alive() && n < MAX_PROCS {
             out[n] = proc_info_of(p);
             n += 1;
         }
@@ -2192,7 +2463,10 @@ pub fn cwd() -> Cwd {
 
 /// `SYS_CHDIR` back end: `cwd` is an already resolved, existing directory.
 pub fn set_cwd(cwd: Cwd) {
-    pcb().cwd = cwd;
+    let s = sched();
+    let cur = s.current;
+    s.slots[cur].cwd = cwd;
+    sync_group_fields(s, cur);
 }
 
 /// The running process's environment table (a shared reference into the
@@ -2206,7 +2480,13 @@ pub fn env_ref() -> &'static kcore::env::EnvTable {
 /// The bool is the table's own accept/refuse (bad name, over-long value,
 /// missing delete, full table).
 pub fn env_set(name: &[u8], value: &[u8]) -> bool {
-    pcb().env.set(name, value)
+    let s = sched();
+    let cur = s.current;
+    let ok = s.slots[cur].env.set(name, value);
+    if ok {
+        sync_group_env(s, cur);
+    }
+    ok
 }
 
 /// Write a fresh user-mode `iretq` frame at `frame`: every register zero
@@ -2225,11 +2505,53 @@ unsafe fn init_user_frame(frame: *mut InterruptFrame, entry: u64, user_rsp: u64,
     (*frame).ss = USER_DATA_SEL as u64 | 3;
 }
 
+/// Outcome of `SYS_EXEC`: completed (frame rewritten), failed (caller
+/// untouched), or the process was multithreaded and the other threads were
+/// asked to terminate — the syscall layer rewinds `rip` and blocks in
+/// `Wait::Exec`, and `exec` runs again single-threaded on wakeup.
+pub enum ExecOutcome {
+    Done,
+    Failed,
+    Wait,
+}
+
+/// Ask every other live thread of `cur`'s process to terminate (for `exec`).
+/// Blocked/Stopped siblings become Runnable so they reach the safe point and
+/// see `exec_kill`; a Running sibling on another CPU gets a reschedule IPI.
+/// The caller itself is not marked.
+fn begin_exec_kill(s: &mut Sched, cur: usize) {
+    let pid = s.slots[cur].pid;
+    let me = crate::percpu::this_index();
+    for j in 0..MAX_PROCS {
+        if j == cur {
+            continue;
+        }
+        let q = &mut s.slots[j];
+        if q.pid != pid || !q.state.is_alive() {
+            continue;
+        }
+        q.exec_kill = true;
+        match q.state {
+            State::Blocked(_) => q.state = State::Runnable,
+            State::Stopped => {
+                q.state = State::Runnable;
+                q.stop_sig = 0;
+            }
+            State::Running if q.on_cpu != NO_CPU && q.on_cpu as usize != me => {
+                crate::percpu::cpu_at(q.on_cpu as usize)
+                    .kick
+                    .store(true, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// `SYS_EXEC` back end: replace the calling process's image with `path`
 /// (already resolved; `argv` copied and limit-checked by the syscall layer).
-/// Returns false, with the caller completely untouched, when anything fails;
-/// on true the syscall frame at `frame` has been rewritten to start the new
-/// image (`init_user_frame`) and the caller just resumes it.
+/// Returns `Failed`, with the caller completely untouched, when anything
+/// fails; on `Done` the syscall frame at `frame` has been rewritten to start
+/// the new image (`init_user_frame`) and the caller just resumes it.
 ///
 /// Phase 1 builds a complete new user address space (new PML4, ELF segments,
 /// stack with argv, framebuffer leaf) without touching the process: the
@@ -2266,15 +2588,34 @@ unsafe fn init_user_frame(frame: *mut InterruptFrame, entry: u64, user_rsp: u64,
 /// calls `close_on_exec` only after it returns true, with the same syscall
 /// context and no borrow live (invariant 12), and a failed exec never
 /// reaches that point.
-pub fn exec(frame: *mut InterruptFrame, path: &str, argv: &[&[u8]]) -> bool {
+pub fn exec(frame: *mut InterruptFrame, path: &str, argv: &[&[u8]]) -> ExecOutcome {
+    let s = sched();
+    let cur = s.current;
+    if cur >= MAX_PROCS {
+        return ExecOutcome::Failed;
+    }
+    if group_has_other_alive(s, cur) {
+        // Validate the ELF first so a bad path leaves the whole process
+        // untouched; after the siblings terminate the syscall restarts and
+        // builds the address space single-threaded.
+        let Some(mut file) = ElfFile::open(path) else {
+            return ExecOutcome::Failed;
+        };
+        if file.parse().is_err() {
+            return ExecOutcome::Failed;
+        }
+        drop(file);
+        begin_exec_kill(s, cur);
+        return ExecOutcome::Wait;
+    }
     let Some(mut file) = ElfFile::open(path) else {
-        return false;
+        return ExecOutcome::Failed;
     };
     let Ok(img) = file.parse() else {
-        return false;
+        return ExecOutcome::Failed;
     };
     let Some(new_pml4) = new_user_pml4() else {
-        return false;
+        return ExecOutcome::Failed;
     };
     let (fb_addr, fb_size) = {
         let s = sched();
@@ -2282,19 +2623,24 @@ pub fn exec(frame: *mut InterruptFrame, path: &str, argv: &[&[u8]]) -> bool {
     };
     if unsafe { build_user_as(new_pml4, &img, &mut file, fb_addr, fb_size) }.is_err() {
         unsafe { destroy(new_pml4) };
-        return false;
+        return ExecOutcome::Failed;
     }
     let user_rsp = match unsafe { write_user_args(new_pml4, argv) } {
         Ok(v) => v,
         Err(_) => {
             unsafe { destroy(new_pml4) };
-            return false;
+            return ExecOutcome::Failed;
         }
     };
 
-    // Phase 2: no failure past this point.
+    // Phase 2: no failure past this point. Update the caller's slot and
+    // replicate the process-wide fields to the leader slot (which may be
+    // LeaderExited if a non-leader thread called exec) and any sibling
+    // LeaderExited/Dead slots are not used for shared state.
     let old_pml4 = {
-        let p = pcb();
+        let s = sched();
+        let cur = s.current;
+        let p = &mut s.slots[cur];
         let old = p.pml4;
         p.pml4 = new_pml4;
         p.comm = comm_from_path(path);
@@ -2308,14 +2654,18 @@ pub fn exec(frame: *mut InterruptFrame, path: &str, argv: &[&[u8]]) -> bool {
         p.poll_deadline = 0;
         p.poll_armed = false;
         p.sig.on_exec();
+        p.fs_base = 0;
+        p.exec_kill = false;
+        sync_group_fields(s, cur);
         old
     };
     unsafe {
+        write_fs_base(0);
         asm!("mov cr3, {0}", in(reg) new_pml4, options(nostack));
         destroy(old_pml4);
         init_user_frame(frame, img.entry, user_rsp, argv.len());
     }
-    true
+    ExecOutcome::Done
 }
 
 /// Allocate a zeroed page-table frame for the child.
@@ -2420,10 +2770,33 @@ unsafe fn fork_mark_parent(root: u64, level: u32) {
 pub fn fork(frame: *const InterruptFrame) -> u64 {
     const FAIL: u64 = u64::MAX;
     reap_dead();
+    {
+        let s = sched();
+        if s.current >= MAX_PROCS || group_has_other_alive(s, s.current) {
+            // A multithreaded process cannot fork: only the calling thread
+            // would be duplicated while the shared mm/fd/signal state is
+            // process-wide (POSIX-fork-of-threads semantics are out of scope).
+            return FAIL;
+        }
+    }
     let Some(slot) = sched().slots.iter().position(|p| p.state == State::Free) else {
         return FAIL;
     };
-    let (ppid, pgid, sid, ctty, parent_pml4, heap_base, brk, stack_low, vmas, cwd, env, comm) = {
+    let (
+        ppid,
+        pgid,
+        sid,
+        ctty,
+        parent_pml4,
+        heap_base,
+        brk,
+        stack_low,
+        vmas,
+        cwd,
+        env,
+        comm,
+        fs_base,
+    ) = {
         let p = pcb();
         (
             p.pid,
@@ -2438,6 +2811,7 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
             p.cwd,
             p.env,
             p.comm,
+            p.fs_base,
         )
     };
     let child_pml4 = match unsafe { fork_tables(parent_pml4) } {
@@ -2471,6 +2845,16 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
     };
     let c = &mut sched().slots[slot];
     c.pid = pid;
+    c.tid = pid;
+    c.leader_slot = slot as u8;
+    c.fs_base = fs_base;
+    c.exec_kill = false;
+    c.group_exit = false;
+    c.group_exit_code = 0;
+    c.futex_armed = false;
+    c.futex_key = 0;
+    c.futex_deadline = 0;
+    c.futex_result = 0;
     c.comm = comm;
     c.ppid = ppid;
     c.pgid = pgid;
@@ -2506,6 +2890,285 @@ pub fn fork(frame: *const InterruptFrame) -> u64 {
         asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack, preserves_flags));
     }
     pid
+}
+
+/// `SYS_CLONE` back end: create a new thread in the caller's process. The
+/// new slot shares the address space (same PML4), fd table (shared core),
+/// signal dispositions, cwd/env/shm handles, process identity (`pid`), group
+/// and session; it gets its own kernel stack, tid, TLS base (0) and signal
+/// mask (inherited from the caller, pending cleared). Returns the new tid or
+/// `None` (bad arguments, no free slot, OOM, or a group already exiting).
+pub fn clone_thread(entry: u64, arg: u64, user_sp: u64) -> Option<u64> {
+    if !kcore::thread::clone_args_valid(entry, user_sp) {
+        return None;
+    }
+    reap_dead();
+    let slot = {
+        let s = sched();
+        let cur = s.current;
+        if cur >= MAX_PROCS {
+            return None;
+        }
+        let leader = s.slots[cur].leader_slot as usize;
+        if leader >= MAX_PROCS || s.slots[leader].group_exit {
+            return None;
+        }
+        s.slots.iter().position(|p| p.state == State::Free)?
+    };
+    let kstack = match unsafe { map_slot_kstack(slot) } {
+        Ok(f) => f,
+        Err(_) => return None,
+    };
+    // Synthetic ring-3 frame: entry(rdi = arg) with rsp = stack_top.
+    let frame =
+        (stack_top(slot) - core::mem::size_of::<InterruptFrame>() as u64) as *mut InterruptFrame;
+    unsafe {
+        core::ptr::write_bytes(frame as *mut u8, 0, core::mem::size_of::<InterruptFrame>());
+        (*frame).regs.rdi = arg;
+        (*frame).rip = entry;
+        (*frame).cs = USER_CODE_SEL as u64 | 3;
+        (*frame).rflags = 0x202;
+        (*frame).rsp = user_sp;
+        (*frame).ss = USER_DATA_SEL as u64 | 3;
+    }
+    let tid = {
+        let s = sched();
+        let t = s.next_pid;
+        s.next_pid += 1;
+        t
+    };
+    let s = sched();
+    let cur = s.current;
+    if cur >= MAX_PROCS {
+        unsafe {
+            unmap_stack_pages(stack_top(slot), &kstack, KERNEL_STACK_PAGES as usize);
+        }
+        return None;
+    }
+    let pid = s.slots[cur].pid;
+    let leader = s.slots[cur].leader_slot;
+    let pml4 = s.slots[cur].pml4;
+    let heap_base = s.slots[cur].heap_base;
+    let brk = s.slots[cur].brk;
+    let stack_low = s.slots[cur].stack_low;
+    let vmas = s.slots[cur].vmas;
+    let shm = s.slots[cur].shm;
+    let cwd = s.slots[cur].cwd;
+    let env = s.slots[cur].env;
+    let comm = s.slots[cur].comm;
+    let ppid = s.slots[cur].ppid;
+    let pgid = s.slots[cur].pgid;
+    let sid = s.slots[cur].sid;
+    let ctty = s.slots[cur].ctty;
+    let alarm_deadline = s.slots[cur].alarm_deadline;
+    let mut sig = s.slots[cur].sig;
+    sig.pending = 0;
+    let fds = s.slots[cur].fds.share();
+    let c = &mut s.slots[slot];
+    c.state = State::Runnable;
+    c.pid = pid;
+    c.tid = tid;
+    c.leader_slot = leader;
+    c.fs_base = 0;
+    c.comm = comm;
+    c.ppid = ppid;
+    c.pgid = pgid;
+    c.sid = sid;
+    c.ctty = ctty;
+    c.exit_code = 0;
+    c.pml4 = pml4;
+    c.fds = fds;
+    c.heap_base = heap_base;
+    c.brk = brk;
+    c.stack_low = stack_low;
+    c.vmas = vmas;
+    c.shm = shm;
+    c.wait_any = WaitAny::new();
+    c.alarm_deadline = alarm_deadline;
+    c.poll_deadline = 0;
+    c.poll_armed = false;
+    c.kstack = kstack;
+    c.kstack_mapped = true;
+    c.frame_rsp = frame as u64;
+    c.sig = sig;
+    c.stop_sig = 0;
+    c.notified_stop = false;
+    c.notified_cont = false;
+    c.cwd = cwd;
+    c.env = env;
+    c.on_cpu = NO_CPU;
+    c.exec_kill = false;
+    c.group_exit = false;
+    c.group_exit_code = 0;
+    c.futex_armed = false;
+    c.futex_key = 0;
+    c.futex_deadline = 0;
+    c.futex_result = 0;
+    Some(tid)
+}
+
+/// `SYS_SET_TLS`: set the calling thread's FS base and remember it in the
+/// slot for the next context switch. `base` must be below `USER_TOP`.
+pub fn set_tls(base: u64) -> bool {
+    if !kcore::thread::tls_base_valid(base) {
+        return false;
+    }
+    let s = sched();
+    let cur = s.current;
+    if cur >= MAX_PROCS || !s.slots[cur].state.is_alive() {
+        return false;
+    }
+    s.slots[cur].fs_base = base;
+    // SAFETY: ring 0 with the BKL held; base is a canonical user address.
+    unsafe { write_fs_base(base) };
+    true
+}
+
+/// Outcome of `SYS_FUTEX`'s core: a completed result (0, woken count, -1 or
+/// `FUTEX_TIMEOUT`) or block the caller as `Wait::Futex` (the syscall layer
+/// rewinds `rip` and restarts it on wakeup).
+pub enum FutexOutcome {
+    Done(u64),
+    Block,
+}
+
+/// `SYS_FUTEX` core: WAIT on / WAKE a 32-bit user word keyed by its physical
+/// address (so mappings of the same shared frame match across processes).
+/// The word must be present and readable (no demand paging) and fit in one
+/// page. All state is in the caller's `Process` fields (16-slot static table;
+/// no heap). A restarted WAIT reads the stored result/deadline instead of
+/// re-checking the user word.
+pub fn futex(uaddr: u64, op: u64, val: u64, timeout_ms: u64) -> FutexOutcome {
+    const ERR: u64 = u64::MAX;
+    if !kcore::thread::futex_op_valid(op) || !kcore::thread::futex_addr_valid(uaddr) {
+        return FutexOutcome::Done(ERR);
+    }
+    let s = sched();
+    let cur = s.current;
+    if cur >= MAX_PROCS || !s.slots[cur].state.is_alive() {
+        return FutexOutcome::Done(ERR);
+    }
+    if op == FUTEX_WAIT && s.slots[cur].futex_armed {
+        let r = s.slots[cur].futex_result;
+        if r == 1 {
+            s.slots[cur].futex_armed = false;
+            return FutexOutcome::Done(0);
+        }
+        if r == 2 {
+            s.slots[cur].futex_armed = false;
+            return FutexOutcome::Done(FUTEX_TIMEOUT as u64);
+        }
+        // A signal interrupted the wait: the deadline survives the restart.
+        let deadline = s.slots[cur].futex_deadline;
+        if deadline != 0 && crate::timer::ticks() >= deadline {
+            s.slots[cur].futex_armed = false;
+            return FutexOutcome::Done(FUTEX_TIMEOUT as u64);
+        }
+        return FutexOutcome::Block;
+    }
+    // Physical key of the word (translate_user requires a present USER page).
+    let cr3 = current_cr3();
+    let Some(phys) = (unsafe { translate_user(cr3, uaddr, false) }) else {
+        return FutexOutcome::Done(ERR);
+    };
+    match op {
+        FUTEX_WAIT => {
+            if val > u32::MAX as u64 {
+                return FutexOutcome::Done(ERR);
+            }
+            let mut b = [0u8; 4];
+            if copy_from_user(&mut b, uaddr).is_err() {
+                return FutexOutcome::Done(ERR);
+            }
+            if kcore::thread::futex_word_matches(&b, val) != Some(true) {
+                return FutexOutcome::Done(ERR);
+            }
+            let deadline = if timeout_ms == 0 {
+                0
+            } else {
+                let now = crate::timer::ticks();
+                let ticks = timeout_ms.saturating_mul(crate::timer::HZ).div_ceil(1000);
+                now.saturating_add(ticks.max(1))
+            };
+            let p = &mut s.slots[cur];
+            p.futex_armed = true;
+            p.futex_key = phys;
+            p.futex_deadline = deadline;
+            p.futex_result = 0;
+            FutexOutcome::Block
+        }
+        FUTEX_WAKE => {
+            if val > u32::MAX as u64 {
+                return FutexOutcome::Done(ERR);
+            }
+            let want = val;
+            let mut woken = 0u64;
+            for i in 0..MAX_PROCS {
+                if woken >= want {
+                    break;
+                }
+                let p = &mut s.slots[i];
+                if p.futex_armed && p.futex_result == 0 && p.futex_key == phys && p.state.is_alive()
+                {
+                    p.futex_result = 1;
+                    if matches!(p.state, State::Blocked(Wait::Futex)) {
+                        p.state = State::Runnable;
+                    }
+                    woken += 1;
+                }
+            }
+            FutexOutcome::Done(woken)
+        }
+        _ => FutexOutcome::Done(ERR),
+    }
+}
+
+/// `begin_group_exit`: mark the leader slot so every live thread terminates
+/// at its next safe point with `code`; wake Blocked/Stopped siblings and kick
+/// Running siblings on other CPUs. Called with the BKL held.
+fn begin_group_exit(s: &mut Sched, cur: usize, code: u64) {
+    let leader = s.slots[cur].leader_slot as usize;
+    if leader >= MAX_PROCS {
+        return;
+    }
+    let masked = code & !(STOP_TAG | CONT_TAG);
+    s.slots[leader].group_exit = true;
+    s.slots[leader].group_exit_code = masked;
+    let pid = s.slots[cur].pid;
+    let me = crate::percpu::this_index();
+    for j in 0..MAX_PROCS {
+        if j == cur {
+            continue;
+        }
+        let q = &mut s.slots[j];
+        if q.pid != pid || !q.state.is_alive() {
+            continue;
+        }
+        match q.state {
+            State::Blocked(_) => q.state = State::Runnable,
+            State::Stopped => {
+                q.state = State::Runnable;
+                q.stop_sig = 0;
+            }
+            State::Running if q.on_cpu != NO_CPU && q.on_cpu as usize != me => {
+                crate::percpu::cpu_at(q.on_cpu as usize)
+                    .kick
+                    .store(true, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `SYS_EXIT_GROUP` back end: mark every thread of the caller's process for
+/// termination with `code`; the syscall layer then returns `Flow::Exit(code)`
+/// for the calling thread itself.
+pub fn prepare_exit_group(code: u64) {
+    let s = sched();
+    let cur = s.current;
+    if cur < MAX_PROCS {
+        begin_group_exit(s, cur, code);
+    }
 }
 
 /// `SYS_GETPID`.
@@ -2582,11 +3245,19 @@ unsafe fn unmap_stack_pages(top: u64, frames: &[u64; KERNEL_STACK_PAGES as usize
 /// use (see `wait_child`, `reap_dead` and `cleanup_all_dead` for why each
 /// caller satisfies that). `pid` and `ppid` are cleared; `exit_code` is kept.
 unsafe fn destroy_slot(slot: usize) {
-    let (pml4, frames, mapped) = {
+    let (is_leader, pml4, frames, mapped) = {
         let p = &sched().slots[slot];
-        (p.pml4, p.kstack, p.kstack_mapped)
+        (
+            p.leader_slot as usize == slot,
+            p.pml4,
+            p.kstack,
+            p.kstack_mapped,
+        )
     };
-    if pml4 != 0 {
+    // Shared process resources (address space, shm handles) belong to the
+    // leader slot only. A non-leader thread slot owns just its kernel stack
+    // and its FdTable handle (which only decrements the shared core's count).
+    if is_leader && pml4 != 0 {
         destroy(pml4);
     }
     if mapped {
@@ -2599,17 +3270,24 @@ unsafe fn destroy_slot(slot: usize) {
     // never an interrupt handler).
     let fds = core::mem::replace(&mut sched().slots[slot].fds, FdTable::new());
     drop(fds);
-    let mut shm = core::mem::replace(
-        &mut sched().slots[slot].shm,
-        [0; crate::shm::MAX_SHM_HANDLES],
-    );
-    crate::shm::release_handles(&mut shm);
+    if is_leader {
+        let mut shm = core::mem::replace(
+            &mut sched().slots[slot].shm,
+            [0; crate::shm::MAX_SHM_HANDLES],
+        );
+        crate::shm::release_handles(&mut shm);
+    } else {
+        sched().slots[slot].shm = [0; crate::shm::MAX_SHM_HANDLES];
+    }
     let p = &mut sched().slots[slot];
     p.state = State::Free;
     p.pml4 = 0;
     p.kstack_mapped = false;
     p.frame_rsp = 0;
     p.pid = 0;
+    p.tid = 0;
+    p.leader_slot = NO_LEADER;
+    p.fs_base = 0;
     p.comm = [0; COMM_MAX];
     p.ppid = 0;
     p.pgid = 0;
@@ -2629,6 +3307,13 @@ unsafe fn destroy_slot(slot: usize) {
     p.cwd = Cwd::root();
     p.env = kcore::env::EnvTable::new();
     p.sig = SigState::new();
+    p.exec_kill = false;
+    p.group_exit = false;
+    p.group_exit_code = 0;
+    p.futex_armed = false;
+    p.futex_key = 0;
+    p.futex_deadline = 0;
+    p.futex_result = 0;
 }
 
 /// Roll back a partially loaded batch (no slot ever ran).
@@ -2760,10 +3445,10 @@ unsafe fn build_user_as(
 }
 
 extern "sysv64" {
-    /// Save the shell context, switch to the first process's CR3 and iretq
-    /// into its synthetic/saved frame. Returns (via `finish_scheduler`) after
-    /// the last process dies and cleanup has restored the shell context.
-    fn scheduler_start(ucr3: u64, frame_rsp: u64);
+    /// Save the shell context, switch to the first process's CR3/FS base and
+    /// iretq into its synthetic/saved frame. Returns (via `finish_scheduler`)
+    /// after the last process dies and cleanup has restored the shell context.
+    fn scheduler_start(ucr3: u64, frame_rsp: u64, fs_base: u64);
 }
 
 /// Round-robin search for the next Runnable slot after `cur`.
@@ -2784,18 +3469,24 @@ fn pick_next(s: &Sched, cur: usize) -> Option<usize> {
 /// the stub releases the BKL only after it moved off that stack.
 fn activate(next: usize) -> *mut InterruptFrame {
     let me = crate::percpu::this_index();
-    let (pml4, frame_rsp) = {
+    let (pml4, frame_rsp, fs_base) = {
         let s = sched();
+        save_outgoing_fs_base(s);
         s.current = next;
         s.slots[next].state = State::Running;
         s.slots[next].on_cpu = me as u8;
         crate::gdt::set_rsp0(stack_top(next));
-        (s.slots[next].pml4, s.slots[next].frame_rsp)
+        (
+            s.slots[next].pml4,
+            s.slots[next].frame_rsp,
+            s.slots[next].fs_base,
+        )
     };
     crate::percpu::cpu_at(me)
         .idle
         .store(false, Ordering::Relaxed);
     unsafe {
+        write_fs_base(fs_base);
         asm!("mov cr3, {0}", in(reg) pml4, options(nostack));
     }
     frame_rsp as *mut InterruptFrame
@@ -2807,9 +3498,14 @@ fn activate(next: usize) -> *mut InterruptFrame {
 /// stub's `rsp` switch moves off it before the BKL is released.
 fn go_idle() -> *mut InterruptFrame {
     let cpu = crate::percpu::cpu();
-    sched().current = IDLE_CURRENT;
+    {
+        let s = sched();
+        save_outgoing_fs_base(s);
+        s.current = IDLE_CURRENT;
+    }
     cpu.idle.store(true, Ordering::Relaxed);
     unsafe {
+        write_fs_base(0);
         asm!("mov cr3, {0}", in(reg) crate::percpu::kernel_cr3(), options(nostack));
     }
     cpu.idle_frame.load(Ordering::Relaxed) as *mut InterruptFrame
@@ -2967,13 +3663,108 @@ fn post_signal(s: &mut Sched, i: usize, sig: u64) -> bool {
         }
     }
     if continued {
-        if let Some(pi) = parent_slot(s, i) {
-            wake_waiting_parent(s, pi, i);
-            post_signal(s, pi, SIGCHLD);
+        let ppid = s.slots[i].ppid;
+        let cpid = s.slots[i].pid;
+        wake_waiters_for_child(s, ppid, cpid);
+        if ppid != 0 && s.slots.iter().any(|q| q.pid == ppid && q.state.is_alive()) {
+            post_process_signal(s, ppid, SIGCHLD);
         }
         wake_any_child(s);
     }
     true
+}
+
+/// Wake every thread of parent process `ppid` blocked in `wait` for child
+/// `child_pid` (`w == 0` = any child). Returns nothing; the restarted
+/// `wait_child` decides whether the flags report the event.
+fn wake_waiters_for_child(s: &mut Sched, ppid: u64, child_pid: u64) {
+    if ppid == 0 {
+        return;
+    }
+    for j in 0..MAX_PROCS {
+        let p = &mut s.slots[j];
+        if p.pid == ppid && p.state.is_alive() {
+            if let State::Blocked(Wait::Child(w)) = p.state {
+                if w == 0 || w == child_pid {
+                    p.state = State::Runnable;
+                }
+            }
+        }
+    }
+}
+
+/// Post a process-directed signal to thread group `tgid`: choose one live
+/// thread that does not block `sig` (preferring the leader) and post it
+/// there; if every thread blocks it, post to the leader/first live thread so
+/// it stays pending until unblocked. `SIGCONT` continues every stopped thread
+/// of the process. Returns false when no thread is alive.
+fn post_process_signal(s: &mut Sched, tgid: u64, sig: u64) -> bool {
+    let bit = 1u32 << sig;
+    let mut any = false;
+    let mut leader = None;
+    let mut target = None;
+    for i in 0..MAX_PROCS {
+        let p = &s.slots[i];
+        if p.pid != tgid || !p.state.is_alive() {
+            continue;
+        }
+        any = true;
+        let is_leader = p.leader_slot as usize == i;
+        if is_leader {
+            leader = Some(i);
+        }
+        if !p.sig.ignores(sig) && p.sig.blocked & bit == 0 {
+            if is_leader {
+                target = Some(i);
+                break;
+            }
+            if target.is_none() {
+                target = Some(i);
+            }
+        }
+    }
+    if !any {
+        return false;
+    }
+    if sig == SIGCONT {
+        // Continue every stopped thread of the process; a caught SIGCONT is
+        // also delivered to one target (default SIGCONT on running threads is
+        // dropped). The continuation event is reported to the parent once.
+        let mut stopped = [false; MAX_PROCS];
+        let mut any_stopped = false;
+        for i in 0..MAX_PROCS {
+            let p = &s.slots[i];
+            if p.pid == tgid && p.state.is_alive() && p.state == State::Stopped {
+                stopped[i] = true;
+                any_stopped = true;
+            }
+        }
+        let mut reported = false;
+        for i in 0..MAX_PROCS {
+            if stopped[i] {
+                post_signal(s, i, SIGCONT);
+                if reported {
+                    s.slots[i].notified_cont = false;
+                }
+                reported = true;
+            }
+        }
+        if !any_stopped {
+            if let Some(t) = target.or(leader) {
+                if s.slots[t].sig.handler[SIGCONT as usize] != SIG_DFL {
+                    post_signal(s, t, SIGCONT);
+                }
+            }
+        }
+        return true;
+    }
+    let t = target.or(leader).or_else(|| {
+        (0..MAX_PROCS).find(|&i| s.slots[i].pid == tgid && s.slots[i].state.is_alive())
+    });
+    match t {
+        Some(i) => post_signal(s, i, sig),
+        None => false,
+    }
 }
 
 /// A `write` to a pipe with no reader: post `SIGPIPE` to the calling process.
@@ -3011,6 +3802,7 @@ pub fn alarm(seconds: u64) -> u64 {
         let secs = seconds.min(u32::MAX as u64);
         p.alarm_deadline = now.saturating_add(secs.saturating_mul(crate::timer::HZ));
     }
+    sync_group_fields(s, cur);
     remaining
 }
 
@@ -3109,17 +3901,6 @@ pub fn poll_abort() {
     }
 }
 
-/// The live parent slot of `i` (by pid), if any.
-fn parent_slot(s: &Sched, i: usize) -> Option<usize> {
-    let ppid = s.slots[i].ppid;
-    if ppid == 0 {
-        return None;
-    }
-    s.slots
-        .iter()
-        .position(|q| q.pid == ppid && q.state.is_alive())
-}
-
 /// Does process group `pgid` have a member that can still join it? A live
 /// member or a Zombie counts: a shell adds a pipeline's later stages after the
 /// first stage may already have exited (its unreaped Zombie keeps the group
@@ -3192,12 +3973,22 @@ fn wake_stdin_group(s: &mut Sched, kind: TtyKind, pgid: u64) {
     }
 }
 
-/// Post `sig` to every alive member of process group `pgid`.
+/// Post `sig` once to every process (thread group) with a live member in
+/// process group `pgid`.
 fn post_group(s: &mut Sched, pgid: u64, sig: u64) {
+    let mut seen = [0u64; MAX_PROCS];
+    let mut n = 0usize;
     for i in 0..MAX_PROCS {
-        if s.slots[i].pgid == pgid && s.slots[i].state.is_alive() {
-            post_signal(s, i, sig);
+        if s.slots[i].pgid != pgid || !s.slots[i].state.is_alive() {
+            continue;
         }
+        let tgid = s.slots[i].pid;
+        if seen[..n].contains(&tgid) {
+            continue;
+        }
+        seen[n] = tgid;
+        n += 1;
+        post_process_signal(s, tgid, sig);
     }
 }
 
@@ -3273,8 +4064,47 @@ pub fn tty_access_allowed_for(kind: TtyKind) -> bool {
     false
 }
 
-/// Ctrl-C/Ctrl-Z from the keyboard or serial line: post to every alive member
-/// of the console foreground group and flush the pending input (POSIX: the
+/// Post `sig` once per process (thread group) in process group `pgid` whose
+/// shared disposition does not ignore it; true when at least one process was
+/// signalled (the ctrl-key claim test).
+fn post_group_claimed(s: &mut Sched, pgid: u64, sig: u64) -> bool {
+    let mut tgs = [0u64; MAX_PROCS];
+    let mut n = 0usize;
+    for i in 0..MAX_PROCS {
+        if s.slots[i].state.is_alive() && s.slots[i].pgid == pgid {
+            let tgid = s.slots[i].pid;
+            if !tgs[..n].contains(&tgid) {
+                tgs[n] = tgid;
+                n += 1;
+            }
+        }
+    }
+    if n == 0 {
+        return false;
+    }
+    let mut any = false;
+    for t in &tgs[..n] {
+        let ignores = s
+            .slots
+            .iter()
+            .find(|p| p.pid == *t && p.state.is_alive())
+            .map(|p| p.sig.ignores(sig))
+            .unwrap_or(true);
+        if !ignores {
+            any = true;
+        }
+    }
+    if !any {
+        return false;
+    }
+    for t in &tgs[..n] {
+        post_process_signal(s, *t, sig);
+    }
+    true
+}
+
+/// Ctrl-C/Ctrl-Z from the keyboard or serial line: post to every alive process
+/// in the console foreground group and flush the pending input (POSIX: the
 /// line is discarded). Returns false when the key is not claimed: no batch, no
 /// foreground group, Ctrl-Z without job control, no alive member, or every
 /// member ignores the signal (the `etx` caller then queues 0x03 for Ctrl-C).
@@ -3287,28 +4117,8 @@ fn ctrl_key(sig: u64, job_control: bool) -> bool {
         return false;
     }
     let fg = s.tty.fg_pgrp();
-    let mut mask = 0u32;
-    for i in 0..MAX_PROCS {
-        if s.slots[i].state.is_alive() && s.slots[i].pgid == fg {
-            mask |= 1 << i;
-        }
-    }
-    if mask == 0 {
+    if !post_group_claimed(s, fg, sig) {
         return false;
-    }
-    let mut any = false;
-    for i in 0..MAX_PROCS {
-        if mask & (1 << i) != 0 && !s.slots[i].sig.ignores(sig) {
-            any = true;
-        }
-    }
-    if !any {
-        return false;
-    }
-    for i in 0..MAX_PROCS {
-        if mask & (1 << i) != 0 {
-            post_signal(s, i, sig);
-        }
     }
     // A claimed Ctrl-C/Ctrl-Z discards the line in the kernel editor too, not
     // only the bytes still queued in the ring. A partial line must not leak
@@ -3320,7 +4130,7 @@ fn ctrl_key(sig: u64, job_control: bool) -> bool {
 }
 
 /// Ctrl-C/Ctrl-Z on a pty slave input stream: post `sig` to every alive
-/// member of the pty foreground group `fg`. Called by the pty write/read
+/// process in the pty foreground group `fg`. Called by the pty write/read
 /// paths, which read `fg`/`job_control` from the pty tty first (so this helper
 /// touches only `Sched`). Returns false when the key is not claimed (no
 /// batch, no foreground group, job control disabled for Ctrl-Z, no alive
@@ -3333,30 +4143,7 @@ pub fn pty_ctrl_key(fg: u64, job_control: bool, sig: u64, require_job: bool) -> 
     if require_job && !job_control {
         return false;
     }
-    let mut mask = 0u32;
-    for i in 0..MAX_PROCS {
-        if s.slots[i].state.is_alive() && s.slots[i].pgid == fg {
-            mask |= 1 << i;
-        }
-    }
-    if mask == 0 {
-        return false;
-    }
-    let mut any = false;
-    for i in 0..MAX_PROCS {
-        if mask & (1 << i) != 0 && !s.slots[i].sig.ignores(sig) {
-            any = true;
-        }
-    }
-    if !any {
-        return false;
-    }
-    for i in 0..MAX_PROCS {
-        if mask & (1 << i) != 0 {
-            post_signal(s, i, sig);
-        }
-    }
-    true
+    post_group_claimed(s, fg, sig)
 }
 
 /// Ctrl-C: SIGINT to the console foreground group; false means the keyboard
@@ -3394,14 +4181,13 @@ pub fn kill_pid(pid: u64, sig: u64) -> bool {
         }
         return true;
     }
-    match s
-        .slots
-        .iter()
-        .position(|p| p.pid == pid && p.state.is_alive())
-    {
-        Some(i) => sig == 0 || post_signal(s, i, sig),
-        None => false,
+    if !s.slots.iter().any(|p| p.pid == pid && p.state.is_alive()) {
+        return false;
     }
+    if sig == 0 {
+        return true;
+    }
+    post_process_signal(s, pid, sig)
 }
 
 /// `SYS_SETPGID`: move `pid` (0 = caller) into group `pgid` (0 = `pid`). The
@@ -3428,10 +4214,10 @@ pub fn setpgid(pid: u64, pgid: u64) -> bool {
             None => return false,
         }
     };
-    if target != cur && s.slots[target].ppid != me {
+    let target_pid = s.slots[target].pid;
+    if target_pid != me && s.slots[target].ppid != me {
         return false;
     }
-    let target_pid = s.slots[target].pid;
     let target_sid = s.slots[target].sid;
     // POSIX EPERM: a session leader cannot leave its group, and a process in
     // another session (e.g. a child that called setsid) cannot be moved.
@@ -3442,7 +4228,11 @@ pub fn setpgid(pid: u64, pgid: u64) -> bool {
     if newg != target_pid && !pgrp_exists(s, newg) {
         return false;
     }
-    s.slots[target].pgid = newg;
+    for q in s.slots.iter_mut() {
+        if q.pid == target_pid && (q.state.is_alive() || q.state == State::LeaderExited) {
+            q.pgid = newg;
+        }
+    }
     true
 }
 
@@ -3476,13 +4266,17 @@ pub fn setsid() -> bool {
     if cur >= MAX_PROCS {
         return false;
     }
-    let p = &mut s.slots[cur];
-    if p.pgid == p.pid {
+    let pid = s.slots[cur].pid;
+    if s.slots[cur].pgid == pid {
         return false;
     }
-    p.sid = p.pid;
-    p.pgid = p.pid;
-    p.ctty = None;
+    for q in s.slots.iter_mut() {
+        if q.pid == pid && (q.state.is_alive() || q.state == State::LeaderExited) {
+            q.sid = pid;
+            q.pgid = pid;
+            q.ctty = None;
+        }
+    }
     true
 }
 
@@ -3515,12 +4309,19 @@ pub fn sigaction(sig: u64, handler: u64, restorer: u64) -> bool {
     if handler > SIG_IGN && (handler >= USER_TOP || restorer <= SIG_IGN || restorer >= USER_TOP) {
         return false;
     }
-    let st = &mut pcb().sig;
-    st.handler[sig as usize] = handler;
-    st.restorer[sig as usize] = if handler > SIG_IGN { restorer } else { 0 };
-    if st.ignores(sig) {
-        st.pending &= !(1u32 << sig);
+    let s = sched();
+    let cur = s.current;
+    {
+        let st = &mut s.slots[cur].sig;
+        st.handler[sig as usize] = handler;
+        st.restorer[sig as usize] = if handler > SIG_IGN { restorer } else { 0 };
+        if st.ignores(sig) {
+            st.pending &= !(1u32 << sig);
+        }
     }
+    // Dispositions are process-wide (shared by every thread); each thread
+    // keeps its own pending/blocked mask.
+    sync_group_fields(s, cur);
     true
 }
 
@@ -3757,59 +4558,73 @@ pub fn deliver_signals(mut frame: *mut InterruptFrame) -> *mut InterruptFrame {
         {
             return frame;
         }
-        let st = &mut s.slots[cur].sig;
-        if st.pending & (1u32 << SIGKILL) != 0 {
+        let leader = s.slots[cur].leader_slot as usize;
+        if leader < MAX_PROCS && s.slots[leader].group_exit {
+            let code = s.slots[leader].group_exit_code;
+            frame = terminate_current(code);
+            continue;
+        }
+        if s.slots[cur].exec_kill {
             frame = terminate_current(FAULT_STATUS_BASE + SIGKILL);
             continue;
         }
-        let ready = st.pending & !st.blocked;
+        let pending = s.slots[cur].sig.pending;
+        let blocked = s.slots[cur].sig.blocked;
+        if pending & (1u32 << SIGKILL) != 0 {
+            begin_group_exit(s, cur, FAULT_STATUS_BASE + SIGKILL);
+            frame = terminate_current(FAULT_STATUS_BASE + SIGKILL);
+            continue;
+        }
+        let ready = pending & !blocked;
         if ready == 0 {
             return frame;
         }
         let sig = ready.trailing_zeros() as u64;
-        st.pending &= !(1u32 << sig);
-        match st.handler[sig as usize] {
-            _ if st.ignores(sig) => {}
-            SIG_DFL if STOP_SIGNALS & (1u32 << sig) != 0 => {
-                frame = stop_current(frame, sig);
+        s.slots[cur].sig.pending &= !(1u32 << sig);
+        let ignores = s.slots[cur].sig.ignores(sig);
+        let handler = s.slots[cur].sig.handler[sig as usize];
+        if ignores {
+            continue;
+        }
+        if handler == SIG_DFL && STOP_SIGNALS & (1u32 << sig) != 0 {
+            frame = stop_current(frame, sig);
+            continue;
+        }
+        if handler == SIG_DFL && sig == SIGCONT {
+            continue;
+        }
+        if handler == SIG_DFL {
+            // A default-terminating signal kills the whole process (all its
+            // threads), matching POSIX; single-thread behavior is unchanged.
+            begin_group_exit(s, cur, FAULT_STATUS_BASE + sig);
+            frame = terminate_current(FAULT_STATUS_BASE + sig);
+            continue;
+        }
+        match unsafe { setup_handler(frame, sig) } {
+            Ok(()) => return frame,
+            Err(_) => {
+                let s = sched();
+                begin_group_exit(s, cur, SIGFRAME_STATUS);
+                frame = terminate_current(SIGFRAME_STATUS);
+                continue;
             }
-            SIG_DFL if sig == SIGCONT => {} // continue of a running process: discard
-            SIG_DFL => frame = terminate_current(FAULT_STATUS_BASE + sig),
-            _ => match unsafe { setup_handler(frame, sig) } {
-                Ok(()) => return frame,
-                Err(_) => frame = terminate_current(SIGFRAME_STATUS),
-            },
         }
     }
 }
 
-/// Record `code` as the current slot's exit status, then switch to the next
+/// Record `code` as the current thread's exit status, then switch to the next
 /// Runnable slot, or return to the shell when none is left.
 ///
-/// - The exiting process's children are orphaned (`ppid = 0`) and its
-///   Zombie children become Dead (freed by `reap_dead` or, at batch end,
-///   `cleanup_all_dead`).
-/// - With a live parent (Runnable/Running/Blocked, found by pid) the slot
-///   becomes a Zombie and a parent blocked in a matching `wait` is made
-///   Runnable; otherwise the slot is Dead.
-///
-/// Closing the process's file descriptors happens HERE, at exit, not at reap:
-/// the fd table is moved out of the slot and dropped before anything else, so
-/// a pipe's last write end closes (a reader sees EOF while the parent has not
-/// reaped the zombie yet), a dirty writable FAT file is flushed, and readers
-/// or writers blocked on a closed pipe are woken. Every caller reaches this
-/// from ring 3 with IF=0 and no kernel state live: `Flow::Exit` (syscall
-/// epilogue), a ring-3 fault, and `deliver_signals` (acts only on a
-/// ring-3 resume frame; for an IRQ the interrupted code was user code, and
-/// IRQ0/IRQ1 already sent their EOI). So no kernel lock, FAT operation or fd
-/// borrow can be live, and the drop is as safe as in syscall context. A
-/// writable-file flush polls AHCI with interrupts off and can cost lost PIT
-/// ticks; that is acceptable. The dying slot's own kernel stack is still
-/// valid (`schedule` switches away only below).
-///
-/// Nothing else is freed here: the slot's stack is still in use, as
-/// `schedule` may idle on it, and the address space goes at reap
-/// (`destroy_slot`, whose table drop is then an empty no-op).
+/// Threads of one process share `pid`; a non-last thread (`SYS_EXIT`, an
+/// `exec_kill`, or a fatal signal whose group-exit was already recorded)
+/// leaves the process running: the leader slot becomes `LeaderExited` (it
+/// keeps the shared process state) and other threads become `Dead` for
+/// `reap_dead`. When the last live thread exits the process ends: the leader
+/// slot becomes `Zombie` (live parent) or `Dead`, its exit code is the
+/// `exit_group`/fatal code when set and otherwise this thread's code, and the
+/// parent's `wait` is woken. The process-wide shm handles are released once,
+/// at last-thread exit; this thread's FdTable handle is dropped at every
+/// thread exit (the shared core closes only when the last handle goes).
 pub fn terminate_current(code: u64) -> *mut InterruptFrame {
     let cur = sched().current;
     assert!(
@@ -3820,22 +4635,71 @@ pub fn terminate_current(code: u64) -> *mut InterruptFrame {
     // reader.
     sched().tty.clear_raw_deadline();
     // No scheduler borrow may be live across the drop (`wake_pipe` calls
-    // `sched()`).
+    // `sched()`). Dropping the last thread's FdTable handle closes the shared
+    // core and flushes/closes its OpenFiles here, at exit (invariant 12).
     let fds = core::mem::replace(&mut sched().slots[cur].fds, FdTable::new());
     drop(fds);
-    let mut shm = core::mem::replace(
-        &mut sched().slots[cur].shm,
-        [0; crate::shm::MAX_SHM_HANDLES],
-    );
-    crate::shm::release_handles(&mut shm);
     // Exit codes are 62-bit: the top two bits encode `wait` stop/continue
     // events and must never be confused with a real exit, whatever value a
     // program passes to SYS_EXIT.
     let code = code & !(STOP_TAG | CONT_TAG);
+    let (leader, pid, ppid, other_alive, group_exit, group_code) = {
+        let s = sched();
+        let p = &s.slots[cur];
+        let leader = p.leader_slot as usize;
+        let pid = p.pid;
+        let ppid = p.ppid;
+        let other_alive = s
+            .slots
+            .iter()
+            .enumerate()
+            .any(|(j, q)| j != cur && q.pid == pid && q.state.is_alive());
+        let (ge, gc) = if leader < MAX_PROCS {
+            (s.slots[leader].group_exit, s.slots[leader].group_exit_code)
+        } else {
+            (false, 0)
+        };
+        (leader, pid, ppid, other_alive, ge, gc)
+    };
+    if other_alive {
+        let s = sched();
+        if leader == cur {
+            s.slots[cur].state = State::LeaderExited;
+        } else {
+            s.slots[cur].state = State::Dead;
+        }
+        s.slots[cur].on_cpu = NO_CPU;
+        // A sibling waiting in exec restarts as soon as it is the last thread.
+        for j in 0..MAX_PROCS {
+            if j != cur
+                && s.slots[j].pid == pid
+                && matches!(s.slots[j].state, State::Blocked(Wait::Exec))
+            {
+                s.slots[j].state = State::Runnable;
+            }
+        }
+        return schedule(cur);
+    }
+    // Last live thread: the process ends. Release the process-wide shm
+    // handles once (the leader slot holds the replicated handle array) and
+    // clear the alarm.
+    let final_code = kcore::thread::process_exit_code(group_exit, group_code, code);
     {
         let s = sched();
-        let pid = s.slots[cur].pid;
-        let ppid = s.slots[cur].ppid;
+        if leader < MAX_PROCS {
+            let mut shm =
+                core::mem::replace(&mut s.slots[leader].shm, [0; crate::shm::MAX_SHM_HANDLES]);
+            crate::shm::release_handles(&mut shm);
+        }
+        for q in s.slots.iter_mut() {
+            if q.pid == pid {
+                q.shm = [0; crate::shm::MAX_SHM_HANDLES];
+                q.alarm_deadline = 0;
+            }
+        }
+    }
+    {
+        let s = sched();
         // A3: a stopped child must not outlive its parent (no SIGHUP/SIGCONT
         // here). Collected before the ppid links are cut.
         let mut stopped_child = [false; MAX_PROCS];
@@ -3844,42 +4708,48 @@ pub fn terminate_current(code: u64) -> *mut InterruptFrame {
                 stopped_child[i] = true;
             }
         }
-        for (i, q) in s.slots.iter_mut().enumerate() {
-            if i != cur && q.pid != 0 && q.ppid == pid {
+        for q in s.slots.iter_mut() {
+            if q.pid != 0 && q.ppid == pid {
                 q.ppid = 0;
                 if q.state == State::Zombie {
                     q.state = State::Dead;
                 }
             }
         }
-        let parent = if ppid != 0 {
-            s.slots
-                .iter()
-                .position(|q| q.pid == ppid && q.state.is_alive())
-        } else {
-            None
-        };
-        s.slots[cur].exit_code = code;
+        let parent_alive = ppid != 0 && s.slots.iter().any(|q| q.pid == ppid && q.state.is_alive());
         if let Some(k) = s.batch_pid.iter().position(|&b| b == pid && b != 0) {
-            s.batch_code[k] = code;
+            s.batch_code[k] = final_code;
         }
-        match parent {
-            Some(pi) => {
-                s.slots[cur].state = State::Zombie;
-                if let State::Blocked(Wait::Child(w)) = s.slots[pi].state {
-                    if w == 0 || w == pid {
-                        s.slots[pi].state = State::Runnable;
-                    }
-                }
-                // SIGCHLD (default: ignored); a handler wakes a parent that
-                // is blocked elsewhere too (its wait restarts afterwards).
-                post_signal(s, pi, SIGCHLD);
+        if leader < MAX_PROCS {
+            s.slots[leader].exit_code = final_code;
+            s.slots[leader].on_cpu = NO_CPU;
+            if leader != cur {
+                s.slots[leader].state = if parent_alive {
+                    State::Zombie
+                } else {
+                    State::Dead
+                };
             }
-            None => s.slots[cur].state = State::Dead,
+        }
+        if leader == cur {
+            s.slots[cur].exit_code = final_code;
+            s.slots[cur].state = if parent_alive {
+                State::Zombie
+            } else {
+                State::Dead
+            };
+        } else {
+            s.slots[cur].state = State::Dead;
+        }
+        s.slots[cur].on_cpu = NO_CPU;
+        if parent_alive {
+            wake_waiters_for_child(s, ppid, pid);
+            // SIGCHLD (default: ignored); a handler wakes a parent that is
+            // blocked elsewhere too (its wait restarts afterwards).
+            post_process_signal(s, ppid, SIGCHLD);
         }
         // A session leader that controlled the console hangs up its
-        // foreground group once it no longer counts as alive. Posting only
-        // sets bits/wakes; delivery is at each target's safe point.
+        // foreground group once the process no longer counts as alive.
         let sid = s.slots[cur].sid;
         let ctty = s.slots[cur].ctty;
         if sid == pid {
@@ -3958,7 +4828,7 @@ pub fn stop_current(frame: *mut InterruptFrame, sig: u64) -> *mut InterruptFrame
         crate::idt::saved_cs(frame) & 3 == 3,
         "process: stop outside ring 3"
     );
-    let parent = {
+    let (ppid, cpid, parent_alive) = {
         let s = sched();
         {
             let p = &mut s.slots[cur];
@@ -3970,27 +4840,18 @@ pub fn stop_current(frame: *mut InterruptFrame, sig: u64) -> *mut InterruptFrame
             p.notified_cont = false;
             p.on_cpu = NO_CPU;
         }
-        parent_slot(s, cur)
+        let ppid = s.slots[cur].ppid;
+        let cpid = s.slots[cur].pid;
+        let parent_alive = ppid != 0 && s.slots.iter().any(|q| q.pid == ppid && q.state.is_alive());
+        (ppid, cpid, parent_alive)
     };
-    if let Some(pi) = parent {
-        wake_waiting_parent(sched(), pi, cur);
-        post_signal(sched(), pi, SIGCHLD);
+    if parent_alive {
+        let s = sched();
+        wake_waiters_for_child(s, ppid, cpid);
+        post_process_signal(s, ppid, SIGCHLD);
     }
     wake_any_child(sched());
     schedule(cur)
-}
-
-/// Make slot `pi` Runnable when it is blocked in `wait` for slot `child`
-/// (`w == 0` or the child's pid): the caller's own event (exit, stop,
-/// continue) is recorded already, so the restarted `wait_child` decides
-/// whether the flags want to report it.
-fn wake_waiting_parent(s: &mut Sched, pi: usize, child: usize) {
-    let pid = s.slots[child].pid;
-    if let State::Blocked(Wait::Child(w)) = s.slots[pi].state {
-        if w == 0 || w == pid {
-            s.slots[pi].state = State::Runnable;
-        }
-    }
 }
 
 /// Outcome of `wait_child`.
@@ -4572,20 +5433,32 @@ pub fn wake_sleepers() {
             {
                 p.state = State::Runnable;
             }
+            State::Blocked(Wait::Futex)
+                if p.futex_armed && p.futex_deadline != 0 && p.futex_deadline <= now =>
+            {
+                p.futex_result = 2;
+                p.state = State::Runnable;
+            }
             _ => {}
         }
     }
-    // Alarm timers: fire once, clearing the deadline before posting so a
-    // restart/race cannot deliver SIGALRM twice. Triggering before the next
-    // tick is impossible because this runs on every boot-CPU tick under BKL.
+    // Alarm timers: process-wide (replicated deadline). Fire once, clearing
+    // every thread's copy before posting so a restart/race cannot deliver
+    // SIGALRM twice. Triggering before the next tick is impossible because
+    // this runs on every boot-CPU tick under BKL.
     for i in 0..MAX_PROCS {
         let due = {
             let p = &s.slots[i];
             p.alarm_deadline != 0 && p.alarm_deadline <= now
         };
         if due {
-            s.slots[i].alarm_deadline = 0;
-            post_signal(s, i, SIGALRM);
+            let pid = s.slots[i].pid;
+            for q in s.slots.iter_mut() {
+                if q.pid == pid {
+                    q.alarm_deadline = 0;
+                }
+            }
+            post_process_signal(s, pid, SIGALRM);
         }
     }
 }
@@ -4594,7 +5467,19 @@ pub fn wake_sleepers() {
 /// frame RSP, or unwinds to the shell through `finish_scheduler`.
 pub fn kill_current(frame: *const InterruptFrame, vector: u32) -> *mut InterruptFrame {
     crate::exceptions::log_fault(frame, vector, "process: fault");
-    terminate_current(fault_status(vector))
+    terminate_fault(fault_status(vector))
+}
+
+/// Fatal ring-3 fault: a fault kills the whole process (all its threads), so
+/// mark group exit with `code` and terminate the faulting thread. The caller
+/// has already logged the fault (`kill_current` or the page-fault path).
+pub fn terminate_fault(code: u64) -> *mut InterruptFrame {
+    let s = sched();
+    let cur = s.current;
+    if cur < MAX_PROCS {
+        begin_group_exit(s, cur, code);
+    }
+    terminate_current(code)
 }
 
 /// No Runnable slot remains: restore the shell's boot-stack rsp and kernel
@@ -4614,6 +5499,7 @@ pub fn finish_scheduler() -> ! {
     let cr3 = unsafe { (&raw const SHELL_CR3).read() };
     let rsp = unsafe { (&raw const SHELL_RSP).read() };
     unsafe {
+        write_fs_base(0);
         asm!("mov cr3, {0}", in(reg) cr3, options(nostack));
         asm!(
             "mov rsp, {rsp}",
@@ -4681,6 +5567,12 @@ core::arch::global_asm!(
     "    mov es, ax",
     "    mov fs, ax",
     "    mov gs, ax",
+    // Load the first thread's IA32_FS_BASE (rdx) after the selector loads:
+    // in 64-bit mode the TLS base lives in the MSR, not the descriptor.
+    "    mov ecx, 0xc0000100",
+    "    mov rax, rdx",
+    "    shr rdx, 32",
+    "    wrmsr",
     "    mov cr3, rdi",
     "    mov rsp, rsi",
     // The boot CPU becomes an ordinary worker: give the BKL up now that the

@@ -191,7 +191,7 @@ scripts/install-app.sh examples/hello-sdk/target/x86_64-user/release/hello-sdk T
 
 base image の内容と FAT 上の作成順は `image/manifest` が唯一の宣言です。1 行は
 `class in-image-name source` で、class は `kernel` / `app` / `service` / `data` です。
-現在は 160 エントリで、`examples/hello-sdk` は
+現在は 161 エントリで、`examples/hello-sdk` は
 
 ```text
 app       HELLO_SDK.ELF               build/esp/hello-sdk.elf

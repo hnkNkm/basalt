@@ -23,18 +23,18 @@ use common::{
     MAX_POLL_FDS, MAX_WAIT_ANY, MSG_DONTWAIT, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY,
     O_RDWR, O_TRUNC, O_WRONLY, RENAME_REPLACE, SIGFRAME_STATUS, SOCK_DGRAM, SOCK_STREAM,
     SPAWN_PGID_NEW_FG, STDIN_FILENO, SYS_ACCEPT, SYS_ALARM, SYS_BIND, SYS_BRK, SYS_CHDIR,
-    SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2, SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET, SYS_EXEC,
-    SYS_EXIT, SYS_FB_INFO, SYS_FCNTL, SYS_FORK, SYS_FSTATX, SYS_FSYNC, SYS_FS_INFO, SYS_FTRUNCATE,
-    SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID, SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM,
-    SYS_GETSID, SYS_GETSOCKNAME, SYS_INPUT, SYS_IOCTL, SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MKDIR,
-    SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG, SYS_NET_MAC, SYS_OPEN, SYS_PING, SYS_PIPE,
-    SYS_POLL, SYS_POWEROFF, SYS_PTY_OPEN, SYS_READ, SYS_RECVFROM, SYS_RENAME, SYS_RMDIR,
-    SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME, SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN,
-    SYS_SIGACTION, SYS_SIGPROCMASK, SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT,
-    SYS_STATX, SYS_SYNC, SYS_TCGETPGRP, SYS_TCSETPGRP, SYS_TIME, SYS_TRUNCATE, SYS_UNLINK,
-    SYS_UPTIME, SYS_UTIME, SYS_WAIT, SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGKANA,
-    TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSKANA, TIOCSPGRP, UDP_MAX_PAYLOAD,
-    WAIT_ANY_TIMEOUT,
+    SYS_CLONE, SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2, SYS_ENV_DUMP, SYS_ENV_GET, SYS_ENV_SET,
+    SYS_EXEC, SYS_EXIT, SYS_EXIT_GROUP, SYS_FB_INFO, SYS_FCNTL, SYS_FORK, SYS_FSTATX, SYS_FSYNC,
+    SYS_FS_INFO, SYS_FTRUNCATE, SYS_FUTEX, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS, SYS_GETPGID,
+    SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM, SYS_GETSID, SYS_GETSOCKNAME, SYS_INPUT, SYS_IOCTL,
+    SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NET_CONFIG,
+    SYS_NET_MAC, SYS_OPEN, SYS_PING, SYS_PIPE, SYS_POLL, SYS_POWEROFF, SYS_PTY_OPEN, SYS_READ,
+    SYS_RECVFROM, SYS_RENAME, SYS_RMDIR, SYS_SENDTO, SYS_SETPGID, SYS_SETSID, SYS_SETTIME,
+    SYS_SET_TLS, SYS_SHM_CLOSE, SYS_SHM_MAP, SYS_SHM_OPEN, SYS_SIGACTION, SYS_SIGPROCMASK,
+    SYS_SIGRETURN, SYS_SLEEP, SYS_SOCKET, SYS_SPAWN, SYS_STAT, SYS_STATX, SYS_SYNC, SYS_TCGETPGRP,
+    SYS_TCSETPGRP, SYS_TIME, SYS_TRUNCATE, SYS_UNLINK, SYS_UPTIME, SYS_UTIME, SYS_WAIT,
+    SYS_WAIT_ANY, SYS_WRITE, SYS_YIELD, TCGETS, TCSETS, TIOCGKANA, TIOCGPGRP, TIOCGWINSZ,
+    TIOCNOTTY, TIOCSCTTY, TIOCSKANA, TIOCSPGRP, UDP_MAX_PAYLOAD, WAIT_ANY_TIMEOUT,
 };
 use kcore::path::{self, Cwd};
 
@@ -87,8 +87,7 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
         return Flow::Resume;
     }
     if nr == SYS_EXEC {
-        sys_exec(frame);
-        return Flow::Resume;
+        return sys_exec(frame);
     }
     // `sigreturn` replaces the whole frame (every register, rip, rsp), so it
     // also runs before the register borrow. A frame it refuses kills the
@@ -103,6 +102,32 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> Flow {
     let regs = unsafe { &mut (*frame).regs };
     match regs.rax {
         SYS_EXIT => return Flow::Exit(regs.rdi),
+        SYS_EXIT_GROUP => {
+            process::prepare_exit_group(regs.rdi);
+            return Flow::Exit(regs.rdi);
+        }
+        SYS_CLONE => {
+            regs.rax = match process::clone_thread(regs.rdi, regs.rsi, regs.rdx) {
+                Some(tid) => tid,
+                None => SYSCALL_ERR,
+            };
+        }
+        SYS_FUTEX => match process::futex(regs.rdi, regs.rsi, regs.rdx, regs.r10) {
+            process::FutexOutcome::Done(v) => regs.rax = v,
+            process::FutexOutcome::Block => {
+                // Restart semantics: the wait state (key/deadline/result)
+                // lives in the slot across the wakeup.
+                unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+                return Flow::Block(Wait::Futex);
+            }
+        },
+        SYS_SET_TLS => {
+            regs.rax = if process::set_tls(regs.rdi) {
+                0
+            } else {
+                SYSCALL_ERR
+            };
+        }
         SYS_WRITE => match sys_write(regs.rdi, regs.rsi, regs.rdx) {
             SysIo::Done(v) => regs.rax = v,
             SysIo::Restart => {
@@ -705,25 +730,38 @@ fn sys_spawn(path_ptr: u64, argv_ptr: u64, argc: u64, pgid: u64) -> SpawnOutcome
 /// does not return) and every close-on-exec descriptor is closed NOW, after
 /// the new image is committed (a failed exec closes nothing); on failure
 /// rax = -1.
-fn sys_exec(frame: *mut InterruptFrame) {
+fn sys_exec(frame: *mut InterruptFrame) -> Flow {
     let (path_ptr, argv_ptr, argc) = unsafe {
         let r = &(*frame).regs;
         (r.rdi, r.rsi, r.rdx)
     };
-    let ok = (|| {
-        let path = user_path(path_ptr)?;
-        let args = copy_argv(argv_ptr, argc)?;
-        let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
-        process::exec(frame, &path, &refs).then_some(())
-    })()
-    .is_some();
-    if ok {
-        // Syscall context with no fd-table borrow live; the last-reference
-        // drops may commit a FAT file or wake pipe peers (invariant 12).
-        process::close_on_exec();
-        process::close_shm_on_exec();
-    } else {
+    let Some(path) = user_path(path_ptr) else {
         unsafe { (*frame).regs.rax = SYSCALL_ERR };
+        return Flow::Resume;
+    };
+    let Some(args) = copy_argv(argv_ptr, argc) else {
+        unsafe { (*frame).regs.rax = SYSCALL_ERR };
+        return Flow::Resume;
+    };
+    let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
+    match process::exec(frame, &path, &refs) {
+        process::ExecOutcome::Done => {
+            // Syscall context with no fd-table borrow live; the last-reference
+            // drops may commit a FAT file or wake pipe peers (invariant 12).
+            process::close_on_exec();
+            process::close_shm_on_exec();
+            Flow::Resume
+        }
+        process::ExecOutcome::Failed => {
+            unsafe { (*frame).regs.rax = SYSCALL_ERR };
+            Flow::Resume
+        }
+        process::ExecOutcome::Wait => {
+            // Siblings were asked to terminate; re-execute `exec` once this
+            // thread is the only live thread.
+            unsafe { (*frame).rip -= SYSCALL_INSN_LEN };
+            Flow::Block(Wait::Exec)
+        }
     }
 }
 

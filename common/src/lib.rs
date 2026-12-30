@@ -1752,6 +1752,41 @@ pub const SYS_FSYNC: u64 = 77;
 /// listening port. A bad fd, non-socket fd, invalid/read-only pointer or
 /// closed socket is -1.
 pub const SYS_GETSOCKNAME: u64 = 78;
+/// `clone(entry, arg, stack_top)`: create a new thread in the caller's
+/// process. The new thread shares the caller's address space, fd table,
+/// signal dispositions, cwd/env/shm handles and process identity (`getpid`
+/// returns the same process id), starts at user `entry` with `rdi = arg` and
+/// `rsp = stack_top` (16-byte aligned, below `USER_TOP`) and has its own
+/// kernel stack and TLS base (initially 0). The caller receives the new
+/// thread's unique tid (`> 0`), or -1 when no slot is free or an argument is
+/// invalid. Threads consume the 16 process slots. A multithreaded process
+/// cannot `fork` (-1); `exec` terminates the other threads first.
+pub const SYS_CLONE: u64 = 79;
+/// `futex(uaddr, op, val, timeout_ms)`: wait on / wake a 32-bit word in user
+/// memory. `op` is `FUTEX_WAIT` or `FUTEX_WAKE`. The word must be a present,
+/// readable, 4-byte-aligned user address within one page (no demand paging);
+/// the wait key is its physical address, so mappings of the same shared
+/// frame in different address spaces match. `FUTEX_WAIT` returns 0 when
+/// woken, -2 (`FUTEX_TIMEOUT`) when `timeout_ms > 0` expires, -1 when the
+/// word does not equal `val` (or on a bad pointer/op). `timeout_ms = 0`
+/// waits forever. `FUTEX_WAKE` wakes up to `val` waiters and returns the
+/// number woken (0..=`val`).
+pub const SYS_FUTEX: u64 = 80;
+/// `futex` operation: wait while `*uaddr == val`.
+pub const FUTEX_WAIT: u64 = 0;
+/// `futex` operation: wake up to `val` waiters on `uaddr`.
+pub const FUTEX_WAKE: u64 = 1;
+/// `futex` `FUTEX_WAIT` timeout return value (like `WAIT_ANY_TIMEOUT`).
+pub const FUTEX_TIMEOUT: i64 = -2;
+/// `set_tls(base)`: set the calling thread's FS base (IA32_FS_BASE) to
+/// `base` (a canonical user address below `USER_TOP`; 0 clears it) so
+/// `fs:`-relative user accesses use it. The value is saved/restored across
+/// context switches; new threads start at 0. Returns 0 or -1.
+pub const SYS_SET_TLS: u64 = 81;
+/// `exit_group(code)`: terminate every thread of the calling process and
+/// record `code` as the process exit status (reaped by `wait`). The caller
+/// does not return.
+pub const SYS_EXIT_GROUP: u64 = 82;
 /// Environment table capacity per process. The table lives in the process
 /// slot (static `.data`, ~4.6 KiB per slot, ~72 KiB = 18 frames across the
 /// 16 slots).

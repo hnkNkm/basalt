@@ -59,6 +59,11 @@ pub struct Cpu {
     /// kernel since: the sender picks another idle CPU for the next Runnable
     /// slot.
     pub woken: AtomicBool,
+    /// Last `TLB_GEN` this CPU flushed for (P15 TLB shootdown).
+    pub tlb_gen: AtomicU64,
+    /// This CPU is spinning for the BKL: a shootdown sender must not wait for
+    /// its IPI (IF=0); it will flush in `sync_kgen` after acquiring the lock.
+    pub bkl_waiting: AtomicBool,
 }
 
 /// `Cpu::state`: not started / SIPI sent, AP not yet in / AP running / the
@@ -82,6 +87,8 @@ impl Cpu {
             ring3_ticks: AtomicU64::new(0),
             state: AtomicU8::new(if boot { CPU_ONLINE } else { CPU_OFF }),
             woken: AtomicBool::new(false),
+            tlb_gen: AtomicU64::new(0),
+            bkl_waiting: AtomicBool::new(false),
         }
     }
 }
@@ -109,6 +116,12 @@ static APIC_TO_INDEX: [AtomicU8; 256] = [const { AtomicU8::new(NO_INDEX) }; 256]
 /// the lock can touch such a page.
 pub static KGEN: AtomicU64 = AtomicU64::new(0);
 
+/// User-address-space TLB generation (P15). Bumped by `tlb_shootdown` when a
+/// shared page table changes; every other CPU either takes the `VEC_TLB` IPI
+/// (pure, no BKL) or is waiting for the BKL (`bkl_waiting`) and flushes in
+/// `sync_kgen` right after acquiring it. Both paths update `Cpu::tlb_gen`.
+pub static TLB_GEN: AtomicU64 = AtomicU64::new(0);
+
 /// The kernel's own PML4 (physical), recorded once by `init_bsp`.
 static KERNEL_CR3: AtomicU64 = AtomicU64::new(0);
 
@@ -117,17 +130,73 @@ static KERNEL_CR3: AtomicU64 = AtomicU64::new(0);
 /// generation.
 pub fn sync_kgen(cpu: &Cpu) {
     let g = KGEN.load(Ordering::Acquire);
-    if cpu.kgen.load(Ordering::Relaxed) != g {
-        // SAFETY: rewriting CR3 with its own value only flushes the TLB.
-        unsafe {
-            core::arch::asm!(
-                "mov {t}, cr3",
-                "mov cr3, {t}",
-                t = out(reg) _,
-                options(nostack)
-            );
-        }
+    let tg = TLB_GEN.load(Ordering::Acquire);
+    if cpu.kgen.load(Ordering::Relaxed) != g || cpu.tlb_gen.load(Ordering::Relaxed) < tg {
+        // SAFETY: rewriting CR3 with its own value only flushes the TLB
+        // (nothing is mapped global).
+        unsafe { reload_cr3() };
         cpu.kgen.store(g, Ordering::Relaxed);
+        cpu.tlb_gen.store(tg, Ordering::Relaxed);
+    }
+}
+
+/// Reload CR3 with its current value: a full TLB + paging-structure flush
+/// (no PCID, nothing mapped global).
+pub unsafe fn reload_cr3() {
+    core::arch::asm!(
+        "mov {t}, cr3",
+        "mov cr3, {t}",
+        t = out(reg) _,
+        options(nostack)
+    );
+}
+
+/// Flush the local TLB (used by the `VEC_TLB` pure vector).
+pub fn flush_local_tlb() {
+    // SAFETY: reloading CR3 with its own value has no side effects beyond the
+    // flush.
+    unsafe { reload_cr3() };
+}
+
+/// TLB shootdown for a user address-space change (P15 threads: the same PML4
+/// may be active on several CPUs). Under the BKL: bump `TLB_GEN`, send the
+/// pure `VEC_TLB` IPI to every other online CPU, flush this CPU, then wait
+/// for each target to record the generation. A target spinning for the BKL
+/// has IF=0 and cannot take the IPI; it sets `bkl_waiting`, which lets us
+/// stop waiting because `sync_kgen` flushes it before it touches user memory
+/// after acquiring the BKL. Frames freed by the caller cannot be reused
+/// before the BKL is released, so every stale translation is gone before any
+/// reuse.
+pub fn tlb_shootdown() {
+    if !crate::smp::active() {
+        flush_local_tlb();
+        return;
+    }
+    let gen = TLB_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let me = this_index();
+    let n = crate::smp::online_count();
+    for i in 0..n {
+        if i == me {
+            continue;
+        }
+        let dest = CPUS[i].apic_id.load(Ordering::Relaxed);
+        while !crate::apic::send_ipi(dest, crate::irq::VEC_TLB) {
+            core::hint::spin_loop();
+        }
+    }
+    flush_local_tlb();
+    CPUS[me].tlb_gen.store(gen, Ordering::SeqCst);
+    for i in 0..n {
+        if i == me {
+            continue;
+        }
+        let c = &CPUS[i];
+        while c.tlb_gen.load(Ordering::SeqCst) < gen {
+            if c.bkl_waiting.load(Ordering::SeqCst) {
+                break;
+            }
+            core::hint::spin_loop();
+        }
     }
 }
 

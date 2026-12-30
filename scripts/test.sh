@@ -3175,6 +3175,10 @@ drive_shard() {
         # P11 process limit and GUI: warm ELF snapshots before the baseline
         # meminfo.
         run_cmd "run proct.elf" "$SPIN_TIMEOUT" || return 1
+        # P15 threads: warm the threadt ELF snapshot and thread/futex/TLS
+        # paths (including spawned exec/exit_group helpers) before the
+        # baseline meminfo.
+        run_cmd "run threadt.elf" "$SPIN_TIMEOUT" || return 1
         run_gui_session warmup || return 1
     fi
 
@@ -3354,6 +3358,11 @@ drive_shard() {
     # P11 process limit and GUI: each measured run is bracketed by meminfo;
     # the two 1 MiB shm surfaces and every GUI child must be reclaimed.
     run_cmd "run proct.elf" "$SPIN_TIMEOUT" || return 1
+    run_cmd "meminfo" || return 1
+    # P15 threads: clone/futex/TLS/signals/exec/exit_group/wait; the measured
+    # run sits between equal meminfo free counts (all thread stacks, kernel
+    # stacks and shared-process resources must come back).
+    run_cmd "run threadt.elf" "$SPIN_TIMEOUT" || return 1
     run_cmd "meminfo" || return 1
     run_gui_session measured || return 1
     run_cmd "meminfo" || return 1
@@ -4646,6 +4655,17 @@ fi
 # between equal meminfo free counts.
 if ! awk '/^> run proct\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^procs: 16$/{okn++; if (runs==2) done=1} END{exit (done && okn==2 && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
     echo "test: FAIL - proct.elf did not print 'procs: 16' on both runs or leaked frames around the measured run"
+    status=1
+fi
+# P15 threads: threadt prints 'threadt: ok' on both runs; the exec helpers
+# print 'threadt: execed' in both runs; the measured run sits between equal
+# meminfo free counts.
+if ! awk '/^> run threadt\.elf$/{runs++; if (runs==2) before=last} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^threadt: ok$/{okn++; if (runs==2) done=1} /^threadt: execed$/{execed++} END{exit (done && okn==2 && execed>=2 && before!="" && after!="" && before==after)?0:1}' "$LOG"; then
+    echo "test: FAIL - threadt.elf did not print 'threadt: ok' on both runs, 'threadt: execed' from the exec helpers, or leaked frames around the measured run"
+    status=1
+fi
+if grep -q '^threadt: FAIL' "$LOG"; then
+    echo "test: FAIL - threadt reported a failing check"
     status=1
 fi
 if ! awk '/^> run comp\.elf$/{runs++; in_comp=1; if (runs==2) before=last; next} /^> /{in_comp=0} /^frames:/{match($0, /free [0-9]+/); v=substr($0, RSTART+5, RLENGTH-5); last=v; if (runs==2 && done && after=="") after=v} /^gfx: up$/{gfx++} /^fb: 1280x800 4096000 bytes$/{fb++} /^surface 640x400 ×2$/{surf++} /^term: ready$/{ready++} /^focus term1$/{f1++} /^focus term2$/{f2++} /^hello from user mode$/ && in_comp {hello++} /^日本語テスト$/ && in_comp {jp1++} /^こんにちは$/ && in_comp {jp2++} /^ttyt: canon line にほんご$/ && in_comp {jk++} /^ttyt: canon line 日本語$/ && in_comp {jk2++} /^term2-ok$/{t2++} /^sh: busy: exited with status 130$/ && in_comp {cc++} /^damage [0-9]+$/{dmg++; if (runs==2) done=1} END{exit (done && gfx==2 && fb==2 && surf==2 && ready==4 && f1==2 && f2==2 && hello==2 && jp1==2 && jp2==2 && jk==2 && jk2==2 && t2==2 && cc==2 && dmg==2 && before!="" && after!="" && before==after)?0:1}' "$LOG"; then

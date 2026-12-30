@@ -33,6 +33,11 @@ pub const VEC_TIMER_WAIT: u32 = 0x41;
 /// vectors, so it also passes the raised TPR of an AHCI wait; on a CPU that
 /// already holds the BKL it is handled as a pure vector.
 pub const VEC_RESCHED: u32 = 0x42;
+/// TLB shootdown IPI (SMP, P15): a pure vector that reloads CR3 (full flush,
+/// nothing is mapped global) and records the global TLB generation. Sent by
+/// `percpu::tlb_shootdown` when a shared address space (threads) changes a
+/// PTE; handled without the BKL because the sender holds it while waiting.
+pub const VEC_TLB: u32 = 0x43;
 /// LAPIC spurious-interrupt vector: delivered without an in-service bit, so
 /// it must NOT be acknowledged.
 pub const VEC_SPURIOUS: u32 = 0xff;
